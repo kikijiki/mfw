@@ -1,0 +1,25 @@
+/*
+ * Motion tokens (LEAD-PLAN section 4). Moved here from `desk/ui/tokens.css`:
+ * the motion system owns its easing and durations, the primitives only read them.
+ *
+ * settle: things arriving and coming to rest. move: things travelling.
+ * quick 160 ms (hover, press), move 420 ms (gaze, screen, sheet), arrive 700 ms (a note).
+ */
+:root {
+	--ease-settle: cubic-bezier(0.22, 0.8, 0.26, 1);
+	--ease-move: cubic-bezier(0.45, 0.05, 0.25, 1);
+	--t-quick: 160ms;
+	--t-move: 420ms;
+	--t-arrive: 700ms;
+	/* the face and the marks */
+	--t-breath: 5.2s;
+	--t-breath-rest: 8s;
+	--t-blink: 130ms;
+	--t-nod: 420ms;
+	--t-ripple: 1.5s;
+	--t-land: 900ms;
+	--t-sketch-draw: 620ms;
+	--t-sketch-hold: 3.4s;
+	--t-halo: 4.6s;
+	--t-tick: 260ms;
+}

@@ -12,7 +12,7 @@
 	],
 	"scripts": {
 		"typecheck": "tsc --noEmit -p tsconfig.json",
-		"lint": "bun run tools/private-material-check.ts && bunx biome check . && tsc --noEmit -p tsconfig.json && bun run --cwd apps/start typecheck",
+		"lint": "bun run tools/private-material-check.ts && bun run tools/undeclared-imports-check.ts && bunx biome check . && tsc --noEmit -p tsconfig.json && bun run --cwd apps/start typecheck",
 		"fix": "bunx biome check --write .",
 		"screenshots": "bun run tools/screenshots.ts",
 		"harness:matrix": "bun run tools/harness-matrix.ts",

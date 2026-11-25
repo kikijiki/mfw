@@ -114,6 +114,12 @@ describe("the enumeration is real", () => {
 		expect(ids).toContain("/api/trpc/$");
 		expect(ids).toContain("/api/files/$project/$");
 		expect(ids).toContain("/p/$project/board");
+		// The desk's own pages: authenticated like every other app route.
+		expect(ids).toContain("/p/$project/spend");
+		expect(ids).toContain("/p/$project/since");
+		expect(ids).toContain("/p/$project/review/$taskId");
+		// The scaffold mount is not a route at all: a production build has none.
+		expect(ids.filter((id) => id.includes("_scaffold"))).toEqual([]);
 		expect(procedures.length).toBeGreaterThan(100);
 		expect(procedures.some((p) => p.type === "subscription")).toBe(true);
 		expect(procedures.some((p) => p.type === "mutation")).toBe(true);

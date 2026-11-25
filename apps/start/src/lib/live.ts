@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { Unsubscribable } from "@trpc/server/observable";
 import {
 	createContext,
+	useCallback,
 	useContext,
 	useEffect,
 	useMemo,
@@ -58,6 +59,12 @@ export interface LiveChannel {
 	seqByProject: Readonly<Record<string, number>>;
 	/** Tear the subscriptions down and dial again, now. */
 	reconnect: () => void;
+	/**
+	 * Listen to every event the channel applies, after the cache has taken it.
+	 * For things that react to an event (the lead turning the screen) without
+	 * opening a subscription of their own. Returns the way to stop listening.
+	 */
+	onEnvelope: (listener: (envelope: LiveEnvelope) => void) => () => void;
 }
 
 /** A dropped connection is "reconnecting" until this long has passed. */
@@ -766,6 +773,16 @@ export function useLiveChannel(): LiveChannel {
 		{},
 	);
 	const wasOfflineRef = useRef(false);
+	const listenersRef = useRef(new Set<(envelope: LiveEnvelope) => void>());
+	const onEnvelope = useCallback(
+		(listener: (envelope: LiveEnvelope) => void) => {
+			listenersRef.current.add(listener);
+			return () => {
+				listenersRef.current.delete(listener);
+			};
+		},
+		[],
+	);
 
 	useEffect(() => {
 		const names = channel.names;
@@ -884,12 +901,15 @@ export function useLiveChannel(): LiveChannel {
 							seqRef.current[project] = nextSeq;
 							writeSeq(project, nextSeq);
 							setSeqByProject({ ...seqRef.current });
-							applyEvent(
-								queryClient,
-								trpc,
-								{ project, event: frame.event },
-								{ invalidate: collect },
-							);
+							const envelope = { project, event: frame.event };
+							applyEvent(queryClient, trpc, envelope, { invalidate: collect });
+							for (const listener of listenersRef.current) {
+								try {
+									listener(envelope);
+								} catch (err) {
+									console.error("[live] an event listener threw", err);
+								}
+							}
 						},
 						onError: (err) => {
 							stateRef.current[project] = "error";
@@ -918,6 +938,7 @@ export function useLiveChannel(): LiveChannel {
 		lastContactAt,
 		seqByProject,
 		reconnect: () => setAttempt((n) => n + 1),
+		onEnvelope,
 	};
 }
 
@@ -930,6 +951,7 @@ const OFFLINE_FALLBACK: LiveChannel = {
 	lastContactAt: null,
 	seqByProject: {},
 	reconnect: () => {},
+	onEnvelope: () => () => {},
 };
 
 export const LiveContext = createContext<LiveChannel | null>(null);

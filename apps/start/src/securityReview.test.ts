@@ -28,13 +28,13 @@ const hits = (pattern: RegExp) =>
 		.sort();
 
 describe("xss review: sinks that turn text into markup", () => {
-	test("dangerouslySetInnerHTML: the theme bootstrap and mermaid's sanitised SVG only", () => {
-		// __root: a constant script, no interpolation, carries the CSP nonce.
+	test("dangerouslySetInnerHTML: the light boot script and mermaid's sanitised SVG only", () => {
+		// BootScript: a constant script, no interpolation, carries the CSP nonce.
 		// Mermaid: `securityLevel: "strict"` output (DOMPurify), and the CSP
 		// blocks inline handlers and script elements even if it slipped.
 		expect(hits(/dangerouslySetInnerHTML/)).toEqual([
+			"desk/ui/BootScript.tsx",
 			"features/docs/Mermaid.tsx",
-			"routes/__root.tsx",
 		]);
 	});
 	test("no innerHTML, outerHTML, insertAdjacentHTML, document.write, eval or Function()", () => {
@@ -54,9 +54,12 @@ describe("xss review: sinks that turn text into markup", () => {
 		expect(src).toContain('securityLevel: "strict"');
 		expect(src).not.toMatch(/securityLevel:\s*"(loose|antiscript|sandbox)"/);
 	});
-	test("the root inline script carries the CSP nonce", () => {
+	test("the inline boot script carries the CSP nonce, and the root renders it with the request's", () => {
+		const boot = readFileSync(join(SRC, "desk/ui/BootScript.tsx"), "utf8");
+		expect(boot).toMatch(/<script\s+nonce=\{nonce\}/);
 		const root = readFileSync(join(SRC, "routes/__root.tsx"), "utf8");
-		expect(root).toMatch(/<script\s+nonce=\{nonce\}/);
+		expect(root).toMatch(/<BootScript\s+nonce=\{nonce\}/);
+		expect(root).not.toMatch(/<script/);
 	});
 	test("every external anchor with target=_blank has rel=noopener", () => {
 		for (const f of files) {

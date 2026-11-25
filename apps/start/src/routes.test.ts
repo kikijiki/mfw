@@ -100,36 +100,23 @@ describe("href", () => {
 		expect(href.docs("a b", { source: "x y" })).toBe("/p/a%20b/docs/x%20y");
 	});
 
-	test("review is the inspector's Changes tab over the board", () => {
-		expect(href.changes("mfw", "MFW-70")).toBe(
-			"/p/mfw/board?node=task:MFW-70&tab=changes",
-		);
-		// The old helper name resolves to the same place.
-		expect(href.reviewTask("mfw", "MFW-70")).toBe(
-			href.changes("mfw", "MFW-70"),
-		);
-		// There is no review list route any more; the old per-task path redirects.
+	test("review is a screen of its own: the diff and the verdict for one task", () => {
+		expect(href.review("mfw", "MFW-70")).toBe("/p/mfw/review/MFW-70");
+		// The old helper names resolve to the same place.
+		expect(href.changes("mfw", "MFW-70")).toBe(href.review("mfw", "MFW-70"));
+		expect(href.reviewTask("mfw", "MFW-70")).toBe(href.review("mfw", "MFW-70"));
+		// There is no review list route.
 		expect("review" in ROUTES).toBe(false);
-		expect("review" in href).toBe(false);
-		expect(ROUTES.reviewTask.component).toContain("redirect");
+		expect(ROUTES.reviewTask.screen).toBe("review");
+		expect(ROUTES.reviewTask.component).not.toContain("redirect");
 	});
 
-	test("the old /review/:taskId path redirects to the Changes tab", async () => {
+	test("the review path does not redirect: it renders inside the desk", async () => {
 		const { Route } = await import("./routes/p.$project.review.$taskId");
-		const beforeLoad = (
-			Route as unknown as {
-				options: { beforeLoad: (ctx: { params: unknown }) => void };
-			}
-		).options.beforeLoad;
-		let thrown: unknown;
-		try {
-			beforeLoad({ params: { project: "mfw", taskId: "MFW-70" } });
-		} catch (error) {
-			thrown = error;
-		}
-		const options = (thrown as { options?: { to?: string } } | undefined)
-			?.options;
-		expect(options?.to).toBe("/p/mfw/board?node=task:MFW-70&tab=changes");
+		expect(
+			(Route as unknown as { options: { beforeLoad?: unknown } }).options
+				.beforeLoad,
+		).toBeUndefined();
 	});
 
 	test("the old /files path redirects into the repo view, keeping its search", async () => {
@@ -187,7 +174,7 @@ describe("the ADRs tab became Docs", () => {
 
 	test("the route table names the Docs page and its procedures", () => {
 		expect(ROUTES.docs.path).toBe("/p/$project/docs/$");
-		expect(ROUTES.docs.component).toBe("features/docs/DocsPage");
+		expect(ROUTES.docs.screen).toBe("docs");
 		expect(ROUTES.docs.queries).toContain("docs.search");
 		expect(ROUTES.adrs.component).toContain("redirect");
 		expect("adrs" in href).toBe(false);

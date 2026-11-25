@@ -148,14 +148,12 @@ describe("wiring", () => {
 	const read = (rel: string) =>
 		readFileSync(join(import.meta.dir, "..", "..", rel), "utf8");
 
-	test("one shared 60 s query: the shell mounts the feed once, nobody else polls", () => {
+	test("one shared 60 s query: the desk shell mounts the feed once, nobody else polls", () => {
 		const meters = read("features/usage/UsageMeters.tsx");
-		const shell = read("components/AppShell.tsx");
+		const shell = read("desk/shell/scaffold/overlays.tsx");
 		expect(meters).toContain("export const USAGE_REFETCH_MS = 60_000");
 		expect((meters.match(/refetchInterval/g) ?? []).length).toBe(1);
 		expect((shell.match(/useUsageFeed\(\)/g) ?? []).length).toBe(1);
-		expect(shell).toContain("<UsageSidebarBlock");
-		expect(shell).toContain("<UsageStripBlock");
 		expect(read("features/fleet/FleetPage.tsx")).toContain("useUsage()");
 		expect(meters).toContain("client.usage.changes.subscribe");
 	});

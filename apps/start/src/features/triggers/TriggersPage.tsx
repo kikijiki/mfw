@@ -49,7 +49,7 @@ import {
  * Triggers: the human surface over `TriggerService`.
  *
  * "Present, not armed" is shown loudly; `state` is explicit on every row and
- * the project tab badge counts triggers not armed-and-working (`ProjectLayout.tsx`).
+ * the project tab badge counts triggers not armed-and-working (the old project header).
  *
  * The definition lives in the repo (`.mfw/triggers/<id>.md`), the arming record
  * in the daemon's home (§4). This screen only writes the arming record;

@@ -32,17 +32,15 @@ describe("project attachment placement", () => {
 		expect(config).not.toContain('label="Maximum concurrent runs"');
 	});
 
-	test("opens project attachment from the sidebar Projects section", () => {
-		const shell = source("components/AppShell.tsx");
-		const sidebar = shell.slice(
-			shell.indexOf("function Sidebar"),
-			shell.indexOf("function Divider"),
-		);
-		expect(sidebar).toContain(">\n\t\t\t\t\t\tProjects");
-		expect(sidebar).toContain('aria-label="Add project"');
-		expect(sidebar).toContain("setAddingProject(true)");
-		expect(shell).toContain("<AddProjectDialog");
-		expect(shell).not.toContain("Add one in Settings");
+	test("opens project attachment from the chrome's New desk button", () => {
+		const chrome = source("desk/shell/Chrome.tsx");
+		const shell = source("desk/shell/DeskShell.tsx");
+		const overlays = source("desk/shell/scaffold/overlays.tsx");
+		expect(chrome).toContain('aria-label="New desk"');
+		expect(chrome).toContain("onClick={onAddDesk}");
+		expect(shell).toContain("onAddDesk={() => setAddDesk(true)}");
+		expect(overlays).toContain("<AddProjectDialog");
+		expect(chrome).not.toContain("Add one in Settings");
 	});
 
 	test("chooses a daemon-visible repository instead of typing a path", () => {

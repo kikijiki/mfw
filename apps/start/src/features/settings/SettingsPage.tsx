@@ -1,5 +1,12 @@
 import { Page, PageHeader, Panel, Scroller } from "../../components/Page";
-import { useTheme } from "../../lib/theme";
+import {
+	DENSITIES,
+	type Density,
+	LIGHT_CHOICES,
+	LIGHT_LABEL,
+	type LightChoice,
+} from "../../desk/ui/appearance";
+import { useAppearance } from "../../desk/ui/useAppearance";
 import { Segmented, Setting } from "./controls";
 import { HealthPanel } from "./HealthPanel";
 import { OpenRouterSettingsPanel } from "./OpenRouterSettingsPanel";
@@ -97,23 +104,27 @@ export function SettingsPage({ tab, onTabChange }: SettingsPageProps) {
 }
 
 function AppearanceSection() {
-	const { theme, setTheme, density, setDensity } = useTheme();
+	const { light, setLight, density, setDensity } = useAppearance();
 	return (
 		<div className="flex flex-col gap-3">
-			<Setting label="theme">
+			<Setting label="light">
 				<Segmented
-					label="Theme"
-					value={theme}
-					options={["system", "light", "dark"]}
-					onChange={(v) => setTheme(v as typeof theme)}
+					label="Light"
+					value={LIGHT_LABEL[light]}
+					options={LIGHT_CHOICES.map((c) => LIGHT_LABEL[c])}
+					onChange={(v) =>
+						setLight(
+							LIGHT_CHOICES.find((c) => LIGHT_LABEL[c] === v) as LightChoice,
+						)
+					}
 				/>
 			</Setting>
 			<Setting label="density">
 				<Segmented
 					label="Density"
 					value={density}
-					options={["comfortable", "compact"]}
-					onChange={(v) => setDensity(v as typeof density)}
+					options={[...DENSITIES]}
+					onChange={(v) => setDensity(v as Density)}
 				/>
 			</Setting>
 		</div>

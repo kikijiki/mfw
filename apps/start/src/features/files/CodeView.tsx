@@ -8,6 +8,7 @@ import { EditorView } from "@codemirror/view";
 import type { BasicSetupOptions, Extension } from "@uiw/react-codemirror";
 import CodeMirror from "@uiw/react-codemirror";
 import { useEffect, useMemo, useState } from "react";
+import { useIsLamp } from "../../desk/ui/useAppearance";
 
 /**
  * Highlighted file view, client only. CodeMirror needs a real DOM, so importing
@@ -25,7 +26,7 @@ export interface CodeViewProps {
 
 export function CodeView({ path, text, wrap }: CodeViewProps) {
 	const language = useLanguage(path);
-	const dark = useDark();
+	const dark = useIsLamp();
 	const extensions = useMemo(() => {
 		const out: Extension[] = [SURFACE, EditorView.editable.of(false)];
 		if (wrap) out.push(EditorView.lineWrapping);
@@ -47,42 +48,6 @@ export function CodeView({ path, text, wrap }: CodeViewProps) {
 			extensions={extensions}
 		/>
 	);
-}
-
-/**
- * Observes what the document paints. Only `lib/theme` writes
- * `<html data-mode>` (absent means follow the OS, hence the media query).
- * Reading both avoids a second copy of the preference. Safe during render:
- * this module only loads in the browser.
- */
-function useDark(): boolean {
-	const [dark, setDark] = useState(painted);
-
-	useEffect(() => {
-		const media = window.matchMedia("(prefers-color-scheme: dark)");
-		const sync = () => setDark(painted());
-		const observer = new MutationObserver(sync);
-		observer.observe(document.documentElement, {
-			attributes: true,
-			attributeFilter: ["data-mode"],
-		});
-		media.addEventListener("change", sync);
-		sync();
-		return () => {
-			observer.disconnect();
-			media.removeEventListener("change", sync);
-		};
-	}, []);
-
-	return dark;
-}
-
-/** Same resolution as `styles/tokens.css`, in JS. */
-function painted(): boolean {
-	const choice = document.documentElement.getAttribute("data-mode");
-	if (choice === "dark") return true;
-	if (choice === "light") return false;
-	return window.matchMedia("(prefers-color-scheme: dark)").matches;
 }
 
 /**

@@ -21,7 +21,7 @@
           # Fixed-output hash of node_modules (bun install --frozen-lockfile
           # --ignore-scripts). Refresh it whenever bun.lock changes, with the network:
           #   nix build .#mfw.nodeModules 2>&1 | grep 'got:'
-          nodeModulesHash = "sha256-11JGbPjFskyZGVDRmOorA/amdJopD/5slXekzvfa2ZQ=";
+          nodeModulesHash = "sha256-dyIDTj7pSLgYIEGxNiwXZ9XsMw+JCfQe/jIthUYvx/Q=";
         };
       in
       {

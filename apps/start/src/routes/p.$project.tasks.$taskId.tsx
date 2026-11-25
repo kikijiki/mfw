@@ -1,18 +1,9 @@
 import { createFileRoute } from "@tanstack/react-router";
 
-import { TaskRoutePage } from "~/features/tasks/TaskRoutePage";
-
 /**
- * The canonical, shareable task URL (MFW-26): deep links, refreshes, and
- * opens from anywhere but the board (Home, a run's task link). On wide
- * screens it redirects to the board with the task docked; otherwise it is the
- * task inspector as a full-width page. See `TaskRoutePage`.
+ * The canonical, shareable task URL: the task screen on its desk.
+ * The route has no component: the root keeps one DeskShell mounted and
+ * derives the screen from the URL, so moving between screens never remounts
+ * the shell (and its single live subscription).
  */
-export const Route = createFileRoute("/p/$project/tasks/$taskId")({
-	component: TaskRoute,
-});
-
-function TaskRoute() {
-	const { project, taskId } = Route.useParams();
-	return <TaskRoutePage project={project} taskId={taskId} />;
-}
+export const Route = createFileRoute("/p/$project/tasks/$taskId")({});

@@ -183,13 +183,13 @@ describe("wiring", () => {
 		expect(route).not.toContain("Sheet");
 	});
 
-	test("the board route and the full-page route both mount the Inspector", () => {
-		const board = read("../../routes/p.$project.board.tsx");
+	test("the board scaffold and the node page both mount the Inspector", () => {
+		// The routes render no UI of their own: the old pages live in the scaffold.
+		const bodies = read("../../desk/shell/scaffold/bodies.tsx");
 		const page = read("../../routes/p.$project.n.$ref.tsx");
-		expect(board).toContain("<Inspector");
-		expect(board).toContain('presentation="dock"');
-		expect(page).toContain("<Inspector");
-		expect(page).toContain('presentation="page"');
+		expect(bodies).toContain("<Inspector");
+		expect(bodies).toContain('presentation="dock"');
+		expect(bodies).toContain('presentation="page"');
 		expect(page).toContain('createFileRoute("/p/$project/n/$ref")');
 	});
 });

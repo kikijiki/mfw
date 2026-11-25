@@ -1,0 +1,35 @@
+/*
+ * The desk's faces, served from this origin (`public/fonts`, licences beside
+ * the files). Libertinus Serif reads like the Palatino the design was drawn
+ * in; Noto Sans Mono is for code, ids, hashes and paths only. The absolute
+ * `/fonts/...` URLs are public-directory files: Vite prefixes them with the
+ * app's base path at build time.
+ */
+@font-face {
+	font-family: "Libertinus Serif";
+	src: url("/fonts/LibertinusSerif-Regular.woff2") format("woff2");
+	font-weight: 400;
+	font-style: normal;
+	font-display: swap;
+}
+@font-face {
+	font-family: "Libertinus Serif";
+	src: url("/fonts/LibertinusSerif-Italic.woff2") format("woff2");
+	font-weight: 400;
+	font-style: italic;
+	font-display: swap;
+}
+@font-face {
+	font-family: "Libertinus Serif";
+	src: url("/fonts/LibertinusSerif-Bold.woff2") format("woff2");
+	font-weight: 700;
+	font-style: normal;
+	font-display: swap;
+}
+@font-face {
+	font-family: "Noto Sans Mono";
+	src: url("/fonts/NotoSansMono-latin-wght.woff2") format("woff2");
+	font-weight: 100 900;
+	font-style: normal;
+	font-display: swap;
+}

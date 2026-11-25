@@ -689,6 +689,8 @@ async function startServer(
 		port: chosen,
 		env,
 		logFile: join(runDir, `server-${label}.log`),
+		// MFW_SHOTS_BUILT=1: photograph the built app (`MFW_BASE_PATH=/ bun run build` first).
+		built: process.env.MFW_SHOTS_BUILT === "1",
 	});
 	cleanups.push(() => server.stop());
 	log(`  dev server (${label}) on ${server.base}`);
@@ -793,7 +795,8 @@ async function capture(input: CaptureInput): Promise<{
 				const route = resolvePath(section.path, input.ids);
 				const storage: Record<string, string> = {
 					...input.storage,
-					"mfw:v2:theme": theme,
+					// `--theme dark|light` picks Lamp or Daylight.
+					"mfw:v3:light": theme === "dark" ? "lamp" : "day",
 					"mfw:v2:density": "comfortable",
 					"mfw:v2:sidebar": "expanded",
 					...section.storage,

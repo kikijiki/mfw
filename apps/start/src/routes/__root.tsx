@@ -8,23 +8,19 @@ import {
 	HeadContent,
 	Outlet,
 	Scripts,
-	useParams,
 	useRouter,
 	useRouterState,
 } from "@tanstack/react-router";
 import type { TRPCOptionsProxy } from "@trpc/tanstack-react-query";
 import type * as React from "react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 
-import { AppShell } from "~/components/AppShell";
-import { KeyboardHelp } from "~/components/KeyboardHelp";
-import { PasskeyNotices } from "~/components/PasskeyNotices";
-import { CommandPalette } from "~/features/palette/CommandPalette";
+import { DeskShell } from "~/desk/shell/DeskShell";
+import { placeOf } from "~/desk/shell/screen";
+import { BootScript } from "~/desk/ui/BootScript";
 import { useGo } from "~/lib/nav";
-import { useDarkClassSync } from "~/lib/theme";
 import { makeQueryClient, makeTRPCClient, TRPCProvider } from "~/lib/trpc";
 import appCss from "~/styles.css?url";
-import { themeBootstrapScript } from "~/themes/bootstrap";
 
 /** Mount prefix, no trailing slash. `public/` files live at `${BASE}/...`; the icon is linked explicitly because `/favicon.ico` hits the origin root, which is not routed here under `tailscale serve`. */
 const BASE = import.meta.env.BASE_URL.replace(/\/$/, "");
@@ -73,45 +69,63 @@ function AppProviders() {
 	);
 }
 
-function Shell() {
-	// `strict: false`: the shell renders above every route; only some are project-scoped.
-	const params = useParams({ strict: false }) as { project?: string };
-	const pathname = useRouterState({ select: (s) => s.location.pathname });
-	const go = useGo();
-	useDarkClassSync();
+/** The router's own history position, for the screen's back and forward. */
+function useScreenHistory() {
+	const router = useRouter();
+	const index = useRouterState({
+		select: (s) =>
+			(s.location.state as { __TSR_index?: number } | undefined)?.__TSR_index ??
+			0,
+	});
+	const furthest = useRef(index);
+	if (index > furthest.current) furthest.current = index;
+	const nav =
+		typeof window === "undefined"
+			? undefined
+			: (window as { navigation?: { canGoForward?: boolean } }).navigation;
+	return {
+		canBack: index > 0,
+		// Chromium knows; elsewhere, "we have been further than here".
+		canForward: nav?.canGoForward ?? index < furthest.current,
+		back: () => router.history.back(),
+		forward: () => router.history.forward(),
+	};
+}
 
-	// The login page stands alone: the shell's queries all need a session.
+/**
+ * Every page but sign-in is the desk. The screen on it comes from the URL
+ * (`placeOf`), so the routes themselves render nothing: the one DeskShell
+ * stays mounted while the owner moves between screens, which is what keeps
+ * its single live subscription and its layout state alive.
+ */
+function Shell() {
+	const pathname = useRouterState({ select: (s) => s.location.pathname });
+	const search = useRouterState({ select: (s) => s.location.search });
+	const go = useGo();
+	const history = useScreenHistory();
+
+	// The login page stands alone: the desk's queries all need a session.
 	if (pathname === "/login" || pathname === `${BASE}/login`) return <Outlet />;
 
 	return (
-		<AppShell project={params.project} activePath={pathname} navigate={go}>
-			<Outlet />
-			<KeyboardHelp />
-			<CommandPalette project={params.project} />
-			<PasskeyNotices />
-		</AppShell>
+		<DeskShell
+			place={placeOf(pathname, search as Record<string, unknown>)}
+			navigate={go}
+			history={history}
+		/>
 	);
 }
 
 function RootDocument({ children }: { children: React.ReactNode }) {
-	// The CSP nonce for the inline theme script (server render only).
+	// The CSP nonce for the inline boot script (server render only).
 	const nonce = useRouter().options.ssr?.nonce;
 	return (
-		<html lang="en">
+		// `suppressHydrationWarning`: the boot script sets `data-light` on <html>
+		// before React hydrates, so the attribute differs from the server markup.
+		<html lang="en" suppressHydrationWarning>
 			<head>
-				{/*
-				 * Sets the theme before first paint, synchronously in <head>:
-				 * `data-theme`, `data-mode` and `.dark` (`useDarkClassSync` keeps the
-				 * last two in step). The script is a constant built from the registry.
-				 */}
-				<script
-					nonce={nonce}
-					// The browser hides the nonce attribute from script, so the client
-					// render differs from the server's by design.
-					suppressHydrationWarning
-					// biome-ignore lint/security/noDangerouslySetInnerHtml: same
-					dangerouslySetInnerHTML={{ __html: themeBootstrapScript() }}
-				/>
+				{/* Sets `data-light` before first paint; carries the CSP nonce. */}
+				<BootScript nonce={nonce} />
 				<HeadContent />
 			</head>
 			{/* `h-dvh`, not `min-h-screen`: a definite height gives scroll regions a measurement instead of scrolling the whole app. `dvh` because mobile browser chrome retracts. */}

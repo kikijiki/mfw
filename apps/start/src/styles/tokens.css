@@ -1,84 +1,16 @@
 /*
- * UI v2 design tokens (ui.md §6).
+ * The legacy pages' NON-colour tokens (type scale, spacing, radii, density) and
+ * the helper classes they use. Every colour token (`--mfw-bg`, `--mfw-fg`,
+ * `--mfw-accent`, the status ramp, the diff tints, shadows, swatch lightness)
+ * is defined in `desk/ui/legacy-bridge.css`, mapped onto the desk tokens; this
+ * file no longer owns a palette.
  *
- * Every token is prefixed `--mfw-` so it cannot collide with the unprefixed
- * shadcn names (`--accent`, `--border`, `--muted`, ...) in styles.css.
- *
- * Theme resolution:
- *   - no `data-mode`             → follow the OS (`prefers-color-scheme`)
- *   - `data-mode="light|dark"`   → the explicit choice wins both ways
- * The explicit blocks use `:root[data-mode=...]` (specificity 0,2,0) so they
- * outrank the media block's `:root:not([data-mode="light"])` and the bare
- * `:root` default.
- *
- * Colors are OKLCH so light/dark pairs are perceptually matched. Nothing
- * outside this file may write a raw color.
+ * Deleted with the bridge when the last legacy page is rebuilt.
  */
 
 :root {
-	/* ---- surfaces ---- */
-	--mfw-bg: oklch(0.985 0.002 250);
-	--mfw-bg-subtle: oklch(0.965 0.003 250);
-	--mfw-bg-raised: oklch(1 0 0);
-	--mfw-bg-inset: oklch(0.94 0.004 250);
-	--mfw-bg-hover: oklch(0.955 0.004 250);
-
-	/* ---- hairlines ---- */
-	--mfw-border: oklch(0.9 0.005 250);
-	--mfw-border-strong: oklch(0.82 0.008 250);
-
-	/* ---- text ---- */
-	--mfw-fg: oklch(0.22 0.01 255);
-	--mfw-fg-muted: oklch(0.45 0.01 255);
-	--mfw-fg-faint: oklch(0.62 0.008 255);
-	--mfw-fg-on-accent: oklch(0.99 0 0);
-
-	/*
-	 * The accent is the interactive hue (links, focus, primary buttons). It is
-	 * deliberately NOT a semantic status color, so "clickable" and
-	 * "informational" are never confused.
-	 */
-	--mfw-accent: oklch(0.55 0.16 275);
-	--mfw-accent-hover: oklch(0.48 0.17 275);
-	--mfw-accent-subtle: oklch(0.94 0.03 275);
-
-	/* Links in rendered documents; the value of Tailwind's sky-400 in both modes. */
-	--mfw-link: oklch(74.6% 0.16 232.661);
-
-	/* Headings; the UI face unless a theme sets a display face. */
+	/* Headings; the UI face. */
 	--mfw-font-display: var(--mfw-font-ui);
-
-	/* ---- semantic status (meaning, never decoration) ---- */
-	--mfw-ok: oklch(0.55 0.15 150);
-	--mfw-warn: oklch(0.62 0.15 80);
-	--mfw-critical: oklch(0.55 0.19 25);
-	--mfw-info: oklch(0.55 0.12 225);
-	--mfw-neutral: oklch(0.62 0.008 255);
-
-	/* ---- task status ramp (ui.md §6.1) ---- */
-	--mfw-status-backlog: var(--mfw-neutral);
-	--mfw-status-ready: var(--mfw-info);
-	--mfw-status-in-progress: oklch(0.62 0.14 60);
-	--mfw-status-blocked: oklch(0.58 0.14 40);
-	--mfw-status-review: oklch(0.55 0.14 300);
-	--mfw-status-done: var(--mfw-ok);
-	--mfw-status-archived: oklch(0.72 0.006 255);
-
-	/* ---- diff (review screen) ---- */
-	--mfw-diff-add-bg: oklch(0.55 0.15 150 / 12%);
-	--mfw-diff-del-bg: oklch(0.55 0.19 25 / 12%);
-	--mfw-diff-add-hl: oklch(0.55 0.15 150 / 28%);
-	--mfw-diff-del-hl: oklch(0.55 0.19 25 / 28%);
-
-	/* ---- elevation ---- */
-	--mfw-shadow-raised: 0 1px 2px oklch(0.2 0.01 255 / 8%);
-	--mfw-shadow-overlay: 0 8px 24px oklch(0.2 0.01 255 / 14%);
-
-	/* ---- project swatches: lightness per theme, hue per key (see `.mfw-swatch`) ---- */
-	--mfw-swatch-l-bg: 0.9;
-	--mfw-swatch-l-fg: 0.38;
-	--mfw-swatch-c-bg: 0.05;
-	--mfw-swatch-c-fg: 0.09;
 
 	/* ---- type scale (ui.md §6.2) ----
 	 * 13px is the BASE for data surfaces; a 16px base would halve the rows on screen. */
@@ -91,10 +23,6 @@
 	--mfw-text-2xl: 24px;
 	--mfw-leading-data: 1.35;
 	--mfw-leading-prose: 1.45;
-
-	--mfw-font-ui: system-ui, -apple-system, "Segoe UI", sans-serif;
-	--mfw-font-mono:
-		ui-monospace, "SF Mono", "JetBrains Mono", "Cascadia Code", monospace;
 
 	/* ---- 4px grid ---- */
 	--mfw-space-1: 4px;
@@ -115,100 +43,6 @@
 	--mfw-font-data: var(--mfw-text-sm);
 
 	--mfw-sidebar-w: 232px;
-}
-
-@media (prefers-color-scheme: dark) {
-	:root:not([data-mode="light"]) {
-		--mfw-bg: oklch(0.16 0.01 255);
-		--mfw-bg-subtle: oklch(0.19 0.01 255);
-		--mfw-bg-raised: oklch(0.21 0.011 255);
-		--mfw-bg-inset: oklch(0.14 0.01 255);
-		--mfw-bg-hover: oklch(0.25 0.012 255);
-
-		--mfw-border: oklch(0.28 0.01 255);
-		--mfw-border-strong: oklch(0.36 0.012 255);
-
-		--mfw-fg: oklch(0.93 0.005 250);
-		--mfw-fg-muted: oklch(0.7 0.008 250);
-		--mfw-fg-faint: oklch(0.55 0.008 250);
-		--mfw-fg-on-accent: oklch(0.16 0.01 255);
-
-		--mfw-accent: oklch(0.72 0.14 275);
-		--mfw-accent-hover: oklch(0.79 0.13 275);
-		--mfw-accent-subtle: oklch(0.28 0.06 275);
-
-		--mfw-ok: oklch(0.72 0.15 150);
-		--mfw-warn: oklch(0.78 0.14 80);
-		--mfw-critical: oklch(0.68 0.18 25);
-		--mfw-info: oklch(0.74 0.11 225);
-		--mfw-neutral: oklch(0.6 0.008 255);
-
-		--mfw-status-in-progress: oklch(0.76 0.13 60);
-		--mfw-status-blocked: oklch(0.72 0.13 40);
-		--mfw-status-review: oklch(0.72 0.13 300);
-		--mfw-status-archived: oklch(0.45 0.006 255);
-
-		--mfw-diff-add-bg: oklch(0.72 0.15 150 / 18%);
-		--mfw-diff-del-bg: oklch(0.68 0.18 25 / 18%);
-		--mfw-diff-add-hl: oklch(0.72 0.15 150 / 36%);
-		--mfw-diff-del-hl: oklch(0.68 0.18 25 / 36%);
-
-		--mfw-shadow-raised: 0 1px 2px oklch(0 0 0 / 40%);
-		--mfw-shadow-overlay: 0 8px 24px oklch(0 0 0 / 55%);
-
-		--mfw-swatch-l-bg: 0.34;
-		--mfw-swatch-l-fg: 0.86;
-	}
-}
-
-:root[data-mode="light"] {
-	color-scheme: light;
-}
-
-/* Explicit dark repeats the palette: CSS cannot share a declaration block
-   between a media query and an attribute selector. */
-:root[data-mode="dark"] {
-	color-scheme: dark;
-
-	--mfw-bg: oklch(0.16 0.01 255);
-	--mfw-bg-subtle: oklch(0.19 0.01 255);
-	--mfw-bg-raised: oklch(0.21 0.011 255);
-	--mfw-bg-inset: oklch(0.14 0.01 255);
-	--mfw-bg-hover: oklch(0.25 0.012 255);
-
-	--mfw-border: oklch(0.28 0.01 255);
-	--mfw-border-strong: oklch(0.36 0.012 255);
-
-	--mfw-fg: oklch(0.93 0.005 250);
-	--mfw-fg-muted: oklch(0.7 0.008 250);
-	--mfw-fg-faint: oklch(0.55 0.008 250);
-	--mfw-fg-on-accent: oklch(0.16 0.01 255);
-
-	--mfw-accent: oklch(0.72 0.14 275);
-	--mfw-accent-hover: oklch(0.79 0.13 275);
-	--mfw-accent-subtle: oklch(0.28 0.06 275);
-
-	--mfw-ok: oklch(0.72 0.15 150);
-	--mfw-warn: oklch(0.78 0.14 80);
-	--mfw-critical: oklch(0.68 0.18 25);
-	--mfw-info: oklch(0.74 0.11 225);
-	--mfw-neutral: oklch(0.6 0.008 255);
-
-	--mfw-status-in-progress: oklch(0.76 0.13 60);
-	--mfw-status-blocked: oklch(0.72 0.13 40);
-	--mfw-status-review: oklch(0.72 0.13 300);
-	--mfw-status-archived: oklch(0.45 0.006 255);
-
-	--mfw-diff-add-bg: oklch(0.72 0.15 150 / 18%);
-	--mfw-diff-del-bg: oklch(0.68 0.18 25 / 18%);
-	--mfw-diff-add-hl: oklch(0.72 0.15 150 / 36%);
-	--mfw-diff-del-hl: oklch(0.68 0.18 25 / 36%);
-
-	--mfw-shadow-raised: 0 1px 2px oklch(0 0 0 / 40%);
-	--mfw-shadow-overlay: 0 8px 24px oklch(0 0 0 / 55%);
-
-	--mfw-swatch-l-bg: 0.34;
-	--mfw-swatch-l-fg: 0.86;
 }
 
 /* A project's avatar tile: one muted swatch per key, lightness from the theme tokens above. */
@@ -264,10 +98,6 @@
 	font-size: var(--mfw-font-data);
 	line-height: var(--mfw-leading-data);
 	-webkit-font-smoothing: antialiased;
-}
-
-:root:not([data-mode="light"]) .mfw-v2 {
-	color-scheme: light dark;
 }
 
 /* Numerals that sit in a column must not jitter as they tick. */

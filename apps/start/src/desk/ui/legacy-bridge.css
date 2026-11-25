@@ -1,0 +1,125 @@
+/*
+ * The legacy bridge: the old `--mfw-*` tokens and the shadcn variables
+ * (`--background`, `--primary`, ...) defined as the desk tokens, so every page
+ * that is not rebuilt yet renders in the Daylight and Lamp palettes and the
+ * desk faces. It carries no colour of its own: every value is a `var()` of
+ * `tokens.css`, so it follows `data-light` and nothing else.
+ *
+ * Meaning stays in shape and words: the legacy pages already pair every
+ * status colour with a glyph or a word. The accent is ink, not a hue: in the
+ * desk, "yours to press" is the dark pill, and warm is reserved for
+ * "needs you".
+ *
+ * DELETED in S3.13, with the last legacy page. Nothing new may use `--mfw-*`.
+ */
+
+:root {
+	/* ---- surfaces ---- */
+	--mfw-bg: var(--room);
+	--mfw-bg-subtle: color-mix(in srgb, var(--room2) 60%, var(--room));
+	--mfw-bg-raised: var(--paper);
+	--mfw-bg-inset: var(--room2);
+	--mfw-bg-hover: var(--room2);
+
+	/* ---- hairlines ---- */
+	--mfw-border: var(--line);
+	--mfw-border-strong: var(--edge);
+
+	/* ---- text ---- */
+	--mfw-fg: var(--ink);
+	--mfw-fg-muted: var(--ink2);
+	--mfw-fg-faint: var(--ink3);
+	--mfw-fg-on-accent: var(--paper);
+
+	/* ---- the interactive colour is ink ---- */
+	--mfw-accent: var(--ink);
+	--mfw-accent-hover: var(--ink2);
+	--mfw-accent-subtle: var(--room2);
+	--mfw-link: var(--ink);
+
+	/* ---- semantic status ---- */
+	--mfw-ok: var(--moss);
+	--mfw-warn: var(--sun-text);
+	--mfw-critical: var(--warm);
+	--mfw-info: var(--ink2);
+	--mfw-neutral: var(--ink3);
+
+	/* ---- task status ramp ---- */
+	--mfw-status-backlog: var(--mfw-neutral);
+	--mfw-status-ready: var(--mfw-info);
+	--mfw-status-in-progress: var(--sun-text);
+	--mfw-status-blocked: var(--warm);
+	--mfw-status-review: var(--ink2);
+	--mfw-status-done: var(--mfw-ok);
+	--mfw-status-archived: var(--ink3);
+
+	/* ---- diff ---- */
+	--mfw-diff-add-bg: color-mix(in srgb, var(--moss) 14%, transparent);
+	--mfw-diff-del-bg: color-mix(in srgb, var(--warm) 14%, transparent);
+	--mfw-diff-add-hl: color-mix(in srgb, var(--moss) 30%, transparent);
+	--mfw-diff-del-hl: color-mix(in srgb, var(--warm) 30%, transparent);
+
+	/* ---- elevation ---- */
+	--mfw-shadow-raised: 0 1px 2px color-mix(in srgb, var(--ink) 14%, transparent);
+	--mfw-shadow-overlay: var(--shadow);
+
+	/* ---- project swatches: lightness per light, hue per key (see `.mfw-swatch`) ---- */
+	--mfw-swatch-l-bg: 0.9;
+	--mfw-swatch-l-fg: 0.38;
+	--mfw-swatch-c-bg: 0.05;
+	--mfw-swatch-c-fg: 0.09;
+
+	/* ---- faces ---- */
+	--mfw-font-ui: var(--font-text);
+	--mfw-font-mono: var(--mono);
+
+	/* ---- shadcn variables, mapped onto the same roles ---- */
+	--background: var(--mfw-bg);
+	--foreground: var(--mfw-fg);
+	--card: var(--mfw-bg-raised);
+	--card-foreground: var(--mfw-fg);
+	--popover: var(--mfw-bg-raised);
+	--popover-foreground: var(--mfw-fg);
+	--primary: var(--mfw-accent);
+	--primary-foreground: var(--mfw-fg-on-accent);
+	--secondary: var(--mfw-bg-inset);
+	--secondary-foreground: var(--mfw-fg);
+	--muted: var(--mfw-bg-hover);
+	--muted-foreground: var(--mfw-fg-muted);
+	--accent: var(--mfw-bg-hover);
+	--accent-foreground: var(--mfw-fg);
+	--destructive: var(--mfw-critical);
+	--border: var(--mfw-border);
+	--input: var(--mfw-border-strong);
+	--ring: var(--warm);
+	--chart-1: var(--ink);
+	--chart-2: var(--ink2);
+	--chart-3: var(--ink3);
+	--chart-4: var(--edge);
+	--chart-5: var(--line);
+	--radius: 0.625rem;
+	--sidebar: var(--mfw-bg-subtle);
+	--sidebar-foreground: var(--mfw-fg);
+	--sidebar-primary: var(--mfw-accent);
+	--sidebar-primary-foreground: var(--mfw-fg-on-accent);
+	--sidebar-accent: var(--mfw-bg-hover);
+	--sidebar-accent-foreground: var(--mfw-fg);
+	--sidebar-border: var(--mfw-border);
+	--sidebar-ring: var(--warm);
+	--font-mono: var(--mfw-font-mono);
+}
+
+:root[data-light="lamp"] {
+	--mfw-diff-add-bg: color-mix(in srgb, var(--moss) 18%, transparent);
+	--mfw-diff-del-bg: color-mix(in srgb, var(--warm) 18%, transparent);
+	--mfw-diff-add-hl: color-mix(in srgb, var(--moss) 36%, transparent);
+	--mfw-diff-del-hl: color-mix(in srgb, var(--warm) 36%, transparent);
+	--mfw-shadow-raised: 0 1px 2px rgba(0, 0, 0, 0.4);
+	--mfw-swatch-l-bg: 0.34;
+	--mfw-swatch-l-fg: 0.86;
+}
+
+/* The legacy pages sit on the page ground, in the desk's reading face. */
+html {
+	font-family: var(--font-text);
+}

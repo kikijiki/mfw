@@ -24,7 +24,16 @@ export async function git(
 		cwd,
 		stdout: "pipe",
 		stderr: "pipe",
-		env: { ...process.env, ...env, GIT_TERMINAL_PROMPT: "0" },
+		env: {
+			...process.env,
+			...env,
+			GIT_TERMINAL_PROMPT: "0",
+			// Never sign the seed commits. Set through the environment, not the repository's
+			// config: the daemon refuses a repository whose config sets `commit.gpgsign`.
+			GIT_CONFIG_COUNT: "1",
+			GIT_CONFIG_KEY_0: "commit.gpgsign",
+			GIT_CONFIG_VALUE_0: "false",
+		},
 	});
 	const [out, err, code] = await Promise.all([
 		new Response(proc.stdout).text(),
@@ -131,7 +140,6 @@ export async function buildRepo(opts: {
 	await gitOk(["init", "-q", "-b", "main"], root);
 	await gitOk(["config", "user.name", "Mara Lindqvist"], root);
 	await gitOk(["config", "user.email", "mara@example.com"], root);
-	await gitOk(["config", "commit.gpgsign", "false"], root);
 
 	const base = REPOS[project.repo];
 	if (!base) throw new Error(`no repository generator '${project.repo}'`);

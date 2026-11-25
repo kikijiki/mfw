@@ -1,6 +1,7 @@
 import { useRouter } from "@tanstack/react-router";
 import { useCallback, useEffect, useState } from "react";
 
+import { scaffoldPath } from "../desk/shell/scaffold-links";
 import { withBase } from "../routes";
 
 /**
@@ -11,7 +12,8 @@ export function useGo(): (to: string, opts?: { replace?: boolean }) => void {
 	const router = useRouter();
 	return useCallback(
 		(to: string, opts?: { replace?: boolean }) => {
-			const href = withBase(to);
+			// An old page's own links keep the owner inside the desk while scaffolds are on.
+			const href = withBase(scaffoldPath(to));
 			if (opts?.replace) router.history.replace(href);
 			else router.history.push(href);
 		},

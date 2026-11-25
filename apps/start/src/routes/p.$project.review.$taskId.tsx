@@ -1,17 +1,9 @@
-import { createFileRoute, redirect } from "@tanstack/react-router";
-
-import { href } from "~/routes";
+import { createFileRoute } from "@tanstack/react-router";
 
 /**
- * Review is the task inspector's Changes tab now. This route only keeps old
- * links (and notifications that carried one) working: it redirects to the
- * board with the task selected on that tab.
+ * The review screen for one task. Notifications and the board link here.
+ * The route has no component: the root keeps one DeskShell mounted and
+ * derives the screen from the URL, so moving between screens never remounts
+ * the shell (and its single live subscription).
  */
-export const Route = createFileRoute("/p/$project/review/$taskId")({
-	beforeLoad: ({ params }) => {
-		throw redirect({
-			to: href.changes(params.project, params.taskId),
-			replace: true,
-		});
-	},
-});
+export const Route = createFileRoute("/p/$project/review/$taskId")({});

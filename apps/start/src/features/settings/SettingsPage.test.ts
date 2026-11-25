@@ -6,6 +6,10 @@ const settings = readFileSync(
 	join(import.meta.dir, "SettingsPage.tsx"),
 	"utf8",
 );
+const bodies = readFileSync(
+	join(import.meta.dir, "..", "..", "desk", "shell", "scaffold", "bodies.tsx"),
+	"utf8",
+);
 const route = readFileSync(
 	join(import.meta.dir, "..", "..", "routes", "settings.tsx"),
 	"utf8",
@@ -21,7 +25,9 @@ describe("global Settings tab state", () => {
 		expect(settings).toContain("hidden={!openrouterActive}");
 		expect(settings).toContain("<OpenRouterSettingsPanel />");
 		expect(settings).toContain('hidden={active !== "appearance"}');
-		expect(route).toContain("Route.useNavigate()");
-		expect(route).toContain("search: () => ({ tab: next })");
+		// The tab is in the URL: the scaffold body reads it from `screenOf` and writes it back.
+		expect(bodies).toContain("tab={parseSettingsTab(screen.tab)}");
+		expect(bodies).toContain('hrefOf({ kind: "settings", tab }, null)');
+		expect(route).toContain('createFileRoute("/settings")');
 	});
 });

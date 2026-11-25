@@ -10,6 +10,10 @@ const route = readFileSync(
 	join(import.meta.dir, "..", "..", "routes", "fleet.runpod.tsx"),
 	"utf8",
 );
+const bodies = readFileSync(
+	join(import.meta.dir, "..", "..", "desk", "shell", "scaffold", "bodies.tsx"),
+	"utf8",
+);
 const projectSettings = readFileSync(
 	join(import.meta.dir, "..", "settings", "ProjectConfig.tsx"),
 	"utf8",
@@ -35,7 +39,7 @@ describe("the process-global RunPod operations route", () => {
 
 	test("is global, live, and defines its account model", () => {
 		expect(route).toContain('createFileRoute("/fleet/runpod")');
-		expect(route).toContain("component: RunPodGlobalPage");
+		expect(bodies).toContain("<RunPodGlobalPage />");
 		expect(source).toContain("trpc.runpod.get.queryOptions()");
 		expect(source).toContain("refetchInterval: 15_000");
 		expect(source).toContain("const model = account.data");

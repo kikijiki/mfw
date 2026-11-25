@@ -1,4 +1,5 @@
 import { useEffect, useId, useState } from "react";
+import { useIsLamp } from "../../desk/ui/useAppearance";
 
 /**
  * One mermaid diagram, rendered in the browser. The library is a dynamic
@@ -18,33 +19,8 @@ const load = () => {
 	return loading;
 };
 
-/** True while the document paints dark (`data-mode` or the OS), re-evaluated on change. */
-function useDark(): boolean {
-	const [dark, setDark] = useState(false);
-	useEffect(() => {
-		const root = document.documentElement;
-		const mq = window.matchMedia("(prefers-color-scheme: dark)");
-		const read = () => {
-			const choice = root.getAttribute("data-mode");
-			setDark(choice === "dark" || (choice === null && mq.matches));
-		};
-		read();
-		const observer = new MutationObserver(read);
-		observer.observe(root, {
-			attributes: true,
-			attributeFilter: ["data-mode"],
-		});
-		mq.addEventListener("change", read);
-		return () => {
-			observer.disconnect();
-			mq.removeEventListener("change", read);
-		};
-	}, []);
-	return dark;
-}
-
 export function Mermaid({ code }: { code: string }) {
-	const dark = useDark();
+	const dark = useIsLamp();
 	const uid = useId().replace(/[^a-zA-Z0-9]/g, "");
 	const [state, setState] = useState<
 		{ svg: string } | { error: string } | null

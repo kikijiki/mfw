@@ -1,0 +1,204 @@
+/*
+ * The desk's design tokens (prototype `style.css` and `ws.css`, `:root`).
+ *
+ * Two surfaces, one language. PAPER (the room, the lead's side, notes, sheets)
+ * is where people talk and decide; CHALK (the lead's screen) is where things
+ * are shown. Anything you must decide is paper, even on the screen.
+ *
+ * Light: `:root` is Daylight; `:root[data-light="lamp"]` is Lamp. `data-light`
+ * is always one of the two (the boot script resolves "system" before paint).
+ * Meeting mode is a dim scope, `.dk-meeting`, whatever the light setting is.
+ *
+ * The values are the prototype's, with these contrast corrections (the token
+ * test, `tokens.test.ts`, computes WCAG ratios for every declared pair):
+ *   --warm       Daylight #b8481f -> #a84018  (small "needs you" text on room, 4.29 -> 5.0)
+ *   --chalk3     Daylight #7f9285 -> #8da093  (ids and placeholders on the screen, 3.9 -> 4.7)
+ * and these additions the prototype did not need to name:
+ *   --edge       the border of a control (input, switch, checkbox): 3:1, which
+ *                the hairline --line is not
+ *   --sun-text   --sun is for fills; amber TEXT on paper needs a darker amber
+ *   --warm-fg    text on a --warm fill (white in Daylight, ink in Lamp)
+ *   --focus      the focus ring, per surface (warm on paper, warm-b on chalk)
+ * Nothing outside this file may write a raw colour for a desk component.
+ */
+
+:root {
+	/* paper */
+	--room: #efe7d8;
+	--room2: #e6dcc9;
+	--paper: #fbf6ec;
+	--ink: #2a251e;
+	--ink2: #5f5547;
+	--ink3: #6f6454;
+	--line: #cfc3ad;
+	--edge: #877a65;
+	/* chalk */
+	--board: #21352d;
+	--board2: #2a4238;
+	--chalk: #f1ead9;
+	--chalk2: #b7c2b0;
+	--chalk3: #8da093;
+	/* meaning */
+	--sun: #e7ad45; /* alive: faces, live work, the courier */
+	--sun-ink: #2a251e; /* the eyes on a sun face */
+	--sun-text: #855500;
+	--warm: #a84018; /* needs you, on paper */
+	--warm-b: #f09467; /* needs you, on chalk */
+	--warm-fg: #ffffff;
+	--moss: #4f6f43; /* seen: host-observed, on paper */
+	--moss-b: #a5cc92; /* seen, on chalk */
+	/* syntax: derived from sun, moss, warm and chalk3 */
+	--hl-k: #e9bf6e;
+	--hl-s: #a5cc92;
+	--hl-n: #f0a987;
+	--hl-c: var(--chalk3);
+	/* tints */
+	--add-bg: color-mix(in srgb, var(--moss-b) 15%, transparent);
+	--del-bg: color-mix(in srgb, var(--warm-b) 15%, transparent);
+	--shadow: 0 18px 40px -22px rgba(52, 40, 20, 0.55);
+	--shadow-deep: 0 20px 44px -16px rgba(0, 0, 0, 0.6);
+	--scrim: color-mix(in srgb, var(--room) 55%, rgba(20, 16, 10, 0.55));
+
+	/* type: Libertinus Serif for everything people read, system fallbacks behind it */
+	--font-text:
+		"Libertinus Serif", "TeX Gyre Pagella", "Palatino Linotype", Palatino,
+		"Book Antiqua", Georgia, serif;
+	--mono:
+		"Noto Sans Mono", ui-monospace, "Cascadia Mono", Menlo, "DejaVu Sans Mono",
+		monospace;
+	/* scale (px): 13 · 14.5 · 15.5 · 17 · 18 · 21 · 26 · 32 */
+	--fs-xs: 13px;
+	--fs-s: 14.5px;
+	--fs-m: 15.5px;
+	--fs-b: 17px;
+	--fs-l: 18px;
+	--fs-xl: 21px;
+	--fs-2xl: 26px;
+	--fs-3xl: 32px;
+	/* spacing (px): 4 · 8 · 12 · 16 · 24 · 32 · 48 */
+	--s1: 4px;
+	--s2: 8px;
+	--s3: 12px;
+	--s4: 16px;
+	--s5: 24px;
+	--s6: 32px;
+	--s7: 48px;
+	/* radius: 6 cards and rows, 10 menus and the decide bar, 14 the screen, pill, 3 paper */
+	--r-s: 6px;
+	--r-m: 10px;
+	--r-l: 14px;
+	--r-pill: 99px;
+	--r-paper: 3px;
+	/* z layers */
+	--z-screen: 40;
+	--z-peek: 70;
+	--z-tip: 80;
+	--z-toast: 90;
+	--z-sheet: 95;
+
+	color-scheme: light;
+}
+
+:root[data-light="lamp"] {
+	--room: #1e1a15;
+	--room2: #29241d;
+	--paper: #2d2720;
+	--ink: #efe6d5;
+	--ink2: #c0b49f;
+	--ink3: #a89c88;
+	--line: #40382d;
+	--edge: #85785f;
+	--board: #17241f;
+	--board2: #20322a;
+	--chalk: #efe8d8;
+	--chalk2: #adb9a7;
+	--chalk3: #7d8f83;
+	--sun: #e0a544;
+	--sun-text: #e0a544;
+	--warm: #f09467;
+	--warm-fg: #1e1a15;
+	--moss: #a5cc92;
+	--hl-k: #e0b25e;
+	--hl-s: #9cc488;
+	--hl-n: #eea07c;
+	--shadow: 0 18px 40px -22px rgba(0, 0, 0, 0.8);
+	--scrim: color-mix(in srgb, var(--room) 55%, rgba(0, 0, 0, 0.55));
+	color-scheme: dark;
+}
+
+/*
+ * Meeting mode: one sentence on a dim desk, lamp-dark whatever the light
+ * setting. A scope, not a theme: put the class on the overlay's root.
+ */
+.dk-meeting {
+	--room: #171410;
+	--room2: #26211b;
+	--paper: #26211b;
+	--ink: #e9dfcd;
+	--ink2: #b5aa96;
+	--ink3: #a0957f;
+	--line: #40382d;
+	--edge: #85785f;
+	--warm: #e98a5d;
+	--warm-fg: #171410;
+	--moss: #a5cc92;
+	--sun: #c9944a;
+	--sun-ink: #171410;
+	--sun-text: #c9944a;
+	color-scheme: dark;
+}
+
+/*
+ * Surface roles. Components read ONLY these, so one Button, Input or Chip is
+ * right on paper and on chalk. Paper is the default; `.dk-chalk` is the
+ * lead's screen; a `.dk-paper` inside it (the decide bar) goes back to paper.
+ */
+:root,
+.dk-paper,
+.dk-meeting,
+.dk-sheet,
+.dk-peek,
+.dk-menu {
+	--surf-fg: var(--ink);
+	--surf-fg2: var(--ink2);
+	--surf-fg3: var(--ink3);
+	--surf-line: var(--line);
+	--surf-edge: var(--edge);
+	--surf-hover: var(--room2);
+	--surf-field: var(--room);
+	--surf-prime: var(--ink);
+	--surf-prime-fg: var(--paper);
+	--surf-prime-hover: var(--ink2);
+	--surf-focus: var(--warm);
+	--surf-seen: var(--moss);
+	--surf-need: var(--warm);
+	--surf-need-fg: var(--warm-fg);
+	--surf-alive: var(--sun-text);
+	--surf-ground: var(--paper);
+}
+.dk-chalk {
+	--surf-fg: var(--chalk);
+	--surf-fg2: var(--chalk2);
+	--surf-fg3: var(--chalk3);
+	--surf-line: var(--board2);
+	--surf-edge: var(--chalk3);
+	--surf-hover: var(--board2);
+	--surf-field: color-mix(in srgb, #000 18%, transparent);
+	--surf-prime: var(--chalk);
+	--surf-prime-fg: var(--board);
+	--surf-prime-hover: color-mix(in srgb, var(--chalk) 65%, #fff);
+	--surf-focus: var(--warm-b);
+	--surf-seen: var(--moss-b);
+	--surf-need: var(--warm-b);
+	--surf-need-fg: var(--board);
+	--surf-alive: var(--sun);
+	--surf-ground: var(--board);
+	color: var(--surf-fg);
+}
+.dk-paper,
+.dk-meeting,
+.dk-sheet,
+.dk-peek,
+.dk-menu {
+	color: var(--surf-fg);
+}

@@ -261,86 +261,31 @@ describe("the per-project button owns only the project's own switch", () => {
 describe("where the controls landed", () => {
 	const read = (rel: string) =>
 		readFileSync(join(import.meta.dir, "..", "..", rel), "utf8");
-	const shell = read("components/AppShell.tsx");
-	const projectLayout = read("features/shell/ProjectLayout.tsx");
+	const overlays = read("desk/shell/scaffold/overlays.tsx");
+	const shell = read("desk/shell/DeskShell.tsx");
+	const chrome = read("desk/shell/Chrome.tsx");
 	/** `toContain` on a whole source file dumps the file into the failure. */
 	const has = (source: string, needle: string) => source.includes(needle);
 
-	test("the sidebar carries a play/stop for every project, inside its entry", () => {
-		const entry = read("features/shell/SidebarProject.tsx");
-		// The toggle is a sibling of the row's link, never nested in it.
-		expect(has(entry, "useProjectDispatch(name)")).toBe(true);
-		expect(has(entry, 'data-testid="project-dispatch"')).toBe(true);
-		expect(has(entry, "<GlobalDispatchButton")).toBe(false);
-		const sidebar = shell.slice(
-			shell.indexOf("function Sidebar"),
-			shell.indexOf("function Divider"),
-		);
-		expect(has(sidebar, "<ProjectEntry")).toBe(true);
+	test("the chrome carries this desk's play/stop and the global control on every route", () => {
+		// The chrome has a slot for them and the shell fills it, once.
+		expect(has(chrome, "{extras}")).toBe(true);
+		expect((shell.match(/<LegacyChromeExtras\b/g) ?? []).length).toBe(1);
+		expect(has(overlays, "<GlobalDispatchButton")).toBe(true);
+		expect(has(overlays, "<ProjectDispatchButton")).toBe(true);
 	});
 
-	test("the global mfw control is in the shell, reachable from any route", () => {
-		expect(has(shell, "<GlobalDispatchButton")).toBe(true);
-	});
-
-	test("the sidebar groups mfw status and the master switch directly under the title", () => {
-		const sidebar = shell.slice(
-			shell.indexOf("function Sidebar"),
-			shell.indexOf("function Divider"),
-		);
-		const header = sidebar.slice(
-			sidebar.indexOf("{/* Identity and the collapse control."),
-			sidebar.indexOf("<GlobalDispatchButton"),
-		);
-		const control = '<GlobalDispatchButton variant="status" compact />';
-		expect(header).toContain(">\n\t\t\t\t\t\tmfw\n");
-		expect(header).not.toContain("<HealthDot />");
-		expect(sidebar).toContain(control);
-		expect(sidebar.indexOf(control)).toBeLessThan(
-			sidebar.indexOf("{PRIMARY_NAV.map"),
-		);
-		// Nothing global is left at the bottom beside Settings.
-		const bottom = sidebar.slice(
-			sidebar.lastIndexOf('<div className="flex-1" />'),
-		);
-		expect(bottom).not.toContain("<GlobalDispatchButton");
-	});
-
-	test("the phone header carries only the global control, not a redundant per-project one", () => {
-		// The sidebar is hidden on phones, so the global control must be here.
-		// The per-project control is not duplicated: `ProjectLayout` has it.
-		const mobile = shell.slice(shell.indexOf("function MobileHeader"));
-		expect(has(mobile, "<ProjectDispatchButton")).toBe(false);
-		expect(has(mobile, '<GlobalDispatchButton variant="icon" />')).toBe(true);
-	});
-
-	test("the phone header groups health with mfw before the middle switcher and rightmost global control", () => {
-		const mobile = shell.slice(
-			shell.indexOf("function MobileHeader"),
-			shell.indexOf("export function ProjectSwitcher"),
-		);
-		expect(
-			/<div className="flex items-center gap-1">\s*<span className="font-semibold">mfw<\/span>\s*<HealthDot \/>\s*<\/div>/.test(
-				mobile,
-			),
-		).toBe(true);
-		expect(mobile.indexOf("<HealthDot")).toBeLessThan(
-			mobile.indexOf("<ProjectSwitcher"),
-		);
-		expect(mobile.indexOf("<ProjectSwitcher")).toBeLessThan(
-			mobile.indexOf("<GlobalDispatchButton"),
+	test("the per-desk toggle is only offered on a desk, never on Home", () => {
+		expect(has(shell, "project={atHome ? null : project}")).toBe(true);
+		expect(has(overlays, "{project ? (\n\t\t\t\t<ProjectDispatchButton")).toBe(
+			true,
 		);
 	});
 
-	test("the project header carries the full control only on phones", () => {
-		// Phones lose the sidebar, so the header keeps the full control; on
-		// desktop the sidebar row is the only one. Exactly one occurrence also
-		// catches a desktop-visible duplicate.
-		const controls =
-			projectLayout.match(/<ProjectDispatchButton\b[^>]*\/>/g) ?? [];
-		expect(controls).toHaveLength(1);
-		expect(controls[0]).toMatch(/\bproject=\{project\}/);
-		expect(controls[0]).toMatch(/\bclassName="[^"]*\bmd:hidden\b[^"]*"/);
-		expect(has(projectLayout, "<GlobalDispatchButton")).toBe(false);
+	test("no second copy of either control survives in the shell", () => {
+		expect(has(chrome, "<GlobalDispatchButton")).toBe(false);
+		expect(has(chrome, "<ProjectDispatchButton")).toBe(false);
+		expect(has(shell, "<GlobalDispatchButton")).toBe(false);
+		expect(has(shell, "<ProjectDispatchButton")).toBe(false);
 	});
 });

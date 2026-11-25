@@ -8,6 +8,10 @@ const route = readFileSync(
 	join(import.meta.dir, "..", "..", "routes", "fleet.resources.tsx"),
 	"utf8",
 );
+const bodies = readFileSync(
+	join(import.meta.dir, "..", "..", "desk", "shell", "scaffold", "bodies.tsx"),
+	"utf8",
+);
 const projectSettings = readFileSync(
 	join(import.meta.dir, "..", "settings", "ProjectSettingsPage.tsx"),
 	"utf8",
@@ -20,7 +24,7 @@ const projectSemaphores = readFileSync(
 describe("the process-global Resources route", () => {
 	test("is a Fleet sub-route backed only by hostResources procedures", () => {
 		expect(route).toContain('createFileRoute("/fleet/resources")');
-		expect(route).toContain("component: ResourcesPage");
+		expect(bodies).toContain("<ResourcesPage />");
 		expect(source).toContain("trpc.hostResources.read.queryOptions()");
 		expect(source).toContain("trpc.hostResources.audit.queryOptions");
 		expect(source).not.toContain("trpc.resources.");

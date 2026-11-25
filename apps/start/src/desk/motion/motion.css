@@ -1,0 +1,435 @@
+/*
+ * The desk's motion (LEAD-PLAN section 4). CSS transforms and opacity plus SVG;
+ * no library, no canvas. Every moving thing carries `.dk-mo` so the hidden-tab,
+ * stale and reduced-motion rules below can reach it in one selector.
+ *
+ * Colours come from the surface roles and tokens only (`tokens.css` of the
+ * ui folder): --sun is alive, --surf-need is "waiting on you".
+ */
+
+/* ---------- the face ---------- */
+.dk-face {
+	position: relative;
+	display: inline-block;
+	flex: none;
+	vertical-align: middle;
+	transform-origin: 50% 50%;
+	will-change: transform;
+	animation: dk-breathe var(--t-breath) ease-in-out infinite;
+	--gx: 0;
+	--gy: 0;
+	--fs: 58px;
+}
+.dk-face__art {
+	display: block;
+	overflow: visible;
+}
+.dk-face__body {
+	fill: var(--sun);
+	transition: fill var(--t-arrive);
+}
+.dk-face__body--dim {
+	fill: color-mix(in srgb, var(--sun) 50%, var(--room));
+}
+.dk-face__eye {
+	fill: var(--sun-ink);
+}
+/* The blink is an opacity swap between the open eye and a closed lid: it repaints but never re-lays-out the SVG. */
+.dk-face__lid {
+	fill: var(--sun-ink);
+	opacity: 0;
+}
+.dk-face__gaze {
+	transform: translate(calc(var(--gx) * 7px), calc(var(--gy) * 5px));
+	transition: transform var(--t-move) var(--ease-settle);
+}
+.dk-face__mouth {
+	fill: var(--sun-ink);
+	opacity: 0.55;
+	transform-box: fill-box;
+	transform-origin: 50% 50%;
+}
+.dk-face__mouth--crooked {
+	fill: none;
+	stroke: var(--sun-ink);
+	stroke-width: 2.6;
+	stroke-linecap: round;
+	opacity: 0.8;
+}
+.dk-face__bars rect {
+	fill: var(--sun-ink);
+	opacity: 0.7;
+}
+.dk-face__ring {
+	fill: none;
+	stroke: var(--surf-need);
+	stroke-width: 2.6;
+	opacity: 0.85;
+}
+.dk-face__dots {
+	position: absolute;
+	left: 106%;
+	top: 2%;
+	display: flex;
+	gap: calc(var(--fs) * 0.05);
+}
+.dk-face__dots i {
+	display: block;
+	width: calc(var(--fs) * 0.086);
+	height: calc(var(--fs) * 0.086);
+	border-radius: 50%;
+	background: var(--ink3);
+	animation: dk-think 1.3s ease-in-out infinite;
+}
+.dk-face__dots i:nth-child(2) {
+	animation-delay: 0.16s;
+}
+.dk-face__dots i:nth-child(3) {
+	animation-delay: 0.32s;
+}
+.dk-face__listen {
+	position: absolute;
+	inset: -8.6%;
+	border-radius: 50%;
+	border: calc(var(--fs) * 0.026) solid var(--sun-text);
+	animation: dk-listen 1.4s ease-in-out infinite;
+}
+.dk-face__speak {
+	position: absolute;
+	left: 42.5%;
+	top: 68%;
+	width: 15%;
+	height: 6%;
+	border-radius: 999px;
+	background: var(--sun-ink);
+	opacity: 0.85;
+	animation: dk-speak 0.62s ease-in-out infinite;
+}
+
+/* the states that are not the plain sun face */
+.dk-face[data-state="asleep"] {
+	animation-duration: var(--t-breath-rest);
+}
+.dk-face[data-state="asleep"] .dk-face__body {
+	fill: color-mix(in srgb, var(--sun) 55%, var(--room));
+}
+.dk-face[data-state="paused"] .dk-face__body {
+	fill: color-mix(in srgb, var(--sun) 70%, var(--room));
+}
+.dk-face[data-state="paused"] {
+	animation: none;
+}
+.dk-face[data-state="stuck"] {
+	animation: none;
+}
+.dk-face[data-state="stuck"] .dk-face__body {
+	fill: color-mix(in srgb, var(--sun) 70%, var(--warm-b));
+}
+.dk-face[data-state="offline"] {
+	animation: none;
+}
+.dk-face[data-state="offline"] .dk-face__body {
+	fill: transparent;
+	stroke: var(--ink3);
+	stroke-width: 2.6;
+}
+.dk-face[data-state="offline"] .dk-face__eye,
+.dk-face[data-state="offline"] .dk-face__mouth {
+	fill: var(--ink3);
+}
+.dk-face[data-still] {
+	animation: none;
+}
+.dk-face[data-variant="room"] {
+	animation: none;
+}
+
+/* blink and nod: attributes set by the one blink timer / the nod prop */
+.dk-face[data-blink] .dk-face__eye {
+	opacity: 0;
+}
+.dk-face[data-blink] .dk-face__lid {
+	opacity: 1;
+}
+.dk-face[data-nod] .dk-face__art {
+	animation: dk-nod var(--t-nod) var(--ease-settle);
+}
+
+/* ---------- an agent's mark ---------- */
+.dk-amark {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	vertical-align: middle;
+}
+.dk-amark__face {
+	position: relative;
+	display: inline-flex;
+}
+.dk-amark__tab {
+	position: absolute;
+	right: -4px;
+	bottom: -4px;
+	min-width: 1.15em;
+	height: 1.15em;
+	padding: 0 0.1em;
+	box-sizing: border-box;
+	display: grid;
+	place-items: center;
+	border-radius: 4px;
+	background: var(--surf-ground);
+	color: var(--surf-fg);
+	box-shadow: inset 0 0 0 1px var(--surf-edge);
+	font: 600 1em / 1 var(--mono);
+	line-height: 1;
+}
+.dk-amark__text {
+	font-size: var(--fs-s);
+	color: var(--surf-fg);
+}
+.dk-amark__text i {
+	color: var(--surf-fg2);
+}
+
+/* ---------- marks on the plan (SVG, inside a node's <g>) ---------- */
+.dk-ripple {
+	fill: none;
+	stroke: var(--sun);
+	stroke-width: 1.5;
+	opacity: 0;
+	transform-box: fill-box;
+	transform-origin: center;
+	animation: dk-ripple var(--t-ripple) var(--ease-settle) forwards;
+	pointer-events: none;
+}
+.dk-land {
+	fill: none;
+	stroke: var(--surf-seen);
+	stroke-width: 2;
+	transform-box: fill-box;
+	transform-origin: center;
+	animation: dk-land var(--t-land) var(--ease-settle) forwards;
+	pointer-events: none;
+}
+.dk-halo {
+	fill: none;
+	stroke: var(--surf-need);
+	stroke-width: 1.5;
+	transform-box: fill-box;
+	transform-origin: center;
+	animation: dk-halo var(--t-halo) ease-out infinite;
+	pointer-events: none;
+}
+.dk-sketch {
+	fill: none;
+	stroke: var(--sun);
+	stroke-width: 2;
+	stroke-linecap: round;
+	stroke-dasharray: 1;
+	stroke-dashoffset: 1;
+	pointer-events: none;
+	animation:
+		dk-draw var(--t-sketch-draw) var(--ease-move) forwards,
+		dk-fade 0.6s linear var(--t-sketch-hold) forwards;
+}
+.dk-sketch[data-static] {
+	stroke-dashoffset: 0;
+}
+
+/* ---------- the activity waveform ---------- */
+.dk-wave {
+	display: block;
+	flex: none;
+}
+.dk-wave__bar {
+	fill: var(--surf-fg3);
+	transition:
+		y var(--t-tick) var(--ease-settle),
+		height var(--t-tick) var(--ease-settle);
+}
+.dk-wave__bar[data-last] {
+	fill: var(--sun);
+}
+.dk-wave[data-quiet] .dk-wave__bar {
+	fill: var(--surf-fg3);
+	opacity: 0.7;
+}
+
+/* ---------- keyframes ---------- */
+@keyframes dk-breathe {
+	0%,
+	100% {
+		transform: scale(1);
+	}
+	50% {
+		transform: scale(1.022);
+	}
+}
+@keyframes dk-nod {
+	0% {
+		transform: translateY(0);
+	}
+	40% {
+		transform: translateY(4px);
+	}
+	100% {
+		transform: translateY(0);
+	}
+}
+@keyframes dk-speak {
+	0%,
+	100% {
+		transform: scaleY(0.4);
+	}
+	50% {
+		transform: scaleY(1.2);
+	}
+}
+@keyframes dk-think {
+	0%,
+	100% {
+		opacity: 0.25;
+		transform: translateY(0);
+	}
+	50% {
+		opacity: 1;
+		transform: translateY(-4px);
+	}
+}
+@keyframes dk-listen {
+	0%,
+	100% {
+		opacity: 0.9;
+		transform: scale(1);
+	}
+	50% {
+		opacity: 0.25;
+		transform: scale(1.08);
+	}
+}
+@keyframes dk-ripple {
+	0% {
+		opacity: 0.8;
+		transform: scale(0.7);
+	}
+	100% {
+		opacity: 0;
+		transform: scale(2.5);
+	}
+}
+@keyframes dk-land {
+	0% {
+		opacity: 1;
+		transform: scale(0.8);
+	}
+	100% {
+		opacity: 0;
+		transform: scale(3);
+	}
+}
+@keyframes dk-halo {
+	0% {
+		opacity: 0.75;
+		transform: scale(1);
+	}
+	38%,
+	100% {
+		opacity: 0;
+		transform: scale(1.95);
+	}
+}
+@keyframes dk-draw {
+	to {
+		stroke-dashoffset: 0;
+	}
+}
+@keyframes dk-fade {
+	to {
+		opacity: 0;
+	}
+}
+
+/* ---------- pauses ---------- */
+/* Scrolled out of view: the face holds (and its blink timer stops, in Face.tsx). */
+.dk-face[data-offscreen],
+.dk-face[data-offscreen] * {
+	animation-play-state: paused;
+}
+/* Offline or stale: everything holds and marks of activity disappear. */
+[data-stale] .dk-mo,
+[data-stale] .dk-mo * {
+	animation-play-state: paused;
+}
+[data-stale] .dk-ripple,
+[data-stale] .dk-halo {
+	display: none;
+}
+/* A hidden tab: every desk animation holds (the JS loops stop in `visibility.ts`). */
+:root[data-hidden] .dk-mo,
+:root[data-hidden] .dk-mo * {
+	animation-play-state: paused;
+}
+/* Meeting: only the breath remains. No ripples, no sketches, no halos. */
+.dk-meeting .dk-ripple,
+.dk-meeting .dk-land,
+.dk-meeting .dk-sketch,
+.dk-meeting .dk-halo {
+	display: none;
+}
+
+/*
+ * Reduced motion: the OS asks (unless Settings says Full), or Settings says
+ * Calm. The same rules twice, because a media query cannot be combined with an
+ * attribute selector in one block; `motion.test.ts` keeps the two identical.
+ * State stays in shape and words: eyes, rings and text do not move.
+ */
+@media (prefers-reduced-motion: reduce) {
+	:root:not([data-motion="full"])
+		:is(
+			.dk-face,
+			.dk-face *,
+			.dk-ripple,
+			.dk-land,
+			.dk-halo,
+			.dk-sketch,
+			.dk-wave__bar
+		) {
+		animation: none;
+		transition: none;
+	}
+	:root:not([data-motion="full"]) :is(.dk-ripple, .dk-land) {
+		display: none;
+	}
+	:root:not([data-motion="full"]) .dk-halo {
+		opacity: 0.6;
+		transform: scale(1.45);
+	}
+	:root:not([data-motion="full"]) .dk-sketch {
+		stroke-dashoffset: 0;
+		opacity: 1;
+	}
+}
+:root[data-motion="reduce"]
+	:is(
+		.dk-face,
+		.dk-face *,
+		.dk-ripple,
+		.dk-land,
+		.dk-halo,
+		.dk-sketch,
+		.dk-wave__bar
+	) {
+	animation: none;
+	transition: none;
+}
+:root[data-motion="reduce"] :is(.dk-ripple, .dk-land) {
+	display: none;
+}
+:root[data-motion="reduce"] .dk-halo {
+	opacity: 0.6;
+	transform: scale(1.45);
+}
+:root[data-motion="reduce"] .dk-sketch {
+	stroke-dashoffset: 0;
+	opacity: 1;
+}

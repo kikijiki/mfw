@@ -45,24 +45,42 @@ export async function startDevServer(opts: {
 	env: Record<string, string>;
 	logFile: string;
 	timeoutMs?: number;
+	/**
+	 * Serve the BUILT app (`.output/server/index.mjs`, built with
+	 * `MFW_BASE_PATH=/`) instead of `vite dev`: what ships, not what develops.
+	 */
+	built?: boolean;
 }): Promise<DevServer> {
 	const fd = openSync(opts.logFile, "a");
 	const child: ChildProcess = spawn(
 		"bun",
-		[
-			"--bun",
-			"x",
-			"vite",
-			"dev",
-			"--host",
-			"127.0.0.1",
-			"--port",
-			String(opts.port),
-			"--strictPort",
-		],
+		opts.built
+			? [".output/server/index.mjs"]
+			: [
+					"--bun",
+					"x",
+					"vite",
+					"dev",
+					"--host",
+					"127.0.0.1",
+					"--port",
+					String(opts.port),
+					"--strictPort",
+				],
 		{
 			cwd: opts.appDir,
-			env: { ...process.env, ...opts.env, MFW_BASE_PATH: "/" },
+			env: {
+				...process.env,
+				...opts.env,
+				MFW_BASE_PATH: "/",
+				...(opts.built
+					? {
+							HOST: "127.0.0.1",
+							PORT: String(opts.port),
+							NITRO_PORT: String(opts.port),
+						}
+					: {}),
+			},
 			stdio: ["ignore", fd, fd],
 			detached: true,
 		},

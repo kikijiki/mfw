@@ -1,13 +1,9 @@
 import { createFileRoute } from "@tanstack/react-router";
 
-import { ProjectSettingsPage } from "~/features/settings/ProjectSettingsPage";
-
-/** Per-project configuration, a route beside Board / Review / Runs / Files. */
-export const Route = createFileRoute("/p/$project/settings")({
-	component: ProjectSettingsRoute,
-});
-
-function ProjectSettingsRoute() {
-	const { project } = Route.useParams();
-	return <ProjectSettingsPage project={project} />;
-}
+/**
+ * Settings for this desk.
+ * The route has no component: the root keeps one DeskShell mounted and
+ * derives the screen from the URL, so moving between screens never remounts
+ * the shell (and its single live subscription).
+ */
+export const Route = createFileRoute("/p/$project/settings")({});

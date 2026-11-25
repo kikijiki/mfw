@@ -5,7 +5,7 @@
  * live code: it is what the app navigates with.
  */
 
-import { type NodeRef, nodeRef, parseNodeRef } from "./lib/nodeRef";
+import { type NodeRef, parseNodeRef } from "./lib/nodeRef";
 
 /** Procedure paths on `AppRouter`, the only data a screen may use. Keep in step with `packages/api/src/root.ts`. */
 export type ProcedurePath =
@@ -174,6 +174,8 @@ export interface RouteSpec {
 	readonly file: string;
 	/** Feature component the route file composes; thin route, fat feature. */
 	readonly component: string;
+	/** The `Screen.kind` (desk/shell/screen.ts) this path puts on the lead's screen; "-" for a route that is not a screen. */
+	readonly screen: string;
 	/**
 	 * Loaded via `queryClient.ensureQueryData` in the route loader (primary) or
 	 * in-component (secondary). Listed primary-first.
@@ -190,7 +192,8 @@ export const ROUTES = {
 	root: {
 		path: "/",
 		file: "routes/__root.tsx",
-		component: "components/AppShell",
+		component: "desk/shell/DeskShell",
+		screen: "-",
 		queries: [
 			"system.projects",
 			"system.projectDirectory",
@@ -202,16 +205,19 @@ export const ROUTES = {
 		],
 		subscriptions: ["live.events", "live.runOutput"],
 		notes:
-			"Owns the ONE app-wide subscription (useLiveChannel), the tRPC " +
-			"client + QueryClient, the toast viewport and the theme attributes. " +
-			"Also mounts features/presence/PresenceBar on every screen: it reads " +
-			"runs.active + inbox.list only (no per-run request, no transcript " +
-			"stream).",
+			"Renders DeskShell around every route but /login: the chrome, the " +
+			"lead's side and the lead's screen. DeskShell owns the ONE app-wide " +
+			"subscription (useLiveChannel), the toast viewport and the layout " +
+			"state; the Screen on the right is derived from the URL " +
+			"(desk/shell/screen.ts). The chrome reads system.projects, " +
+			"brain.states, runs.active and inbox.list only (no per-run request, " +
+			"no transcript stream).",
 	},
 	index: {
 		path: "/",
 		file: "routes/index.tsx",
-		component: "features/home/HomePage",
+		component: "desk/shell/DeskShell",
+		screen: "home",
 		queries: [
 			"inbox.list",
 			"runs.active",
@@ -232,7 +238,8 @@ export const ROUTES = {
 	fleet: {
 		path: "/fleet",
 		file: "routes/fleet.index.tsx",
-		component: "features/fleet/FleetPage",
+		component: "desk/shell/DeskShell",
+		screen: "capacity",
 		queries: ["fleet.summary", "stats.outcomes"],
 		notes:
 			"Capacity (route /fleet): where agents run and what they cost. One machine-wide read " +
@@ -246,7 +253,8 @@ export const ROUTES = {
 	fleetResources: {
 		path: "/fleet/resources",
 		file: "routes/fleet.resources.tsx",
-		component: "features/resources/ResourcesPage",
+		component: "desk/shell/DeskShell",
+		screen: "capacity",
 		queries: ["hostResources.read", "hostResources.audit"],
 		notes:
 			"Process-global host capacity, observations, waiters, leases, recovery, and audit. Never resolves a project service.",
@@ -254,7 +262,8 @@ export const ROUTES = {
 	fleetRunpod: {
 		path: "/fleet/runpod",
 		file: "routes/fleet.runpod.tsx",
-		component: "features/runpod/RunPodGlobalPage",
+		component: "desk/shell/DeskShell",
+		screen: "capacity",
 		queries: [
 			"runpod.get",
 			"runpod.refresh",
@@ -267,7 +276,8 @@ export const ROUTES = {
 	fleetOpenrouter: {
 		path: "/fleet/openrouter",
 		file: "routes/fleet.openrouter.tsx",
-		component: "features/openrouter/OpenRouterGlobalPage",
+		component: "desk/shell/DeskShell",
+		screen: "capacity",
 		queries: ["openrouter.get", "openrouter.refresh"],
 		notes:
 			"Machine-wide OpenRouter usage, credits, provider/model activity, and live account health. Credentials remain in Settings.",
@@ -275,14 +285,16 @@ export const ROUTES = {
 	notFound: {
 		path: "/$",
 		file: "routes/$.tsx",
-		component: "not found",
+		component: "desk/shell/DeskShell (not found)",
+		screen: "not-found",
 		queries: [],
 		notes: "Any path no other route owns is a not-found.",
 	},
 	settings: {
 		path: "/settings",
 		file: "routes/settings.tsx",
-		component: "features/settings/SettingsPage",
+		component: "desk/shell/DeskShell",
+		screen: "settings",
 		queries: [
 			"settings.providers.catalogue",
 			"settings.providers.list",
@@ -299,7 +311,8 @@ export const ROUTES = {
 	project: {
 		path: "/p/$project",
 		file: "routes/p.$project.tsx",
-		component: "features/shell/ProjectLayout",
+		component: "layout, no UI of its own",
+		screen: "-",
 		queries: ["tasks.list", "inbox.list"],
 		notes:
 			"Header + sub-nav. Every badge shares its query with the tab it sits " +
@@ -308,7 +321,8 @@ export const ROUTES = {
 	projectIndex: {
 		path: "/p/$project/",
 		file: "routes/p.$project.index.tsx",
-		component: "features/lead/LeadPage",
+		component: "desk/shell/DeskShell",
+		screen: "plan",
 		queries: [
 			"inbox.headlines",
 			"inbox.list",
@@ -326,7 +340,8 @@ export const ROUTES = {
 	board: {
 		path: "/p/$project/board",
 		file: "routes/p.$project.board.tsx",
-		component: "features/board/BoardPage",
+		component: "desk/shell/DeskShell",
+		screen: "board",
 		queries: [
 			"tasks.list",
 			"board.schema",
@@ -347,7 +362,8 @@ export const ROUTES = {
 	flow: {
 		path: "/p/$project/flow",
 		file: "routes/p.$project.flow.tsx",
-		component: "features/flow/FlowPage",
+		component: "desk/shell/DeskShell",
+		screen: "timeline",
 		queries: ["flow.tree", "flow.spans"],
 		search: [...NODE_SEARCH_KEYS],
 		notes:
@@ -362,7 +378,8 @@ export const ROUTES = {
 	node: {
 		path: "/p/$project/n/$ref",
 		file: "routes/p.$project.n.$ref.tsx",
-		component: "features/inspector/Inspector",
+		component: "desk/shell/DeskShell",
+		screen: "by node ref: task, run, compare, decision, notebook or node",
 		queries: [
 			"tasks.get",
 			"tasks.list",
@@ -381,7 +398,8 @@ export const ROUTES = {
 	docs: {
 		path: "/p/$project/docs/$",
 		file: "routes/p.$project.docs.$.tsx",
-		component: "features/docs/DocsPage",
+		component: "desk/shell/DeskShell",
+		screen: "docs",
 		queries: [
 			"docs.sources",
 			"docs.entries",
@@ -404,17 +422,38 @@ export const ROUTES = {
 		path: "/p/$project/adrs",
 		file: "routes/p.$project.adrs.tsx",
 		component: "redirect → docs",
+		screen: "-",
 		queries: [],
 		search: ["adr"],
 		notes:
 			"The ADRs tab became Docs. `?adr=<id>` goes to /docs/adr/<id>; this " +
 			"path survives so old links keep working.",
 	},
+	spend: {
+		path: "/p/$project/spend",
+		file: "routes/p.$project.spend.tsx",
+		component: "desk/shell/DeskShell",
+		screen: "spend",
+		queries: [],
+		notes:
+			"Spending, a page of the desk. A screen the desk is still building: " +
+			"it shows the being-rebuilt screen until its page lands.",
+	},
+	since: {
+		path: "/p/$project/since",
+		file: "routes/p.$project.since.tsx",
+		component: "desk/shell/DeskShell",
+		screen: "since",
+		queries: [],
+		notes:
+			"Since you left, a page of the desk. A screen the desk is still " +
+			"building: it shows the being-rebuilt screen until its page lands.",
+	},
 	task: {
 		path: "/p/$project/tasks/$taskId",
 		file: "routes/p.$project.tasks.$taskId.tsx",
-		component:
-			"features/tasks/TaskRoutePage (redirects to board ?node=task:<id> when the inspector can dock, else the inspector as a page)",
+		component: "desk/shell/DeskShell",
+		screen: "task",
 		queries: ["tasks.get", "node.story", "board.schema", "tasks.list"],
 		notes:
 			"tasks.update takes baseRev; a CONFLICT response or a live task.edited " +
@@ -424,17 +463,18 @@ export const ROUTES = {
 	reviewTask: {
 		path: "/p/$project/review/$taskId",
 		file: "routes/p.$project.review.$taskId.tsx",
-		component: "redirect → board ?node=task:<id>&tab=changes",
+		component: "desk/shell/DeskShell",
+		screen: "review",
 		queries: [],
 		notes:
-			"Review is the task inspector's Changes tab (features/review/ReviewPage " +
-			"mounted by features/inspector). This path survives only so old links " +
-			"and notifications keep working.",
+			"The review screen for one task: the diff, verdicts and the " +
+			"approve / reject decision. Notifications and the board link here.",
 	},
 	repo: {
 		path: "/p/$project/repo/$",
 		file: "routes/p.$project.repo.$.tsx",
-		component: "features/repo/RepoPage",
+		component: "desk/shell/DeskShell",
+		screen: "repo",
 		queries: [
 			"repo.summary",
 			"repo.refs",
@@ -462,6 +502,7 @@ export const ROUTES = {
 		path: "/p/$project/files",
 		file: "routes/p.$project.files.tsx",
 		component: "redirect → /p/$project/repo/files (same search)",
+		screen: "-",
 		queries: [
 			"files.listDir",
 			"files.workspaces",
@@ -478,7 +519,8 @@ export const ROUTES = {
 	projectSettings: {
 		path: "/p/$project/settings",
 		file: "routes/p.$project.settings.tsx",
-		component: "features/settings/ProjectSettingsPage",
+		component: "desk/shell/DeskShell",
+		screen: "desk-settings",
 		queries: [
 			"settings.get",
 			"resources.list",
@@ -493,7 +535,8 @@ export const ROUTES = {
 	triggers: {
 		path: "/p/$project/triggers",
 		file: "routes/p.$project.triggers.tsx",
-		component: "features/triggers/TriggersPage",
+		component: "desk/shell/DeskShell",
+		screen: "triggers",
 		queries: ["triggers.list"],
 		search: ["highlight"],
 		notes:
@@ -505,7 +548,8 @@ export const ROUTES = {
 	run: {
 		path: "/p/$project/runs/$runId",
 		file: "routes/p.$project.runs.$runId.tsx",
-		component: "features/transcript/RunPage",
+		component: "desk/shell/DeskShell",
+		screen: "run",
 		queries: ["runs.get", "runs.entries", "runs.steps"],
 		search: ["entry", "q"],
 		subscriptions: ["live.runOutput"],
@@ -578,16 +622,19 @@ export const href = {
 		href.docs(project, { source: "adr", key: adrId }),
 	task: (project: string, taskId: string) =>
 		`${href.project(project)}/tasks/${encodeURIComponent(taskId)}`,
-	/** A task's diff and verdict: the inspector's Changes tab over the board. */
-	changes: (project: string, taskId: string) =>
-		href.board(project, { node: nodeRef.task(taskId), tab: "changes" }),
+	/** A task's diff and verdict: the review screen. */
+	review: (project: string, taskId: string) =>
+		`${href.project(project)}/review/${encodeURIComponent(taskId)}`,
+	/** Same target as `review`, under the name old call sites use. */
+	changes: (project: string, taskId: string) => href.review(project, taskId),
 	/**
-	 * Same target as `changes`. Kept under its old name because
+	 * Same target as `review`. Kept under its old name because
 	 * `features/tasks/TaskPage.tsx` still calls it; move that call site to
-	 * `changes` and delete this when that page is next edited.
+	 * `review` and delete this when that page is next edited.
 	 */
-	reviewTask: (project: string, taskId: string) =>
-		href.changes(project, taskId),
+	reviewTask: (project: string, taskId: string) => href.review(project, taskId),
+	spend: (project: string) => `${href.project(project)}/spend`,
+	since: (project: string) => `${href.project(project)}/since`,
 	/** Workspace browser. State is all in the URL (`run` or `ref`, `path`, `file`), so listings are linkable. `ref` browses a branch, tag or commit tree instead of a checkout. */
 	files: (
 		project: string,

@@ -21,6 +21,8 @@ import { Route as FleetOpenrouterRouteImport } from './routes/fleet.openrouter'
 import { Route as ApiHealthRouteImport } from './routes/api/health'
 import { Route as PProjectIndexRouteImport } from './routes/p.$project.index'
 import { Route as PProjectTriggersRouteImport } from './routes/p.$project.triggers'
+import { Route as PProjectSpendRouteImport } from './routes/p.$project.spend'
+import { Route as PProjectSinceRouteImport } from './routes/p.$project.since'
 import { Route as PProjectSettingsRouteImport } from './routes/p.$project.settings'
 import { Route as PProjectFlowRouteImport } from './routes/p.$project.flow'
 import { Route as PProjectFilesRouteImport } from './routes/p.$project.files'
@@ -96,6 +98,16 @@ const PProjectIndexRoute = PProjectIndexRouteImport.update({
 const PProjectTriggersRoute = PProjectTriggersRouteImport.update({
   id: '/triggers',
   path: '/triggers',
+  getParentRoute: () => PProjectRoute,
+} as any)
+const PProjectSpendRoute = PProjectSpendRouteImport.update({
+  id: '/spend',
+  path: '/spend',
+  getParentRoute: () => PProjectRoute,
+} as any)
+const PProjectSinceRoute = PProjectSinceRouteImport.update({
+  id: '/since',
+  path: '/since',
   getParentRoute: () => PProjectRoute,
 } as any)
 const PProjectSettingsRoute = PProjectSettingsRouteImport.update({
@@ -199,6 +211,8 @@ export interface FileRoutesByFullPath {
   '/p/$project/files': typeof PProjectFilesRoute
   '/p/$project/flow': typeof PProjectFlowRoute
   '/p/$project/settings': typeof PProjectSettingsRoute
+  '/p/$project/since': typeof PProjectSinceRoute
+  '/p/$project/spend': typeof PProjectSpendRoute
   '/p/$project/triggers': typeof PProjectTriggersRoute
   '/p/$project/': typeof PProjectIndexRoute
   '/api/files/$project/$': typeof ApiFilesProjectSplatRoute
@@ -228,6 +242,8 @@ export interface FileRoutesByTo {
   '/p/$project/files': typeof PProjectFilesRoute
   '/p/$project/flow': typeof PProjectFlowRoute
   '/p/$project/settings': typeof PProjectSettingsRoute
+  '/p/$project/since': typeof PProjectSinceRoute
+  '/p/$project/spend': typeof PProjectSpendRoute
   '/p/$project/triggers': typeof PProjectTriggersRoute
   '/p/$project': typeof PProjectIndexRoute
   '/api/files/$project/$': typeof ApiFilesProjectSplatRoute
@@ -259,6 +275,8 @@ export interface FileRoutesById {
   '/p/$project/files': typeof PProjectFilesRoute
   '/p/$project/flow': typeof PProjectFlowRoute
   '/p/$project/settings': typeof PProjectSettingsRoute
+  '/p/$project/since': typeof PProjectSinceRoute
+  '/p/$project/spend': typeof PProjectSpendRoute
   '/p/$project/triggers': typeof PProjectTriggersRoute
   '/p/$project/': typeof PProjectIndexRoute
   '/api/files/$project/$': typeof ApiFilesProjectSplatRoute
@@ -291,6 +309,8 @@ export interface FileRouteTypes {
     | '/p/$project/files'
     | '/p/$project/flow'
     | '/p/$project/settings'
+    | '/p/$project/since'
+    | '/p/$project/spend'
     | '/p/$project/triggers'
     | '/p/$project/'
     | '/api/files/$project/$'
@@ -320,6 +340,8 @@ export interface FileRouteTypes {
     | '/p/$project/files'
     | '/p/$project/flow'
     | '/p/$project/settings'
+    | '/p/$project/since'
+    | '/p/$project/spend'
     | '/p/$project/triggers'
     | '/p/$project'
     | '/api/files/$project/$'
@@ -350,6 +372,8 @@ export interface FileRouteTypes {
     | '/p/$project/files'
     | '/p/$project/flow'
     | '/p/$project/settings'
+    | '/p/$project/since'
+    | '/p/$project/spend'
     | '/p/$project/triggers'
     | '/p/$project/'
     | '/api/files/$project/$'
@@ -465,6 +489,20 @@ declare module '@tanstack/react-router' {
       path: '/triggers'
       fullPath: '/p/$project/triggers'
       preLoaderRoute: typeof PProjectTriggersRouteImport
+      parentRoute: typeof PProjectRoute
+    }
+    '/p/$project/spend': {
+      id: '/p/$project/spend'
+      path: '/spend'
+      fullPath: '/p/$project/spend'
+      preLoaderRoute: typeof PProjectSpendRouteImport
+      parentRoute: typeof PProjectRoute
+    }
+    '/p/$project/since': {
+      id: '/p/$project/since'
+      path: '/since'
+      fullPath: '/p/$project/since'
+      preLoaderRoute: typeof PProjectSinceRouteImport
       parentRoute: typeof PProjectRoute
     }
     '/p/$project/settings': {
@@ -588,6 +626,8 @@ interface PProjectRouteChildren {
   PProjectFilesRoute: typeof PProjectFilesRoute
   PProjectFlowRoute: typeof PProjectFlowRoute
   PProjectSettingsRoute: typeof PProjectSettingsRoute
+  PProjectSinceRoute: typeof PProjectSinceRoute
+  PProjectSpendRoute: typeof PProjectSpendRoute
   PProjectTriggersRoute: typeof PProjectTriggersRoute
   PProjectIndexRoute: typeof PProjectIndexRoute
   PProjectDocsSplatRoute: typeof PProjectDocsSplatRoute
@@ -604,6 +644,8 @@ const PProjectRouteChildren: PProjectRouteChildren = {
   PProjectFilesRoute: PProjectFilesRoute,
   PProjectFlowRoute: PProjectFlowRoute,
   PProjectSettingsRoute: PProjectSettingsRoute,
+  PProjectSinceRoute: PProjectSinceRoute,
+  PProjectSpendRoute: PProjectSpendRoute,
   PProjectTriggersRoute: PProjectTriggersRoute,
   PProjectIndexRoute: PProjectIndexRoute,
   PProjectDocsSplatRoute: PProjectDocsSplatRoute,

@@ -23,8 +23,8 @@ backing procedures, allowed search params) and owns every link target via
 | `lib/trpc.ts` | tRPC v11 client for `AppRouter`, `TRPCProvider`/`useTRPC`/`useTRPCClient`, `makeQueryClient()`, `RouterInputs`/`RouterOutputs`/`YieldOf` |
 | `lib/live.ts` | `useLiveChannel()`, `applyEvent()`, `LiveContext`/`useLive()` |
 | `lib/toast.tsx` | `ToastProvider`, `useToast()`, `useMutationToast()`, `toastBus`, `humanizeError()` |
-| `lib/theme.ts` | `useTheme()` (light/dark + density → `data-mode`/`data-density`) and `useDarkClassSync()` |
-| `themes/` | the temporary theme preview: `registry.ts`, one CSS file per theme, the pre-paint script and the switcher; `themes/README.md` says how to keep one and delete the rest |
+| `desk/ui/` | the desk's design tokens (`tokens.css`), fonts, legacy bridge, appearance (`useAppearance`, `BootScript`) and the primitives (Button, Chip, Tabs, Sheet, Note, ...) |
+| `desk/motion/` | the motion system: tokens (`--ease-*`, `--t-*`), `Face`, `AgentMark`, `useBeat`, `Ripple`/`Halo`/`LandRing`/`Sketch`, `Waveform`, `useReducedMotion`, the visibility pause. See `desk/motion/README.md` |
 | `lib/keyboard.ts` | the ONE shortcut registry (ui.md §8): `useKeyBindings`, `activeBindings`, `describeKey`; a key like `g h` is a two-key sequence (`matchSequence`, 1.5s window), and `handleKeyDown`/`registerScope` drive it without a DOM in tests |
 | `lib/flowPatch.ts` | pure patches `applyEvent` applies to the Flow caches: `insertRun`, `patchRunState`, `patchRunActivity`, `patchTaskStatus` over `flow.tree`/`flow.live` nodes (rollups included), and `applySpanChange`/`spanChangesFor` for the `flow.spans` live edge |
 | `lib/nodeRef.ts` | the node ref grammar (`task:MFW-41`, `run:…`, `sub:<run>/<call>`, `decision:512`, `brain`...): `parseNodeRef`, `formatNodeRef`, `nodeRef.*` builders |
@@ -289,28 +289,29 @@ overflow escapes to the document, taking the sidebar with it. `Panel` carries
 `min-h-0` too, so a Panel given a height scrolls its own contents; screens that
 manage their own scrolling use `<Page className="h-full">` over a `<Scroller>`.
 
-### Theme
+### Light
 
-Two switches drive two different things, and both are needed:
+The page paints one of two lights, **Daylight** (`:root`) or **Lamp**
+(`:root[data-light="lamp"]`), both defined in `desk/ui/tokens.css`. The
+attribute is always `data-light="day"` or `"lamp"` on `<html>`.
 
-- `--mfw-*` tokens key off **`data-mode`** on `<html>` (absent = follow the OS).
-  **`data-theme`** names the visual theme (`themes/`).
+- The owner's choice is "Light: Daylight / Lamp / System", stored per device
+  (`localStorage`, `desk/ui/appearance.ts`). System is resolved from the OS and
+  followed as the OS flips; density (`data-density`) is stored the same way.
+- The *first frame* is set by `BootScript` (`desk/ui/BootScript.tsx`): a
+  constant inline script in `<head>` that carries the CSP nonce, reads
+  `?light=day|lamp` (a shared link, not saved) and `localStorage`, and sets
+  `data-light` before the body paints. The two storage keys are literals in
+  `appearance.ts`, used by both the script and `useAppearance`.
+- Set the preference with `useAppearance()` (`desk/ui/useAppearance.ts`), never
+  by writing the attribute by hand. `useIsLamp()` is for JS that must know
+  (CodeMirror, mermaid).
 - The shadcn primitives' `dark:` utilities compile to a selector under
-  **`.dark`**, because `styles.css` declares
-  `@custom-variant dark (&:is(.dark *))`.
-
-`useDarkClassSync()` (`lib/theme.ts`, called from `__root.tsx`) is the bridge:
-a MutationObserver on `data-mode` plus the OS media query keeps the class in
-step with the attribute. Without it every button paints for the wrong theme.
-
-The *first frame* is handled by a synchronous inline script in `<head>` that
-(`themes/bootstrap.ts`, carrying the CSP nonce) reads the URL and `localStorage`
-and sets `data-theme`, `data-mode`, `data-density` and the class before the body
-paints. The storage keys are duplicated between that script and `lib/theme.ts`
-(the script cannot import); each side has a comment pointing at the other.
-
-Set the preference with `useTheme()`, never by writing the attribute or the
-class by hand.
+  `[data-light="lamp"]` (`@custom-variant dark` in `styles.css`).
+- The legacy `--mfw-*` colour tokens and the shadcn variables are not a palette
+  of their own: `desk/ui/legacy-bridge.css` defines them as desk tokens, so
+  every page that is not rebuilt yet paints in Daylight or Lamp. S3.13 deletes
+  the bridge. New code uses the desk tokens and `desk/ui/*` primitives.
 
 ---
 
@@ -477,8 +478,8 @@ these names.
 - helper classes: `.mfw-v2` (root wrapper), `.mfw-num` (tabular mono),
   `.mfw-focus`, `.mfw-pulse`, `.mfw-skeleton`
 
-Mode resolution: no `data-mode` → follow the OS; `data-mode="light|dark"`
-wins in both directions. The pre-paint bootstrap is done; see "Theme" above.
+The colour tokens above are defined in `desk/ui/legacy-bridge.css` (they follow
+`data-light`, see "Light"); this file keeps the scales and helper classes.
 
 ---
 

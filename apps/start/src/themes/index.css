@@ -1,6 +1,0 @@
-/* Every theme, imported once from styles.css. Keep in step with registry.ts. */
-@import "./bridge.css";
-@import "./margin.css";
-@import "./pebble.css";
-@import "./gauge.css";
-@import "./slab.css";

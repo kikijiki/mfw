@@ -182,9 +182,9 @@ describe("needs rules", () => {
 		expect(answersInPlace("review")).toBe(false);
 	});
 
-	test("a review opens the task inspector's Changes tab, not a page", () => {
+	test("a review opens the review screen of the task", () => {
 		const to = needTarget(item({ id: "r", kind: "review", taskId: "MFW-9" }));
-		expect(to).toBe("/p/mfw/board?node=task:MFW-9&tab=changes");
+		expect(to).toBe("/p/mfw/review/MFW-9");
 	});
 
 	test("the brain's items open the brain inspector, or the task they block", () => {
@@ -299,13 +299,13 @@ describe("NeedsQueue", () => {
 		expect(html).toContain("Abandon");
 	});
 
-	test("a review item links to the Changes tab", () => {
+	test("a review item links to the review screen", () => {
 		const review = item({ id: "r", kind: "review", taskId: "MFW-9" });
 		const html = renderWith({ inbox: [review] }, () =>
 			createElement(NeedsQueue, { items: [review], runs: [] }),
 		);
 		expect(html).toContain("Open changes");
-		expect(html).toContain("tab=changes");
+		expect(html).toContain("/review/MFW-9");
 	});
 
 	test("an empty queue says nothing needs you", () => {
