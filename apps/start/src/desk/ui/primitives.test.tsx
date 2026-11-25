@@ -490,6 +490,52 @@ describe("the catalog", () => {
 		])
 			expect(out).toContain(marker);
 	});
+	test("it is the documented page of the prototype's catalog: all fifteen sections, each with an anchor, a heading and a nav link", () => {
+		const ids = [
+			"tokens",
+			"type",
+			"faces",
+			"status",
+			"claims",
+			"buttons",
+			"inputs",
+			"notes",
+			"tabs",
+			"lists",
+			"code",
+			"charts",
+			"time",
+			"states",
+			"overlays",
+		];
+		for (const id of ids) {
+			expect(out).toContain(`id="${id}"`);
+			expect(out).toContain(`href="#${id}"`);
+		}
+		// Status is a shape and a word: every mark of the prototype's set is named.
+		for (const word of [
+			"landed",
+			"working",
+			"needs you",
+			"in review",
+			"failed",
+			"up next",
+			"draft",
+			"goal reached",
+		])
+			expect(out).toContain(word);
+		// Every chart and trace has a text equivalent.
+		const charts = out.slice(
+			out.indexOf('id="charts"'),
+			out.indexOf('id="time"'),
+		);
+		expect(charts.match(/<svg/g)?.length).toBe(1);
+		expect(charts).toContain('aria-label="CPU over the last hour');
+		// The ledger has real headers, and a diff line is signed and not by colour alone.
+		expect(out).toContain('<th scope="col"');
+		expect(out).toContain("−</td>");
+		expect(out).toContain("+</td>");
+	});
 	test("status is never colour alone: every claim names its class in words", () => {
 		for (const claim of CLAIM_CLASSES) {
 			expect(out).toContain(`data-claim="${claim}"`);

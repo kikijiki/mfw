@@ -3,6 +3,7 @@ import { ROUTES, type RouteName } from "~/routes";
 import { setScaffoldFromServer } from "./scaffold-flag";
 import {
 	hrefOf,
+	isCatalogPath,
 	placeOf,
 	SCAFFOLD_PREFIX,
 	SCREEN_KINDS,
@@ -98,6 +99,11 @@ describe("hrefOf is the inverse of screenOf for each kind of screen", () => {
 		[{ kind: "capacity", tab: "runpod" }, null],
 		[{ kind: "settings", tab: "tokens" }, null],
 		[{ kind: "plan" }, "harbor"],
+		[{ kind: "plan", lens: "epics" }, "harbor"],
+		[{ kind: "plan", lens: "epics", focus: "H-12" }, "harbor"],
+		[{ kind: "plan", lens: "epics", expand: "parked" }, "harbor"],
+		[{ kind: "plan", expand: "done" }, "harbor"],
+		[{ kind: "plan", around: "H-40" }, "harbor"],
 		[{ kind: "board", search: {} }, "harbor"],
 		[
 			{
@@ -222,5 +228,62 @@ describe("the scaffold mount", () => {
 		const url = hrefOf({ kind: "run", id: "r1" }, "x", { scaffold: true });
 		expect(url).toBe("/_scaffold/p/x/runs/r1");
 		expect(placeOf(url).scaffold).toBe(true);
+	});
+});
+
+describe("the primitives catalog path", () => {
+	test("is recognised with or without a mount prefix or trailing slash", () => {
+		for (const p of [
+			"/_scaffold/catalog",
+			"/mfw/_scaffold/catalog",
+			"/_scaffold/catalog/",
+		])
+			expect(isCatalogPath(p)).toBe(true);
+		for (const p of ["/", "/p/x", "/_scaffold/p/x/board", "/catalog"])
+			expect(isCatalogPath(p)).toBe(false);
+	});
+	test("is not a screen: placeOf calls it not-found, so a production build 404s it", () => {
+		expect(placeOf("/_scaffold/catalog").screen.kind).toBe("not-found");
+	});
+});
+
+describe("the plan's view is in the URL", () => {
+	test("the lens, the epic opened, the card pointed at and an open fold round-trip", () => {
+		expect(hrefOf({ kind: "plan" }, "harbor")).toBe("/p/harbor");
+		expect(
+			hrefOf({ kind: "plan", lens: "epics", focus: "H-12" }, "harbor"),
+		).toBe("/p/harbor?lens=epics&epic=H-12");
+		expect(
+			placeOf("/p/harbor", "lens=epics&epic=H-12&fold=done").screen,
+		).toEqual({ kind: "plan", lens: "epics", focus: "H-12", expand: "done" });
+	});
+
+	test("an epic alone means the epics lens; a card to look near wins over the rest", () => {
+		expect(placeOf("/p/harbor", "epic=H-1").screen).toEqual({
+			kind: "plan",
+			lens: "epics",
+			focus: "H-1",
+		});
+		expect(placeOf("/p/harbor", "near=H-9&lens=epics&epic=H-1").screen).toEqual(
+			{ kind: "plan", around: "H-9" },
+		);
+	});
+
+	test("?focus= opens the same drill-in as ?epic=", () => {
+		expect(placeOf("/p/harbor", "focus=H-3").screen).toEqual(
+			placeOf("/p/harbor", "epic=H-3").screen,
+		);
+	});
+
+	test("nonsense is the plain plan, never an error", () => {
+		expect(placeOf("/p/harbor", "lens=sideways&fold=all").screen).toEqual({
+			kind: "plan",
+		});
+	});
+
+	test("two views are two links, so Back moves between them", () => {
+		const a = hrefOf({ kind: "plan" }, "harbor");
+		const b = hrefOf({ kind: "plan", lens: "epics", focus: "H-1" }, "harbor");
+		expect(a).not.toBe(b);
 	});
 });

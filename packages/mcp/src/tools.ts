@@ -25,8 +25,21 @@ type Size = "xs" | "s" | "m" | "l" | "xl";
  */
 export function mcpTools(client: MfwClient) {
 	return {
-		list_tasks: (a: { project: string; status?: Status }) =>
-			client.tasks.list.query(a),
+		/** A page of slim cards (no body; `get_task` has it): follow `nextCursor` for more. */
+		list_tasks: (a: {
+			project: string;
+			status?: Status;
+			parent?: string;
+			q?: string;
+			cursor?: string;
+			limit?: number;
+		}) => {
+			const { status, ...rest } = a;
+			return client.tasks.list.query({
+				...rest,
+				...(status ? { status: [status] } : {}),
+			});
+		},
 
 		get_task: (a: { project: string; id: string }) => client.tasks.get.query(a),
 

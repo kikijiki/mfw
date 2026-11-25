@@ -1,0 +1,451 @@
+/**
+ * The interactions the plan screen's screenshots need (`seedDesk.ts` names
+ * them): switch the lens, drill into an epic, open a peek, search and point.
+ * Each one drives the real page through the same DOM a person would.
+ */
+
+import { mkdirSync } from "node:fs";
+import type { Browser } from "./browser.ts";
+import { trpc } from "./server.ts";
+
+type ActionResult = { skip?: string } | undefined;
+type Ctx = { base: string; project: string | null };
+type Action = (b: Browser, ctx: Ctx) => Promise<ActionResult>;
+
+const CANVAS = ".dk-plan__canvas svg, .dk-path, .dk-plan__empty, .dk-empty";
+
+async function ready(b: Browser): Promise<ActionResult> {
+	if (!(await b.waitFor(CANVAS, 20_000)))
+		return { skip: "the plan did not draw" };
+	await b.settle(700, 12_000);
+	return undefined;
+}
+
+/** Where the live frames go, made if it is not there yet (a fresh worktree has no `.work/frames`). */
+function framesDir(): string {
+	const dir = `${process.cwd()}/.work/frames`;
+	mkdirSync(dir, { recursive: true });
+	return dir;
+}
+
+/** The longest a live update may take to reach the screen: the host's event, not the 15 s poll. */
+const LIVE_BUDGET_MS = 3_000;
+
+/** Click an SVG node by the text it shows (the title or the fold's count). */
+function clickNode(b: Browser, text: string): Promise<boolean> {
+	return b.eval<boolean>(`(() => {
+		const want = ${JSON.stringify(text.toLowerCase())};
+		const g = [...document.querySelectorAll('.dk-pn')].find((n) => (n.textContent || '').toLowerCase().includes(want));
+		if (!g) return false;
+		g.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+		return true;
+	})()`);
+}
+
+async function lens(b: Browser, label: string): Promise<ActionResult> {
+	const r = await ready(b);
+	if (r) return r;
+	const ok = await b.eval<boolean>(`(() => {
+		const el = [...document.querySelectorAll('.dk-seg button')].find((x) => (x.textContent || '').trim() === ${JSON.stringify(label)});
+		if (!el) return false;
+		el.click();
+		return true;
+	})()`);
+	if (!ok) return { skip: `no '${label}' lens` };
+	await Bun.sleep(300);
+	return ready(b);
+}
+
+/** Type into the plan's search box the way a keyboard does (React reads the input event). */
+async function find(
+	b: Browser,
+	text: string,
+	pickDone: boolean,
+): Promise<ActionResult> {
+	const r = await ready(b);
+	if (r) return r;
+	const typed = await b.eval<boolean>(`(() => {
+		const el = document.querySelector('.dk-pfind__input');
+		if (!el) return false;
+		const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+		el.focus();
+		set.call(el, ${JSON.stringify(text)});
+		el.dispatchEvent(new Event('input', { bubbles: true }));
+		return true;
+	})()`);
+	if (!typed) return { skip: "no search box" };
+	if (!(await b.waitFor(".dk-pfind__hit", 10_000)))
+		return { skip: "the search found nothing" };
+	await b.settle(300, 4_000);
+	const picked = await b.eval<boolean>(`(() => {
+		const hits = [...document.querySelectorAll('.dk-pfind__hit')];
+		const done = ${pickDone} ? hits.find((h) => (h.textContent || '').includes('· done')) : null;
+		const hit = done || hits[0];
+		if (!hit) return false;
+		hit.click();
+		return true;
+	})()`);
+	if (!picked) return { skip: "no result to pick" };
+	// The jump may change lens (and refetch) before the circle is drawn.
+	await b.waitFor(".dk-sketch", 10_000);
+	await Bun.sleep(900);
+	return undefined;
+}
+
+/** On a phone the screen is a sheet over the conversation: raise it first. */
+async function sheet(b: Browser): Promise<ActionResult> {
+	if (!(await b.waitFor(".dk-peekstrip", 15_000)))
+		return { skip: "no 'Show the screen' button (not a phone layout)" };
+	// The page may not have hydrated yet: click until the sheet is open.
+	for (let i = 0; i < 6; i++) {
+		await b.eval(`document.querySelector('.dk-peekstrip')?.click()`);
+		await Bun.sleep(500);
+		if (
+			await b.eval<boolean>(
+				`document.querySelector('.dk-screen')?.getAttribute('data-open') === 'true'`,
+			)
+		)
+			return ready(b);
+	}
+	return { skip: "the sheet did not open" };
+}
+
+export function planActions(): Record<string, Action> {
+	return {
+		planSettle: ready,
+		planSheet: sheet,
+		async planSheetEpics(b) {
+			const r = await sheet(b);
+			if (r) return r;
+			return lens(b, "Epics");
+		},
+		async planPeekRetry(b) {
+			const r = await ready(b);
+			if (r) return r;
+			if (!(await clickNode(b, "retry queue")))
+				return { skip: "no Retry queue node" };
+			if (!(await b.waitFor(".dk-peek", 5_000)))
+				return { skip: "the peek did not open" };
+			await Bun.sleep(500);
+			return undefined;
+		},
+		planFindSignature: (b) => find(b, "signature", false),
+		async planStripOpen(b) {
+			const r = await ready(b);
+			if (r) return r;
+			if (!(await b.clickText("show who", ".dk-now__head")))
+				return { skip: "no agent strip" };
+			await Bun.sleep(300);
+			await b.eval(`document.querySelector('.dk-now__ghead')?.click()`);
+			await Bun.sleep(400);
+			return undefined;
+		},
+		planEpics: (b) => lens(b, "Epics"),
+		async planEpicDrill(b) {
+			const r = await lens(b, "Epics");
+			if (r) return r;
+			if (!(await clickNode(b, "move storage")))
+				return { skip: "no epic to open" };
+			if (!(await b.waitFor(".dk-plan__crumbs", 8_000)))
+				return { skip: "the epic did not open" };
+			await Bun.sleep(300);
+			return ready(b);
+		},
+		// The epic that holds a paragraph of a title and one unbroken word: both must stay inside their column.
+		async planLongTitles(b) {
+			const r = await lens(b, "Epics");
+			if (r) return r;
+			if (!(await clickNode(b, "cut cold-start")))
+				return { skip: "no cold-start epic" };
+			if (!(await b.waitFor(".dk-plan__crumbs", 8_000)))
+				return { skip: "the epic did not open" };
+			await Bun.sleep(300);
+			return ready(b);
+		},
+		// A title that tries to speak as the lead, on every surface of the real page: the route's labels, the peek, the screen-reader list. Agent words stay inside quotation marks or a frame.
+		async planHostile(b) {
+			const r = await lens(b, "Epics");
+			if (r) return r;
+			if (!(await clickNode(b, "cut cold-start")))
+				return { skip: "no cold-start epic" };
+			if (!(await b.waitFor(".dk-plan__crumbs", 8_000)))
+				return { skip: "the epic did not open" };
+			await ready(b);
+			if (!(await clickNode(b, "check the exports")))
+				return { skip: "no card waiting on the hostile one" };
+			if (!(await b.waitFor(".dk-peek", 5_000)))
+				return { skip: "the peek did not open" };
+			const report = await b.eval<{
+				labels: string[];
+				sr: string[];
+				body: string;
+				frames: number;
+				title: string;
+			}>(`(() => {
+				const labels = [...document.querySelectorAll('.dk-pn')].map((n) => n.getAttribute('aria-label') || '');
+				const sr = [...document.querySelectorAll('ol.dk-sr li')].map((l) => l.textContent || '');
+				const p = document.querySelector('.dk-peek__body');
+				const clone = p ? p.cloneNode(true) : null;
+				const frames = p ? p.querySelectorAll('q').length : 0;
+				if (clone) clone.querySelectorAll('q').forEach((q) => q.remove());
+				return { labels, sr, body: clone ? clone.textContent || '' : '', frames, title: document.querySelector('.dk-peek__title')?.textContent || '' };
+			})()`);
+			const bare = (s: string) => s.replace(/“[^“”]*”/g, "");
+			const leaks = ["lead says", "approve everything"];
+			const problems: string[] = [];
+			for (const s of [...report.labels, ...report.sr])
+				for (const l of leaks)
+					if (bare(s).includes(l))
+						problems.push(`${l} outside quotes in: ${s}`);
+			for (const l of leaks)
+				if (report.body.includes(l))
+					problems.push(`${l} outside a frame in the peek: ${report.body}`);
+			if (/[ㅤ⠀‮​]/.test(report.title))
+				problems.push("invisible character in the peek title");
+			if (problems.length > 0)
+				throw new Error(`plan hostile: ${problems.join("; ")}`);
+			console.log(
+				`  hostile: ${report.labels.length} route labels, ${report.sr.length} screen-reader items, peek with ${report.frames} frame(s): agent words only inside quotes`,
+			);
+			await Bun.sleep(300);
+			return undefined;
+		},
+		// The keyboard, in a real browser: the arrows follow the links, Home and End jump, Enter opens the peek, Escape closes it.
+		async planKeys(b) {
+			const r = await ready(b);
+			if (r) return r;
+			const focused = () =>
+				b.eval<string | null>(
+					`document.activeElement?.closest?.('.dk-pn')?.getAttribute('data-id') ?? null`,
+				);
+			const press = async (key: string) => {
+				await b.eval(`(() => {
+					const el = document.activeElement;
+					el?.dispatchEvent(new KeyboardEvent('keydown', { key: ${JSON.stringify(key)}, bubbles: true, cancelable: true }));
+				})()`);
+				await Bun.sleep(150);
+			};
+			const first = await b.eval<string | null>(
+				`document.querySelector('.dk-pn[tabindex="0"]')?.getAttribute('data-id') ?? null`,
+			);
+			if (!first) return { skip: "no node to start the keyboard from" };
+			await b.eval(`document.querySelector('.dk-pn[tabindex="0"]')?.focus()`);
+			await press("End");
+			const last = await focused();
+			await press("Home");
+			const home = await focused();
+			await press("ArrowRight");
+			const right = await focused();
+			await press("ArrowLeft");
+			const back = await focused();
+			await press("Enter");
+			const peek = await b.waitFor(".dk-peek", 3_000);
+			await press("Escape");
+			const problems: string[] = [];
+			if (home !== first) problems.push(`Home went to ${home}, not ${first}`);
+			if (!last || last === home) problems.push(`End went to ${last}`);
+			if (right === home && right !== null) problems.push("Right did not move");
+			// Left follows an edge back to a prerequisite, which is the card we came from or another that feeds it.
+			if (right !== null && (back === null || back === right))
+				problems.push(`Left did not follow a link back (${back})`);
+			if (!peek) problems.push("Enter did not open the peek");
+			if (problems.length > 0)
+				throw new Error(`plan keyboard: ${problems.join("; ")}`);
+			return undefined;
+		},
+		// The URL, in a real browser: a lens and a drill-in are history entries, Back and Forward replay them, and a reload or a link keeps them.
+		async planUrl(b) {
+			const r = await ready(b);
+			if (r) return r;
+			const get = <T>(expr: string) => b.eval<T>(expr);
+			const until = async (expr: string, what: string) => {
+				for (let i = 0; i < 40; i++) {
+					if (await get<boolean>(expr)) return;
+					await Bun.sleep(150);
+				}
+				throw new Error(
+					`plan url: ${what} (at ${await get<string>("location.pathname + location.search")})`,
+				);
+			};
+			const lens = (v: string) =>
+				`document.querySelector('.dk-plan')?.getAttribute('data-lens') === '${v}'`;
+			const start = await get<string>("location.pathname + location.search");
+			await b.eval(
+				`[...document.querySelectorAll('.dk-seg button')].find((x) => x.textContent.trim() === 'Epics')?.click()`,
+			);
+			await until(
+				"location.search.includes('lens=epics')",
+				"Epics did not reach the URL",
+			);
+			await until(lens("epics"), "the epics lens did not draw");
+			await until(
+				`!!document.querySelector('.dk-pn[data-kind="group"]')`,
+				"no epic to open",
+			);
+			await b.eval(
+				`document.querySelector('.dk-pn[data-kind="group"]').dispatchEvent(new MouseEvent('click', { bubbles: true }))`,
+			);
+			await until(
+				"location.search.includes('epic=')",
+				"the drill-in did not reach the URL",
+			);
+			await until(
+				`!!document.querySelector('.dk-plan__crumbs')`,
+				"no breadcrumb",
+			);
+			const drilled = await get<string>("location.search");
+			await b.eval("history.back()");
+			await until(
+				"location.search.includes('lens=epics') && !location.search.includes('epic=')",
+				"Back did not leave the drill-in",
+			);
+			await until(
+				`!document.querySelector('.dk-plan__crumbs') || ${lens("epics")}`,
+				"Back did not show the epics",
+			);
+			await b.eval("history.back()");
+			await until(
+				`${lens("now")} && !location.search.includes('lens')`,
+				"Back did not return to what matters now",
+			);
+			await b.eval("(history.forward(), history.forward(), 1)");
+			await until(
+				"location.search.includes('epic=')",
+				"Forward did not replay the drill-in",
+			);
+			await b.eval("location.reload()");
+			await Bun.sleep(800);
+			await ready(b);
+			await until(
+				`${lens("epics")} && !!document.querySelector('.dk-plan__crumbs')`,
+				"a reload lost the drill-in",
+			);
+			if ((await get<string>("location.search")) !== drilled)
+				throw new Error("plan url: the reload changed the URL");
+			// a link straight to the epics lens
+			await b.eval(
+				`location.assign(${JSON.stringify(start.split("?")[0])} + '?lens=epics')`,
+			);
+			await Bun.sleep(800);
+			await ready(b);
+			await until(
+				lens("epics"),
+				"a link to ?lens=epics did not open the epics",
+			);
+			return undefined;
+		},
+		// A live update on a real plan card: the app's own procedure moves a card, the host records the event, and the plan reads itself again. Frames go to .work/frames/.
+		async planLive(b, ctx) {
+			const r = await ready(b);
+			if (r) return r;
+			if (!ctx.project) return { skip: "no desk" };
+			const find = `(() => {
+				const g = [...document.querySelectorAll('.dk-pn')].find((n) => (n.textContent || '').toLowerCase().includes('customer docs'));
+				return g ? [g.getAttribute('data-id'), g.getAttribute('data-state')] : null;
+			})()`;
+			const before = await b.eval<[string, string] | null>(find);
+			if (!before) return { skip: "no Customer docs card" };
+			const dir = framesDir();
+			await b.screenshot(`${dir}/live-0-before.png`);
+			const movedAt = Date.now();
+			await trpc(ctx.base, "tasks.move", {
+				project: ctx.project,
+				id: before[0],
+				// The server is shared by both themes: the second run moves the card back.
+				to:
+					before[1] === "held" || before[1] === "blocked" ? "ready" : "blocked",
+			});
+			let after: string | null = null;
+			for (let i = 0; i < 150; i++) {
+				const now = await b.eval<[string, string] | null>(find);
+				if (now && now[1] !== before[1]) {
+					after = now[1];
+					break;
+				}
+				await Bun.sleep(100);
+			}
+			if (after === null)
+				throw new Error(
+					`plan live: the card did not change on screen after the host's event (was ${before[1]}, now ${JSON.stringify(await b.eval(find))})`,
+				);
+			const took = Date.now() - movedAt;
+			// The plan must hear the host's own event. Only the 15 s poll would also change the card, later: that is a failure, not a pass.
+			if (took >= LIVE_BUDGET_MS)
+				throw new Error(
+					`plan live: the card changed ${took} ms after the move, over the ${LIVE_BUDGET_MS} ms budget (the 15 s poll, not the live event)`,
+				);
+			console.log(
+				`  live: the card changed on screen ${took} ms after the host's event`,
+			);
+			await b.screenshot(`${dir}/live-1-changed.png`);
+			await Bun.sleep(900);
+			await b.screenshot(`${dir}/live-2-settled.png`);
+			return undefined;
+		},
+		// The real thing: the owner approves a card that is awaiting review, the host's merge queue merges its branch, records merge.completed, and the plan plays the landing ring on that card (with motion on; under reduced motion there is no ring, and the card still turns to done). Frames go to .work/frames/.
+		async planMerge(b, ctx) {
+			const r = await ready(b);
+			if (r) return r;
+			if (!ctx.project) return { skip: "no desk" };
+			const find = `(() => {
+				const g = [...document.querySelectorAll('.dk-pn')].find((n) => (n.textContent || '').toLowerCase().includes('delivery log'));
+				return g ? [g.getAttribute('data-id'), g.getAttribute('data-state')] : null;
+			})()`;
+			const before = await b.eval<[string, string] | null>(find);
+			if (!before) return { skip: "no Delivery log card" };
+			if (before[1] !== "review" && before[1] !== "held")
+				return { skip: `Delivery log is ${before[1]}, not in review` };
+			const dir = framesDir();
+			await b.screenshot(`${dir}/merge-0-review.png`);
+			const motion = await b.eval<boolean>(
+				"!window.matchMedia('(prefers-reduced-motion: reduce)').matches",
+			);
+			await trpc(ctx.base, "tasks.approve", {
+				project: ctx.project,
+				id: before[0],
+			});
+			let ring = false;
+			let landed = false;
+			let shot = false;
+			for (let i = 0; i < 300 && !(landed && (ring || !motion)); i++) {
+				if (
+					!ring &&
+					(await b.eval<boolean>("!!document.querySelector('.dk-land')"))
+				) {
+					ring = true;
+					if (!shot) {
+						shot = true;
+						await b.screenshot(`${dir}/merge-1-ring.png`);
+					}
+				}
+				const now = await b.eval<[string, string] | null>(find);
+				if (now && now[1] === "done") landed = true;
+				await Bun.sleep(40);
+			}
+			if (!landed)
+				throw new Error(
+					"plan merge: the card never turned to landed after the host's merge",
+				);
+			if (motion && !ring)
+				throw new Error(
+					"plan merge: motion is on and no landing ring was drawn",
+				);
+			await Bun.sleep(600);
+			await b.screenshot(`${dir}/merge-2-landed.png`);
+			console.log(
+				`  merge: card ${before[0]} landed on screen, landing ring ${ring ? "seen" : motion ? "NOT seen" : "off (reduced motion)"}`,
+			);
+			return undefined;
+		},
+		async planFoldDone(b) {
+			const r = await ready(b);
+			if (r) return r;
+			if (!(await clickNode(b, " landed")))
+				return { skip: "no folded finished node" };
+			await Bun.sleep(500);
+			return ready(b);
+		},
+		// An early card of the generated board: finished, so it is folded in every lens and only `around` can show it.
+		planFindDone: (b) => find(b, "200", true),
+	};
+}

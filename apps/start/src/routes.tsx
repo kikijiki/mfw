@@ -36,6 +36,10 @@ export type ProcedurePath =
 	| "brain.decisions"
 	| "inbox.headlines"
 	| "brain.session"
+	| "brain.chatThread"
+	| "brain.directions"
+	| "lead.glance"
+	| "lead.plan"
 	| "node.get"
 	| "flow.tree"
 	| "flow.at"
@@ -96,8 +100,7 @@ export type ProcedurePath =
 	| "triggers.list"
 	| "triggers.deliveries"
 	| "triggers.dryRun"
-	| "live.events"
-	| "live.runOutput";
+	| "live.stream";
 
 /**
  * The URL state every lens and the inspector share (design §12.3):
@@ -203,11 +206,11 @@ export const ROUTES = {
 			"clarify.open",
 			"brain.states",
 		],
-		subscriptions: ["live.events", "live.runOutput"],
+		subscriptions: ["live.stream"],
 		notes:
 			"Renders DeskShell around every route but /login: the chrome, the " +
 			"lead's side and the lead's screen. DeskShell owns the ONE app-wide " +
-			"subscription (useLiveChannel), the toast viewport and the layout " +
+			"stream (useLiveChannel), the toast viewport and the layout " +
 			"state; the Screen on the right is derived from the URL " +
 			"(desk/shell/screen.ts). The chrome reads system.projects, " +
 			"brain.states, runs.active and inbox.list only (no per-run request, " +
@@ -324,18 +327,19 @@ export const ROUTES = {
 		component: "desk/shell/DeskShell",
 		screen: "plan",
 		queries: [
-			"inbox.headlines",
+			"lead.glance",
+			"lead.plan",
 			"inbox.list",
+			"brain.chatThread",
+			"brain.directions",
 			"runs.active",
-			"brain.states",
-			"brain.decisions",
-			"brain.intents",
 		],
 		notes:
-			"Lead: the landing page. The mechanical headline, the brain's " +
-			"paragraph (its latest plan) and standing intent, what needs you, " +
-			"what is live, then one-click drill-down to Board, Flow, docs, repo " +
-			"and triggers.",
+			"The desk: the lead's side (face, the one line, the note, the " +
+			"conversation, the one input) and the plan on the lead's screen. The " +
+			"input sends brain.chatAsk; a request is offered back and only " +
+			"brain.chatGiveDirection (the button) gives direction. Everything else " +
+			"is one tap away through the screen's switcher.",
 	},
 	board: {
 		path: "/p/$project/board",
@@ -552,9 +556,9 @@ export const ROUTES = {
 		screen: "run",
 		queries: ["runs.get", "runs.entries", "runs.steps"],
 		search: ["entry", "q"],
-		subscriptions: ["live.runOutput"],
+		subscriptions: ["live.stream"],
 		notes:
-			"runs.entries is offset-addressed and live.runOutput yields byte " +
+			"runs.entries is offset-addressed and the runOutput topic of live.stream yields byte " +
 			"deltas past that offset; never re-fetch the whole log.",
 	},
 } as const satisfies Record<string, RouteSpec>;

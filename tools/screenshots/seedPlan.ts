@@ -861,6 +861,62 @@ const harbor: SeedProject = {
 				],
 			},
 			{
+				// Two calls the lead may not make alone: they come back as notes (decision rights).
+				ago: "20m",
+				wake: "frontier",
+				minutes: 3,
+				costUsd: 0.29,
+				actions: [
+					{
+						ago: "20m",
+						tool: "set_budget",
+						rationale:
+							"The load test of the delivery worker needs about $18 more compute this week than the ceiling allows.",
+						confidence: "medium",
+						status: "held",
+						effects: {
+							rights: {
+								actionClass: "budget_lower",
+								cause: "taint",
+								classes: ["budget_lower"],
+							},
+						},
+						args: { budget: "weekly-compute", limitUsd: 58, window: "week" },
+					},
+					{
+						ago: "19m",
+						tool: "env_allow",
+						rationale: "The environment files changed on main.",
+						status: "held",
+						effects: {
+							rights: {
+								actionClass: "host_executed_merge",
+								cause: "default",
+								classes: ["host_executed_merge"],
+							},
+						},
+						args: {
+							project: "harbor",
+							commit: "5e1d0c4a9b3f1c27",
+							source: "mise",
+							previousCommit: "b18f2a97c0de4411",
+							changed: [".mise.toml", "scripts/dev-db.sh"],
+							files: [
+								{
+									path: ".mise.toml",
+									sha256: "71c0a1b2c3d4e5f60718293a4b5c6d7e",
+								},
+								{
+									path: "scripts/dev-db.sh",
+									sha256: "a2b9c8d7e6f5a4b3c2d1e0f9a8b7c6d5",
+								},
+							],
+							configHash: "c0ffee",
+						},
+					},
+				],
+			},
+			{
 				ago: "30m",
 				wake: "attention",
 				minutes: 4,
@@ -1186,6 +1242,30 @@ const orders: SeedProject = {
 			costUsd: 0.47,
 			tokensIn: 176_000,
 			tokensOut: 11_300,
+		},
+		{
+			// A failure inside the last day with no success after it: the desk's line says so.
+			alias: "dedupeFailed",
+			task: "dedupe",
+			harness: "claude-cli",
+			model: SONNET,
+			start: "3h",
+			minutes: 19,
+			end: "failed",
+			crashed: true,
+			costUsd: 0.38,
+			tokensIn: 142_000,
+			tokensOut: 8_900,
+			summary:
+				"The dedupe key collides across two currencies; the test caught it.",
+			checks: [
+				{ check: "typecheck", passed: true },
+				{
+					check: "bun test",
+					passed: false,
+					detail: "dedupe.test.ts: expected 1 row, got 2",
+				},
+			],
 		},
 	],
 };

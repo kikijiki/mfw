@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { HeldCardError } from "@mfw/daemon/brain-runtime/actions";
 import { DirectionError } from "@mfw/daemon/brain-runtime/directions";
 import { OverrideError } from "@mfw/daemon/human-override";
 import type { Orchestrator, ProjectServices } from "@mfw/daemon/services";
@@ -219,5 +220,160 @@ describe("brain router", () => {
 			text: "hold the auth work",
 			about: "task:T-1",
 		});
+	});
+});
+
+describe("resolveDecision: a card the host cannot take is a 4xx with a plain message", () => {
+	const make = (code: "invalid" | "missing" | "stale") => {
+		const svc = {
+			name: "alpha",
+			brainRuntime: {
+				actions: {
+					resolveHeld: async () => {
+						throw new HeldCardError(code, "Plain words.");
+					},
+				},
+			},
+		} as unknown as ProjectServices;
+		return createCaller({
+			orchestrator: {
+				list: () => [svc],
+				get: () => svc,
+			} as unknown as Orchestrator,
+		});
+	};
+	const cases = [
+		["invalid", "BAD_REQUEST"],
+		["missing", "NOT_FOUND"],
+		["stale", "CONFLICT"],
+	] as const;
+	for (const [code, want] of cases)
+		test(`${code} becomes ${want}, never INTERNAL_SERVER_ERROR`, async () => {
+			await expect(
+				make(code).brain.resolveDecision({
+					project: "alpha",
+					actionId: "a1",
+					approve: true,
+				}),
+			).rejects.toMatchObject({ code: want, message: "Plain words." });
+		});
+
+	test("a real fault still surfaces as a server error", async () => {
+		const svc = {
+			name: "alpha",
+			brainRuntime: {
+				actions: {
+					resolveHeld: async () => {
+						throw new Error("disk");
+					},
+				},
+			},
+		} as unknown as ProjectServices;
+		const api = createCaller({
+			orchestrator: {
+				list: () => [svc],
+				get: () => svc,
+			} as unknown as Orchestrator,
+		});
+		await expect(
+			api.brain.resolveDecision({
+				project: "alpha",
+				actionId: "a1",
+				approve: true,
+			}),
+		).rejects.toMatchObject({ code: "INTERNAL_SERVER_ERROR" });
+	});
+});
+
+describe("review.mergeJob: a job that moved on is a plain conflict", () => {
+	const named = (name: string, message: string) =>
+		Object.assign(new Error(message), { name });
+	const make = (error: Error) => {
+		const fail = async () => {
+			throw error;
+		};
+		const svc = {
+			name: "alpha",
+			mergeQueue: { retry: fail, abandon: fail, sendToReady: fail },
+		} as unknown as ProjectServices;
+		return createCaller({
+			orchestrator: {
+				list: () => [svc],
+				get: () => svc,
+			} as unknown as Orchestrator,
+		});
+	};
+	const calls = ["retry", "abandon", "sendToReady"] as const;
+	// Every plain error that can leave retry, abandon and send-to-ready, and what the owner reads for it.
+	const table: [string, Error, string, string][] = [
+		[
+			"not parked",
+			new Error("merge job 7 is not parked (state: abandoned)"),
+			"CONFLICT",
+			"That merge is no longer waiting for an answer.",
+		],
+		[
+			"unknown job",
+			new Error("unknown merge job 7"),
+			"NOT_FOUND",
+			"That merge job is gone.",
+		],
+		[
+			"the branch moved (typed)",
+			named(
+				"MergeJobError",
+				"the tip moved since it was verified; re-run the task so it is verified again",
+			),
+			"CONFLICT",
+			"The branch moved since I looked. I\u2019ve refreshed the note.",
+		],
+		[
+			"the branch moved (by its words)",
+			new Error(
+				"the tip moved since it was verified; re-run the task so it is verified again",
+			),
+			"CONFLICT",
+			"The branch moved since I looked. I\u2019ve refreshed the note.",
+		],
+		[
+			"an agent is still on the task",
+			named(
+				"TaskClaimedError",
+				"task H-4 is claimed by run 01M891VE4BKFYWVPE6548N9MZD",
+			),
+			"CONFLICT",
+			"An agent is still working on that task, so I left it alone.",
+		],
+		[
+			"the task has unlanded work",
+			named("TaskUnmergedError", "task H-4 has 2 unmerged commits"),
+			"CONFLICT",
+			"That task has work that has not landed yet, so I left it alone.",
+		],
+		[
+			"the task is gone",
+			new Error("unknown task H-4"),
+			"NOT_FOUND",
+			"That task is gone.",
+		],
+	];
+	for (const [name, error, code, message] of table)
+		test(`${name} is ${code}, in plain words with no id`, async () => {
+			for (const call of calls) {
+				const rejected = await make(error)
+					.review.mergeJob[call]({ project: "alpha", jobId: 7 })
+					.catch((e) => e);
+				expect(rejected.code).toBe(code);
+				expect(rejected.message).toBe(message);
+				expect(rejected.message).not.toMatch(/\b\d+\b|H-4|01M891/);
+			}
+		});
+	test("any other failure is still a server error", async () => {
+		await expect(
+			make(new Error("disk full")).review.mergeJob.retry({
+				project: "alpha",
+				jobId: 7,
+			}),
+		).rejects.toMatchObject({ code: "INTERNAL_SERVER_ERROR" });
 	});
 });

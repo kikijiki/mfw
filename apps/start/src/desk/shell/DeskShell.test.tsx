@@ -103,7 +103,9 @@ describe("DeskShell renders the whole desk", () => {
 		expect(html).toContain('class="dk-chrome"');
 		expect(html).toContain("Find or ask");
 		expect(html).toContain(">Lamp<");
-		expect(html).toContain("I&#x27;m in a meeting");
+		expect(html).toContain("I’m in a meeting");
+		// Phone: the same button is "Meeting" (one row, no second line).
+		expect(html).toContain('<span class="dk-chrome__short">Meeting</span>');
 		expect(html).toContain('aria-label="New desk"');
 		// Home, then one tab per desk, each with a face whose state is a data attribute.
 		expect(html).toContain("dk-desktab--home");
@@ -114,6 +116,60 @@ describe("DeskShell renders the whole desk", () => {
 		expect(html).toContain("1 agent working");
 		// The pile: the count of notes across desks.
 		expect(html).toContain('aria-label="1 note waiting"');
+	});
+
+	test("the chrome as designed: italic wordmark, short desk names, the Home dots, no play or stop icons", () => {
+		const html = render(at("/p/northwind-site"), {
+			projects: ["northwind-site", "harbor-api"],
+			needs: ["harbor-api"],
+		});
+		expect(html).toContain('class="dk-chrome__brand"');
+		expect(html).toContain(">mfw<");
+		// Short names, the full name kept for assistive tech.
+		expect(html).toContain('<span class="dk-desktab__name">Northwind</span>');
+		expect(html).toContain('<span class="dk-desktab__name">Harbor</span>');
+		expect(html).toContain("(northwind-site)");
+		expect(html).not.toMatch(/dk-desktab__name">northwind-site</);
+		// Home is the mark of three solid dots (a logo, not a readout) and the word Home.
+		expect(html).toMatch(/dk-roomdots[^>]*><i><\/i><i><\/i><i><\/i><\/span>/);
+		expect(html).toContain('<span class="dk-desktab__name">Home</span>');
+		// Nothing in the bar starts or stops work: that is behind the face menu.
+		const bar = html.slice(
+			html.indexOf('<header class="dk-chrome"'),
+			html.indexOf("</header>"),
+		);
+		expect(bar).not.toMatch(/Stop|Start|dispatch|Play/i);
+		// The Lamp button names what it switches to, as the design does.
+		expect(bar).toContain(">Lamp<");
+	});
+
+	test("the chrome's resets cannot flatten its own styling: italic wordmark, underlined Lamp", () => {
+		const css = readFileSync(join(import.meta.dir, "shell.css"), "utf8");
+		// A `font: inherit` with the specificity of `.dk-chrome a` beat `.dk-chrome__brand`
+		// and drew the wordmark upright; the reset is zero-specificity now.
+		expect(css).toMatch(
+			/:where\(\.dk-chrome\) a,\s*:where\(\.dk-chrome\) button/,
+		);
+		expect(css).not.toMatch(/^\.dk-chrome a,/m);
+		expect(css).toMatch(/\.dk-chrome__brand \{[^}]*font-style: italic/);
+		expect(css).toMatch(/\.dk-chrome__plain \{[^}]*text-decoration: underline/);
+	});
+
+	test("the lead pane keeps room: it has a minimum width, and lean-in is 300px", () => {
+		const css = readFileSync(join(import.meta.dir, "shell.css"), "utf8");
+		const lead = readFileSync(
+			join(import.meta.dir, "..", "lead", "lead.css"),
+			"utf8",
+		);
+		expect(css).toMatch(
+			/data-lean="true"\] \.dk-desk__main \{\s*grid-template-columns: 300px 1fr/,
+		);
+		expect(lead).toMatch(/\.dk-desk__lead \{\s*min-width: 300px/);
+	});
+
+	test("a desk with the channel down is frozen", () => {
+		const html = render(at("/p/harbor"));
+		expect(html).not.toContain("data-stale");
 	});
 
 	test("the pile is hidden when nothing waits", () => {
@@ -127,7 +183,7 @@ describe("DeskShell renders the whole desk", () => {
 		expect(html.indexOf("The lead&#x27;s side")).toBeLessThan(
 			html.indexOf("The lead&#x27;s screen"),
 		);
-		expect(html).toMatch(/harbor(<!-- -->)?&#x27;s lead/);
+		expect(html).toContain("Harbor\u2019s lead");
 	});
 
 	test("always-visible folder tabs: Plan, Board, Timeline, Docs, Repo, Spending, More", () => {
@@ -181,7 +237,10 @@ describe("DeskShell renders the whole desk", () => {
 		const html = render(at("/p/harbor/runs/01JABCDEF0123456789"));
 		expect(html).toContain('aria-label="Back"');
 		expect(html).toContain('aria-label="Forward"');
-		expect(html).toContain("harbor · an agent&#x27;s run");
+		expect(html).toContain("An agent&#x27;s run");
+		// The raw slug is not a line of its own above the title.
+		expect(html).not.toContain("harbor · ");
+		expect(html).not.toMatch(/dk-screen__kicker">harbor</);
 		expect(html).toContain('aria-label="Lean in"');
 		// No history yet: both arrows are real disabled buttons.
 		expect(html).toMatch(/aria-label="Back"[^>]*disabled/);
@@ -192,6 +251,32 @@ describe("DeskShell renders the whole desk", () => {
 		expect(html).toContain("dk-screen__strip");
 		expect(html).toContain('href="#dk-lead-input"');
 		expect(html).toContain('id="dk-lead-input"');
+	});
+
+	test("tabs follow the host's order and a waiting desk carries its face's ring, not a number", () => {
+		const projects = ["orders", "harbor", "northwind-site"];
+		for (const at_ of ["/p/harbor", "/p/northwind-site", "/p/orders"]) {
+			const html = render(at(at_), { projects, needs: ["northwind-site"] });
+			const names = [
+				...html.matchAll(/class="dk-desktab__name">([^<]+)</g),
+			].map((m) => m[1]);
+			// Home first, then the desks in the order the host lists them: opening one never moves it.
+			expect(names).toEqual(["Home", "Orders", "Harbor", "Northwind"]);
+		}
+		const html = render(at("/p/harbor"), {
+			projects,
+			needs: ["northwind-site", "northwind-site"],
+		});
+		expect(html).not.toContain('dk-desktab__n"');
+		// The waiting desk is told by the face (a ring, in the face's own state) and in words.
+		expect(html).toMatch(/data-s="waiting"/);
+		expect(html).toContain("2 things for you");
+		// The only number in the bar is the pile's.
+		const bar = html.slice(
+			html.indexOf('<header class="dk-chrome"'),
+			html.indexOf("</header>"),
+		);
+		expect(bar.match(/dk-pile/g)?.length).toBeGreaterThan(0);
 	});
 
 	test("no old sidebar, project header or presence bar", () => {
@@ -266,11 +351,36 @@ describe("production: the owner-critical screens show their old page, at their p
 		});
 
 	test("a screen outside the allow-list does not", () => {
-		for (const path of ["/p/harbor", "/p/harbor/board", "/p/harbor/flow"]) {
+		for (const path of ["/p/harbor/board", "/p/harbor/flow"]) {
 			const html = render(at(path));
 			expect(html).not.toContain("data-scaffold=");
 			expect(html).toContain("This view is being rebuilt.");
 		}
+	});
+
+	test("the plan is rebuilt: its own screen, with no old page and no being-rebuilt line", () => {
+		const html = render(at("/p/harbor"));
+		expect(html).not.toContain("data-scaffold=");
+		expect(html).not.toContain("This view is being rebuilt.");
+		expect(html).toContain('class="dk-plan"');
+	});
+
+	test("the plan reads its lens and drill-in from the URL the shell was given (the screen is passed down)", () => {
+		expect(render(at("/p/harbor"))).toContain('data-lens="now"');
+		expect(render(at("/p/harbor", { lens: "epics" }))).toContain(
+			'data-lens="epics"',
+		);
+		const drilled = render(at("/p/harbor", { lens: "epics", epic: "H-1" }));
+		expect(drilled).toContain('data-lens="epics"');
+		expect(render(at("/p/harbor", { near: "H-9" }))).toContain(
+			'data-lens="around"',
+		);
+	});
+
+	test("the shell's head does not print 'The plan' a second time", () => {
+		const html = render(at("/p/harbor"));
+		expect(html).not.toContain("<h1>The plan</h1>");
+		expect(html.match(/The plan/g)?.length ?? 0).toBeLessThanOrEqual(2);
 	});
 });
 
@@ -329,7 +439,7 @@ describe("exactly one live subscription, owned by DeskShell", () => {
 				: [];
 		});
 
-	test("only DeskShell opens the channel, and only lib/live.ts talks to live.events", () => {
+	test("only DeskShell opens the channel, and only lib/live-hub.ts talks to live.stream", () => {
 		const openers: string[] = [];
 		const subscribers: string[] = [];
 		for (const file of files(SRC)) {
@@ -337,11 +447,16 @@ describe("exactly one live subscription, owned by DeskShell", () => {
 			const rel = relative(SRC, file);
 			if (/\buseLiveChannel\(/.test(text) && rel !== "lib/live.ts")
 				openers.push(rel);
-			if (/live\.events\.subscribe|live\.events\.useSubscription/.test(text))
+			// No screen opens a stream of its own: every topic goes through the hub.
+			if (
+				/live\.(stream|events|runOutput)\.(subscribe|useSubscription)|usage\.changes/.test(
+					text,
+				)
+			)
 				subscribers.push(rel);
 		}
 		expect(openers).toEqual(["desk/shell/DeskShell.tsx"]);
-		expect(subscribers).toEqual(["lib/live.ts"]);
+		expect(subscribers).toEqual(["lib/live-hub.ts"]);
 	});
 
 	test("DeskShell mounts it once, above everything that reads it", () => {

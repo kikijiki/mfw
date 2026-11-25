@@ -492,3 +492,49 @@ describe("statement", () => {
 		expect(r.weakened).toBe(true);
 	});
 });
+
+describe("the guard: one marker per run of strong words", () => {
+	const MARK = "(brain's claim, no host record)";
+	const g = (s: string) => guardText(s, HostEvidence.empty(), brain);
+
+	test("words joined by and, or or a comma share the marker that closes the run", () => {
+		expect(g("All tests verified and passing.").text).toBe(
+			`All tests verified and passing ${MARK}.`,
+		);
+		expect(g("It is merged, fixed or deployed.").text).toBe(
+			`It is merged, fixed or deployed ${MARK}.`,
+		);
+		expect(g("It is merged, fixed, and deployed.").text).toBe(
+			`It is merged, fixed, and deployed ${MARK}.`,
+		);
+	});
+
+	test("every word of the run is still downgraded, and none reads as fact", () => {
+		const r = g("All tests verified and passing.");
+		expect(r.changed).toBe(true);
+		expect(r.findings.map((f) => [f.word, f.outcome])).toEqual([
+			["verified", "annotated"],
+			["passing", "annotated"],
+		]);
+	});
+
+	test("a word with other words between it and the next is marked on its own", () => {
+		expect(g("It is merged today and passing.").text).toBe(
+			`It is merged ${MARK} today and passing ${MARK}.`,
+		);
+		expect(g("It is merged. It is fixed.").text).toBe(
+			`It is merged ${MARK}. It is fixed ${MARK}.`,
+		);
+	});
+
+	test("it is idempotent, and the author's words are recovered", () => {
+		const once = g("All tests verified and passing.");
+		expect(g(once.text).changed).toBe(false);
+		expect(stripClaimMarks(once.text)).toBe("All tests verified and passing.");
+	});
+
+	test("a negated or backed-off word does not leave the run's first word unmarked", () => {
+		const r = g("It is verified and not passing.");
+		expect(r.text).toBe(`It is verified ${MARK} and not passing.`);
+	});
+});

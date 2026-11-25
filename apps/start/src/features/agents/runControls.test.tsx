@@ -708,9 +708,42 @@ describe("no screen owns a run mutation", () => {
 		const owners = files
 			.filter((f) => readFileSync(f, "utf8").includes(needle))
 			.map((f) => relative(root, f));
-		// The clarify dialog answers a whole set (several questions, a re-plan); a run's single answer is built here.
-		expect(
-			owners.filter((o) => o !== "features/clarify/ClarifyDialog.tsx"),
-		).toEqual(["features/agents/useNodeActions.tsx"]);
+		// Beyond useNodeActions, only these may build a given mutation:
+		//  - the clarify dialog answers a whole set (several questions, a re-plan);
+		//  - the desk's note (`desk/lead/noteActions.ts`) answers an agent's question and a tool approval
+		//    from the one note on the desk, with the same two procedures, until the run screen (S3.1)
+		//    takes these controls over. A stop, a steer or any other run control added there fails here.
+		const ALSO: Record<string, readonly string[]> = {
+			"clarify.answer.mutationOptions": [
+				"features/clarify/ClarifyDialog.tsx",
+				"desk/lead/noteActions.ts",
+			],
+			"runs.respondApproval.mutationOptions": ["desk/lead/noteActions.ts"],
+		};
+		const extra = ALSO[needle] ?? [];
+		expect(owners.filter((o) => !extra.includes(o))).toEqual([
+			"features/agents/useNodeActions.tsx",
+		]);
+	});
+});
+
+describe("the exception for the desk's note is narrow", () => {
+	test("noteActions.ts builds only the two procedures it is allowed", () => {
+		const src = readFileSync(
+			join(import.meta.dir, "../../desk/lead/noteActions.ts"),
+			"utf8",
+		);
+		for (const forbidden of [
+			"runs.stop",
+			"runs.steer",
+			"runs.reroute",
+			"groups.selectWinner",
+			"groups.addAttempt",
+			"holds.pause",
+			"holds.resume",
+		])
+			expect(src).not.toContain(`${forbidden}.mutationOptions`);
+		expect(src).toContain("runs.respondApproval.mutationOptions");
+		expect(src).toContain("clarify.answer.mutationOptions");
 	});
 });

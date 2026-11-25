@@ -5,7 +5,7 @@ import type {
 	ProjectServices,
 	StoredEvent,
 } from "@mfw/daemon/services";
-import { createCaller } from "../src/root.ts";
+import { callerFor, internal, openLive } from "./live-harness.ts";
 
 type Listener = (event: StoredEvent) => void;
 
@@ -33,7 +33,8 @@ function event(seq: number): StoredEvent {
 	};
 }
 
-function stream(events: EventStore, bus: TestBus, sinceSeq = 0) {
+/** The old per-project stream, as one topic on the multiplexed one. */
+async function stream(events: EventStore, bus: TestBus, sinceSeq = 0) {
 	const svc = { name: "project", events, bus } as unknown as ProjectServices;
 	const orchestrator = {
 		get: (name: string) => {
@@ -41,10 +42,18 @@ function stream(events: EventStore, bus: TestBus, sinceSeq = 0) {
 			return svc;
 		},
 	} as Orchestrator;
-	return createCaller({ orchestrator }).live.events({
-		project: svc.name,
-		sinceSeq,
-	});
+	const live = await openLive(callerFor(orchestrator, internal));
+	await live.set([{ kind: "events", key: "e", project: svc.name, sinceSeq }]);
+	const topic = live.topic("e");
+	return {
+		[Symbol.asyncIterator]: () => ({
+			next: () => topic.next(),
+			return: async () => {
+				await live.close();
+				return { done: true as const, value: undefined };
+			},
+		}),
+	};
 }
 
 describe("live event gap recovery", () => {

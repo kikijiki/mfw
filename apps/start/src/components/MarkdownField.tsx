@@ -1,4 +1,3 @@
-import { useQuery } from "@tanstack/react-query";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { DiagramPre } from "../features/docs/DiagramPre";
@@ -6,7 +5,7 @@ import { attachmentUrl } from "../features/tasks/attachments";
 import { downloadOnClick } from "../lib/auth-client";
 import { isAdrId, md, remarkTaskIds, TASK_HREF } from "../lib/markdown";
 import { useGo } from "../lib/nav";
-import { useTRPC } from "../lib/trpc";
+import { useAllAdrs } from "../lib/tasks";
 import { href } from "../routes";
 import { AuthImage } from "./AuthImage";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "./ui/tabs";
@@ -29,12 +28,9 @@ export function MarkdownField(props: {
 	attachmentTaskId?: string;
 }) {
 	const go = useGo();
-	const trpc = useTRPC();
 	// ADR ids link too. The list is small and shared with the ADRs page through
 	// the query cache, so this costs one request per project, not per field.
-	const adrs = useQuery(
-		trpc.adrs.list.queryOptions({ project: props.project }),
-	);
+	const adrs = useAllAdrs(props.project);
 	const known = new Set([
 		...props.knownTaskIds,
 		...(adrs.data ?? []).map((a) => a.id),

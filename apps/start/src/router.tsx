@@ -5,6 +5,7 @@ import { createServerOnlyFn } from "@tanstack/react-start";
 import { getRequest } from "@tanstack/react-start/server";
 import { createTRPCOptionsProxy } from "@trpc/tanstack-react-query";
 import SuperJSON from "superjson";
+import "~/lib/csp-safe";
 import { makeTRPCClient, TRPCProvider } from "~/lib/trpc";
 import {
 	scaffoldEnabled,

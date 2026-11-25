@@ -171,3 +171,19 @@ export function tabTitle(needsTotal: number, project: string | null): string {
 	const name = project ? `${project} · mfw` : "mfw";
 	return needsTotal > 0 ? `(${needsTotal}) ${name}` : name;
 }
+
+/**
+ * Which edges of the scrolling tab row have more tabs beyond them, so the row
+ * can fade there and never hide a desk silently. One pixel of slack absorbs
+ * sub-pixel rounding.
+ */
+export function scrollEdges(
+	scrollLeft: number,
+	clientWidth: number,
+	scrollWidth: number,
+): { start: boolean; end: boolean } {
+	return {
+		start: scrollLeft > 1,
+		end: scrollLeft + clientWidth < scrollWidth - 1,
+	};
+}

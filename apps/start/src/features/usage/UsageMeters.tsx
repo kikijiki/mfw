@@ -5,6 +5,7 @@ import { useEffect } from "react";
 import { TipA, TipDiv } from "~/components/ui/tooltip";
 import { harnessMonogram } from "../../components/agent/look";
 import { useNow } from "../../components/RelativeTime";
+import { getLiveHub, type LiveClient } from "../../lib/live-hub";
 import { useTRPC, useTRPCClient } from "../../lib/trpc";
 import { cn } from "../../lib/utils";
 import { href, withBase } from "../../routes";
@@ -21,8 +22,7 @@ import {
  * Subscription usage meters (Claude Code's weekly window, Codex windows, ...).
  *
  * Data: ONE shared query, `usage.subscriptions`, refetched every 60 s by
- * `useUsageFeed()` (mounted once, by the shell), plus the `usage.changes`
- * subscription, which invalidates it the moment the daemon sees a change.
+ * `useUsageFeed()` (mounted once, by the shell), plus the `usage` topic of the live stream, which invalidates it the moment the daemon sees a change.
  * Every surface below only reads the cache through `useUsage()`.
  */
 
@@ -31,7 +31,7 @@ export const USAGE_REFETCH_MS = 60_000;
 /** Mount ONCE (the shell): the 60 s refetch and the change subscription. */
 export function useUsageFeed(): void {
 	const trpc = useTRPC();
-	const client = useTRPCClient();
+	const hub = getLiveHub(useTRPCClient() as unknown as LiveClient);
 	const queryClient = useQueryClient();
 	useQuery({
 		...trpc.usage.subscriptions.queryOptions(),
@@ -39,18 +39,15 @@ export function useUsageFeed(): void {
 		staleTime: 30_000,
 	});
 	useEffect(() => {
-		const sub = client.usage.changes.subscribe(undefined, {
-			onData: (frame) => {
-				if (frame.kind === "usage")
-					void queryClient.invalidateQueries(
-						trpc.usage.subscriptions.queryFilter(),
-					);
-			},
-			// A dropped stream is fine: the 60 s refetch still runs.
-			onError: () => {},
+		// The `usage` topic of the tab's one live stream. A dropped stream is
+		// fine: the 60 s refetch still runs.
+		return hub.usage((frame) => {
+			if (frame.kind === "usage")
+				void queryClient.invalidateQueries(
+					trpc.usage.subscriptions.queryFilter(),
+				);
 		});
-		return () => sub.unsubscribe();
-	}, [client, queryClient, trpc]);
+	}, [hub, queryClient, trpc]);
 }
 
 /** Read the shared cache; no interval of its own. */

@@ -76,6 +76,8 @@ async function call(
 ): Promise<string> {
 	const encoded = rawBody ?? JSON.stringify(superjson.serialize(input));
 	const url = `http://localhost/trpc/${path}`;
+	// A stream that opens never ends by itself: take what it says first, then hang up.
+	const ac = new AbortController();
 	const req =
 		type === "mutation"
 			? new Request(url, {
@@ -83,7 +85,9 @@ async function call(
 					headers: { "content-type": "application/json" },
 					body: encoded,
 				})
-			: new Request(`${url}?input=${encodeURIComponent(encoded)}`);
+			: new Request(`${url}?input=${encodeURIComponent(encoded)}`, {
+					signal: ac.signal,
+				});
 	const res = await fetchRequestHandler({
 		endpoint: "/trpc",
 		router: appRouter,
@@ -91,7 +95,16 @@ async function call(
 		createContext: () => ({ orchestrator, principal, tokenAudit }),
 		onError() {},
 	});
-	const text = await res.text();
+	const text =
+		type === "subscription"
+			? await Promise.race([
+					res.text(),
+					Bun.sleep(300).then(() => {
+						ac.abort();
+						return "";
+					}),
+				]).catch(() => "")
+			: await res.text();
 	return /"code":"([A-Z_]+)"/.exec(text)?.[1] ?? `HTTP_${res.status}`;
 }
 
@@ -187,6 +200,12 @@ describe("scope matrix over the real router", () => {
 			test(`${path}: a token for this project passes the binding`, async () => {
 				expect(
 					await call(token(TOKEN_SCOPES, "alpha"), path, type, input),
+				).not.toBe("FORBIDDEN");
+			});
+		} else if (rule.binding === "stream") {
+			test(`${path}: names no project, so a project token passes it and each topic is checked`, async () => {
+				expect(
+					await call(token(TOKEN_SCOPES, "alpha"), path, type, {}),
 				).not.toBe("FORBIDDEN");
 			});
 		} else {
@@ -472,13 +491,13 @@ describe("audit", () => {
 			refuse: async () => {},
 		};
 		await call(
-			token(["board:read"]),
-			"live.events",
+			token(["status:read"], "alpha"),
+			"live.stream",
 			"subscription",
-			{ project: "alpha" },
+			{},
 			audit,
 		);
-		expect(seen).toEqual(["live.events:stream:opened"]);
+		expect(seen).toEqual(["live.stream:stream:opened"]);
 	});
 
 	test("a stream that cannot be audited does not open", async () => {
@@ -491,10 +510,10 @@ describe("audit", () => {
 		};
 		expect(
 			await call(
-				token(["board:read"]),
-				"live.events",
+				token(["status:read"], "alpha"),
+				"live.stream",
 				"subscription",
-				{ project: "alpha" },
+				{},
 				audit,
 			),
 		).toBe("INTERNAL_SERVER_ERROR");

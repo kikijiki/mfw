@@ -54,7 +54,7 @@ export interface BoardSortableTask {
 	priority: string;
 	createdAt: Date | string | number;
 	updatedAt: Date | string | number;
-	claimedByRunId: string | null | undefined;
+	agent?: string | null | undefined;
 }
 
 const TASK_ID_COLLATOR = new Intl.Collator("en", {
@@ -125,8 +125,7 @@ export function sortBoardTasks<T extends BoardSortableTask>(
 		isBoardSort(choice) ? choice : DEFAULT_BOARD_SORT,
 	);
 	return [...tasks].sort((a, b) => {
-		const claimPartition =
-			Number(b.claimedByRunId != null) - Number(a.claimedByRunId != null);
+		const claimPartition = Number(b.agent != null) - Number(a.agent != null);
 		return claimPartition || compareSelected(a, b);
 	});
 }

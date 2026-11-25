@@ -76,8 +76,8 @@ import {
 } from "../../lib/boardSort";
 import { blockedReasonText } from "../../lib/format";
 import { useGo, useOpenTaskFromBoard, useWideViewport } from "../../lib/nav";
+import { type TaskRow, useAllTasks } from "../../lib/tasks";
 import { humanizeError, useToast } from "../../lib/toast";
-import type { RouterOutputs } from "../../lib/trpc";
 import { useTRPC } from "../../lib/trpc";
 import { href } from "../../routes";
 import { ScopeMeter } from "../agents/ActivityChip";
@@ -118,7 +118,7 @@ import { OwnershipConflictNotice } from "./OwnershipConflictNotice";
 
 /** Board. Drag moves a task, optimistically; rolls back with the server's reason if the DoR gate refuses. Phones get a status menu instead of drag. */
 
-type Task = RouterOutputs["tasks"]["list"][number];
+type Task = TaskRow;
 
 /** The latest reviewer verdict per task: one query for the board, read by every card. */
 type Verdicts = ReturnType<typeof useLatestVerdicts>["data"];
@@ -146,18 +146,19 @@ export function filterBoardTasks<
 	T extends {
 		id: string;
 		title: string;
-		labels: string[];
+		labels?: string[] | undefined;
 		priority: string;
-		type: string;
+		kind: string;
 		status: string;
 	},
 >(rows: readonly T[], filters: BoardFilters): T[] {
 	const q = filters.q?.trim().toLowerCase();
 	return rows.filter((t) => {
 		if (q && !`${t.id} ${t.title}`.toLowerCase().includes(q)) return false;
-		if (filters.label && !t.labels.includes(filters.label)) return false;
+		if (filters.label && !(t.labels ?? []).includes(filters.label))
+			return false;
 		if (filters.priority && t.priority !== filters.priority) return false;
-		if (filters.type && t.type !== filters.type) return false;
+		if (filters.type && t.kind !== filters.type) return false;
 		if (filters.gate === "review" && !isAwaitingReview(t)) return false;
 		return true;
 	});
@@ -185,7 +186,7 @@ export function BoardPage({
 	const queryClient = useQueryClient();
 	const { toast } = useToast();
 	const wide = useWideViewport();
-	const liveTasks = useQuery(trpc.tasks.list.queryOptions({ project }));
+	const liveTasks = useAllTasks(project);
 	// Scrubbed: the cards are the tasks as they stood at t (`flow.at`), and
 	// nothing on the board can be moved: you cannot steer the past.
 	const now = useNow();
@@ -331,7 +332,7 @@ export function BoardPage({
 
 	const labels = useMemo(() => {
 		const set = new Set<string>();
-		for (const t of rows) for (const l of t.labels) set.add(l);
+		for (const t of rows) for (const l of t.labels ?? []) set.add(l);
 		return [...set].sort();
 	}, [rows]);
 
@@ -394,7 +395,7 @@ export function BoardPage({
 					code === "PRECONDITION_FAILED"
 						? (ctx?.previous ?? [])
 								.flatMap(([, data]) => (Array.isArray(data) ? data : []))
-								.find((t) => t.id === vars.id)?.claimedByRunId
+								.find((t) => t.id === vars.id)?.agent
 						: null;
 				if (claimedRunId) {
 					setClaimConflict({
@@ -1782,8 +1783,8 @@ export function TaskCard({
 	const openDeps = task.dependsOn.length;
 	const openTask = useOpenTaskFromBoard(project);
 	const go = useGo();
-	const owned = task.claimedByRunId !== null;
-	const locked = owned || task.draftPhase === "waiting_for_answers";
+	const owned = task.agent !== undefined;
+	const locked = owned || task.stage === "waiting_for_answers";
 	const agents = useBoardAgents();
 	const runs = runsForTask(agents, task);
 	const firstRun = runs[0];
@@ -1890,11 +1891,11 @@ export function TaskCard({
 
 			<div className="mt-auto flex flex-wrap items-center gap-1">
 				<Chip>
-					<TaskTypeIcon type={task.type} />
-					{task.type}
+					<TaskTypeIcon type={task.kind} />
+					{task.kind}
 				</Chip>
 				{openDeps > 0 ? <Chip tone="info">{openDeps} deps</Chip> : null}
-				{task.draftPhase === "waiting_for_answers" ? (
+				{task.stage === "waiting_for_answers" ? (
 					<TipButton
 						type="button"
 						className="mfw-focus"
@@ -1914,38 +1915,36 @@ export function TaskCard({
 				{task.status === "draft" ? (
 					<Chip
 						tone={
-							task.draftPhase === "failed" ||
-							task.draftPhase === "waiting_for_answers"
+							task.stage === "failed" || task.stage === "waiting_for_answers"
 								? "warn"
 								: owned
 									? "info"
 									: undefined
 						}
 					>
-						{draftPhaseLabel(task.draftPhase, task.draftAttempts)} →{" "}
-						{task.afterExpansion}
+						{draftPhaseLabel(task.stage)} → {task.afterExpansion}
 					</Chip>
-				) : task.verification ? (
+				) : task.checks ? (
 					<Chip tone="ok">task checks</Chip>
 				) : (
 					<Chip>project checks</Chip>
 				)}
-				{task.labels.slice(0, 3).map((label) => (
+				{(task.labels ?? []).slice(0, 3).map((label) => (
 					<Chip key={label}>{label}</Chip>
 				))}
 			</div>
 
-			{task.blockedReason ? (
+			{task.outcome ? (
 				<TipSpan
 					className="truncate"
 					style={{
 						color: "var(--mfw-warn)",
 						fontSize: "var(--mfw-text-2xs)",
 					}}
-					tip={blockedReasonText(task.blockedReason)}
+					tip={blockedReasonText(task.outcome)}
 					clipped
 				>
-					{blockedReasonText(task.blockedReason)}
+					{blockedReasonText(task.outcome)}
 				</TipSpan>
 			) : null}
 
@@ -1976,12 +1975,12 @@ export function TaskCard({
 	);
 }
 
-function draftPhaseLabel(phase: Task["draftPhase"], attempts: number): string {
+function draftPhaseLabel(phase: Task["stage"]): string {
 	switch (phase) {
 		case "expanding":
 			return "expanding";
 		case "retrying":
-			return `retry queued · ${attempts} failed`;
+			return "retry queued";
 		case "waiting_for_answers":
 			return "waiting for your answers";
 		case "failed":

@@ -55,6 +55,17 @@ import {
 	TaskIndex as TaskStore,
 } from "./tasks/index.ts";
 import {
+	listPage,
+	type NowSet,
+	nowSet,
+	type Rollup,
+	rollup,
+	type SearchHit,
+	searchTasks,
+	type TaskListQuery,
+	type TaskPage,
+} from "./tasks/slim.ts";
+import {
 	type LocalStagingResourceRequirement,
 	type ModelTier,
 	OwnsSchema,
@@ -1067,6 +1078,56 @@ export class TaskService {
 			});
 		}
 		return out;
+	}
+
+	// --- slim reads: no bodies, no template files ----------------------------
+
+	/** One page of slim cards in id order, with the total matching the filters. */
+	async listPage(query: TaskListQuery): Promise<TaskPage> {
+		return listPage(
+			this.store.list(),
+			query,
+			await this.waitingForAnswersTaskIds(),
+		);
+	}
+
+	/** Epic and group counts by status class, computed from the index. */
+	rollup(parent?: string): Rollup {
+		return rollup(this.store.list(), parent);
+	}
+
+	/** Every open (not done, not archived) card with the dependencies holding it. */
+	async nowSet(): Promise<NowSet> {
+		return nowSet(this.store.list(), await this.waitingForAnswersTaskIds());
+	}
+
+	search(text: string, limit: number): SearchHit[] {
+		return searchTasks(this.store.list(), text, limit);
+	}
+
+	/** The fields the flow tree reads, from the index with no per-card template or database work. */
+	flowInputs(): {
+		id: string;
+		title: string;
+		status: TaskStatus;
+		type: TaskType;
+		parentId: string | null;
+		updatedAt: Date;
+		createdAt: Date;
+	}[] {
+		return this.store.list().map((rec) => {
+			const fm = rec.file.frontmatter;
+			const created = fm.created ? new Date(fm.created) : new Date(0);
+			return {
+				id: rec.id,
+				title: fm.title,
+				status: rec.status,
+				type: fm.type,
+				parentId: fm.parent,
+				updatedAt: new Date(rec.state.updatedAt ?? created.getTime()),
+				createdAt: created,
+			};
+		});
 	}
 
 	/**

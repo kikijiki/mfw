@@ -451,12 +451,16 @@ export class TaskIndex {
 			report.quarantined.push({ file: issue.path, reason: issue.message });
 		}
 
-		this.index.clear();
-		this.seen.clear();
+		// Build the new index beside the live one and swap it in with no await
+		// between the steps, so a reader (the plan, the rollup) never sees the
+		// board half-loaded. The old reload cleared the index first, so no record
+		// was ever compared with its predecessor; `skipBumpCheck` keeps that.
+		const nextIndex = new Map<string, TaskRecord>();
+		const nextSeen = new Map<string, string>();
 		for (const doc of docs) {
-			const rec = await this.toRecord(doc);
-			this.index.set(doc.id, rec);
-			this.seen.set(doc.id, doc.hash);
+			const rec = await this.toRecord(doc, { skipBumpCheck: true });
+			nextIndex.set(doc.id, rec);
+			nextSeen.set(doc.id, doc.hash);
 			report.loaded++;
 			const prev = before.get(doc.id);
 			if (!prev) {
@@ -482,8 +486,13 @@ export class TaskIndex {
 					to: rec.status,
 				});
 			}
-			await this.finishReopen(rec);
 		}
+		this.index.clear();
+		this.seen.clear();
+		for (const [id, rec] of nextIndex) this.index.set(id, rec);
+		for (const [id, hash] of nextSeen) this.seen.set(id, hash);
+		// After the swap: reopening rewrites a card through the live index.
+		for (const rec of nextIndex.values()) await this.finishReopen(rec);
 		for (const [id, prev] of before) {
 			if (!this.index.has(id)) {
 				report.changes.push({

@@ -20,12 +20,13 @@ import { Mono } from "../../components/Cost";
 import { ErrorState } from "../../components/ErrorState";
 import { Chip, Panel } from "../../components/Page";
 import { useGo } from "../../lib/nav";
+import { useAllTasks } from "../../lib/tasks";
 import { useToast } from "../../lib/toast";
 import type { RouterOutputs, TRPCError } from "../../lib/trpc";
 import { useTRPC } from "../../lib/trpc";
 import { href } from "../../routes";
 
-type Adr = RouterOutputs["adrs"]["list"][number];
+type Adr = RouterOutputs["adrs"]["get"];
 
 interface Draft {
 	title: string;
@@ -63,14 +64,18 @@ export function AdrEditor({
 	const queryClient = useQueryClient();
 	const go = useGo();
 	const { toast } = useToast();
-	const adrsQuery = useQuery(trpc.adrs.list.queryOptions({ project }));
-	const tasksQuery = useQuery(trpc.tasks.list.queryOptions({ project }));
+	// The list carries no text; the one ADR on screen is read whole.
+	const adrsQuery = useQuery({
+		...trpc.adrs.get.queryOptions({ project, id: selectedId ?? "" }),
+		enabled: !!selectedId,
+		retry: false,
+	});
+	const tasksQuery = useAllTasks(project);
 	const [confirmingDelete, setConfirmingDelete] = useState(false);
 	const [createTitle, setCreateTitle] = useState("");
 	const [createBody, setCreateBody] = useState(NEW_BODY);
 
-	const adrs = adrsQuery.data ?? [];
-	const selected = adrs.find((adr) => adr.id === selectedId) ?? null;
+	const selected = selectedId ? (adrsQuery.data ?? null) : null;
 	const editable = selected?.status === "proposed" && !selected.error;
 
 	const [editingId, setEditingId] = useState<string | null>(null);
@@ -119,6 +124,7 @@ export function AdrEditor({
 	const refresh = () =>
 		Promise.all([
 			queryClient.invalidateQueries(trpc.adrs.list.queryFilter({ project })),
+			queryClient.invalidateQueries(trpc.adrs.get.queryFilter({ project })),
 			// The Docs tree and reader show the same documents.
 			queryClient.invalidateQueries(trpc.docs.sources.queryFilter({ project })),
 			queryClient.invalidateQueries(trpc.docs.entries.queryFilter({ project })),

@@ -46,7 +46,7 @@ describe("live task claim release", () => {
 			source.indexOf('case "task.claim_released"'),
 			source.indexOf('case "task.lease_expired"'),
 		);
-		expect(branch).toContain("claimedByRunId: null");
+		expect(branch).toContain("agent: undefined");
 		expect(branch).toContain("tasksList()");
 		expect(branch).toContain("taskGet(event.taskId)");
 		expect(branch).toContain("runsActive()");

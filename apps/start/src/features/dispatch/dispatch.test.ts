@@ -261,31 +261,37 @@ describe("the per-project button owns only the project's own switch", () => {
 describe("where the controls landed", () => {
 	const read = (rel: string) =>
 		readFileSync(join(import.meta.dir, "..", "..", rel), "utf8");
-	const overlays = read("desk/shell/scaffold/overlays.tsx");
 	const shell = read("desk/shell/DeskShell.tsx");
 	const chrome = read("desk/shell/Chrome.tsx");
+	const menu = read("desk/lead/FaceMenu.tsx");
+	const side = read("desk/lead/LeadSide.tsx");
 	/** `toContain` on a whole source file dumps the file into the failure. */
 	const has = (source: string, needle: string) => source.includes(needle);
 
-	test("the chrome carries this desk's play/stop and the global control on every route", () => {
-		// The chrome has a slot for them and the shell fills it, once.
-		expect(has(chrome, "{extras}")).toBe(true);
-		expect((shell.match(/<LegacyChromeExtras\b/g) ?? []).length).toBe(1);
-		expect(has(overlays, "<GlobalDispatchButton")).toBe(true);
-		expect(has(overlays, "<ProjectDispatchButton")).toBe(true);
+	test("the stop switches are behind the face menu, not in the bar", () => {
+		expect(has(chrome, "extras")).toBe(false);
+		expect(has(shell, "LegacyChromeExtras")).toBe(false);
+		expect(has(menu, "Stop starting new work everywhere")).toBe(true);
+		expect(has(menu, "Stop starting new work here")).toBe(true);
 	});
 
-	test("the per-desk toggle is only offered on a desk, never on Home", () => {
-		expect(has(shell, "project={atHome ? null : project}")).toBe(true);
-		expect(has(overlays, "{project ? (\n\t\t\t\t<ProjectDispatchButton")).toBe(
-			true,
-		);
+	test("this desk's switch is on a desk's face, the master switch on Home's, never the other way", () => {
+		expect(has(side, "useDeskDispatch(project)")).toBe(true);
+		expect(has(side, "useRoomDispatch()")).toBe(true);
+		expect(has(menu, 'kind: "desk"')).toBe(true);
+		expect(has(menu, 'kind: "home"')).toBe(true);
 	});
 
-	test("no second copy of either control survives in the shell", () => {
-		expect(has(chrome, "<GlobalDispatchButton")).toBe(false);
-		expect(has(chrome, "<ProjectDispatchButton")).toBe(false);
-		expect(has(shell, "<GlobalDispatchButton")).toBe(false);
-		expect(has(shell, "<ProjectDispatchButton")).toBe(false);
+	test("starting again asks first and is held back while a desk's state is unread", () => {
+		expect(has(menu, "<Confirm")).toBe(true);
+		const dispatch = read("desk/lead/dispatch.ts");
+		expect(has(dispatch, "canStart")).toBe(true);
+	});
+
+	test("no second copy of either legacy control survives in the shell", () => {
+		for (const src of [chrome, shell, menu, side]) {
+			expect(has(src, "<GlobalDispatchButton")).toBe(false);
+			expect(has(src, "<ProjectDispatchButton")).toBe(false);
+		}
 	});
 });

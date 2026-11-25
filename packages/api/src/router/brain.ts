@@ -1,11 +1,6 @@
-import {
-	ChatError,
-	type ChatErrorCode,
-} from "@mfw/daemon/brain-runtime/chat-thread";
-import {
-	DirectionError,
-	type DirectionErrorCode,
-} from "@mfw/daemon/brain-runtime/directions";
+import { HeldCardError } from "@mfw/daemon/brain-runtime/actions";
+import type { ChatErrorCode } from "@mfw/daemon/brain-runtime/chat-thread";
+import type { DirectionErrorCode } from "@mfw/daemon/brain-runtime/directions";
 import { brainIntents, summarizeBrain } from "@mfw/daemon/brain-view";
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
@@ -15,6 +10,12 @@ import {
 	projectProcedure,
 	publicProcedure,
 } from "../trpc.ts";
+
+const HELD_CODES: Record<HeldCardError["code"], TRPCError["code"]> = {
+	invalid: "BAD_REQUEST",
+	missing: "NOT_FOUND",
+	stale: "CONFLICT",
+};
 
 const DIRECTION_CODES: Record<DirectionErrorCode, TRPCError["code"]> = {
 	invalid: "BAD_REQUEST",
@@ -31,19 +32,40 @@ const CHAT_CODES: Record<ChatErrorCode, TRPCError["code"]> = {
 	no_offer: "PRECONDITION_FAILED",
 };
 
+/**
+ * A typed refusal by name and code rather than by `instanceof`: the built app
+ * bundles the daemon's modules twice (once through this package's import, once
+ * through the daemon's own relative imports), so the class the daemon throws is
+ * not always the class imported here, and an `instanceof` check would turn the
+ * rate limit into a generic server error.
+ */
+function typed<C extends string>(
+	e: unknown,
+	name: string,
+	codes: Record<C, TRPCError["code"]>,
+): { code: C; message: string } | null {
+	if (!(e instanceof Error) || e.name !== name) return null;
+	const code = (e as { code?: unknown }).code;
+	return typeof code === "string" && code in codes
+		? { code: code as C, message: e.message }
+		: null;
+}
+
 /** The typed refusals of chat and of the direction it can hand off to. */
-function chatRefusal(e: unknown): TRPCError {
-	if (e instanceof ChatError) {
+export function chatRefusal(e: unknown): TRPCError {
+	const chat = typed(e, "ChatError", CHAT_CODES);
+	if (chat) {
 		return new TRPCError({
-			code: CHAT_CODES[e.code],
-			message: e.message,
+			code: CHAT_CODES[chat.code],
+			message: chat.message,
 			cause: e,
 		});
 	}
-	if (e instanceof DirectionError) {
+	const direction = typed(e, "DirectionError", DIRECTION_CODES);
+	if (direction) {
 		return new TRPCError({
-			code: DIRECTION_CODES[e.code],
-			message: e.message,
+			code: DIRECTION_CODES[direction.code],
+			message: direction.message,
 			cause: e,
 		});
 	}
@@ -182,12 +204,7 @@ export const brainRouter = createTRPCRouter({
 					key: input.key,
 				});
 			} catch (e) {
-				if (!(e instanceof DirectionError)) throw e;
-				throw new TRPCError({
-					code: DIRECTION_CODES[e.code],
-					message: e.message,
-					cause: e,
-				});
+				throw chatRefusal(e);
 			}
 		}),
 
@@ -263,13 +280,28 @@ export const brainRouter = createTRPCRouter({
 				reason: z.string().trim().max(2000).optional(),
 			}),
 		)
-		.mutation(({ ctx, input }) =>
-			ctx.svc.brainRuntime.actions.resolveHeld({
-				actionId: input.actionId,
-				approve: input.approve,
-				...(input.reason ? { reason: input.reason } : {}),
-			}),
-		),
+		.mutation(async ({ ctx, input }) => {
+			try {
+				return await ctx.svc.brainRuntime.actions.resolveHeld({
+					actionId: input.actionId,
+					approve: input.approve,
+					...(input.reason ? { reason: input.reason } : {}),
+				});
+			} catch (error) {
+				// A card that is gone, stale or unapprovable is the owner's to read, not a server fault.
+				// By name as well as by class: the bundled server can hold two copies of the daemon module, and `instanceof` fails across them.
+				const held = error as HeldCardError | null;
+				if (
+					error instanceof HeldCardError ||
+					(held?.name === "HeldCardError" && held.code in HELD_CODES)
+				)
+					throw new TRPCError({
+						code: HELD_CODES[(error as HeldCardError).code],
+						message: (error as HeldCardError).message,
+					});
+				throw error;
+			}
+		}),
 
 	/** The owner closes the act breaker. */
 	resetActBreaker: projectProcedure.mutation(async ({ ctx }) => {

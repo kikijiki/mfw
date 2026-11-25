@@ -1,0 +1,454 @@
+import type { InboxItem } from "@mfw/daemon/inbox";
+import type { CardOption } from "@mfw/daemon/lead/cards";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useCallback, useRef, useState } from "react";
+import { useTRPC } from "../../lib/trpc";
+import type { Screen } from "../shell/screen";
+import {
+	ANSWER_NOT_PICKED_UP,
+	COULD_NOT,
+	NO_DAEMON,
+	noteError,
+	REFRESHED,
+} from "./deskError";
+
+// The sentences for a failure live in `deskError.ts`; they are re-exported for the note's own tests.
+export { ANSWER_NOT_PICKED_UP, COULD_NOT, NO_DAEMON, noteError, REFRESHED };
+
+/**
+ * What answering a note does. The pure half (where "open" goes, what the
+ * receipt says, when a note may be answered, the single-flight guard) is
+ * tested on its own; the hook at the bottom binds each option to the
+ * procedure that already exists for it, so the owner's answer goes through
+ * the same audited, idempotent path as it did on Home. No new server
+ * mutation.
+ *
+ * The option's words come from the server card (`lead/cards.ts`), not from
+ * this file: the button label and what it says will happen are host-rendered.
+ */
+
+// ---------------------------------------------------------------------------
+// where "open" goes
+// ---------------------------------------------------------------------------
+
+/** The screen a note is about: its run, its task, the changes, the trigger, or the settings that cure it. */
+export function screenOfNote(item: InboxItem): Screen {
+	switch (item.kind) {
+		case "review":
+			return item.taskId
+				? { kind: "review", taskId: item.taskId }
+				: { kind: "plan" };
+		case "trigger_disarmed":
+		case "trigger_failed":
+			return item.defId
+				? { kind: "triggers", highlight: item.defId }
+				: { kind: "triggers" };
+		// Routing and budgets live in this desk's settings.
+		case "auth_hold":
+		case "budget":
+		case "push_refused":
+			return { kind: "desk-settings" };
+		case "brain_stuck":
+		case "brain_breaker":
+		case "brain_notice":
+		case "brain_decision":
+			return { kind: "notebook" };
+		default:
+			break;
+	}
+	const [kind, ...rest] = item.ref.split(":");
+	const id = rest.join(":");
+	if (kind === "run" && id) return { kind: "run", id };
+	if (kind === "task" && id) return { kind: "task", id };
+	if (item.runId) return { kind: "run", id: item.runId };
+	if (item.taskId) return { kind: "task", id: item.taskId };
+	if (kind === "merge" && id) return { kind: "node", ref: item.ref };
+	return { kind: "plan" };
+}
+
+// ---------------------------------------------------------------------------
+// may it be answered
+// ---------------------------------------------------------------------------
+
+export interface Freshness {
+	/** The live channel: anything but "connected" means the daemon is not being heard. */
+	live: "connected" | "reconnecting" | "offline";
+	/** The list failed to load or to refresh: what is on screen may be old. */
+	listFailed: boolean;
+	/** The list is loaded at all. */
+	loaded: boolean;
+}
+
+export const OFFLINE_LINE = "You can answer when we’re back online.";
+
+/**
+ * A note is answerable only while the desk is hearing the daemon and the list
+ * is current. A stale note is never answerable: answering something that may
+ * already have been settled is how a decision runs twice.
+ */
+export function answerable(f: Freshness): { ok: boolean; why: string | null } {
+	if (f.live !== "connected") return { ok: false, why: OFFLINE_LINE };
+	if (!f.loaded || f.listFailed)
+		return {
+			ok: false,
+			why: "I can’t tell if this is still waiting. Try again in a moment.",
+		};
+	return { ok: true, why: null };
+}
+
+// ---------------------------------------------------------------------------
+// receipts
+// ---------------------------------------------------------------------------
+
+export type ReceiptTone = "done" | "declined" | "failed" | "already";
+
+export interface NoteReceipt {
+	id: string;
+	project: string;
+	itemId: string;
+	text: string;
+	tone: ReceiptTone;
+	at: number;
+}
+
+/** The slice of the held-call resolution a receipt reads (`brain.resolveDecision`). */
+export interface Resolution {
+	status: string;
+	alreadyResolved?: boolean;
+	/** The code is read; the message is written by the daemon from the call's own text and is never shown. */
+	rejection?: { code?: string; message?: string } | undefined;
+}
+
+/**
+ * Why the daemon turned a held call down, in the host's own words, by the
+ * rejection's code. The daemon's message is built from the call's own text
+ * (a task id, an owns pattern, a parent) and is never shown: a code the table
+ * does not know gets a plain generic line. Every sentence ends in a full stop
+ * and follows "...could not run:" or "It was refused:".
+ */
+const REASON: Readonly<Record<string, string>> = Object.freeze({
+	stale_on_approval: "it is no longer valid as it was shown.",
+	effect_failed: "it could not be carried out.",
+	task_not_found: "what it was about is gone.",
+	run_not_found: "what it was about is gone.",
+	group_not_found: "what it was about is gone.",
+	no_target: "what it was about is gone.",
+	live_run: "an agent is working on it right now.",
+	mid_run: "an agent is working on it right now.",
+	task_claimed: "an agent is working on it right now.",
+	run_not_live: "the agent is not running any more.",
+	run_not_settled: "the agent has not finished yet.",
+	workspace_live: "an agent is working on it right now.",
+	workspace_unavailable: "its workspace is not available.",
+	already_importing: "it is already being brought in.",
+	already_planning: "it is already being planned.",
+	terminal_task: "that task is already finished or archived.",
+	unmerged_work: "that task has work that has not landed yet.",
+	not_ready: "that task is not ready for it.",
+	not_verified: "that work has not been checked yet.",
+	no_open_question: "nobody is waiting on an answer there.",
+	invalid_owns: "it no longer fits the board.",
+	duplicate_ids: "it no longer fits the board.",
+	hierarchy_cycle: "it no longer fits the board.",
+	owner_declined: "you declined it.",
+	overridden: "it was overridden.",
+});
+export const REJECTION_CODES: readonly string[] = Object.keys(REASON);
+
+export function reasonSentence(code: string | undefined): string {
+	return (
+		(code !== undefined && Object.hasOwn(REASON, code)
+			? REASON[code]
+			: undefined) ?? "it could not be carried out."
+	);
+}
+
+/**
+ * The receipt line, from what the host answered. It never says more than the
+ * host did: "applied" is done, "accepted" is only lined up, "failed" says why.
+ * There is no undo here: the host offers no inverse for these answers.
+ */
+export function receiptFor(
+	option: Pick<CardOption, "id" | "done" | "queued">,
+	resolution?: Resolution,
+): { text: string; tone: ReceiptTone } {
+	if (!resolution) {
+		return {
+			text: option.done,
+			tone:
+				option.id === "decline" || option.id === "decline_run"
+					? "declined"
+					: "done",
+		};
+	}
+	if (resolution.alreadyResolved) {
+		return { text: "Already answered.", tone: "already" };
+	}
+	if (resolution.status === "failed") {
+		const code = resolution.rejection?.code;
+		return {
+			text: `You approved it, but it could not run${code ? `: ${reasonSentence(code)}` : "."}`,
+			tone: "failed",
+		};
+	}
+	if (resolution.status === "rejected") {
+		return option.id === "decline"
+			? { text: option.done, tone: "declined" }
+			: {
+					text: `It was refused${resolution.rejection ? `: ${reasonSentence(resolution.rejection.code)}` : "."}`,
+					tone: "failed",
+				};
+	}
+	if (resolution.status === "accepted") {
+		return {
+			text: option.queued ?? "Approved. It is queued.",
+			tone: "done",
+		};
+	}
+	return { text: option.done, tone: "done" };
+}
+
+let receiptSeq = 0;
+export function makeReceipt(
+	item: InboxItem,
+	text: string,
+	tone: ReceiptTone,
+	at: number,
+): NoteReceipt {
+	receiptSeq += 1;
+	return {
+		id: `r${receiptSeq}`,
+		project: item.project,
+		itemId: item.id,
+		text,
+		tone,
+		at,
+	};
+}
+
+// ---------------------------------------------------------------------------
+// one answer at a time
+// ---------------------------------------------------------------------------
+
+/**
+ * Runs `fn` for a key unless one is already in flight for it. A double click,
+ * a held Enter that repeats, a tap that arrives twice: one call. The host's
+ * own idempotency is the second line; this is the first.
+ */
+export function singleFlight() {
+	const inFlight = new Set<string>();
+	return {
+		has: (key: string) => inFlight.has(key),
+		async run<T>(key: string, fn: () => Promise<T>): Promise<T | undefined> {
+			if (inFlight.has(key)) return undefined;
+			inFlight.add(key);
+			try {
+				return await fn();
+			} finally {
+				inFlight.delete(key);
+			}
+		},
+	};
+}
+
+/** The note says what went wrong itself, in one place; the app's red toast would say it a second time. */
+const NO_TOAST = { toast: false } as const;
+
+// ---------------------------------------------------------------------------
+// the hook
+// ---------------------------------------------------------------------------
+
+export type NoteResult =
+	| { kind: "receipt"; text: string; tone: ReceiptTone }
+	| { kind: "open"; screen: Screen }
+	| { kind: "error"; message: string };
+
+export interface AnswerInput {
+	/** The text of an `answer` option: what the owner wrote or picked. */
+	text?: string;
+}
+
+export interface NoteActions {
+	/** Press an option on a note. Resolves with what to show; a repeat while it is in flight resolves undefined. */
+	press: (
+		item: InboxItem,
+		option: Pick<CardOption, "id" | "done" | "queued">,
+		input?: AnswerInput,
+	) => Promise<NoteResult | undefined>;
+	/** The ids of the notes whose answer is in flight. */
+	busy: ReadonlySet<string>;
+}
+
+/**
+ * Every answer a note can make, bound to the procedure that already does it.
+ * Each success refreshes the inbox so the badge, the note and the folded count
+ * move together.
+ */
+export function useNoteActions(): NoteActions {
+	const trpc = useTRPC();
+	const queryClient = useQueryClient();
+	const flight = useRef(singleFlight());
+	const [busy, setBusy] = useState<ReadonlySet<string>>(new Set());
+
+	const refresh = useCallback(() => {
+		void queryClient.invalidateQueries(trpc.inbox.list.queryFilter());
+		void queryClient.invalidateQueries(trpc.lead.glance.queryFilter());
+		void queryClient.invalidateQueries(trpc.clarify.open.queryFilter());
+		void queryClient.invalidateQueries(trpc.runs.active.queryFilter());
+		void queryClient.invalidateQueries(trpc.brain.states.queryFilter());
+	}, [queryClient, trpc]);
+
+	const resolve = useMutation(
+		trpc.brain.resolveDecision.mutationOptions({ meta: NO_TOAST }),
+	);
+	const respond = useMutation(
+		trpc.runs.respondApproval.mutationOptions({ meta: NO_TOAST }),
+	);
+	const answer = useMutation(
+		trpc.clarify.answer.mutationOptions({ meta: NO_TOAST }),
+	);
+	const retry = useMutation(
+		trpc.review.mergeJob.retry.mutationOptions({ meta: NO_TOAST }),
+	);
+	const abandon = useMutation(
+		trpc.review.mergeJob.abandon.mutationOptions({ meta: NO_TOAST }),
+	);
+	const sendToReady = useMutation(
+		trpc.review.mergeJob.sendToReady.mutationOptions({ meta: NO_TOAST }),
+	);
+	const resetBreaker = useMutation(
+		trpc.brain.resetActBreaker.mutationOptions({ meta: NO_TOAST }),
+	);
+	const resetCircuit = useMutation(
+		trpc.brain.resetCircuit.mutationOptions({ meta: NO_TOAST }),
+	);
+	const dismiss = useMutation(
+		trpc.inbox.dismiss.mutationOptions({ meta: NO_TOAST }),
+	);
+
+	const perform = useCallback(
+		async (
+			item: InboxItem,
+			option: Pick<CardOption, "id" | "done" | "queued">,
+			input?: AnswerInput,
+		): Promise<NoteResult> => {
+			const project = item.project;
+			const done = (): NoteResult => {
+				const r = receiptFor(option);
+				return { kind: "receipt", ...r };
+			};
+			switch (option.id) {
+				case "open":
+					return { kind: "open", screen: screenOfNote(item) };
+				case "approve":
+				case "decline": {
+					if (!item.requestId)
+						return {
+							kind: "error",
+							message: "That note has nothing to answer.",
+						};
+					const r = await resolve.mutateAsync({
+						project,
+						actionId: item.requestId,
+						approve: option.id === "approve",
+					});
+					return { kind: "receipt", ...receiptFor(option, r) };
+				}
+				case "approve_run":
+				case "decline_run": {
+					if (!item.runId || !item.requestId)
+						return {
+							kind: "error",
+							message: "That request is no longer waiting.",
+						};
+					await respond.mutateAsync({
+						project,
+						runId: item.runId,
+						requestId: item.requestId,
+						decision: option.id === "approve_run" ? "accept" : "decline",
+					});
+					return done();
+				}
+				case "answer": {
+					const text = input?.text?.trim();
+					if (!item.runId || !text)
+						return { kind: "error", message: "Write an answer first." };
+					const r = await answer.mutateAsync({
+						project,
+						runId: item.runId,
+						answers: [{ index: 0, answer: text }],
+						continuePlanning: false,
+					});
+					// The daemon's own words for a failed continuation carry the agent's text: say it in ours.
+					if (r.continuation.status === "failed")
+						return { kind: "error", message: ANSWER_NOT_PICKED_UP };
+					return done();
+				}
+				case "retry_merge":
+				case "send_to_ready":
+				case "abandon_merge": {
+					if (item.mergeJobId === undefined)
+						return { kind: "error", message: "That merge job is gone." };
+					const vars = { project, jobId: item.mergeJobId };
+					if (option.id === "retry_merge") await retry.mutateAsync(vars);
+					else if (option.id === "send_to_ready")
+						await sendToReady.mutateAsync(vars);
+					else await abandon.mutateAsync(vars);
+					return done();
+				}
+				case "reset_breaker":
+					await resetBreaker.mutateAsync({ project });
+					return done();
+				case "reset_circuit":
+					await resetCircuit.mutateAsync({ project });
+					return done();
+				case "dismiss":
+					await dismiss.mutateAsync({ project, itemId: item.id });
+					return done();
+			}
+		},
+		[
+			resolve,
+			respond,
+			answer,
+			retry,
+			abandon,
+			sendToReady,
+			resetBreaker,
+			resetCircuit,
+			dismiss,
+		],
+	);
+
+	const press: NoteActions["press"] = useCallback(
+		async (item, option, input) => {
+			if (option.id === "open") return perform(item, option, input);
+			setBusy((b) => new Set(b).add(item.id));
+			try {
+				return await flight.current.run(item.id, async () => {
+					try {
+						const result = await perform(item, option, input);
+						if (result.kind === "receipt") refresh();
+						return result;
+					} catch (error) {
+						// The list may be stale: look again so a note someone else answered goes away.
+						refresh();
+						return {
+							kind: "error",
+							message: noteError(error),
+						} as NoteResult;
+					}
+				});
+			} finally {
+				setBusy((b) => {
+					const next = new Set(b);
+					next.delete(item.id);
+					return next;
+				});
+			}
+		},
+		[perform, refresh],
+	);
+
+	return { press, busy };
+}

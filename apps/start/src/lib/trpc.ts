@@ -17,6 +17,7 @@ import SuperJSON from "superjson";
 
 import { authedFetch } from "./auth-client";
 import { makeFetchEventSource } from "./fetch-event-source";
+import { reportStreamUnauthorized } from "./stream-auth";
 import { humanizeError, toastBus } from "./toast";
 
 /**
@@ -32,6 +33,20 @@ export function trpcEndpoint(): string {
 	return `${origin}${prefix}/api/trpc`;
 }
 
+/**
+ * The stream's `fetch`: a 401/403 on it means the credential is gone (the
+ * server ends a revoked stream and then refuses its redial), which the live
+ * hub reports as "signed out" instead of redialing.
+ */
+const streamFetch: typeof fetch = Object.assign(
+	async (input: RequestInfo | URL, init?: RequestInit) => {
+		const res = await authedFetch(input, init);
+		if (res.status === 401 || res.status === 403) reportStreamUnauthorized();
+		return res;
+	},
+	{ preconnect: fetch.preconnect },
+);
+
 /** Subscriptions are SSE and cannot use the batch link, so `splitLink` routes by operation type. */
 export function makeTRPCClient() {
 	const url = trpcEndpoint();
@@ -46,7 +61,7 @@ export function makeTRPCClient() {
 					transformer: SuperJSON,
 					url,
 					// Native EventSource cannot send the request key header.
-					EventSource: makeFetchEventSource(authedFetch),
+					EventSource: makeFetchEventSource(streamFetch),
 				}),
 				false: httpBatchLink({
 					transformer: SuperJSON,

@@ -221,3 +221,90 @@ describe("what the card says the evaluation reaches", () => {
 		expect(envReachStatement("mise")).not.toContain("nix daemon");
 	});
 });
+
+describe("answers the host cannot take are plain refusals, not crashes", () => {
+	const row = (id: string, tool: string, args: Record<string, unknown>) => ({
+		id,
+		idemKey: `${tool}:${id}`,
+		sessionId: "s",
+		turnRunId: "t",
+		tool,
+		args,
+		status: "held" as const,
+		effects: {
+			rights: { actionClass: "host_executed_merge", cause: "default" },
+		},
+		createdAt: new Date(),
+	});
+
+	test("a card that is gone is `missing`, with no id in its words", async () => {
+		const { HeldCardError } = await import("../src/brain-runtime/actions.ts");
+		const u = await brainUnit({});
+		const error = await u.runtime.actions
+			.resolveHeld({ actionId: "01M891VE4BKFYWVPE6548N9MZD", approve: true })
+			.catch((e) => e);
+		expect(error).toBeInstanceOf(HeldCardError);
+		expect(error.code).toBe("missing");
+		expect(error.message).not.toContain("01M891VE4BKFYWVPE6548N9MZD");
+	});
+
+	test("a short commit id on an environment card is `invalid`, and the card stays held", async () => {
+		const { HeldCardError } = await import("../src/brain-runtime/actions.ts");
+		const { EnvSourceError } = await import(
+			"../src/containment/dev-env-sources.ts"
+		);
+		const u = await brainUnit({
+			envDecision: async () => {
+				throw new EnvSourceError(
+					"5e1d0c4a9b3f1c27 is not a full commit id",
+					"resolve it first",
+				);
+			},
+		});
+		await u.handle.db.insert(brainActions).values(
+			row("env-short", ENV_ALLOW_TOOL, {
+				project: "p",
+				commit: "5e1d0c4a9b3f1c27",
+				source: "mise",
+				files: [],
+				configHash: "h",
+			}),
+		);
+		const error = await u.runtime.actions
+			.resolveHeld({ actionId: "env-short", approve: true })
+			.catch((e) => e);
+		expect(error).toBeInstanceOf(HeldCardError);
+		expect(error.code).toBe("invalid");
+		expect(error.message).not.toMatch(/5e1d0c4a|INTERNAL|full commit id/);
+		const [after] = await u.handle.db
+			.select()
+			.from(brainActions)
+			.where(eq(brainActions.id, "env-short"));
+		expect(after?.status).toBe("held");
+	});
+
+	test("a merge card whose job is gone is `stale`, and the card stays held", async () => {
+		const { HeldCardError } = await import("../src/brain-runtime/actions.ts");
+		const { HOST_MERGE_TOOL } = await import("../src/merge-gate.ts");
+		const u = await brainUnit({});
+		await u.handle.db.insert(brainActions).values(
+			row("merge-gone", HOST_MERGE_TOOL, {
+				runId: "r",
+				branch: "b",
+				target: "main",
+				paths: [".envrc"],
+			}),
+		);
+		const error = await u.runtime.actions
+			.resolveHeld({ actionId: "merge-gone", approve: true })
+			.catch((e) => e);
+		expect(error).toBeInstanceOf(HeldCardError);
+		expect(error.code).toBe("stale");
+		expect(error.message).not.toContain("merge-gone");
+		const [after] = await u.handle.db
+			.select()
+			.from(brainActions)
+			.where(eq(brainActions.id, "merge-gone"));
+		expect(after?.status).toBe("held");
+	});
+});

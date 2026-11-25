@@ -1,10 +1,44 @@
+import { PLAIN } from "@mfw/daemon/lead/plain-errors";
+import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 import { createTRPCRouter, projectProcedure } from "../trpc.ts";
+
+/**
+ * A click on a merge job that moved on (settled, retried by someone else, or
+ * gone) is a conflict the owner can read, not a server fault. The queue throws
+ * plain errors for these; any other failure still surfaces as one.
+ */
+async function parkedJob(run: () => Promise<void>): Promise<void> {
+	try {
+		await run();
+	} catch (error) {
+		const e = error as { name?: string } | null;
+		const message = error instanceof Error ? error.message : "";
+		const refuse = (code: TRPCError["code"], text: string): never => {
+			throw new TRPCError({ code, message: text });
+		};
+		// By name as well as by class: the bundled server can hold two copies of the daemon modules.
+		if (
+			e?.name === "MergeJobError" ||
+			/^the tip moved since it was verified/.test(message)
+		)
+			refuse("CONFLICT", PLAIN.branchMoved);
+		if (/^unknown merge job/.test(message))
+			refuse("NOT_FOUND", PLAIN.mergeJobGone);
+		if (/is not parked/.test(message))
+			refuse("CONFLICT", PLAIN.mergeNotWaiting);
+		if (e?.name === "TaskClaimedError") refuse("CONFLICT", PLAIN.taskClaimed);
+		if (e?.name === "TaskUnmergedError") refuse("CONFLICT", PLAIN.taskUnlanded);
+		if (/^unknown task /.test(message)) refuse("NOT_FOUND", PLAIN.taskGone);
+		throw error;
+	}
+}
 
 /**
  * Review router - one bundle per judgement, and structured inline comments.
  * The derivation lives in the daemon's ReviewService; this stays a thin shell.
  */
+
 export const reviewRouter = createTRPCRouter({
 	/** Diff, verification results, acceptance verdict, cost and run meta in one call. */
 	bundle: projectProcedure
@@ -34,7 +68,7 @@ export const reviewRouter = createTRPCRouter({
 		retry: projectProcedure
 			.input(z.object({ jobId: z.number().int() }))
 			.mutation(async ({ ctx, input }) => {
-				await ctx.svc.mergeQueue.retry(input.jobId);
+				await parkedJob(() => ctx.svc.mergeQueue.retry(input.jobId));
 				return { ok: true };
 			}),
 
@@ -42,7 +76,7 @@ export const reviewRouter = createTRPCRouter({
 		abandon: projectProcedure
 			.input(z.object({ jobId: z.number().int() }))
 			.mutation(async ({ ctx, input }) => {
-				await ctx.svc.mergeQueue.abandon(input.jobId);
+				await parkedJob(() => ctx.svc.mergeQueue.abandon(input.jobId));
 				return { ok: true };
 			}),
 
@@ -50,7 +84,7 @@ export const reviewRouter = createTRPCRouter({
 		sendToReady: projectProcedure
 			.input(z.object({ jobId: z.number().int() }))
 			.mutation(async ({ ctx, input }) => {
-				await ctx.svc.mergeQueue.sendToReady(input.jobId);
+				await parkedJob(() => ctx.svc.mergeQueue.sendToReady(input.jobId));
 				return { ok: true };
 			}),
 	}),

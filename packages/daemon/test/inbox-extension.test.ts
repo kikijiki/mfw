@@ -7,6 +7,9 @@ import { EventBus } from "@mfw/db/eventlog";
 import { clarifications, engineKv, mergeJobs, runs } from "@mfw/db/schema";
 import { InboxService, mergeInboxes } from "../src/inbox.ts";
 import { makeTasks } from "./fixtures/board.ts";
+import { installPlainCardCheck } from "./support/plain-card.ts";
+
+installPlainCardCheck();
 
 /**
  * U0-04: every item names the node to select (`ref`); answerable items say how

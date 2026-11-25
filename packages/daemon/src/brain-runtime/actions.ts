@@ -25,13 +25,16 @@ import { and, asc, desc, eq, ne, sql } from "drizzle-orm";
 import { z } from "zod";
 import { guardWithRecords } from "../claims-evidence.ts";
 import { ENV_ALLOW_TOOL } from "../containment/dev-env-card.ts";
+import { EnvSourceError } from "../containment/dev-env-sources.ts";
 import { recordHumanAction } from "../human-actions.ts";
 import { finishHumanOverride, recordHumanOverride } from "../human-override.ts";
+import { PLAIN } from "../lead/plain-errors.ts";
 import { TaskUnmergedError } from "../lifecycle.ts";
 import type { Logger } from "../log.ts";
 import {
 	applyHostMergeDecision,
 	HOST_MERGE_TOOL,
+	HostMergeGoneError,
 	recordHostMergeApproval,
 } from "../merge-gate.ts";
 import { isIndependent } from "../review-verdict.ts";
@@ -175,6 +178,22 @@ export class BrainActionError extends Error {
 	) {
 		super(message);
 		this.name = "BrainActionError";
+	}
+}
+
+/**
+ * An answer on a decision card the host cannot take, said plainly. `invalid`
+ * is a card that cannot be approved as shown (a bad commit id), `missing` a
+ * card or job that is gone, `stale` one that moved on since it was shown. The
+ * API turns these into 400, 404 and 409; the message has no id and no code.
+ */
+export class HeldCardError extends Error {
+	constructor(
+		readonly code: "invalid" | "missing" | "stale",
+		message: string,
+	) {
+		super(message);
+		this.name = "HeldCardError";
 	}
 }
 
@@ -948,10 +967,7 @@ export class BrainActionService {
 	}): Promise<HeldResolution> {
 		const row = await this.deps.executor.action(input.actionId);
 		if (!row) {
-			throw new BrainActionError(
-				"unknown_action",
-				`no action '${input.actionId}'`,
-			);
+			throw new HeldCardError("missing", PLAIN.cardGone);
 		}
 		const settled = (r: typeof row): HeldResolution => ({
 			actionId: r.id,
@@ -980,7 +996,7 @@ export class BrainActionService {
 			next = { status: "applied" };
 		} else if (row.tool === ENV_ALLOW_TOOL) {
 			// Recorded before the card moves, and only for the exact content shown.
-			const done = (await this.deps.world.envDecision?.(row.args, true)) ?? {
+			const done = (await this.envDecisionOrExplain(row.args)) ?? {
 				ok: false as const,
 				message: "this daemon cannot record a dev environment approval",
 			};
@@ -1006,7 +1022,15 @@ export class BrainActionService {
 						},
 					};
 		}
-		if (!(await this.transitionHeld(row, next, input.approve, reason))) {
+		let moved: boolean;
+		try {
+			moved = await this.transitionHeld(row, next, input.approve, reason);
+		} catch (error) {
+			if (error instanceof HostMergeGoneError)
+				throw new HeldCardError("stale", PLAIN.cardStale);
+			throw error;
+		}
+		if (!moved) {
 			const cur = await this.deps.executor.action(row.id);
 			return settled(cur ?? row);
 		}
@@ -1056,6 +1080,17 @@ export class BrainActionService {
 						message: out.error ?? "the effect failed",
 					},
 				};
+	}
+
+	/** The env approval, with a refusal the owner can act on turned into a plain 400 instead of a crash. */
+	private async envDecisionOrExplain(args: Record<string, unknown>) {
+		try {
+			return await this.deps.world.envDecision?.(args, true);
+		} catch (error) {
+			if (error instanceof EnvSourceError)
+				throw new HeldCardError("invalid", PLAIN.cardIncomplete);
+			throw error;
+		}
 	}
 
 	/** Compare-and-set out of `held`, with the audit and the brain's wake in one transaction. */

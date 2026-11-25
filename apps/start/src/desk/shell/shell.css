@@ -41,8 +41,13 @@
 	padding: 14px 28px 6px;
 	flex: none;
 }
-.dk-chrome a,
-.dk-chrome button {
+/*
+ * Zero specificity (`:where`), so the one-class rules below (the italic
+ * wordmark, the underlined Lamp) are not flattened by this reset: a `font:
+ * inherit` that out-ranked them was why the wordmark rendered upright.
+ */
+:where(.dk-chrome) a,
+:where(.dk-chrome) button {
 	font: inherit;
 	color: inherit;
 	text-decoration: none;
@@ -69,6 +74,22 @@
 }
 .dk-chrome__desks::-webkit-scrollbar {
 	display: none;
+}
+/* More tabs beyond an edge: the row fades there (set from the row's scroll position). */
+.dk-chrome__desks[data-fade-end="true"] {
+	mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+}
+.dk-chrome__desks[data-fade-start="true"] {
+	mask-image: linear-gradient(to left, #000 calc(100% - 28px), transparent);
+}
+.dk-chrome__desks[data-fade-start="true"][data-fade-end="true"] {
+	mask-image: linear-gradient(
+		to right,
+		transparent,
+		#000 28px,
+		#000 calc(100% - 28px),
+		transparent
+	);
 }
 .dk-desktab {
 	display: flex;
@@ -98,17 +119,6 @@
 .dk-desktab--add svg {
 	width: 17px;
 	height: 17px;
-}
-.dk-desktab__n {
-	min-width: 18px;
-	padding: 0 5px;
-	border-radius: var(--r-pill);
-	background: var(--warm);
-	color: var(--warm-fg);
-	font-size: var(--fs-xs);
-	line-height: 18px;
-	text-align: center;
-	font-variant-numeric: tabular-nums;
 }
 .dk-chrome__actions {
 	display: flex;
@@ -188,110 +198,38 @@
 .dk-chrome__pill:hover {
 	background: var(--room2);
 }
-.dk-chrome__narrow {
+.dk-chrome__short {
 	display: none;
 }
-.dk-chrome__menu {
-	display: grid;
-	place-items: center;
-	width: 44px;
-	height: 44px;
-	border: 0;
-	border-radius: 50%;
-	background: none;
-}
-.dk-chrome__menu svg {
-	width: 22px;
-	height: 22px;
-}
 
-/* ---- the lead's face (a stand-in for the motion step's Face) ---- */
+/* ---- the chrome's faces: the real Face, loops off ---- */
 
-.dk-face {
-	display: inline-block;
+.dk-miniface {
+	display: inline-flex;
 	flex: none;
-	position: relative;
-	width: 15px;
-	height: 15px;
-	border-radius: 50%;
-	background: var(--sun);
 }
-.dk-face[data-size="m"] {
-	width: 24px;
-	height: 24px;
+/*
+ * The waiting ring is the only mark a desk tab has for "this lead needs you":
+ * at tab size the face's own hairline would be half a pixel, so it is drawn
+ * about 1.5px and fully opaque, like the prototype's minidot ring.
+ */
+.dk-miniface .dk-face__ring {
+	stroke-width: 7.5;
+	opacity: 1;
 }
-.dk-face[data-size="l"] {
-	width: 58px;
-	height: 58px;
+.dk-miniface[data-size="s"] {
+	margin: 2px;
 }
-.dk-face::before,
-.dk-face::after {
-	content: "";
-	position: absolute;
-	top: 28%;
-	width: 13%;
-	height: 28%;
-	min-width: 2px;
-	min-height: 3px;
-	border-radius: 50%;
-	background: var(--sun-ink);
-}
-.dk-face::before {
-	left: 28%;
-}
-.dk-face::after {
-	right: 28%;
-}
-.dk-face[data-s="resting"],
-.dk-face[data-s="paused"] {
-	background: color-mix(in srgb, var(--sun) 55%, var(--room));
-}
-.dk-face[data-s="resting"]::before,
-.dk-face[data-s="resting"]::after,
-.dk-face[data-s="paused"]::before,
-.dk-face[data-s="paused"]::after {
-	top: 46%;
-	height: 8%;
-	width: 18%;
-	min-height: 1.5px;
-	border-radius: 2px;
-}
-.dk-face[data-s="paused"] {
-	outline: 1.5px dashed var(--ink3);
-	outline-offset: 1.5px;
-}
-.dk-face[data-s="waiting"] {
-	box-shadow:
-		0 0 0 2px var(--room),
-		0 0 0 3.5px var(--warm);
-}
-.dk-face[data-s="thinking"]::before,
-.dk-face[data-s="thinking"]::after {
-	top: 18%;
-}
-.dk-face[data-s="stuck"] {
-	background: color-mix(in srgb, var(--sun) 70%, var(--warm));
-}
-.dk-face[data-s="stuck"]::before,
-.dk-face[data-s="stuck"]::after {
-	top: 44%;
-	height: 16%;
-}
-.dk-face[data-s="off"] {
-	background: transparent;
-	box-shadow: inset 0 0 0 1.5px var(--ink3);
-}
-.dk-face[data-s="off"]::before,
-.dk-face[data-s="off"]::after {
-	display: none;
-}
-.dk-room {
+.dk-roomdots {
 	display: inline-flex;
 	align-items: center;
+	gap: 2px;
 }
-.dk-room .dk-face + .dk-face {
-	margin-left: -4px;
-	box-shadow: 0 0 0 1.5px var(--room);
+.dk-roomdots i {
+	width: 7px;
+	height: 7px;
+	border-radius: 50%;
+	background: var(--sun);
 }
 
 /* ---- the banner when the channel is not healthy ---- */
@@ -331,83 +269,6 @@
 	min-height: 0;
 	min-width: 0;
 	position: relative;
-}
-.dk-lead {
-	display: flex;
-	flex-direction: column;
-	flex: 1;
-	min-height: 0;
-}
-.dk-lead__who {
-	display: flex;
-	align-items: center;
-	gap: 14px;
-	padding: 10px 0 12px;
-	flex: none;
-}
-.dk-lead__who > div {
-	display: flex;
-	flex-direction: column;
-	line-height: 1.2;
-	min-width: 0;
-}
-.dk-lead__who strong {
-	font-weight: 400;
-	font-size: var(--fs-l);
-}
-.dk-lead__who span {
-	color: var(--ink2);
-	font-style: italic;
-	font-size: var(--fs-m);
-}
-.dk-lead__thread {
-	flex: 1;
-	min-height: 0;
-	overflow-y: auto;
-	display: flex;
-	flex-direction: column;
-	justify-content: flex-end;
-	gap: 12px;
-	padding-bottom: 14px;
-}
-.dk-lead__now {
-	margin: 0;
-	font-size: var(--fs-xl);
-	line-height: 1.34;
-}
-.dk-lead__now--quiet {
-	color: var(--ink2);
-	font-style: italic;
-}
-.dk-desk[data-lean="true"] .dk-desk[data-lean="true"] .dk-lead__now {
-	font-size: 19px;
-}
-.dk-lead__talk {
-	flex: none;
-}
-.dk-lead__talk .dk-input {
-	border-radius: var(--r-pill);
-	padding: 10px 16px;
-	background: var(--paper);
-}
-.dk-lead__rooms {
-	list-style: none;
-	margin: 0;
-	padding: 0;
-	display: flex;
-	flex-direction: column;
-	gap: 12px;
-}
-.dk-lead__rooms li {
-	display: flex;
-	align-items: center;
-	gap: 10px;
-}
-.dk-lead__rooms small {
-	display: block;
-	color: var(--ink2);
-	font-size: var(--fs-s);
-	font-style: italic;
 }
 .dk-peekscreen {
 	margin: 6px 0 12px;
@@ -526,31 +387,28 @@
 /* ---- the phone: the conversation is the page; the screen is a sheet over it ---- */
 
 @media (max-width: 820px) {
-	/* Two rows: brand and actions on top, the desks (current one named) below, so nothing is pushed off-screen. */
+	/* One row, as in the prototype: Home, the desks (the current one named), Find, the pile, Meeting. */
 	.dk-chrome {
 		padding: 8px 10px 4px 12px;
-		gap: 0 6px;
-		flex-wrap: wrap;
+		gap: 4px;
 	}
-	.dk-chrome__brand {
+	.dk-chrome__brand,
+	.dk-chrome__wide--lamp {
+		display: none;
+	}
+	.dk-chrome__desks {
 		order: 1;
-		flex: 1;
+	}
+	/* Home first, then the desk you are at (named), then the others as faces: the name is never scrolled out of the row. */
+	.dk-desktab--home {
+		order: -2;
+	}
+	.dk-desktab[data-current="true"] {
+		order: -1;
 	}
 	.dk-chrome__actions {
 		order: 2;
-	}
-	.dk-chrome__desks {
-		order: 3;
-		flex: 1 1 100%;
-	}
-	.dk-chrome__actions {
 		gap: 2px;
-	}
-	.dk-chrome__wide {
-		display: none;
-	}
-	.dk-chrome__narrow {
-		display: inline-flex;
 	}
 	.dk-find {
 		min-width: 0;
@@ -568,6 +426,16 @@
 		min-height: 44px;
 		padding: 4px 8px;
 	}
+	.dk-chrome__pill {
+		min-height: 44px;
+		padding: 4px 14px;
+	}
+	.dk-chrome__pill .dk-chrome__long {
+		display: none;
+	}
+	.dk-chrome__pill .dk-chrome__short {
+		display: inline;
+	}
 	.dk-desktab {
 		min-height: 44px;
 		padding: 5px 9px;
@@ -577,9 +445,6 @@
 	}
 	.dk-desktab[data-current="true"] .dk-desktab__name,
 	.dk-desktab[aria-current="page"] .dk-desktab__name {
-		display: inline;
-	}
-	.dk-desktab--home[aria-current="page"] .dk-desktab__name {
 		display: inline;
 	}
 	.dk-banner {

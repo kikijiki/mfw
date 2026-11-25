@@ -1,6 +1,5 @@
 import type { QueryClient, QueryFilters } from "@tanstack/react-query";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import type { Unsubscribable } from "@trpc/server/observable";
 import {
 	createContext,
 	useCallback,
@@ -20,19 +19,22 @@ import {
 	patchTaskStatus,
 	spanChangesFor,
 } from "./flowPatch";
-import type { RouterOutputs, TRPCProxy, YieldOf } from "./trpc";
+import { type EventsFrame, getLiveHub, type LiveClient } from "./live-hub";
+import type { TaskRow } from "./tasks";
+import type { RouterOutputs, TRPCProxy } from "./trpc";
 import { useTRPC, useTRPCClient } from "./trpc";
 
 /**
- * The live channel: one SSE subscription per attached project, and the ONLY
- * thing that keeps the cache fresh. There is no polling. The single degraded
+ * The live channel: every attached project's audit stream, carried by the
+ * tab's ONE SSE connection (`live-hub.ts`), and the ONLY thing that keeps the
+ * cache fresh. There is no polling. The single degraded
  * path is a full invalidation when the channel comes back after being down
  * (or on a daemon `gap` sentinel), since one snapshot is cheaper than trying
  * to trust a backfill.
  */
 
-/** One frame off the `live.events` subscription. */
-export type LiveFrame = YieldOf<RouterOutputs["live"]["events"]>;
+/** One frame of a project's audit stream: an event, or a gap sentinel. */
+export type LiveFrame = EventsFrame;
 /** The `kind: "event"` frame's payload: an audit event plus its seq/ts. */
 export type StoredEvent = Extract<LiveFrame, { kind: "event" }>["event"];
 
@@ -44,7 +46,6 @@ export interface LiveEnvelope {
 
 /** Return the frame's new cursor, or null when it was already applied. */
 export function nextLiveSeq(current: number, frame: LiveFrame): number | null {
-	if (frame.kind === "ping") return null;
 	const incoming = frame.kind === "gap" ? frame.lastSeq : frame.event.seq;
 	return incoming > current ? incoming : null;
 }
@@ -53,6 +54,11 @@ export type LiveStatus = "connected" | "reconnecting" | "offline";
 
 export interface LiveChannel {
 	status: LiveStatus;
+	/**
+	 * The server refused this credential (sign-out, revoked session). The status
+	 * is `offline` and the channel does not redial; sign in again.
+	 */
+	signedOut?: boolean;
 	/** Epoch ms of the last frame of any kind (event or keepalive ping). */
 	lastContactAt: number | null;
 	/** Last applied audit seq per project, also the HISTORY resume point. */
@@ -211,7 +217,7 @@ export function applyEvent(
 		case "task.claimed":
 			patchTaskRows(queryClient, trpc, project, event.taskId, (row) => ({
 				...row,
-				claimedByRunId: event.payload.runId,
+				agent: event.payload.runId,
 			}));
 			tasksList();
 			runsActive();
@@ -220,9 +226,7 @@ export function applyEvent(
 		case "task.claim_released":
 			patchTaskRows(queryClient, trpc, project, event.taskId, (row) => ({
 				...row,
-				claimedByRunId: null,
-				claimedAt: null,
-				leaseExpiresAt: null,
+				agent: undefined,
 			}));
 			tasksList();
 			taskGet(event.taskId);
@@ -233,7 +237,7 @@ export function applyEvent(
 		case "task.lease_expired":
 			patchTaskRows(queryClient, trpc, project, event.taskId, (row) => ({
 				...row,
-				claimedByRunId: null,
+				agent: undefined,
 			}));
 			tasksList();
 			runsActive();
@@ -603,7 +607,6 @@ function patchFlowSpans(
 	}
 }
 
-type TaskRow = RouterOutputs["tasks"]["list"][number];
 type ActiveRunRow = RouterOutputs["runs"]["active"][number];
 
 /** The states `runs.active` lists (packages/api/src/router/runs.ts). */
@@ -731,17 +734,19 @@ function writeSeq(project: string, seq: number): void {
 }
 
 /**
- * Subscribe to `live.events` for every attached project. Call ONCE, from the
- * shell; the rest of the app reads it via `useLive()`.
+ * Follow every attached project's audit stream through the tab's ONE live
+ * stream (`live-hub.ts`). Call ONCE, from the shell; the rest of the app reads
+ * it via `useLive()`. Opening a project here adds a topic, not a connection.
  *
- * Each subscription starts at the last seq this browser applied
- * (localStorage). The transport reconnects with the ORIGINAL `sinceSeq`, so
- * events can be redelivered; they are deduped by seq.
+ * Each project starts at the last seq this browser applied (localStorage); the
+ * hub resumes it from its own cursor after a reconnect and never hands over a
+ * frame it already delivered.
  */
 export function useLiveChannel(): LiveChannel {
 	const trpc = useTRPC();
 	const client = useTRPCClient();
 	const queryClient = useQueryClient();
+	const hub = getLiveHub(client as unknown as LiveClient);
 
 	// The project set changes rarely and nothing invalidates it.
 	const projectsQuery = useQuery({
@@ -754,24 +759,17 @@ export function useLiveChannel(): LiveChannel {
 	);
 
 	const [status, setStatus] = useState<LiveStatus>("connected");
+	const [signedOut, setSignedOut] = useState(false);
 	const [lastContactAt, setLastContactAt] = useState<number | null>(null);
 	const [seqByProject, setSeqByProject] = useState<Record<string, number>>({});
-	const [attempt, setAttempt] = useState(0);
 
-	/** Subscription identity: project set plus reconnect counter. A fresh object tears every stream down and redials. */
-	const channel = useMemo(
-		() => ({
-			attempt,
-			names: JSON.parse(projectNames) as string[],
-		}),
-		[attempt, projectNames],
+	const names = useMemo(
+		() => JSON.parse(projectNames) as string[],
+		[projectNames],
 	);
 
 	// Read by subscription callbacks, which outlive any render.
 	const seqRef = useRef<Record<string, number>>({});
-	const stateRef = useRef<Record<string, "connecting" | "pending" | "error">>(
-		{},
-	);
 	const wasOfflineRef = useRef(false);
 	const listenersRef = useRef(new Set<(envelope: LiveEnvelope) => void>());
 	const onEnvelope = useCallback(
@@ -785,8 +783,6 @@ export function useLiveChannel(): LiveChannel {
 	);
 
 	useEffect(() => {
-		const names = channel.names;
-
 		// --- batched invalidation -------------------------------------------
 		const pending = new Map<string, QueryFilters>();
 		let flushTimer: ReturnType<typeof setTimeout> | null = null;
@@ -795,6 +791,10 @@ export function useLiveChannel(): LiveChannel {
 			const filters = [...pending.values()];
 			pending.clear();
 			for (const f of filters) void queryClient.invalidateQueries(f);
+			// The desk's glance (narration, counts, the one note) folds the same
+			// records the filters above name, so it follows any batch of them.
+			if (filters.length > 0)
+				void queryClient.invalidateQueries(trpc.lead.glance.pathFilter());
 		};
 		const collect = (filters: QueryFilters) => {
 			pending.set(JSON.stringify(filters.queryKey), filters);
@@ -803,7 +803,6 @@ export function useLiveChannel(): LiveChannel {
 
 		// --- connection state -------------------------------------------------
 		let timer: ReturnType<typeof setTimeout> | null = null;
-		let contact = 0;
 		const at = (ms: number) => {
 			if (timer) clearTimeout(timer);
 			timer = setTimeout(() => {
@@ -812,11 +811,22 @@ export function useLiveChannel(): LiveChannel {
 			}, ms);
 		};
 		const recompute = () => {
-			const states = names.map((n) => stateRef.current[n] ?? "connecting");
+			if (hub.state === "signed-out") {
+				// The server revoked this credential: say so, and do not redial.
+				if (timer) {
+					clearTimeout(timer);
+					timer = null;
+				}
+				wasOfflineRef.current = true;
+				setLastContactAt(hub.lastContactAt);
+				setSignedOut(true);
+				setStatus("offline");
+				return;
+			}
+			setSignedOut(false);
 			const healthy =
-				states.length === 0
-					? !projectsQuery.isError
-					: states.every((s) => s === "pending");
+				hub.state === "connected" &&
+				(names.length > 0 || !projectsQuery.isError);
 			if (healthy) {
 				if (timer) {
 					clearTimeout(timer);
@@ -830,6 +840,7 @@ export function useLiveChannel(): LiveChannel {
 				}
 				return;
 			}
+			const contact = hub.lastContactAt ?? 0;
 			const downFor = Date.now() - (contact || Date.now());
 			if (downFor >= OFFLINE_AFTER_MS) {
 				wasOfflineRef.current = true;
@@ -847,97 +858,70 @@ export function useLiveChannel(): LiveChannel {
 			// One scheduled check (not a poll) for when the reconnecting window expires.
 			at(OFFLINE_AFTER_MS - downFor + 100);
 		};
+		const stopState = hub.onState(recompute);
+		const release = hub.hold();
 
-		const touch = () => {
-			// Deliberately not React state: pings arrive every few seconds and
-			// `lastContactAt` is only rendered while disconnected. `recompute`
-			// publishes it when it matters.
-			contact = Date.now();
-		};
-
-		// --- subscriptions ----------------------------------------------------
-		const subs: Unsubscribable[] = [];
+		// --- topics -----------------------------------------------------------
+		const leaves: Array<() => void> = [];
 		for (const project of names) {
 			const sinceSeq = seqRef.current[project] ?? readSeq(project);
 			seqRef.current[project] = sinceSeq;
-			stateRef.current[project] = "connecting";
-
-			subs.push(
-				client.live.events.subscribe(
-					{ project, sinceSeq },
-					{
-						onStarted: () => {
-							stateRef.current[project] = "pending";
-							touch();
-							recompute();
-						},
-						onConnectionStateChange: (s) => {
-							stateRef.current[project] =
-								s.state === "pending" ? "pending" : "connecting";
-							if (s.state === "pending") touch();
-							recompute();
-						},
-						onData: (frame) => {
-							touch();
-							if (frame.kind === "ping") {
-								recompute();
-								return;
-							}
-							const currentSeq = seqRef.current[project] ?? 0;
-							const nextSeq = nextLiveSeq(currentSeq, frame);
-							if (frame.kind === "gap") {
-								// Too far behind to replay: refetch everything, then resume
-								// from the daemon's durable head. Never regress if a
-								// reconnect redelivers an older gap sentinel.
-								if (nextSeq === null) return;
-								seqRef.current[project] = nextSeq;
-								writeSeq(project, nextSeq);
-								setSeqByProject({ ...seqRef.current });
-								invalidateEverything(queryClient);
-								return;
-							}
-							// Duplicate from a transport reconnect (it redials with its original sinceSeq).
-							if (nextSeq === null) return;
-							seqRef.current[project] = nextSeq;
-							writeSeq(project, nextSeq);
-							setSeqByProject({ ...seqRef.current });
-							const envelope = { project, event: frame.event };
-							applyEvent(queryClient, trpc, envelope, { invalidate: collect });
-							for (const listener of listenersRef.current) {
-								try {
-									listener(envelope);
-								} catch (err) {
-									console.error("[live] an event listener threw", err);
-								}
-							}
-						},
-						onError: (err) => {
-							stateRef.current[project] = "error";
-							console.error(`[live] ${project} subscription error`, err);
-							recompute();
-						},
-					},
-				),
+			leaves.push(
+				hub.events(project, sinceSeq, (frame) => {
+					if (frame.kind === "error") {
+						console.error(`[live] ${project} stopped: ${frame.code}`);
+						return;
+					}
+					const currentSeq = seqRef.current[project] ?? 0;
+					const nextSeq = nextLiveSeq(currentSeq, frame);
+					if (frame.kind === "gap") {
+						// Too far behind to replay: refetch everything, then resume
+						// from the daemon's durable head. Never regress if a
+						// reconnect redelivers an older gap sentinel.
+						if (nextSeq === null) return;
+						seqRef.current[project] = nextSeq;
+						writeSeq(project, nextSeq);
+						setSeqByProject({ ...seqRef.current });
+						invalidateEverything(queryClient);
+						return;
+					}
+					if (nextSeq === null) return;
+					seqRef.current[project] = nextSeq;
+					writeSeq(project, nextSeq);
+					setSeqByProject({ ...seqRef.current });
+					const envelope = { project, event: frame.event };
+					applyEvent(queryClient, trpc, envelope, { invalidate: collect });
+					for (const listener of listenersRef.current) {
+						try {
+							listener(envelope);
+						} catch (err) {
+							console.error("[live] an event listener threw", err);
+						}
+					}
+				}),
 			);
 		}
 
 		recompute();
 
 		return () => {
-			for (const sub of subs) sub.unsubscribe();
+			for (const leave of leaves) leave();
+			release();
+			stopState();
 			if (flushTimer !== null) {
 				clearTimeout(flushTimer);
 				flush();
 			}
 			if (timer) clearTimeout(timer);
 		};
-	}, [channel, projectsQuery.isError, client, queryClient, trpc]);
+	}, [names, projectsQuery.isError, hub, queryClient, trpc]);
 
 	return {
 		status,
+		signedOut,
 		lastContactAt,
 		seqByProject,
-		reconnect: () => setAttempt((n) => n + 1),
+		reconnect: () => hub.reconnect(),
 		onEnvelope,
 	};
 }
@@ -948,6 +932,7 @@ export function useLiveChannel(): LiveChannel {
 
 const OFFLINE_FALLBACK: LiveChannel = {
 	status: "offline",
+	signedOut: false,
 	lastContactAt: null,
 	seqByProject: {},
 	reconnect: () => {},

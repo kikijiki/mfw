@@ -1311,7 +1311,7 @@ export class MergeQueue {
 				.update(mergeJobs)
 				.set({ error: MOVED_TIP_REFUSAL, updatedAt: new Date() })
 				.where(and(eq(mergeJobs.id, jobId), eq(mergeJobs.state, "parked")));
-			throw new Error(MOVED_TIP_REFUSAL);
+			throw new MergeJobError(MOVED_TIP_REFUSAL);
 		}
 		if (job.taskId) await this.deps.reclaimTask?.(job);
 		// A tip changed by hand (a resolved conflict) with checks to run is not
@@ -1413,6 +1413,14 @@ export class MergeQueue {
 			.set({ state: "queued", updatedAt: new Date() })
 			.where(and(inArray(mergeJobs.state, [...IN_FLIGHT])));
 		return rows.length;
+	}
+}
+
+/** A refusal of an owner's action on a parked job that is the job's own state, not a fault: the API answers it as a conflict. */
+export class MergeJobError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "MergeJobError";
 	}
 }
 

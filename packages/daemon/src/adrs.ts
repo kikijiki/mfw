@@ -1,3 +1,4 @@
+import { readdir } from "node:fs/promises";
 import { basename, join } from "node:path";
 import {
 	type BoardDocument,
@@ -47,6 +48,16 @@ export interface AdrRecord {
 	fileName: string;
 	/** Set when the file could not be parsed; the other fields are then blanks. */
 	error?: string;
+}
+
+export const ADR_PAGE_DEFAULT = 50;
+export const ADR_PAGE_MAX = 200;
+
+/** A page of ADRs without their text. */
+export interface AdrPage {
+	items: Omit<AdrRecord, "body">[];
+	nextCursor: string | null;
+	total: number;
 }
 
 export interface CreateAdrInput {
@@ -111,6 +122,8 @@ export class AdrService {
 	/** Set by boot: told when an ADR changed, so the board can be committed. */
 	onBoardChanged: (() => void) | null = null;
 	private storePromise: Promise<BoardStore> | null = null;
+	/** Where the `adr` type keeps its files, from `board.yaml`. */
+	private adrDir = "adrs";
 
 	constructor(
 		private readonly deps: {
@@ -133,12 +146,12 @@ export class AdrService {
 				this.deps.taskKey,
 			)
 				.then(() => loadBoardConfig(join(this.deps.boardDir, "board.yaml")))
-				.then(
-					(config) =>
-						new BoardStore(this.deps.boardDir, config, {
-							stateDir: join(this.deps.stateDir, ".board"),
-						}),
-				);
+				.then((config) => {
+					this.adrDir = config.types.adr?.dir ?? "adrs";
+					return new BoardStore(this.deps.boardDir, config, {
+						stateDir: join(this.deps.stateDir, ".board"),
+					});
+				});
 		}
 		return this.storePromise;
 	}
@@ -180,6 +193,13 @@ export class AdrService {
 		const docs = await store.listDocuments("adr");
 		const out = docs.map((d) => this.toRecord(d));
 		const seenIds = new Set(out.map((r) => r.id));
+		// `validate()` reads the whole board, tasks included, to find the files
+		// that did not parse. Every file that parses is one document, so when
+		// the counts agree there is nothing for it to find.
+		const files = await this.adrFileCount();
+		if (files !== null && files <= docs.length) {
+			return out.sort((a, b) => a.num - b.num);
+		}
 		for (const issue of await store.validate()) {
 			if (issue.type !== "adr") continue;
 			const fileName = basename(issue.path);
@@ -207,9 +227,44 @@ export class AdrService {
 		return out.sort((a, b) => a.num - b.num);
 	}
 
+	/** Markdown files in the ADR directory; null when it cannot be listed. */
+	private async adrFileCount(): Promise<number | null> {
+		try {
+			const names = await readdir(join(this.deps.boardDir, this.adrDir));
+			return names.filter((n) => n.endsWith(".md")).length;
+		} catch {
+			return null;
+		}
+	}
+
 	async list(status?: AdrStatus): Promise<AdrRecord[]> {
 		const all = await this.scanAll();
 		return status ? all.filter((r) => r.status === status) : all;
+	}
+
+	/**
+	 * One page of ADRs in id order, without bodies (`get` has the text). The
+	 * cursor is the last number returned; `total` counts every match.
+	 */
+	async listPage(query: {
+		status?: AdrStatus | undefined;
+		cursor?: string | undefined;
+		limit?: number | undefined;
+	}): Promise<AdrPage> {
+		const limit = Math.min(
+			Math.max(query.limit ?? ADR_PAGE_DEFAULT, 1),
+			ADR_PAGE_MAX,
+		);
+		const after = query.cursor === undefined ? -1 : Number(query.cursor);
+		const all = await this.list(query.status);
+		const rest = all.filter((r) => r.num > after);
+		const items = rest.slice(0, limit).map(({ body: _body, ...slim }) => slim);
+		const last = items[items.length - 1];
+		return {
+			items,
+			nextCursor: rest.length > limit && last ? String(last.num) : null,
+			total: all.length,
+		};
 	}
 
 	async get(id: string): Promise<AdrRecord | null> {

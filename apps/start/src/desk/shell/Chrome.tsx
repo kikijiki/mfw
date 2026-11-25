@@ -1,16 +1,22 @@
 import { useQuery } from "@tanstack/react-query";
-import { type ReactNode, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { handleKeyDown } from "../../lib/keyboard";
 import { useTRPC } from "../../lib/trpc";
+import { deskName } from "../lead/deskName";
 import { cx } from "../ui/cx";
-import { Menu, type MenuItem } from "../ui/Menu";
+import { Menu } from "../ui/Menu";
 import { Sheet } from "../ui/Sheet";
 import { Tip } from "../ui/Tip";
 import { useAppearance } from "../ui/useAppearance";
 import { DeskLink } from "./DeskLink";
-import { type DeskStripView, deskStripView, splitStrip } from "./deskStrip";
-import { MenuIcon, PileIcon, PlusIcon, SearchIcon } from "./icons";
-import { MiniFace } from "./MiniFace";
+import {
+	type DeskStripView,
+	deskStripView,
+	scrollEdges,
+	splitStrip,
+} from "./deskStrip";
+import { PileIcon, PlusIcon, SearchIcon } from "./icons";
+import { MiniFace, RoomDots } from "./MiniFace";
 import { linkTo } from "./scaffold-links";
 
 /** Opens Find or ask. The palette owns its open state behind ⌘K; press the key for it. */
@@ -50,17 +56,17 @@ export interface ChromeProps {
 	view: DeskStripView;
 	navigate: (to: string) => void;
 	onAddDesk: () => void;
-	/** Temporary controls the old shell carried (the global dispatch switch), until their rebuilt home exists. */
-	extras?: ReactNode;
 }
 
 /**
  * The one bar that is always there: Home, a tab for every desk with its lead's
- * face, Find or ask, the notes count, the Lamp and "I'm in a meeting". No
+ * face (a desk that waits on you shows its face with the warm ring: a shape,
+ * not a filled red number; the count is on the pile and in the words read out), Find or ask, the notes count, the Lamp and "I'm in a meeting". No
  * sidebar, no settings gear: those are reached from Home and the screen's tabs.
  *
- * On a phone the desks collapse to faces (the current one keeps its name) and
- * everything but Find sits behind the menu button.
+ * On a phone it stays ONE row: Home, the desks as faces (the current one keeps
+ * its name), Find, the pile and "Meeting". The Lamp switch moves into the
+ * lead's face menu there, so nothing is lost and nothing needs a second row.
  */
 export function ChromeView({
 	project,
@@ -68,7 +74,6 @@ export function ChromeView({
 	view,
 	navigate,
 	onAddDesk,
-	extras,
 }: ChromeProps) {
 	const appearance = useAppearance();
 	const [meeting, setMeeting] = useState(false);
@@ -76,36 +81,27 @@ export function ChromeView({
 	const lamp = appearance.resolved === "lamp";
 	const toggleLight = () => appearance.setLight(lamp ? "day" : "lamp");
 	const home = linkTo({ kind: "home" }, null);
+	const names = view.tabs.map((t) => t.project);
 
-	const phoneMenu: MenuItem[] = [
-		{
-			id: "home",
-			label: "Home",
-			onSelect: () => navigate(home),
-		},
-		{
-			id: "capacity",
-			label: "Capacity",
-			onSelect: () =>
-				navigate(linkTo({ kind: "capacity", tab: "overview" }, null)),
-		},
-		{
-			id: "settings",
-			label: "Settings",
-			onSelect: () => navigate(linkTo({ kind: "settings" }, null)),
-		},
-		{ id: "sep", separator: true },
-		{
-			id: "light",
-			label: lamp ? "Switch to daylight" : "Switch to the lamp",
-			onSelect: toggleLight,
-		},
-		{
-			id: "meeting",
-			label: "I'm in a meeting",
-			onSelect: () => setMeeting(true),
-		},
-	];
+	// The tab row scrolls; it fades at an edge with more tabs beyond it, and keeps the desk
+	// you are at in view (on a phone it is also ordered first).
+	const row = useRef<HTMLElement>(null);
+	const edges = useCallback(() => {
+		const n = row.current;
+		if (!n) return;
+		const e = scrollEdges(n.scrollLeft, n.clientWidth, n.scrollWidth);
+		n.dataset.fadeStart = e.start ? "true" : "false";
+		n.dataset.fadeEnd = e.end ? "true" : "false";
+	}, []);
+	// biome-ignore lint/correctness/useExhaustiveDependencies: re-run when the desks or the current one change
+	useEffect(() => {
+		row.current
+			?.querySelector<HTMLElement>('[data-current="true"]')
+			?.scrollIntoView?.({ inline: "nearest", block: "nearest" });
+		edges();
+		window.addEventListener("resize", edges);
+		return () => window.removeEventListener("resize", edges);
+	}, [project, view.tabs.length, edges]);
 
 	return (
 		<header className="dk-chrome">
@@ -113,18 +109,19 @@ export function ChromeView({
 				mfw
 			</DeskLink>
 
-			<nav className="dk-chrome__desks" aria-label="Desks">
+			<nav
+				ref={row}
+				className="dk-chrome__desks"
+				aria-label="Desks"
+				onScroll={edges}
+			>
 				<DeskLink
 					to={home}
 					navigate={navigate}
 					className="dk-desktab dk-desktab--home"
 					aria-current={atHome ? "page" : undefined}
 				>
-					<span className="dk-room" aria-hidden="true">
-						{view.tabs.slice(0, 3).map((t) => (
-							<MiniFace key={t.project} state={t.face} size="s" />
-						))}
-					</span>
+					<RoomDots />
 					<span className="dk-desktab__name">Home</span>
 				</DeskLink>
 				{shown.map((t) => (
@@ -137,30 +134,28 @@ export function ChromeView({
 						aria-current={t.project === project && !atHome ? "page" : undefined}
 					>
 						<MiniFace state={t.face} size="s" />
-						<span className="dk-desktab__name">{t.project}</span>
-						{t.needs > 0 ? (
-							<span className="dk-desktab__n" aria-hidden="true">
-								{t.needs}
-							</span>
-						) : null}
-						<span className="dk-sr">{`, ${t.label}`}</span>
+						<span className="dk-desktab__name">
+							{deskName(t.project, names)}
+						</span>
+						<span className="dk-sr">
+							{deskName(t.project, names) === t.project
+								? ""
+								: ` (${t.project})`}
+							{`, ${t.label}`}
+						</span>
 					</DeskLink>
 				))}
 				{folded.length > 0 ? (
 					<Menu
 						trigger={
 							<button type="button" className="dk-desktab dk-desktab--more">
-								<span className="dk-room" aria-hidden="true">
-									{folded.slice(0, 3).map((t) => (
-										<MiniFace key={t.project} state={t.face} size="s" />
-									))}
-								</span>
+								<RoomDots />
 								<span className="dk-desktab__name">{folded.length} more</span>
 							</button>
 						}
 						items={folded.map((t) => ({
 							id: t.project,
-							label: t.project,
+							label: deskName(t.project, names),
 							hint: t.label,
 							onSelect: () => navigate(linkTo({ kind: "plan" }, t.project)),
 						}))}
@@ -179,7 +174,6 @@ export function ChromeView({
 			</nav>
 
 			<div className="dk-chrome__actions">
-				{extras}
 				<button type="button" className="dk-find" onClick={openFind}>
 					<SearchIcon />
 					<span className="dk-find__text">Find or ask…</span>
@@ -199,7 +193,7 @@ export function ChromeView({
 				) : null}
 				<button
 					type="button"
-					className={cx("dk-chrome__plain", "dk-chrome__wide")}
+					className={cx("dk-chrome__plain", "dk-chrome__wide--lamp")}
 					aria-pressed={lamp}
 					onClick={toggleLight}
 				>
@@ -207,26 +201,12 @@ export function ChromeView({
 				</button>
 				<button
 					type="button"
-					className={cx("dk-chrome__pill", "dk-chrome__wide")}
+					className="dk-chrome__pill"
 					onClick={() => setMeeting(true)}
 				>
-					I'm in a meeting
+					<span className="dk-chrome__long">I’m in a meeting</span>
+					<span className="dk-chrome__short">Meeting</span>
 				</button>
-				<span className="dk-chrome__narrow">
-					<Menu
-						align="end"
-						trigger={
-							<button
-								type="button"
-								className="dk-chrome__menu"
-								aria-label="Menu"
-							>
-								<MenuIcon />
-							</button>
-						}
-						items={phoneMenu}
-					/>
-				</span>
 			</div>
 
 			<Sheet

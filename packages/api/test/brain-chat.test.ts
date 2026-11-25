@@ -103,3 +103,39 @@ describe("brain chat procedures", () => {
 		expect(calls).toEqual([["offer", "A1"]]);
 	});
 });
+
+describe("refusals are told by name, not by class", () => {
+	// The built app holds two copies of the daemon's error classes; a refusal must still map.
+	test("a look-alike error from another copy of the class keeps its transport code", async () => {
+		const { chatRefusal } = await import("../src/router/brain.ts");
+		class ChatError extends Error {
+			constructor(readonly code: string) {
+				super("Too many questions just now.");
+				this.name = "ChatError";
+			}
+		}
+		class DirectionError extends Error {
+			constructor(readonly code: string) {
+				super("x");
+				this.name = "DirectionError";
+			}
+		}
+		expect(chatRefusal(new ChatError("rate_limited")).code).toBe(
+			"TOO_MANY_REQUESTS",
+		);
+		expect(chatRefusal(new ChatError("no_offer")).code).toBe(
+			"PRECONDITION_FAILED",
+		);
+		expect(chatRefusal(new DirectionError("no_brain")).code).toBe(
+			"PRECONDITION_FAILED",
+		);
+	});
+	test("anything else is rethrown, not dressed up", async () => {
+		const { chatRefusal } = await import("../src/router/brain.ts");
+		expect(() => chatRefusal(new Error("boom"))).toThrow("boom");
+		class Other extends Error {
+			code = "rate_limited";
+		}
+		expect(() => chatRefusal(new Other("x"))).toThrow();
+	});
+});

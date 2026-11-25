@@ -1,8 +1,8 @@
 /**
- * One reader per run for `live.runOutput` (tail fan-out).
+ * One reader per run for the `runOutput` topic of `live.stream` (tail fan-out).
  *
  * A run can be visible in a card, the Story and Home at once, and each view
- * opens its own `live.runOutput` stream. Without this every stream polled the
+ * carries its own `runOutput` topic. Without this every stream polled the
  * file itself. The hub keeps ONE poller per (registry, run, file) that appends
  * what the file grew by to a bounded in-memory window; each subscriber serves
  * itself from that window by byte offset. A subscriber that is behind the

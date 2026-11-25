@@ -248,3 +248,56 @@ export async function killTmuxServer(socket: string): Promise<void> {
 		// tmux missing or no server: nothing to stop
 	}
 }
+
+/** One tRPC call that reports the HTTP status instead of throwing: for checks that a refusal IS a refusal. */
+export async function trpcRaw(
+	base: string,
+	path: string,
+	input: unknown,
+	opts: { kind?: "query" | "mutation"; bearer?: string } = {},
+): Promise<{ status: number; body: unknown }> {
+	const url = `${base}/api/trpc/${path}`;
+	const session = sessions.get(base);
+	const auth: Record<string, string> = opts.bearer
+		? { authorization: `Bearer ${opts.bearer}` }
+		: session
+			? { cookie: session.cookie, "x-mfw-key": session.key }
+			: {};
+	const res =
+		(opts.kind ?? "mutation") === "mutation"
+			? await fetch(url, {
+					method: "POST",
+					headers: { "content-type": "application/json", ...auth },
+					body: JSON.stringify({ json: input }),
+				})
+			: await fetch(
+					`${url}?input=${encodeURIComponent(JSON.stringify({ json: input }))}`,
+					{ headers: auth },
+				);
+	return { status: res.status, body: await res.json().catch(() => null) };
+}
+
+/** An API token for `project` with read scopes only, minted through the session's own endpoint: another principal. */
+export async function mintToken(
+	base: string,
+	project: string,
+): Promise<string> {
+	const session = sessions.get(base);
+	if (!session) throw new Error("not signed in");
+	const res = await fetch(`${base}/api/auth/tokens`, {
+		method: "POST",
+		headers: {
+			"content-type": "application/json",
+			"x-mfw-auth": "1",
+			cookie: session.cookie,
+			"x-mfw-key": session.key,
+		},
+		body: JSON.stringify({
+			name: "chat-check",
+			scopes: ["status:read", "board:read"],
+			project,
+		}),
+	});
+	if (!res.ok) throw new Error(`token mint failed: HTTP ${res.status}`);
+	return ((await res.json()) as { token: string }).token;
+}

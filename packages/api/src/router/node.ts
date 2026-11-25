@@ -72,7 +72,7 @@ export const nodeRouter = createTRPCRouter({
 				return { ...node, detail: row };
 			}
 			const tree = await flowTree(svc.handle.db, {
-				tasks: await flowTasks(svc),
+				tasks: flowTasks(svc),
 				ended: "all",
 			});
 			const node = tree.nodes.find((n) => n.ref === input.ref);

@@ -13,7 +13,7 @@ interface TestTask {
 	priority: string;
 	createdAt: Date;
 	updatedAt: Date;
-	claimedByRunId: string | null;
+	agent?: string | undefined;
 }
 
 const originalWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
@@ -29,14 +29,14 @@ function task(
 	priority: string,
 	createdAt: string,
 	updatedAt: string,
-	claimedByRunId: string | null = null,
+	agent?: string,
 ): TestTask {
 	return {
 		id,
 		priority,
 		createdAt: new Date(createdAt),
 		updatedAt: new Date(updatedAt),
-		claimedByRunId,
+		...(agent ? { agent } : {}),
 	};
 }
 

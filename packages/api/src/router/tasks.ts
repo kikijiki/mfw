@@ -1,7 +1,13 @@
+import { LIVE_RUN_STATES } from "@mfw/daemon/flow";
 import { recordHumanAction } from "@mfw/daemon/human-actions";
 import { RoutingError, resolveProviderRef } from "@mfw/daemon/routing";
 import type { ProjectServices } from "@mfw/daemon/services";
 import { TaskClaimedError, type TokenAuthor } from "@mfw/daemon/task-service";
+import {
+	LIST_DEFAULT_LIMIT,
+	LIST_MAX_LIMIT,
+	SEARCH_MAX_LIMIT,
+} from "@mfw/daemon/tasks/slim";
 import {
 	LocalStagingResourceRequirementSchema,
 	MODEL_TIERS,
@@ -142,9 +148,90 @@ const criteriaOpInput = z.discriminatedUnion("op", [
 const verificationInput = VerificationPlanSchema.nullable();
 
 export const tasksRouter = createTRPCRouter({
+	/**
+	 * One page of slim cards (no body, no template check) in id order. The
+	 * cursor is the last id number returned, so a page does not shift while
+	 * cards are created or closed. `total` counts every match, whatever the
+	 * page. The document is `get`.
+	 */
 	list: projectProcedure
-		.input(z.object({ status: statusEnum.optional() }))
-		.query(({ ctx, input }) => ctx.svc.tasks.list(input.status)),
+		.input(
+			z.object({
+				status: z.array(statusEnum).max(8).optional(),
+				/** A parent id; `null` selects top-level cards only. */
+				parent: z.string().min(1).max(100).nullable().optional(),
+				kind: z
+					.enum(["implementation", "spike", "epic", "maintenance"])
+					.optional(),
+				/** Every word must occur in the id or the title. */
+				q: z.string().max(200).optional(),
+				cursor: z
+					.string()
+					.regex(/^\d{1,15}$/)
+					.optional(),
+				limit: z
+					.number()
+					.int()
+					.min(1)
+					.max(LIST_MAX_LIMIT)
+					.default(LIST_DEFAULT_LIMIT),
+			}),
+		)
+		.query(({ ctx, input }) => ctx.svc.tasks.listPage(input)),
+
+	/**
+	 * Counts by status class for every card with children under `parent` (the
+	 * top level when absent), the childless rest counted together, and the
+	 * dependency edges between those siblings. Read from the index; no body.
+	 */
+	rollup: projectProcedure
+		.input(z.object({ parent: z.string().min(1).max(100).optional() }))
+		.query(({ ctx, input }) => ctx.svc.tasks.rollup(input.parent)),
+
+	/**
+	 * The cards that are not done or archived, each with the dependencies still
+	 * holding it and the live run working on it, plus the edges between them.
+	 */
+	now: projectProcedure.query(async ({ ctx }) => {
+		const [set, live] = await Promise.all([
+			ctx.svc.tasks.nowSet(),
+			ctx.svc.registry.list({ states: [...LIVE_RUN_STATES] }),
+		]);
+		const latest = new Map<string, (typeof live)[number]>();
+		for (const run of live) if (run.taskId) latest.set(run.taskId, run); // oldest first: the newest wins
+		return {
+			items: set.items.map((item) => {
+				const run = latest.get(item.id);
+				return {
+					...item,
+					run: run
+						? {
+								id: run.id,
+								state: run.state,
+								activity: run.activity ?? null,
+								startedAt: run.startedAt,
+							}
+						: null,
+				};
+			}),
+			edges: set.edges,
+		};
+	}),
+
+	/** Best matches first, each with where it sits (`Epic › Group`). At most 20. */
+	search: projectProcedure
+		.input(
+			z.object({
+				q: z.string().min(1).max(200),
+				limit: z
+					.number()
+					.int()
+					.min(1)
+					.max(SEARCH_MAX_LIMIT)
+					.default(SEARCH_MAX_LIMIT),
+			}),
+		)
+		.query(({ ctx, input }) => ctx.svc.tasks.search(input.q, input.limit)),
 
 	get: projectProcedure
 		.input(z.object({ id: z.string() }))

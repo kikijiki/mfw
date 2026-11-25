@@ -21,7 +21,7 @@ import {
  * panel render this; the run page uses the same `useRunControls` around its
  * full transcript.
  *
- * Mounting it opens one `live.runOutput` stream (through `TranscriptTail`),
+ * Mounting it adds one `runOutput` topic to the live stream (through `TranscriptTail`),
  * so callers render it only for the row that is expanded.
  */
 export function RunConsole({

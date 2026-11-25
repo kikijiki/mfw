@@ -116,12 +116,12 @@ export function boardAgents(
  */
 export function runsForTask(
 	agents: BoardAgents,
-	task: { id: string; claimedByRunId: string | null },
+	task: { id: string; agent?: string | undefined },
 ): readonly CardRun[] {
 	const own = agents.byTask.get(task.id) ?? [];
-	if (!task.claimedByRunId) return own;
-	if (own.some((r) => r.runId === task.claimedByRunId)) return own;
-	const claimed = agents.runs.get(task.claimedByRunId);
+	if (!task.agent) return own;
+	if (own.some((r) => r.runId === task.agent)) return own;
+	const claimed = agents.runs.get(task.agent);
 	return claimed ? [...own, claimed] : own;
 }
 
@@ -134,7 +134,7 @@ export function isLiveRun(run: { state: string }): boolean {
 export function taskNeedsHuman(
 	agents: BoardAgents,
 	project: string,
-	task: { id: string; claimedByRunId: string | null },
+	task: { id: string; agent?: string | undefined },
 ): boolean {
 	if (agents.asking.has(task.id)) return true;
 	return runsForTask(agents, task).some(
@@ -145,7 +145,7 @@ export function taskNeedsHuman(
 /** How many runs of this task are live (the column header's count). */
 export function taskLiveRuns(
 	agents: BoardAgents,
-	task: { id: string; claimedByRunId: string | null },
+	task: { id: string; agent?: string | undefined },
 ): number {
 	return runsForTask(agents, task).filter(isLiveRun).length;
 }

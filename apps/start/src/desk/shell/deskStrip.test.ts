@@ -6,6 +6,7 @@ import {
 	faceOf,
 	INLINE_DESKS,
 	type StripBrain,
+	scrollEdges,
 	splitStrip,
 	tabTitle,
 } from "./deskStrip";
@@ -154,5 +155,84 @@ describe("the tab title", () => {
 		expect(tabTitle(0, "harbor")).toBe("harbor · mfw");
 		expect(tabTitle(3, "harbor")).toBe("(3) harbor · mfw");
 		expect(tabTitle(2, null)).toBe("(2) mfw");
+	});
+});
+
+describe("tab order", () => {
+	const projects = [
+		{ name: "orders" },
+		{ name: "harbor" },
+		{ name: "northwind" },
+	];
+	test("tabs keep the host's order whatever is busy, waiting or open", () => {
+		const view = deskStripView({
+			projects,
+			runs: [{ project: "northwind", runId: "r1" }],
+			inbox: [{ project: "harbor" }],
+			brains: [],
+		});
+		expect(view.tabs.map((t) => t.project)).toEqual([
+			"orders",
+			"harbor",
+			"northwind",
+		]);
+	});
+
+	test("folding keeps the order of what stays inline, and the open desk stays where it is", () => {
+		const tabs = Array.from(
+			{ length: 9 },
+			(_, i) =>
+				deskStripView({
+					projects: [{ name: `d${i}` }],
+					runs: [],
+					inbox: i === 7 ? [{ project: "d7" }] : [],
+					brains: [],
+				}).tabs[0],
+		) as DeskTab[];
+		const { shown, folded } = splitStrip(tabs, "d8");
+		expect(shown.map((t) => t.project)).toEqual([
+			"d0",
+			"d1",
+			"d2",
+			"d3",
+			"d7",
+			"d8",
+		]);
+		expect(folded.map((t) => t.project)).toEqual(["d4", "d5", "d6"]);
+	});
+});
+
+describe("a waiting desk is told by its face's ring", () => {
+	test("the ring is drawn at tab size (about 1.5px at 20px), not left a hairline", async () => {
+		const css = await Bun.file(new URL("./shell.css", import.meta.url)).text();
+		const rule = /\.dk-miniface \.dk-face__ring\s*\{([^}]*)\}/.exec(css)?.[1];
+		expect(rule).toBeDefined();
+		const w = Number(/stroke-width:\s*([\d.]+)/.exec(rule ?? "")?.[1]);
+		// 100-unit face drawn at 20px: 1 unit = 0.2px.
+		expect(w * 0.2).toBeGreaterThanOrEqual(1.3);
+		expect(rule).toContain("opacity: 1");
+	});
+});
+
+describe("the tab row fades where more desks are beyond the edge", () => {
+	test("nothing to scroll: no fade; scrolled: a fade at the side with more", () => {
+		expect(scrollEdges(0, 300, 300)).toEqual({ start: false, end: false });
+		expect(scrollEdges(0, 300, 520)).toEqual({ start: false, end: true });
+		expect(scrollEdges(110, 300, 520)).toEqual({ start: true, end: true });
+		expect(scrollEdges(220, 300, 520)).toEqual({ start: true, end: false });
+		// sub-pixel rounding at the far end is not "more"
+		expect(scrollEdges(219.6, 300, 520)).toEqual({ start: true, end: false });
+	});
+
+	test("with 3 desks (about 340px of tabs) and with 7 (about 700px) in a 190px phone row, the overflow is announced at the end", () => {
+		for (const width of [340, 700])
+			expect(scrollEdges(0, 190, width).end).toBe(true);
+	});
+
+	test("the stylesheet fades the scrolling row at both edges", async () => {
+		const css = await Bun.file(new URL("./shell.css", import.meta.url)).text();
+		expect(css).toContain('.dk-chrome__desks[data-fade-end="true"]');
+		expect(css).toContain('.dk-chrome__desks[data-fade-start="true"]');
+		expect(css).toContain("overflow-x: auto");
 	});
 });

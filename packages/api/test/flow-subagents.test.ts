@@ -86,7 +86,7 @@ async function fixture() {
 		name: "demo",
 		handle,
 		tasks: {
-			list: async () => taskRows,
+			flowInputs: () => taskRows,
 			get: async (id: string) => taskRows.find((t) => t.id === id) ?? null,
 		},
 		registry: { get: async () => null, runDir: () => join(dir, "no-run") },

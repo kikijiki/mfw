@@ -30,7 +30,6 @@ export const SCAFFOLDS: readonly string[] = [
 	"home",
 	"capacity",
 	"settings",
-	"plan",
 	"board",
 	"timeline",
 	"task",

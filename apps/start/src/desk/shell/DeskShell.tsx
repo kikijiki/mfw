@@ -2,13 +2,13 @@ import { type ReactNode, useEffect, useRef, useState } from "react";
 import { useKeyBindings } from "../../lib/keyboard";
 import { LiveContext, useLive, useLiveChannel } from "../../lib/live";
 import { ToastProvider } from "../../lib/toast";
+import { HomeSide, LeadSide } from "../lead/LeadSide";
 import { Button } from "../ui/Button";
 import { ChromeView, useDeskStrip } from "./Chrome";
-import { type DeskStripView, tabTitle } from "./deskStrip";
-import { HomeSide, LeadSide } from "./LeadSide";
+import { type DeskStripView, type DeskTab, tabTitle } from "./deskStrip";
 import { sheetStartsOpen } from "./layout";
 import { ScreenFrame, type ScreenHistory } from "./ScreenFrame";
-import { LegacyChromeExtras, LegacyOverlays } from "./scaffold/overlays";
+import { LegacyOverlays } from "./scaffold/overlays";
 import { linkTo } from "./scaffold-links";
 import type { Place } from "./screen";
 import { chordTarget, isHomeKind } from "./screenTabs";
@@ -57,6 +57,7 @@ function LiveRoot(props: DeskShellProps) {
 
 function Frame({ place, navigate, history, notFound }: DeskShellProps) {
 	const view = useDeskStrip();
+	const live = useLive();
 	const { project, screen } = place;
 	const atHome = project === null || isHomeKind(screen.kind);
 	const deskTab = view.tabs.find((t) => t.project === project);
@@ -77,6 +78,10 @@ function Frame({ place, navigate, history, notFound }: DeskShellProps) {
 		document.title = tabTitle(view.needsTotal, atHome ? null : project);
 	}, [view.needsTotal, project, atHome]);
 
+	const strip =
+		layout.phone && !layout.sheetOpen ? (
+			<PeekScreen tab={deskTab} view={view} onOpen={() => setSheetOpen(true)} />
+		) : null;
 	const [addDesk, setAddDesk] = useState(false);
 	useShellKeys({ navigate, history, layout, project });
 
@@ -87,6 +92,7 @@ function Frame({ place, navigate, history, notFound }: DeskShellProps) {
 				data-lean={layout.lean}
 				data-phone={layout.phone}
 				data-sheet={layout.sheetOpen}
+				data-stale={live.status === "offline" ? "" : undefined}
 			>
 				<a className="dk-skip" href="#dk-lead-input">
 					Skip to the conversation
@@ -97,19 +103,21 @@ function Frame({ place, navigate, history, notFound }: DeskShellProps) {
 					view={view}
 					navigate={navigate}
 					onAddDesk={() => setAddDesk(true)}
-					extras={<LegacyChromeExtras project={atHome ? null : project} />}
 				/>
 				<LiveBanner />
 				<main className="dk-desk__main">
 					<aside className="dk-desk__lead" aria-label="The lead's side">
 						{project !== null && !atHome ? (
-							<LeadSide project={project} tab={deskTab} />
+							<LeadSide
+								project={project}
+								names={view.tabs.map((t) => t.project)}
+								tab={deskTab}
+								navigate={navigate}
+								strip={strip}
+							/>
 						) : (
-							<HomeSide view={view} />
+							<HomeSide view={view} navigate={navigate} strip={strip} />
 						)}
-						{layout.phone && !layout.sheetOpen ? (
-							<PeekScreen onOpen={() => setSheetOpen(true)} />
-						) : null}
 					</aside>
 					<ScreenFrame
 						place={place}
@@ -131,12 +139,35 @@ function Frame({ place, navigate, history, notFound }: DeskShellProps) {
 	);
 }
 
-/** The phone's way back up to the screen once the sheet is lowered. */
-function PeekScreen({ onOpen }: { onOpen: () => void }) {
+/**
+ * The phone's 54px strip between the conversation and the talk row: what is
+ * going on, in the records' own counts, and a tap opens the screen as a sheet.
+ */
+function PeekScreen({
+	tab,
+	view,
+	onOpen,
+}: {
+	tab: DeskTab | undefined;
+	view: DeskStripView;
+	onOpen: () => void;
+}) {
+	const runs = tab ? tab.runs : view.runsTotal;
+	const needs = tab ? tab.needs : view.needsTotal;
+	const parts = [
+		runs > 0 ? `${runs} working` : null,
+		needs > 0 ? `${needs} for you` : null,
+	].filter((x): x is string => x !== null);
 	return (
-		<Button className="dk-peekscreen" onClick={onOpen}>
-			Show the screen
-		</Button>
+		<button type="button" className="dk-peekstrip" onClick={onOpen}>
+			<span className="dk-peekstrip__text">
+				{parts.length > 0 ? parts.join(" \u00b7 ") : "Nothing running"}
+			</span>
+			<span className="dk-peekstrip__chev" aria-hidden="true">
+				{"\u203a"}
+			</span>
+			<span className="dk-sr">Show the screen</span>
+		</button>
 	);
 }
 
@@ -204,7 +235,7 @@ function useShellKeys({
  * records are: the last contact, nothing more. Retry redials at once.
  */
 function LiveBanner() {
-	const { status, lastContactAt, reconnect } = useLive();
+	const { status, signedOut, lastContactAt, reconnect } = useLive();
 	if (status === "connected") return null;
 	const ago =
 		lastContactAt === null
@@ -213,11 +244,13 @@ function LiveBanner() {
 	return (
 		<div className="dk-banner" role="status" data-status={status}>
 			<span>
-				{status === "offline"
-					? `I lost the connection${ago === null ? "" : ` ${ago} min ago`}. What you see is as of then.`
-					: "Reconnecting…"}
+				{signedOut
+					? "You are signed out. Sign in again to see what is happening."
+					: status === "offline"
+						? `I lost the connection${ago === null ? "" : ` ${ago} min ago`}. What you see is as of then.`
+						: "Reconnecting…"}
 			</span>
-			{status === "offline" ? (
+			{status === "offline" && !signedOut ? (
 				<Button variant="link" size="sm" onClick={reconnect}>
 					Try again
 				</Button>

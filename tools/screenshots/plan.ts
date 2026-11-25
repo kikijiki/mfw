@@ -41,8 +41,18 @@ export interface Section {
 	waitFor?: string;
 	/** A route that only exists in newer builds: 404 skips with a note. */
 	optional?: boolean;
-	/** Tall page: grow the viewport to fit the whole document. */
+	/** Tall page: grow the viewport to fit the whole document (capped at MAX_FULL_CSS_PX). */
 	full?: boolean;
+	/** Whole page, however tall (headless Chrome only): captured in bands of at most MAX_BAND_DEVICE_PX, never cut off. */
+	fullPage?: boolean;
+	/** The page clock runs (it is frozen by default). */
+	realClock?: boolean;
+	/**
+	 * The page clock is steerable: it runs, and `window.__shotsAdvance(ms)` moves it forward, so a
+	 * state that only arises after a time-out (the app calls itself offline after 30 s of silence)
+	 * is reached by moving the clock, not by waiting for it.
+	 */
+	steeredClock?: boolean;
 	/** localStorage entries to set before navigation (e.g. the collapsed sidebar). */
 	storage?: Record<string, string>;
 }
@@ -220,6 +230,168 @@ export const SECTIONS: readonly Section[] = [
 		path: "/p/{p:harbor}/board",
 		size: PHONE_SIZE,
 	},
+	// The lead's side, section by section, for comparison with the prototype (desktop and phone sizes).
+	{
+		name: "lead-home",
+		title: "Home: the lead's line, the desks under it",
+		project: null,
+		path: "/",
+		waitFor: ".dk-narr",
+		optional: true,
+	},
+	{
+		name: "lead-desk-calm",
+		title: "A desk, calm",
+		project: "northwind",
+		path: "/p/{p:northwind}",
+		waitFor: ".dk-narr",
+		optional: true,
+	},
+	{
+		name: "lead-desk-decision",
+		title: "A desk with a decision waiting",
+		project: "harbor",
+		path: "/p/{p:harbor}",
+		waitFor: ".dk-narr",
+		optional: true,
+	},
+	{
+		name: "lead-desk-failed",
+		title: "A desk with a failed run",
+		project: "orders",
+		path: "/p/{p:orders}",
+		waitFor: ".dk-narr",
+		optional: true,
+	},
+	{
+		name: "lead-paused",
+		title: "A desk with its lead on hold",
+		project: "harbor",
+		path: "/p/{p:harbor}",
+		action: "paused",
+		optional: true,
+	},
+	{
+		name: "lead-focus",
+		title: "Tab onto a claim: the focus ring and the same tooltip as hover",
+		project: "harbor",
+		path: "/p/{p:harbor}",
+		action: "focusClaim",
+		waitFor: ".dk-narr",
+	},
+	{
+		name: "lead-sheet",
+		title: "The phone: the screen opens as a sheet from the strip",
+		project: "harbor",
+		path: "/p/{p:harbor}",
+		size: PHONE_SIZE,
+		action: "openSheet",
+	},
+	// The desk note (P1.5).
+	{
+		name: "note-one",
+		title: "One note on the desk (a review)",
+		project: "northwind",
+		path: "/p/{p:northwind}",
+		waitFor: ".dk-note",
+	},
+	{
+		name: "note-many",
+		title: "Many notes: one prominent, the rest folded",
+		project: "harbor",
+		path: "/p/{p:harbor}",
+		waitFor: ".dk-note",
+	},
+	{
+		name: "note-sheet",
+		title: "The notes sheet",
+		project: "harbor",
+		path: "/p/{p:harbor}",
+		action: "openNotes",
+		waitFor: ".dk-note",
+	},
+	{
+		name: "note-budget",
+		title: "A spending decision from the lead",
+		project: "harbor",
+		path: "/p/{p:harbor}",
+		action: "noteBudget",
+	},
+	{
+		name: "note-env",
+		title: "The environment approval",
+		project: "harbor",
+		path: "/p/{p:harbor}",
+		action: "noteEnv",
+	},
+	{
+		name: "note-receipt",
+		title: "A receipt after answering",
+		project: "harbor",
+		path: "/p/{p:harbor}",
+		action: "noteReceipt",
+	},
+	{
+		name: "note-double",
+		title: "Double click runs once",
+		project: "harbor",
+		path: "/p/{p:harbor}",
+		action: "noteDoubleClick",
+		realClock: true,
+	},
+	{
+		name: "note-phone",
+		title: "The note on a phone",
+		project: "harbor",
+		path: "/p/{p:harbor}",
+		size: PHONE_SIZE,
+		waitFor: ".dk-note",
+	},
+	{
+		name: "note-phone-holding",
+		title: "Hold to approve, in progress",
+		project: "harbor",
+		path: "/p/{p:harbor}",
+		size: PHONE_SIZE,
+		action: "noteHolding",
+		realClock: true,
+	},
+	{
+		name: "note-hold-checks",
+		title: "Hold to approve driven by real mouse, touch and key input",
+		project: "harbor",
+		path: "/p/{p:harbor}",
+		size: PHONE_SIZE,
+		action: "noteHoldChecks",
+		realClock: true,
+	},
+	{
+		name: "note-phone-held",
+		title: "Hold to approve, done",
+		project: "harbor",
+		path: "/p/{p:harbor}",
+		size: PHONE_SIZE,
+		action: "noteHoldDone",
+		realClock: true,
+	},
+	{
+		name: "note-offline",
+		title: "The note while the daemon is gone",
+		project: "harbor",
+		path: "/p/{p:harbor}",
+		action: "offline",
+		realClock: true,
+		waitFor: ".dk-note",
+	},
+	{
+		name: "lead-catalog",
+		title: "The primitives catalog (needs MFW_UI_SCAFFOLD=1)",
+		project: null,
+		path: "/_scaffold/catalog",
+		full: true,
+		fullPage: true,
+		optional: true,
+	},
 	{
 		name: "phone-home",
 		title: "Home on a phone",
@@ -227,7 +399,75 @@ export const SECTIONS: readonly Section[] = [
 		path: "/",
 		size: PHONE_SIZE,
 	},
+	// Five different narrations, their real Tab stops counted in headless Chrome (`tabStops.ts`).
+	{
+		name: "tabs-home",
+		title: "Tab stops: Home",
+		project: null,
+		path: "/",
+		action: "tabStops",
+		waitFor: ".dk-narr",
+		optional: true,
+	},
+	{
+		name: "tabs-calm",
+		title: "Tab stops: a calm desk",
+		project: "northwind",
+		path: "/p/{p:northwind}",
+		action: "tabStops",
+		waitFor: ".dk-narr",
+	},
+	{
+		name: "tabs-decision",
+		title: "Tab stops: a desk with a decision",
+		project: "harbor",
+		path: "/p/{p:harbor}",
+		action: "tabStops",
+		waitFor: ".dk-narr",
+	},
+	{
+		name: "tabs-failed",
+		title: "Tab stops: a desk with a failed run",
+		project: "orders",
+		path: "/p/{p:orders}",
+		action: "tabStops",
+		waitFor: ".dk-narr",
+	},
+	{
+		name: "tabs-paused",
+		title: "Tab stops: a desk with its lead on hold",
+		project: "harbor",
+		path: "/p/{p:harbor}",
+		action: "pausedTabStops",
+		waitFor: ".dk-narr",
+	},
+	// Last: it stops the daemon, so nothing after it could be photographed.
+	{
+		name: "lead-offline",
+		title: "A desk with the connection lost",
+		project: "harbor",
+		path: "/p/{p:harbor}",
+		action: "offline",
+		steeredClock: true,
+		optional: true,
+	},
 ];
+
+/** Yesterday at `hour:minute` UTC, counted from the seed instant (the capture runs in UTC). */
+export function yesterdayAt(
+	seedNow: number,
+	hour: number,
+	minute: number,
+): number {
+	const d = new Date(seedNow);
+	return Date.UTC(
+		d.getUTCFullYear(),
+		d.getUTCMonth(),
+		d.getUTCDate() - 1,
+		hour,
+		minute,
+	);
+}
 
 // ---- CLI ------------------------------------------------------------------
 
@@ -243,8 +483,12 @@ export interface Options {
 	publishDir: string | null;
 	dryRun: boolean;
 	firefox: string;
+	/** A Chrome binary: use headless Chrome instead of Firefox. */
+	chrome: string | null;
 	port: number | null;
 	keepRun: boolean;
+	/** Every tall (`full`) section is captured whole, in bands, instead of cut at the cap. Chrome only. */
+	fullPage: boolean;
 	help: boolean;
 }
 
@@ -264,9 +508,10 @@ const VALUE_FLAGS = new Set([
 	"only",
 	"publish-dir",
 	"firefox",
+	"chrome",
 	"port",
 ]);
-const BOOL_FLAGS = new Set(["dry-run", "keep-run", "help"]);
+const BOOL_FLAGS = new Set(["dry-run", "keep-run", "help", "full-page"]);
 
 export function parseArgs(argv: readonly string[]): Options {
 	const values = new Map<string, string>();
@@ -309,8 +554,10 @@ export function parseArgs(argv: readonly string[]): Options {
 		publishDir: values.get("publish-dir") ?? null,
 		dryRun: bools.has("dry-run"),
 		firefox: values.get("firefox") ?? "firefox",
+		chrome: values.get("chrome") ?? null,
 		port: port === undefined ? null : Number(port),
 		keepRun: bools.has("keep-run"),
+		fullPage: bools.has("full-page"),
 		help: bools.has("help"),
 	};
 }
@@ -325,7 +572,9 @@ export const USAGE = `bun run screenshots [options]
   --publish-dir DIR   also copy the PNGs and index.json there (does not touch git)
   --dry-run           validate the section list and the seed plan, launch nothing
   --firefox PATH      Firefox binary (>= 130, default: firefox)
+  --chrome PATH       use headless Chrome at PATH instead of Firefox
   --port N            dev server port (default: a free one)
+  --full-page         capture tall pages whole, in bands (headless Chrome only); the catalog always is
 `;
 
 /** The sections a run will capture, or throws naming the unknown ones. */
@@ -353,6 +602,38 @@ export const sizeName = (s: Size): string => `${s.w}x${s.h}`;
 /** `<section>-<theme>-<WxH>.png`, deterministic so a re-run overwrites in place. */
 export function fileName(section: string, theme: Theme, size: Size): string {
 	return `${section}-${theme}-${sizeName(size)}.png`;
+}
+
+/** The cap of a viewport grown to fit a tall page (a taller one needs the full-page mode). */
+export const MAX_FULL_CSS_PX = 4000;
+/** One band of a full-page capture, in device pixels: what a headless Chrome texture holds. */
+export const MAX_BAND_DEVICE_PX = 16000;
+
+/**
+ * The bands a full-page capture is cut into: `[top, height]` in CSS pixels,
+ * each at most MAX_BAND_DEVICE_PX tall once scaled, together covering the page
+ * exactly (no gap, no overlap).
+ */
+export function fullPageBands(
+	pageCssHeight: number,
+	scale: number,
+	maxDevicePx = MAX_BAND_DEVICE_PX,
+): Array<[number, number]> {
+	const height = Math.max(1, Math.ceil(pageCssHeight));
+	const band = Math.max(1, Math.floor(maxDevicePx / scale));
+	const out: Array<[number, number]> = [];
+	for (let top = 0; top < height; top += band)
+		out.push([top, Math.min(band, height - top)]);
+	return out;
+}
+
+/** `name-theme-WxH.png` becomes `name-theme-WxH-p2.png` for part 2 of a banded capture. */
+export function partFileName(
+	file: string,
+	part: number,
+	parts: number,
+): string {
+	return parts === 1 ? file : file.replace(/\.png$/, `-p${part}.png`);
 }
 
 // ---- manifest -------------------------------------------------------------
@@ -502,6 +783,8 @@ export interface SeedRun {
 	start: string;
 	minutes: number;
 	end: RunEnd;
+	/** The run itself failed (state `failed`, exit 1): not a failed check. Nothing is finalized. */
+	crashed?: boolean;
 	costUsd: number;
 	tokensIn: number;
 	tokensOut: number;
@@ -537,7 +820,9 @@ export interface SeedBrainAction {
 	run?: string;
 	rationale: string;
 	confidence?: "low" | "medium" | "high";
-	status?: "applied" | "proposed" | "rejected";
+	status?: "applied" | "proposed" | "rejected" | "held";
+	/** What the decision rights recorded for a held call (`effects.rights`), so its card names the class. */
+	effects?: Record<string, unknown>;
 	args?: Record<string, unknown>;
 	alternatives?: Array<{ option: string; why_not: string }>;
 	/** `notify_human` (needs-you) and `set_plan` carry their own text. */
@@ -581,10 +866,14 @@ export interface SeedProject {
 	/** Which `repos.ts` generator builds the repository. */
 	repo: string;
 	tasks: SeedTask[];
+	/** A board of this many generated cards (epics, groups, a long tail of finished work), written as files instead of through `mfw board create`. Used with `tasks: []`. */
+	bulk?: { cards: number };
 	runs: SeedRun[];
 	groups?: SeedGroup[];
 	adrs?: SeedAdr[];
 	brain?: SeedBrain;
+	/** A conversation already on the desk: this many question-and-answer exchanges, written to the thread's own row (the conversation's long-thread screenshot). */
+	chat?: { exchanges: number };
 	budgets?: { dailyUsd?: number; weeklyUsd?: number };
 	/** Alias of the task whose live run is in `activity: needs_answer`, for tests. */
 	notes?: string;

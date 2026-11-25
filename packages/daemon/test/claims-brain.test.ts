@@ -116,7 +116,7 @@ describe("stored brain text", () => {
 			args: { markdown },
 		});
 		const d = await row(r.decisionId);
-		expect(d?.reason).toBe(`MFW-9 is deployed ${MARK} and healthy ${MARK}.`);
+		expect(d?.reason).toBe(`MFW-9 is deployed and healthy ${MARK}.`);
 		expect((d?.input as { markdown: string }).markdown).toBe(markdown);
 		expect((d?.output as { claimGuard: unknown }).claimGuard).toEqual({
 			unbacked: ["deployed", "healthy"],

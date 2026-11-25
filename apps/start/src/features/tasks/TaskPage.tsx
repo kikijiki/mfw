@@ -13,6 +13,7 @@ import { RelativeTime } from "../../components/RelativeTime";
 import { StatusPill, type TaskStatus } from "../../components/StatusPill";
 import { humanizeToken } from "../../lib/format";
 import { useGo } from "../../lib/nav";
+import { useAllTasks } from "../../lib/tasks";
 import { useToast } from "../../lib/toast";
 import { useTRPC } from "../../lib/trpc";
 import { href } from "../../routes";
@@ -60,7 +61,7 @@ export function TaskPage({
 	const taskQuery = useQuery(
 		trpc.tasks.get.queryOptions({ project, id: taskId }),
 	);
-	const allTasks = useQuery(trpc.tasks.list.queryOptions({ project }));
+	const allTasks = useAllTasks(project);
 	// Flat boards have no spec.md or attachments directory.
 	const schema = useQuery(trpc.board.schema.queryOptions({ project }));
 	// Only for the Run button's disabled reason.

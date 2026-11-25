@@ -404,7 +404,7 @@ async function streamEndsOnLogout(port: number): Promise<void> {
 		ended = true;
 	});
 	socket.write(
-		`GET /mfw/api/trpc/usage.changes HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\nCookie: ${session.cookie}\r\nx-mfw-key: ${session.key}\r\n\r\n`,
+		`GET /mfw/api/trpc/live.stream HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\nCookie: ${session.cookie}\r\nx-mfw-key: ${session.key}\r\n\r\n`,
 	);
 	await Bun.sleep(600);
 	check(
@@ -423,7 +423,7 @@ async function streamEndsOnLogout(port: number): Promise<void> {
 	check("SSE ends on logout", ended || /0\r\n\r\n$/.test(buffer));
 	socket.destroy();
 
-	for (const variant of ["usage.changes/", "usage%2Echanges"]) {
+	for (const variant of ["live.stream/", "live%2Estream"]) {
 		const again = await authPost(port, "login", { password: PASSWORD });
 		const res = await raw(
 			port,
@@ -2256,16 +2256,18 @@ async function scopedTokens(
 		socket.on("error", () => {
 			state.ended = true;
 		});
-		const input = encodeURIComponent(JSON.stringify({ json: project }));
 		socket.write(
-			`GET /mfw/api/trpc/live.events?input=${input} HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\nAuthorization: Bearer ${token}\r\n\r\n`,
+			`GET /mfw/api/trpc/live.stream HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\nAuthorization: Bearer ${token}\r\n\r\n`,
 		);
 		return state;
 	};
 	const finished = (s: { buffer: string; ended: boolean }) =>
 		s.ended || /0\r\n\r\n$/.test(s.buffer);
 
-	const live = await mint({ name: "stream", scopes: ["board:read"] });
+	const live = await mint({
+		name: "stream",
+		scopes: ["status:read", "board:read"],
+	});
 	const stream = openStream(live.token);
 	await Bun.sleep(600);
 	check(
@@ -2282,7 +2284,10 @@ async function scopedTokens(
 	check("tokens: revocation ends the stream at once", finished(stream));
 	stream.socket.destroy();
 
-	const cliLive = await mint({ name: "stream-cli", scopes: ["board:read"] });
+	const cliLive = await mint({
+		name: "stream-cli",
+		scopes: ["status:read", "board:read"],
+	});
 	const cliStream = openStream(cliLive.token);
 	await Bun.sleep(600);
 	check(
@@ -2435,7 +2440,7 @@ async function scopedTokens(
 		"tokens: the owner can read the audit log",
 		auditView.status === 200 &&
 			auditView.body.includes("tasks.create") &&
-			auditView.body.includes("live.events") &&
+			auditView.body.includes("live.stream") &&
 			/"refused":[1-9]/.test(auditView.body),
 		auditView.body.slice(0, 200),
 	);

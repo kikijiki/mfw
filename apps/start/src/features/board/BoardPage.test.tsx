@@ -38,20 +38,17 @@ function task(id: string, over: Record<string, unknown> = {}) {
 	return {
 		id,
 		title: `Task ${id}`,
-		type: "implementation",
+		kind: "implementation",
 		priority: "medium",
-		size: null,
 		labels: [] as string[],
 		dependsOn: [] as string[],
 		status: "ready",
-		statusChangedAt: new Date(0),
-		blockedReason: null,
-		verification: null,
-		draftPhase: null,
-		draftAttempts: 0,
+		num: 1,
+		ownsCount: 0,
+		acceptance: { done: 0, total: 0 },
+		createdAt: new Date(0).toISOString(),
+		updatedAt: new Date(0).toISOString(),
 		afterExpansion: "ready",
-		claimedByRunId: null,
-		claimedAt: null,
 		...over,
 	};
 }
@@ -217,8 +214,8 @@ describe("column header", () => {
 	}
 
 	const tasks = [
-		task("A", { status: "in_progress", claimedByRunId: "R1" }),
-		task("B", { status: "in_progress", claimedByRunId: "R2" }),
+		task("A", { status: "in_progress", agent: "R1" }),
+		task("B", { status: "in_progress", agent: "R2" }),
 		task("C", { status: "in_progress" }),
 	];
 
@@ -346,7 +343,7 @@ describe("board header and cards", () => {
 								task={
 									task("T-1", {
 										status: "in_progress",
-										claimedByRunId: "RUN-CLAIM",
+										agent: "RUN-CLAIM",
 									}) as never
 								}
 								project={PROJECT}

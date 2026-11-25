@@ -1,5 +1,6 @@
 import { lazy, type ReactNode, Suspense, useState } from "react";
 import { withBase } from "~/routes";
+import { PlanScreen } from "../plan/PlanScreen";
 import { IconButton } from "../ui/Button";
 import { cx } from "../ui/cx";
 import { Menu, type MenuItem } from "../ui/Menu";
@@ -9,6 +10,7 @@ import { DeskLink } from "./DeskLink";
 import type { DeskTab } from "./deskStrip";
 import { BackIcon, ForwardIcon, LeanIcon } from "./icons";
 import { MiniFace } from "./MiniFace";
+import { ScreenHeadSlot } from "./ScreenHead";
 import { hasScaffold, inProduction } from "./scaffold/surfaces";
 import { scaffoldEnabled } from "./scaffold-flag";
 import { linkTo } from "./scaffold-links";
@@ -67,6 +69,7 @@ export function ScreenFrame({
 	const home = isHomeKind(screen.kind) || project === null;
 	const words = screenWords(screen, project);
 	const [moreOpen, setMoreOpen] = useState(false);
+	const [headSlot, setHeadSlot] = useState<HTMLElement | null>(null);
 	const specs = home ? HOME_TABS : DESK_TABS;
 	const selected = tabOf(screen.kind);
 
@@ -144,9 +147,11 @@ export function ScreenFrame({
 						onClick={history.forward}
 					/>
 				</div>
-				<div className="dk-screen__title">
-					<p className="dk-screen__kicker">{words.kicker}</p>
-					<h1>{words.title}</h1>
+				<div className="dk-screen__title" ref={setHeadSlot}>
+					{words.kicker ? (
+						<p className="dk-screen__kicker">{words.kicker}</p>
+					) : null}
+					{words.title ? <h1>{words.title}</h1> : null}
 				</div>
 				<IconButton
 					label={layout.lean ? "Sit back" : "Lean in"}
@@ -187,6 +192,10 @@ export function ScreenFrame({
 							</Suspense>
 						</div>
 					</div>
+				) : screen.kind === "plan" && project !== null ? (
+					<ScreenHeadSlot.Provider value={headSlot}>
+						<PlanScreen project={project} navigate={navigate} screen={screen} />
+					</ScreenHeadSlot.Provider>
 				) : screen.kind === "not-found" ? (
 					(notFound ?? <NotFoundBody />)
 				) : (

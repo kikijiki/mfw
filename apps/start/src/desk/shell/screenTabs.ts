@@ -135,9 +135,8 @@ const short = (id: string) =>
 /** The screen head's two lines: what kind of page, and what it is about. */
 export function screenWords(
 	screen: Screen,
-	project: string | null,
+	_project: string | null,
 ): { kicker: string; title: string } {
-	const desk = project ?? "mfw";
 	switch (screen.kind) {
 		case "home":
 			return { kicker: "Home", title: "Every desk" };
@@ -146,37 +145,38 @@ export function screenWords(
 		case "settings":
 			return { kicker: "Home", title: "Settings" };
 		case "plan":
-			return { kicker: desk, title: "The plan" };
+			// The plan fills its own head (kicker with the lens menu, then the goal): see `ScreenHeadSlot`.
+			return { kicker: "", title: "" };
 		case "board":
-			return { kicker: desk, title: "The board" };
+			return { kicker: "", title: "The board" };
 		case "timeline":
-			return { kicker: desk, title: "Timeline" };
+			return { kicker: "", title: "Timeline" };
 		case "task":
-			return { kicker: `${desk} · task`, title: screen.id };
+			return { kicker: "Task", title: screen.id };
 		case "run":
-			return { kicker: `${desk} · an agent's run`, title: short(screen.id) };
+			return { kicker: "An agent's run", title: short(screen.id) };
 		case "review":
-			return { kicker: `${desk} · review`, title: screen.taskId };
+			return { kicker: "Review", title: screen.taskId };
 		case "compare":
-			return { kicker: `${desk} · attempts`, title: short(screen.id) };
+			return { kicker: "Attempts", title: short(screen.id) };
 		case "decision":
-			return { kicker: `${desk} · a decision`, title: `No. ${screen.id}` };
+			return { kicker: "A decision", title: `No. ${screen.id}` };
 		case "notebook":
-			return { kicker: desk, title: "The lead's notebook" };
+			return { kicker: "", title: "The lead's notebook" };
 		case "node":
-			return { kicker: desk, title: screen.ref };
+			return { kicker: "", title: screen.ref };
 		case "docs":
-			return { kicker: desk, title: "Docs" };
+			return { kicker: "", title: "Docs" };
 		case "repo":
-			return { kicker: desk, title: "Repo" };
+			return { kicker: "", title: "Repo" };
 		case "triggers":
-			return { kicker: desk, title: "Triggers" };
+			return { kicker: "", title: "Triggers" };
 		case "desk-settings":
-			return { kicker: desk, title: "Settings for this desk" };
+			return { kicker: "", title: "Settings for this desk" };
 		case "spend":
-			return { kicker: desk, title: "Spending" };
+			return { kicker: "", title: "Spending" };
 		case "since":
-			return { kicker: desk, title: "Since you left" };
+			return { kicker: "", title: "Since you left" };
 		case "not-found":
 			return { kicker: "mfw", title: "Nothing here" };
 	}

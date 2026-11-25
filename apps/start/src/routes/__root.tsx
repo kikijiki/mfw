@@ -16,8 +16,10 @@ import type * as React from "react";
 import { useRef, useState } from "react";
 
 import { DeskShell } from "~/desk/shell/DeskShell";
-import { placeOf } from "~/desk/shell/screen";
+import { scaffoldEnabled } from "~/desk/shell/scaffold-flag";
+import { isCatalogPath, placeOf } from "~/desk/shell/screen";
 import { BootScript } from "~/desk/ui/BootScript";
+import { Catalog } from "~/desk/ui/Catalog";
 import { useGo } from "~/lib/nav";
 import { makeQueryClient, makeTRPCClient, TRPCProvider } from "~/lib/trpc";
 import appCss from "~/styles.css?url";
@@ -32,7 +34,11 @@ export const Route = createRootRouteWithContext<{
 	head: () => ({
 		meta: [
 			{ charSet: "utf-8" },
-			{ name: "viewport", content: "width=device-width, initial-scale=1" },
+			{
+				name: "viewport",
+				content:
+					"width=device-width, initial-scale=1, interactive-widget=resizes-content",
+			},
 		],
 		links: [
 			{ rel: "stylesheet", href: appCss },
@@ -106,6 +112,13 @@ function Shell() {
 
 	// The login page stands alone: the desk's queries all need a session.
 	if (pathname === "/login" || pathname === `${BASE}/login`) return <Outlet />;
+	// The primitives catalog is a page of its own, and exists only while scaffolds do (the catch-all route 404s it otherwise).
+	if (isCatalogPath(pathname) && scaffoldEnabled())
+		return (
+			<div style={{ height: "100dvh", overflow: "auto" }}>
+				<Catalog />
+			</div>
+		);
 
 	return (
 		<DeskShell

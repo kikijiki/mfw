@@ -115,6 +115,7 @@ export const AGENT_CUE: Record<AgentState, string> = {
  * harnesses get the first letter of their name.
  */
 export function harnessLetter(harness: string): string {
-	const first = harness.trim().charAt(0);
+	// The first code point, never half of an emoji's surrogate pair.
+	const first = Array.from(harness.trim())[0] ?? "";
 	return first === "" ? "?" : first.toUpperCase();
 }

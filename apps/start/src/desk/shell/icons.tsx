@@ -76,3 +76,13 @@ export const CaretIcon = () => (
 		<path d="M7 10l5 5 5-5" />
 	</Svg>
 );
+
+export const MicIcon = () => (
+	<Svg>
+		<rect x="9" y="3" width="6" height="11" rx="3" />
+		<path d="M5 11a7 7 0 0 0 14 0M12 18v3" />
+	</Svg>
+);
+
+/** Send: the same arrow as Forward, drawn once more under its own name. */
+export const SendIcon = ForwardIcon;

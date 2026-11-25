@@ -12,6 +12,7 @@ import { ShortcutKbd } from "../../components/ShortcutKbd";
 import { useKeyBindings } from "../../lib/keyboard";
 import { useGo } from "../../lib/nav";
 import { nodeRef } from "../../lib/nodeRef";
+import { useAllTasks } from "../../lib/tasks";
 import { useTRPC } from "../../lib/trpc";
 import {
 	commandsOnly,
@@ -80,11 +81,7 @@ function PaletteBody({
 	go: (to: string) => void;
 	onDone: () => void;
 }) {
-	const trpc = useTRPC();
-	const tasks = useQuery({
-		...trpc.tasks.list.queryOptions({ project: project ?? "" }),
-		enabled: project !== null,
-	});
+	const tasks = useAllTasks(project ?? "", project !== null);
 	const [query, setQuery] = useState("");
 
 	const palette = useMemo<PaletteTask[]>(

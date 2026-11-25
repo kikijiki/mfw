@@ -39,14 +39,12 @@ describe("mobile quick capture", () => {
 		// A draft's live run reads "expanding" in the card's agent strip
 		// (CardAgentStrip.test.tsx); the move rules live in columns.test.ts.
 		expect(source).toContain('isDraft={task.status === "draft"}');
-		expect(source).toContain("draftPhaseLabel(task.draftPhase");
+		expect(source).toContain("draftPhaseLabel(task.stage");
 		expect(source).toContain("task.afterExpansion");
 		expect(source).toContain("draggable={draggable && !locked}");
 		expect(source).toContain("dropVerdict(c, task).ok");
 		expect(source).toContain("Questions · action required");
-		expect(source).toContain(
-			'owned || task.draftPhase === "waiting_for_answers"',
-		);
+		expect(source).toContain('owned || task.stage === "waiting_for_answers"');
 	});
 
 	test("capture restores post-expansion status and human-review controls", () => {

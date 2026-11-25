@@ -59,10 +59,18 @@ const model = {
 const TOOLS = [
 	{
 		name: "list_tasks",
-		description: "List a project's tasks, optionally filtered by status.",
+		description:
+			"List a project's tasks, a page at a time and without their bodies (get_task has the body). Filter by status, parent or words in the id or title; pass nextCursor back as cursor for the next page.",
 		inputSchema: {
 			type: "object",
-			properties: { project, status: { type: "string", enum: STATUS } },
+			properties: {
+				project,
+				status: { type: "string", enum: STATUS },
+				parent: { type: "string" },
+				q: { type: "string" },
+				cursor: { type: "string" },
+				limit: { type: "integer", minimum: 1, maximum: 500 },
+			},
 			required: ["project"],
 		},
 	},

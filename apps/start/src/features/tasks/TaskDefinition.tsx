@@ -19,6 +19,7 @@ import { MarkdownField } from "../../components/MarkdownField";
 import { Chip, Field, Panel } from "../../components/Page";
 import { blockedReasonText } from "../../lib/format";
 import { useKeyBindings } from "../../lib/keyboard";
+import { useAllTasks } from "../../lib/tasks";
 import { useToast } from "../../lib/toast";
 import type { RouterOutputs, TRPCError } from "../../lib/trpc";
 import { useTRPC } from "../../lib/trpc";
@@ -166,7 +167,7 @@ export function TaskDefinition({
 	const queryClient = useQueryClient();
 	const { toast } = useToast();
 
-	const allTasks = useQuery(trpc.tasks.list.queryOptions({ project }));
+	const allTasks = useAllTasks(project);
 	const sshHosts = useQuery(trpc.hosts.list.queryOptions());
 	const knownTaskIds = useMemo(
 		() => new Set((allTasks.data ?? []).map((t) => t.id)),

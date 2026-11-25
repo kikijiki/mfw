@@ -3,12 +3,13 @@ import { parseAgentEvents } from "@mfw/daemon/agents/events";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
 
+import { getLiveHub, type LiveClient } from "../../lib/live-hub";
 import { useTRPC, useTRPCClient } from "../../lib/trpc";
 
 /**
  * The transcript, assembled once and appended to.
  *
- * `runs.entries` returns the parsed log up to a byte offset; `live.runOutput`
+ * `runs.entries` returns the parsed log up to a byte offset; the `runOutput` topic of the live stream
  * yields the bytes past it. The log is fetched once per mount.
  *
  *  - A delta can end mid-line (the driver is still appending); the partial
@@ -69,7 +70,7 @@ export function useRunStream(
 	opts: { runState?: string | null; enabled?: boolean } = {},
 ): RunStream {
 	const trpc = useTRPC();
-	const client = useTRPCClient();
+	const hub = getLiveHub(useTRPCClient() as unknown as LiveClient);
 	const queryClient = useQueryClient();
 	const enabled = opts.enabled ?? true;
 	const terminal = isTerminalRunState(opts.runState);
@@ -108,47 +109,49 @@ export function useRunStream(
 
 		let carry = "";
 		let closed = false;
-		const sub = client.live.runOutput.subscribe(
+		// A topic on the tab's one live stream; the hub resumes it from the offset
+		// it reached, so a reconnect neither repeats nor skips bytes.
+		const leave = hub.runOutput(
 			{ project, runId, offset: baseOffset },
-			{
-				onData: (frame) => {
-					if (frame.kind === "ping") return; // keepalive
-					if (frame.kind === "end") {
-						closed = true;
-						setFollowing(false);
-						// Terminal state: the run row and finalize journal are stale.
-						void queryClient.invalidateQueries(
-							trpc.runs.get.queryFilter({ project, runId }),
-						);
-						void queryClient.invalidateQueries(
-							trpc.runs.steps.queryFilter({ project, runId }),
-						);
-						return;
-					}
-					const text = carry + frame.chunk;
-					const lastBreak = text.lastIndexOf("\n");
-					// Everything after the final newline is an unfinished line.
-					carry = lastBreak === -1 ? text : text.slice(lastBreak + 1);
-					const complete = lastBreak === -1 ? "" : text.slice(0, lastBreak);
-					if (!complete) return;
-					const parsed = parseAgentEvents(complete);
-					if (parsed.length > 0) {
-						setTail((prev) => {
-							const current = prev.key === key ? prev.events : [];
-							const events = appendUniqueAgentEvents(current, parsed);
-							return events === current ? prev : { key, events };
-						});
-					}
-				},
-				onError: (err) => {
+			(frame) => {
+				if (frame.kind === "error") {
 					setFollowing(false);
-					setStreamError(err);
-				},
+					setStreamError(
+						new Error(`the transcript stream stopped (${frame.code})`),
+					);
+					return;
+				}
+				if (frame.kind === "end") {
+					closed = true;
+					setFollowing(false);
+					// Terminal state: the run row and finalize journal are stale.
+					void queryClient.invalidateQueries(
+						trpc.runs.get.queryFilter({ project, runId }),
+					);
+					void queryClient.invalidateQueries(
+						trpc.runs.steps.queryFilter({ project, runId }),
+					);
+					return;
+				}
+				const text = carry + frame.chunk;
+				const lastBreak = text.lastIndexOf("\n");
+				// Everything after the final newline is an unfinished line.
+				carry = lastBreak === -1 ? text : text.slice(lastBreak + 1);
+				const complete = lastBreak === -1 ? "" : text.slice(0, lastBreak);
+				if (!complete) return;
+				const parsed = parseAgentEvents(complete);
+				if (parsed.length > 0) {
+					setTail((prev) => {
+						const current = prev.key === key ? prev.events : [];
+						const events = appendUniqueAgentEvents(current, parsed);
+						return events === current ? prev : { key, events };
+					});
+				}
 			},
 		);
 
 		return () => {
-			sub.unsubscribe();
+			leave();
 			if (!closed) setFollowing(false);
 		};
 	}, [
@@ -158,7 +161,7 @@ export function useRunStream(
 		baseOffset,
 		project,
 		runId,
-		client,
+		hub,
 		queryClient,
 		trpc,
 	]);

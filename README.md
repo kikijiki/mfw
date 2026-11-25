@@ -137,8 +137,10 @@ code that enforces it and the known risks.
 
 The web UI runs on your machine and shows:
 
-- **Lead**, each project's landing page: where things stand, what needs you, and a
-  box to give the project's brain a one-sentence direction or ask it a question;
+- **the desk**, each project's landing page: its lead says where things stand, shows
+  the one thing that needs you, and has one input. Ask it a question and it answers
+  (nothing changes); ask it for something and it offers your own words back, and only
+  your press of "Take it on" gives the project's brain that direction;
 - the **board** as a grid of task cards grouped by status (or as columns), with each task's detail, history and files;
 - **running agents**, live: a readable view and the raw output, with buttons to
   steer or stop an agent mid-task;
@@ -235,7 +237,7 @@ step: read what `mfw env allow my-project` prints, then approve that commit with
 only at the commit you approved, and given to every run. See
 [docs/environments.md](docs/environments.md).
 
-**5. Direct the work.** The project opens on **Lead**. Give it a direction or create
+**5. Direct the work.** The project opens on its desk. Tell the lead what you want (a request is offered back; press "Take it on") or create
 a few tasks on the board, then switch the scheduler on. Nothing runs until you do,
 and the choice is remembered across restarts.
 

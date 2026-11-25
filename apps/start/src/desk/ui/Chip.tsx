@@ -49,6 +49,7 @@ export function ClaimSpan({
 	children,
 	onSelect,
 	hot,
+	focusable,
 	className,
 }: {
 	claim: ClaimClass;
@@ -57,6 +58,11 @@ export function ClaimSpan({
 	onSelect?: () => void;
 	/** Highlighted because the thing it names is hovered elsewhere. */
 	hot?: boolean;
+	/**
+	 * Reachable by Tab, so the tip (and the class in words) opens on keyboard
+	 * focus too. Use it for claims in running speech, which is read by keyboard.
+	 */
+	focusable?: boolean;
 	className?: string;
 }) {
 	const id = useId();
@@ -85,7 +91,7 @@ export function ClaimSpan({
 	}
 	return (
 		<Tip label={mark.tip} heading={mark.says}>
-			<span {...common}>
+			<span {...common} tabIndex={focusable ? 0 : undefined}>
 				{children}
 				<span className="dk-sr"> ({mark.says})</span>
 			</span>

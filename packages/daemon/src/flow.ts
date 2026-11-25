@@ -208,13 +208,15 @@ export interface FlowTree {
 }
 
 const DAY = 86_400_000;
-const LIVE_STATES = new Set([
+/** Run states that are still doing something (or finishing it). */
+export const LIVE_RUN_STATES = [
 	"starting",
 	"running",
 	"ended",
 	"finalizing",
 	"merging",
-]);
+] as const;
+const LIVE_STATES: ReadonlySet<string> = new Set(LIVE_RUN_STATES);
 const CHAIN_RELATIONS = new Set([
 	"continue",
 	"repair",

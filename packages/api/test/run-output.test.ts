@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { Orchestrator, ProjectServices } from "@mfw/daemon/services";
-import { createCaller } from "../src/root.ts";
+import { callerFor, internal, openLive } from "./live-harness.ts";
 
 /** A registry double over one in-memory transcript, counting file reads. */
 function fakeRegistry(initial: string) {
@@ -36,26 +36,42 @@ function fakeRegistry(initial: string) {
 function caller(registry: unknown) {
 	const svc = { name: "p", registry } as unknown as ProjectServices;
 	const orchestrator = { get: () => svc } as unknown as Orchestrator;
-	return createCaller({ orchestrator });
+	return callerFor(orchestrator, internal);
 }
 
+let tag = 0;
+/** One topic on a stream of its own, read as the old per-run stream was. */
 async function open(
 	api: ReturnType<typeof caller>,
 	offset = 0,
 ): Promise<AsyncIterator<unknown>> {
-	const stream = await api.live.runOutput({
-		project: "p",
-		runId: "r1",
-		offset,
-	});
-	return stream[Symbol.asyncIterator]();
+	const live = await openLive(api);
+	const key = `out-${++tag}`;
+	await live.set([
+		{
+			kind: "runOutput",
+			key,
+			project: "p",
+			runId: "r1",
+			file: "events.jsonl",
+			offset,
+		},
+	]);
+	const topic = live.topic(key);
+	return {
+		next: () => topic.next(),
+		return: async () => {
+			await live.close();
+			return { done: true, value: undefined };
+		},
+	} as AsyncIterator<unknown>;
 }
 
 async function nextOf(it: AsyncIterator<unknown>) {
 	return (await it.next()).value as Record<string, unknown>;
 }
 
-describe("live.runOutput tail fan-out", () => {
+describe("the runOutput topic: tail fan-out", () => {
 	test("three subscribers to one run cause one file read per tick", async () => {
 		const f = fakeRegistry("a\n");
 		const api = caller(f.registry);

@@ -70,7 +70,7 @@ describe("board cards' agent facts", () => {
 		);
 		expect(agents.byTask.get("MFW-1")?.map((r) => r.runId)).toEqual(["A", "B"]);
 		expect(agents.byTask.get("MFW-2")?.map((r) => r.runId)).toEqual(["C"]);
-		const task = { id: "MFW-1", claimedByRunId: "A" };
+		const task = { id: "MFW-1", agent: "A" };
 		expect(taskLiveRuns(agents, task)).toBe(2);
 	});
 
@@ -81,13 +81,9 @@ describe("board cards' agent facts", () => {
 			[],
 		);
 		expect(
-			runsForTask(agents, { id: "MFW-3", claimedByRunId: "X" }).map(
-				(r) => r.runId,
-			),
+			runsForTask(agents, { id: "MFW-3", agent: "X" }).map((r) => r.runId),
 		).toEqual(["X"]);
-		expect(runsForTask(agents, { id: "MFW-3", claimedByRunId: null })).toEqual(
-			[],
-		);
+		expect(runsForTask(agents, { id: "MFW-3", agent: undefined })).toEqual([]);
 	});
 
 	test("an ended run is not counted live", () => {
@@ -96,7 +92,7 @@ describe("board cards' agent facts", () => {
 			[{ project: "alpha", runId: "E", state: "ended", taskId: "MFW-4" }],
 			[],
 		);
-		expect(taskLiveRuns(agents, { id: "MFW-4", claimedByRunId: null })).toBe(0);
+		expect(taskLiveRuns(agents, { id: "MFW-4", agent: undefined })).toBe(0);
 	});
 
 	test("pips are carried per task from runs.pipsByTask", () => {
@@ -130,7 +126,7 @@ describe("board cards' agent facts", () => {
 			],
 			[{ project: "alpha", runId: "Q", kind: "task", taskId: "MFW-7" }],
 		);
-		const t = (id: string) => ({ id, claimedByRunId: null });
+		const t = (id: string) => ({ id, agent: undefined });
 		expect(taskNeedsHuman(agents, "alpha", t("MFW-5"))).toBe(true);
 		expect(taskNeedsHuman(agents, "alpha", t("MFW-6"))).toBe(false);
 		expect(taskNeedsHuman(agents, "alpha", t("MFW-7"))).toBe(true);

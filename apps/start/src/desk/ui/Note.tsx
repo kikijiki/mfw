@@ -18,6 +18,7 @@ export function Note({
 	title,
 	from,
 	children,
+	details,
 	facts,
 	actions,
 	className,
@@ -28,6 +29,8 @@ export function Note({
 	from?: ReactNode;
 	/** The reason, in one or two sentences. */
 	children?: ReactNode;
+	/** What sits between the reason and the buttons: quoted text, facts, "what happens". */
+	details?: ReactNode;
 	/** Claim chips: what the host saw, what an agent said. */
 	facts?: ReactNode;
 	/** Buttons. The first primary one is the yes. */
@@ -46,6 +49,7 @@ export function Note({
 				{title}
 			</h3>
 			{children ? <p className="dk-note__body">{children}</p> : null}
+			{details}
 			{facts ? (
 				<div className="dk-note__actions" style={{ marginBottom: 12 }}>
 					{facts}

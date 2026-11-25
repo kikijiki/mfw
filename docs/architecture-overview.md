@@ -67,7 +67,7 @@ Inside `packages/daemon/src`:
 
 ## Data flow
 
-1. **Intent.** The owner gives a direction on Lead, or a task is written to the
+1. **Intent.** The owner gives a direction through the desk's one input (a request is offered back, and only the owner's button gives it), or a task is written to the
    board. The brain turns direction into tasks through validated tools.
 2. **Dispatch.** The scheduler picks ready tasks in dependency order. Admission
    checks resources, budgets, holds and the sandbox preflight.

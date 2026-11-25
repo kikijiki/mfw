@@ -6,7 +6,7 @@
  *
  *   bun run screenshots [--out DIR] [--sizes 1440x900] [--scale 2]
  *       [--theme dark|light|both] [--only a,b] [--publish-dir DIR]
- *       [--dry-run] [--firefox PATH]
+ *       [--dry-run] [--firefox PATH | --chrome PATH]
  *
  * The run (own MFW_HOME, dev-server port, tmux socket, dummy git repositories)
  * lives in /tmp/mfw-screenshots-<timestamp>/; the PNGs and index.json land
@@ -23,22 +23,30 @@ import {
 } from "node:fs";
 import { chmod, mkdir, writeFile } from "node:fs/promises";
 import { hostname } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { windowBounds } from "@mfw/daemon/budgets";
 import { openProjectDb } from "@mfw/db/client";
 import { ulid } from "@mfw/db/ids";
-import { brainSessions, spendLedger } from "@mfw/db/schema";
-import { and, eq, gte, lt, sql } from "drizzle-orm";
+import { brainSessions, engineKv, events, spendLedger } from "@mfw/db/schema";
+import { and, desc, eq, gte, lt, lte, sql } from "drizzle-orm";
+import {
+	buildScaleBoard,
+	writeScaleBoard,
+} from "../packages/daemon/test/fixtures/scale-board.ts";
 import {
 	Browser,
 	freezeClockScript,
+	steerClockScript,
 	storageScript,
 } from "./screenshots/browser.ts";
+import { chatActions } from "./screenshots/chatActions.ts";
+import { ChromeBrowser } from "./screenshots/chrome.ts";
 import {
 	buildManifest,
 	DEFAULT_OUT,
 	fileName,
 	type IdMaps,
+	MAX_FULL_CSS_PX,
 	type ManifestEntry,
 	type Options,
 	parseAgo,
@@ -55,9 +63,33 @@ import {
 	UsageError,
 	validateSections,
 	validateSeedPlan,
+	yesterdayAt,
 } from "./screenshots/plan.ts";
+import { planActions } from "./screenshots/planActions.ts";
+import {
+	CHAT_SECTIONS,
+	seedChatThread,
+	withChatSeed,
+} from "./screenshots/seedChat.ts";
+import { DESK_SECTIONS, withDeskProjects } from "./screenshots/seedDesk.ts";
 import { seedHistory } from "./screenshots/seedHistory.ts";
-import { SEED_PLAN } from "./screenshots/seedPlan.ts";
+import { SEED_PLAN as BASE_SEED_PLAN } from "./screenshots/seedPlan.ts";
+
+/** `MFW_SHOTS_DESK=1` photographs the plan screen's own desks and sections (`seedDesk.ts`) instead of the usual ones; the default run is unchanged. */
+const CHAT_MODE = process.env.MFW_SHOTS_CHAT === "1";
+/** `MFW_SHOTS_CHAT=1` photographs the conversation on the same desks, with the scripted fake chat model (`fake-brain.ts`) in this run's throwaway home only. */
+const DESK_MODE = process.env.MFW_SHOTS_DESK === "1" || CHAT_MODE;
+const SEED_PLAN = CHAT_MODE
+	? withChatSeed(withDeskProjects(BASE_SEED_PLAN))
+	: DESK_MODE
+		? withDeskProjects(BASE_SEED_PLAN)
+		: BASE_SEED_PLAN;
+const ALL_SECTIONS = CHAT_MODE
+	? CHAT_SECTIONS
+	: DESK_MODE
+		? DESK_SECTIONS
+		: SECTIONS;
+
 import { type BuiltRepo, buildRepo, git } from "./screenshots/seedRepos.ts";
 import {
 	browserSignInScript,
@@ -67,12 +99,18 @@ import {
 	startDevServer,
 	trpc,
 } from "./screenshots/server.ts";
+import {
+	checkTabStops,
+	type FocusedThing,
+	type LineFacts,
+} from "./screenshots/tabStops.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
 const APP_DIR = join(REPO_ROOT, "apps", "start");
 const BOARD_CLI = join(REPO_ROOT, "packages", "board", "src", "cli.ts");
 
 const LIVE_PROJECT = "harbor-api";
+const SONNET_MODEL = "claude-sonnet-4-5";
 const WATCHDOG_OFF = { idleMs: 0, wallMs: 0, maxTurns: 0 };
 
 /** The page clock sits this far after the seed instant, so nothing seeded is "in the future". */
@@ -143,9 +181,9 @@ function iso(ms: number): string {
 function dryRun(opts: Options): void {
 	const problems = [
 		...validateSeedPlan(SEED_PLAN),
-		...validateSections(SECTIONS, SEED_PLAN),
+		...validateSections(ALL_SECTIONS, SEED_PLAN),
 	];
-	const sections = selectSections(opts.only);
+	const sections = selectSections(opts.only, ALL_SECTIONS);
 	log(`sections (${sections.length}):`);
 	for (const s of sections) {
 		const sizes = sizesFor(s, opts.sizes).map(sizeName).join(",");
@@ -201,13 +239,13 @@ async function main(): Promise<number> {
 	}
 	const problems = [
 		...validateSeedPlan(SEED_PLAN),
-		...validateSections(SECTIONS, SEED_PLAN),
+		...validateSections(ALL_SECTIONS, SEED_PLAN),
 	];
 	if (problems.length > 0) {
 		for (const p of problems) console.error(`  - ${p}`);
 		throw new Error("the seed plan or the section list is invalid");
 	}
-	const sections = selectSections(opts.only);
+	const sections = selectSections(opts.only, ALL_SECTIONS);
 	installSignalHandlers();
 
 	const t0 = Date.now();
@@ -302,7 +340,20 @@ async function main(): Promise<number> {
 		TZ: "UTC",
 		LANG: "en_US.UTF-8",
 		MFW_USAGE_CLAUDE_OAUTH: "0",
+		// The scripted chat model: the variable here AND the marker file in this throwaway home (fake-brain.ts). Neither exists outside this tool.
+		...(CHAT_MODE
+			? {
+					MFW_FAKE_BRAIN: "1",
+					MFW_FAKE_BRAIN_CALLS: join(runDir, "fake-brain-calls.txt"),
+				}
+			: {}),
 	};
+	if (CHAT_MODE) {
+		writeFileSync(join(mfwHome, ".fake-brain-ok"), "");
+		// The checks count the fake model's calls, and need the old pages' scaffold routes to test the keys on them.
+		process.env.MFW_FAKE_BRAIN_CALLS = join(runDir, "fake-brain-calls.txt");
+		process.env.MFW_UI_SCAFFOLD ??= "1";
+	}
 	const attach = await startServer(fakeEnv, runDir, "attach");
 	for (const s of seeded) {
 		const input: Record<string, unknown> = {
@@ -329,6 +380,17 @@ async function main(): Promise<number> {
 		const boardYaml = join(s.built.boardRoot, "board.yaml");
 		if (!existsSync(boardYaml))
 			throw new Error(`no board.yaml at ${boardYaml}`);
+		if (s.project.bulk) {
+			// Generated cards are written as the board's own files; the board's id key is whatever the attach resolved.
+			const key =
+				/own-sequence, key: ([A-Z][A-Z0-9]*)/.exec(
+					readFileSync(boardYaml, "utf8"),
+				)?.[1] ?? "MFW";
+			await writeScaleBoard(
+				s.built.boardRoot,
+				buildScaleBoard({ cards: s.project.bulk.cards, key }),
+			);
+		}
 		for (const task of s.project.tasks) {
 			const args = [
 				"create",
@@ -510,6 +572,21 @@ async function main(): Promise<number> {
 			},
 		});
 	}
+	// Every desk gets a lead through the same procedure, so no desk in the demo reads "no lead is set up".
+	for (const s of seeded) {
+		if (live && s.name === live.project.name) continue;
+		await trpc(shots.base, "settings.update", {
+			project: s.name,
+			patch: {
+				brain: {
+					routes: [
+						{ provider: "claude-cli", model: SONNET_MODEL, effort: "high" },
+					],
+					heartbeatMin: 60 * 24 * 30,
+				},
+			},
+		});
+	}
 	await Bun.sleep(4_000); // let the supervisor's first pass settle
 	lap("server", t);
 
@@ -547,6 +624,7 @@ async function main(): Promise<number> {
 		outDir,
 		clockMs: seedNow,
 		storage: seen,
+		stopServer: () => shots.stop(),
 	});
 	lap("capture", t);
 
@@ -593,6 +671,37 @@ async function main(): Promise<number> {
 }
 
 // ---- configuration -----------------------------------------------------------
+
+/**
+ * "You left here, yesterday 18:40": the owner's seen cursor, written the way
+ * the app keeps it (`engine_kv` `owner_seen_seq` = `{ seq }`, the row's
+ * `updatedAt` being when they looked). The cursor is the last event recorded
+ * at or before that instant, so what is "since you left" is true of the seed.
+ * With no cursor the marker line is absent by design; this is the demo path
+ * that shows it.
+ */
+async function seedOwnerSeen(
+	db: Awaited<ReturnType<typeof openProjectDb>>["db"],
+	seedNow: number,
+): Promise<void> {
+	const looked = yesterdayAt(seedNow, 18, 40);
+	const [last] = await db
+		.select({ seq: events.seq })
+		.from(events)
+		.where(lte(events.ts, new Date(looked)))
+		.orderBy(desc(events.seq))
+		.limit(1);
+	if (!last) return;
+	const row = {
+		key: "owner_seen_seq",
+		value: { seq: last.seq },
+		updatedAt: new Date(looked),
+	};
+	await db
+		.insert(engineKv)
+		.values(row)
+		.onConflictDoUpdate({ target: engineKv.key, set: row });
+}
 
 /**
  * The project with live runs is attached after boot (see `main`): at boot each
@@ -642,6 +751,9 @@ async function configure(
 
 		// The brain's wake cursor sits at the end of history: nothing is pending.
 		await handle.db.update(brainSessions).set({ cursor: 1_000_000_000 });
+		await seedOwnerSeen(handle.db, seedNow);
+		if (s.project.chat)
+			await seedChatThread(handle.db, s.project.chat.exchanges, seedNow);
 		handle.close();
 	}
 	const round5 = (n: number) => Math.max(5, Math.ceil(n / 5) * 5);
@@ -699,6 +811,9 @@ async function startServer(
 
 // ---- capture ---------------------------------------------------------------------
 
+/** After the clock passes the app's 30 s: how long the DOM gets to show the offline banner. */
+const OFFLINE_WAIT_MS = 10_000;
+
 interface CaptureInput {
 	base: string;
 	sections: Section[];
@@ -707,12 +822,276 @@ interface CaptureInput {
 	outDir: string;
 	clockMs: number;
 	storage: Record<string, string>;
+	stopServer: () => Promise<void>;
 }
 
 type ActionResult = { skip?: string } | undefined;
-type Action = (b: Browser) => Promise<ActionResult>;
+
+async function countTabStops(
+	b: Browser | ChromeBrowser,
+): Promise<ActionResult> {
+	await b.waitFor(".dk-narr");
+	const line = await b.eval<LineFacts>(`(() => {
+		const n = document.querySelector('.dk-narr');
+		return {
+			declared: n ? n.querySelectorAll('[tabindex="0"]').length : 0,
+			claims: n ? n.querySelectorAll('[data-claim]').length : 0,
+			labels: n ? n.querySelectorAll('.dk-narr__label').length : 0,
+		};
+	})()`);
+	await b.eval(
+		`(() => { if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur(); window.scrollTo(0, 0); return 1; })()`,
+	);
+	const trail: FocusedThing[] = [];
+	let entered = false;
+	let firstTip = line.declared === 0;
+	for (let i = 0; i < 80; i++) {
+		await b.key(["Tab"]);
+		const f = await b.eval<FocusedThing>(`(() => {
+			const e = document.activeElement;
+			if (!e) return { inLine: false, tag: '', text: '', claim: null, label: false };
+			return {
+				inLine: !!e.closest('.dk-narr'),
+				tag: e.tagName.toLowerCase(),
+				text: (() => { const c = e.cloneNode(true); c.querySelectorAll('.dk-sr').forEach((x) => x.remove()); return c.textContent || ''; })(),
+				claim: e.getAttribute('data-claim'),
+				label: e.classList.contains('dk-narr__label'),
+			};
+		})()`);
+		if (f.inLine) {
+			entered = true;
+			trail.push(f);
+			if (!firstTip) {
+				firstTip = await b.waitFor(".dk-tip", 4_000);
+				if (!firstTip)
+					return { skip: "focusing the first claim did not open its tooltip" };
+			}
+		} else if (entered) break;
+	}
+	const report = checkTabStops(trail, line);
+	log(
+		`  tab stops: ${report.stops.length} of ${line.claims} claim phrase(s), ${line.labels} name(s) with no stop${report.problems.length > 0 ? `, ${report.problems.length} problem(s)` : ""}`,
+	);
+	if (report.problems.length > 0)
+		return { skip: `Tab stops: ${report.problems.join("; ")}` };
+	return undefined;
+}
+type Action = (
+	b: Browser | ChromeBrowser,
+	ctx: ActionContext,
+) => Promise<ActionResult>;
+
+/** What an action may need beyond the page: the server, and the project the section looks at. */
+interface ActionContext {
+	base: string;
+	/** Stop the server being photographed (the last thing a section may do). */
+	stopServer: () => Promise<void>;
+	project: string | null;
+	route: string;
+}
+
+/** Bring one of the desk's notes to the front through the Notes sheet (the owner's own path). */
+async function promoteNote(b: Browser | ChromeBrowser, words: string) {
+	if (!(await b.clickText("more can wait", "button")))
+		return { skip: "no folded notes on this desk" };
+	if (!(await b.waitFor(".dk-sheet", 5_000))) return { skip: "no sheet" };
+	const ok = await b.eval<boolean>(`(() => {
+		const btn = [...document.querySelectorAll('.dk-sheet button[aria-label^="Open:"]')]
+			.find((x) => (x.getAttribute('aria-label') || '').includes(${JSON.stringify(words)}));
+		if (!btn) return false;
+		btn.click();
+		return true;
+	})()`);
+	if (!ok) return { skip: `no note matching '${words}' in the sheet` };
+	await b.settle(500, 4_000);
+	return undefined;
+}
+
+const pointer = (type: string) =>
+	`(() => { const e = document.querySelector('.dk-hold__btn'); if (!e) return false; e.dispatchEvent(new PointerEvent('${type}', { bubbles: true, button: 0, pointerType: 'touch' })); return true; })()`;
 
 const ACTIONS: Record<string, Action> = {
+	...planActions(),
+	...chatActions(),
+	async openNotes(b) {
+		if (!(await b.clickText("more can wait", "button")))
+			return { skip: "no folded notes" };
+		if (!(await b.waitFor(".dk-sheet", 5_000))) return { skip: "no sheet" };
+		await b.settle(400, 4_000);
+		return undefined;
+	},
+	async noteBudget(b) {
+		return promoteNote(b, "spending limit");
+	},
+	async noteEnv(b) {
+		return promoteNote(b, "environment");
+	},
+	async noteReceipt(b) {
+		const s = await promoteNote(b, "spending limit");
+		if (s) return s;
+		if (!(await b.clickText("not this time", "button")))
+			return { skip: "no Not this time button" };
+		if (!(await b.waitFor(".dk-receipt", 8_000)))
+			return { skip: "no receipt appeared" };
+		await b.settle(400, 4_000);
+		return undefined;
+	},
+	/** A hold in progress: pointer down, a third of the way, ring part filled. */
+	async noteHolding(b) {
+		const s = await promoteNote(b, "environment");
+		if (s) return s;
+		// The shot is taken some time after this returns, so slow the hold down (this page only):
+		// the timer and the ring both take 3 s, and the picture shows it part way.
+		await b.eval(`(() => {
+			const st = window.setTimeout.bind(window);
+			window.setTimeout = (fn, ms, ...a) => st(fn, ms === 700 ? 3000 : ms, ...a);
+			const css = document.createElement('style');
+			css.textContent = '.dk-hold__arc{transition-duration:3s !important}';
+			document.head.append(css);
+		})()`);
+		if (!(await b.eval<boolean>(pointer("pointerdown"))))
+			return { skip: "no hold button (not a phone?)" };
+		await Bun.sleep(700);
+		return undefined;
+	},
+	/** The hold completes: the answer goes through and a receipt appears. */
+	async noteHoldDone(b) {
+		const s = await promoteNote(b, "spending limit");
+		if (s) return s;
+		if (!(await b.eval<boolean>(pointer("pointerdown"))))
+			return { skip: "no hold button (not a phone?)" };
+		const got = await b.waitFor(".dk-receipt", 6_000);
+		log(`  hold to approve: receipt ${got ? "appeared" : "did NOT appear"}`);
+		if (!got) return { skip: "the hold did not complete" };
+		await b.settle(400, 4_000);
+		return undefined;
+	},
+	/**
+	 * Hold to approve, driven through the browser's own input pipeline (mouse, touch and keyboard
+	 * events, not dispatched DOM events). Completion is a `brain.resolveDecision` request leaving the
+	 * page; the environment note's approval is refused by the server, so the note stays and the
+	 * sequences can run one after the other on it. Throws when any sequence misbehaves.
+	 */
+	async noteHoldChecks(b) {
+		if (!(b instanceof ChromeBrowser))
+			return { skip: "needs Chrome input events" };
+		const s = await promoteNote(b, "environment");
+		if (s) return s;
+		const calls = () =>
+			b.eval<number>(
+				`performance.getEntriesByType('resource').filter((r) => r.name.includes('brain.resolveDecision')).length`,
+			);
+		const centre = async (scroll = true) => {
+			const at = await b.eval<{ x: number; y: number } | null>(`(() => {
+				const e = document.querySelector('.dk-hold__btn');
+				if (!e) return null;
+				if (${scroll}) e.scrollIntoView({ block: 'center' });
+				const r = e.getBoundingClientRect();
+				return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+			})()`);
+			if (!at) throw new Error("HOLD-CHECK: no hold button");
+			return at;
+		};
+		const hint = () =>
+			b.eval<boolean>(
+				`document.querySelector('.dk-hold__hint')?.dataset.shown === 'true'`,
+			);
+		const results: string[] = [];
+		const expectCalls = async (name: string, before: number, add: number) => {
+			await Bun.sleep(700);
+			const got = (await calls()) - before;
+			const ok = got === add;
+			results.push(
+				`${ok ? "ok  " : "FAIL"} ${name}: ${got} request(s), wanted ${add}`,
+			);
+			if (!ok)
+				throw new Error(`HOLD-CHECK ${name}: ${got} request(s), wanted ${add}`);
+		};
+		try {
+			let n = await calls();
+			let at = await centre();
+			// 1. mouse: press, hold, release after it completed
+			await b.mouse("mouseMoved", at.x, at.y);
+			await b.mouse("mousePressed", at.x, at.y);
+			await Bun.sleep(950);
+			await b.mouse("mouseReleased", at.x, at.y);
+			await expectCalls("mouse hold completes", n, 1);
+			log(
+				`  hold: the note says: ${JSON.stringify(await b.eval<string | null>(`document.querySelector('.dk-note__error')?.textContent ?? null`))}`,
+			);
+			log(
+				`  hold: red toasts on screen: ${await b.eval<number>(`document.querySelectorAll('[data-tone="error"], .dk-toast[data-tone="error"]').length`)}`,
+			);
+			await Bun.sleep(600);
+
+			// 2. release early, the hint appears, then a retry completes
+			n = await calls();
+			at = await centre();
+			await b.mouse("mousePressed", at.x, at.y);
+			await Bun.sleep(250);
+			await b.mouse("mouseReleased", at.x, at.y);
+			await Bun.sleep(150);
+			if (!(await hint()))
+				throw new Error("HOLD-CHECK: no hint after an early release");
+			await expectCalls("early release does nothing", n, 0);
+			const again = await centre(false);
+			if (Math.abs(again.y - at.y) > 1)
+				throw new Error(
+					`HOLD-CHECK: the button moved ${again.y - at.y}px when the hint appeared`,
+				);
+			await b.mouse("mousePressed", again.x, again.y);
+			await Bun.sleep(950);
+			await b.mouse("mouseReleased", again.x, again.y);
+			await expectCalls("retry after an early release completes", n, 1);
+			await Bun.sleep(600);
+
+			// 3. a quick tap approves nothing
+			n = await calls();
+			at = await centre();
+			await b.mouse("mousePressed", at.x, at.y);
+			await Bun.sleep(30);
+			await b.mouse("mouseReleased", at.x, at.y);
+			await expectCalls("a quick tap approves nothing", n, 0);
+			await Bun.sleep(300);
+
+			// 4. keyboard: Enter held down
+			n = await calls();
+			await centre();
+			await b.eval(`document.querySelector('.dk-hold__btn').focus()`);
+			await b.keyEvent("down", "Enter");
+			await Bun.sleep(950);
+			await b.keyEvent("up", "Enter");
+			await expectCalls("keyboard hold completes", n, 1);
+			await Bun.sleep(600);
+
+			// 5. touch: a finger held down
+			n = await calls();
+			at = await centre();
+			await b.touch("touchStart", at.x, at.y);
+			await Bun.sleep(950);
+			await b.touch("touchEnd", at.x, at.y);
+			await expectCalls("touch hold completes", n, 1);
+		} finally {
+			for (const r of results) log(`  hold: ${r}`);
+		}
+		return undefined;
+	},
+	/** Two clicks at once on the same answer: the server must see one call. */
+	async noteDoubleClick(b) {
+		const s = await promoteNote(b, "environment");
+		if (s) return s;
+		const n = await b.eval<number>(`(async () => {
+			const before = performance.getEntriesByType('resource').filter((r) => r.name.includes('brain.resolveDecision')).length;
+			const btn = [...document.querySelectorAll('.dk-note button')].find((x) => x.textContent === 'Keep refusing');
+			if (!btn) return -1;
+			btn.click(); btn.click();
+			await new Promise((r) => setTimeout(r, 2500));
+			return performance.getEntriesByType('resource').filter((r) => r.name.includes('brain.resolveDecision')).length - before;
+		})()`);
+		log(`  double click: ${n} resolveDecision request(s)`);
+		if (n !== 1) return { skip: `double click sent ${n} requests` };
+		return undefined;
+	},
 	async waitBoard(b) {
 		await b.waitFor("main");
 		return undefined;
@@ -729,6 +1108,80 @@ const ACTIONS: Record<string, Action> = {
 		return clicked
 			? undefined
 			: { skip: "not available in this build (no board layout switch)" };
+	},
+	/**
+	 * Keyboard focus lands on the first claim phrase and its tooltip opens, as on hover. The page is
+	 * focused (focus emulation), so a focus-opened tip is real here. Fails the run when it is not.
+	 */
+	async focusClaim(b) {
+		const stops = await b.eval<number>(
+			`document.querySelectorAll('.dk-narr [tabindex="0"]').length`,
+		);
+		const before = await b.eval<boolean>("document.hasFocus()");
+		await b.eval(
+			`(() => { document.querySelector('.dk-narr .dk-claim')?.focus(); return 1; })()`,
+		);
+		const open = await b.waitFor(".dk-tip", 4_000);
+		if (!before)
+			log(
+				"  (page was not focused before; focus emulation is what makes this real)",
+			);
+		if (stops === 0) return { skip: "no focusable claim on this desk" };
+		if (!open) return { skip: "focusing a claim did not open its tooltip" };
+		log(`  focus: ${stops} Tab stop(s) in the line, tooltip open on focus`);
+		return undefined;
+	},
+	/**
+	 * The real Tab stops of the lead's line, in headless Chrome with focus emulation: Tab is pressed
+	 * from the top of the page until the line has been walked, and what held focus is checked
+	 * (`tabStops.ts`): one stop per claim phrase that opens something, none for plain words,
+	 * punctuation or names. The first stop's tip must open on focus. A failure fails the run.
+	 */
+	async tabStops(b) {
+		return countTabStops(b);
+	},
+	/** The same count on a desk whose lead is on hold. */
+	async pausedTabStops(b, ctx) {
+		const r = await ACTIONS.paused?.(b, ctx);
+		if (r) return r;
+		return countTabStops(b);
+	},
+	async openSheet(b) {
+		if (!(await b.clickText("show the screen", "button")))
+			return { skip: "no strip to open the screen from" };
+		await b.settle(400, 4_000);
+		return undefined;
+	},
+	/**
+	 * The desk loads and connects, then the daemon goes away. The app calls itself offline after
+	 * 30 s without contact; the capture moves the page's steered clock past that instead of waiting
+	 * for it, and then waits on the DOM, bounded, for the banner. When it does not appear the
+	 * section is skipped with what the banner said instead. The daemon is gone afterwards, so this
+	 * section is last, and a run takes ONE size and ONE theme of it.
+	 */
+	async offline(b, ctx) {
+		await b.settle();
+		await ctx.stopServer();
+		await b.eval("window.__shotsAdvance(31000)");
+		const banner = '.dk-banner[data-status="offline"]';
+		if (await b.waitFor(banner, OFFLINE_WAIT_MS)) return undefined;
+		const seen = await b.eval<string | null>(
+			`(() => { const n = document.querySelector('.dk-banner'); return n ? n.dataset.status + ': ' + n.textContent.trim().slice(0, 80) : null; })()`,
+		);
+		return {
+			skip: `the app did not say it was offline within ${OFFLINE_WAIT_MS / 1000} s of the clock passing 30 s (${seen ? `its banner said "${seen}"` : "no banner at all"})`,
+		};
+	},
+	/** The desk's lead is put on hold through the app's own procedure, then the page is read again. */
+	async paused(b, ctx) {
+		if (!ctx.project) return { skip: "no desk" };
+		await trpc(ctx.base, "brain.setPaused", {
+			project: ctx.project,
+			paused: true,
+		});
+		await b.goto(`${ctx.base}${ctx.route}`);
+		await b.settle();
+		return undefined;
 	},
 	async palette(b) {
 		await b.key(["Control", "k"]);
@@ -777,10 +1230,12 @@ async function capture(input: CaptureInput): Promise<{
 	const skipped: SkippedEntry[] = [];
 	const problems: string[] = [];
 	const skippedNames = new Set<string>();
-	const browser = new Browser();
+	const browser: Browser | ChromeBrowser = opts.chrome
+		? new ChromeBrowser()
+		: new Browser();
 	cleanups.push(() => browser.close());
 	await browser.launch({
-		binary: opts.firefox,
+		binary: opts.chrome ?? opts.firefox,
 		env: { TZ: "UTC", LANG: "en_US.UTF-8" },
 	});
 	await browser.goto(`${input.base}/login`);
@@ -788,98 +1243,168 @@ async function capture(input: CaptureInput): Promise<{
 	if (signedIn !== 200)
 		throw new Error(`the browser could not sign in: HTTP ${signedIn}`);
 
+	let daemonStopped = false;
+	let stoppedBy = "";
 	for (const section of input.sections) {
 		for (const theme of opts.themes) {
 			for (const size of sizesFor(section, opts.sizes)) {
 				if (skippedNames.has(section.name)) continue;
-				const route = resolvePath(section.path, input.ids);
-				const storage: Record<string, string> = {
-					...input.storage,
-					// `--theme dark|light` picks Lamp or Daylight.
-					"mfw:v3:light": theme === "dark" ? "lamp" : "day",
-					"mfw:v2:density": "comfortable",
-					"mfw:v2:sidebar": "expanded",
-					...section.storage,
-				};
-				await browser.setViewport(size.w, size.h, opts.scale);
-				await browser.setPreload(
-					`${process.env.MFW_SHOTS_NOFREEZE ? "" : freezeClockScript(input.clockMs)}\n${storageScript(storage)}`,
-				);
-				browser.takeIssues();
-				const status = await browser.goto(`${input.base}${route}`);
-				await browser.settle();
-				const missing = await browser.eval<boolean>(
-					`/\\b(page not found|not found)\\b/i.test(document.body.innerText) && document.body.innerText.length < 400`,
-				);
-				if (status === 404 || missing) {
-					if (section.optional) {
-						const reason =
-							"not available in this build (the route is not found)";
-						skipped.push({ name: section.name, title: section.title, reason });
-						skippedNames.add(section.name);
-						log(`  - ${section.name}: ${reason}`);
-						continue;
-					}
-					problems.push(`${section.name}: ${route} is not found`);
+				if (daemonStopped) {
+					const reason = `the daemon was stopped by an earlier section (${stoppedBy}), nothing is left to photograph`;
+					skipped.push({ name: section.name, title: section.title, reason });
+					skippedNames.add(section.name);
+					log(`  - ${section.name}: ${reason}`);
+					continue;
 				}
-				if (section.action) {
-					const action = ACTIONS[section.action];
-					if (!action) throw new Error(`unknown action '${section.action}'`);
-					const r = await action(browser);
-					await browser.settle(500, 10_000);
-					if (r?.skip) {
+				try {
+					const route = resolvePath(section.path, input.ids);
+					const storage: Record<string, string> = {
+						...input.storage,
+						// `--theme dark|light` picks Lamp or Daylight.
+						"mfw:v3:light": theme === "dark" ? "lamp" : "day",
+						"mfw:v2:density": "comfortable",
+						"mfw:v2:sidebar": "expanded",
+						...section.storage,
+					};
+					await browser.setViewport(size.w, size.h, opts.scale);
+					await browser.setPreload(
+						`${section.steeredClock ? steerClockScript() : process.env.MFW_SHOTS_NOFREEZE || section.realClock ? "" : freezeClockScript(input.clockMs)}\n${storageScript(storage)}`,
+					);
+					browser.takeIssues();
+
+					const status = await browser.goto(`${input.base}${route}`);
+					await browser.settle();
+					const missing = await browser.eval<boolean>(
+						`/\\b(page not found|not found)\\b/i.test(document.body.innerText) && document.body.innerText.length < 400`,
+					);
+					if (status === 404 || missing) {
 						if (section.optional) {
+							const reason =
+								"not available in this build (the route is not found)";
 							skipped.push({
 								name: section.name,
 								title: section.title,
-								reason: r.skip,
+								reason,
 							});
 							skippedNames.add(section.name);
-							log(`  - ${section.name}: ${r.skip}`);
+							log(`  - ${section.name}: ${reason}`);
 							continue;
 						}
-						problems.push(`${section.name}: ${r.skip}`);
+						problems.push(`${section.name}: ${route} is not found`);
 					}
-				}
-				if (section.waitFor && !(await browser.waitFor(section.waitFor))) {
-					problems.push(`${section.name}: '${section.waitFor}' never appeared`);
-				}
-				if (section.full) {
-					const height = await browser.eval<number>(
-						"Math.max(document.documentElement.scrollHeight, ...[...document.querySelectorAll('main, [data-scroll], .overflow-auto, .overflow-y-auto')].map((e) => e.scrollHeight))",
-					);
-					await browser.setViewport(
-						size.w,
-						Math.min(Math.max(height, size.h), 4000),
-						opts.scale,
-					);
-					await browser.settle(500, 8_000);
-				}
-				// MFW_SHOTS_HOVER="<css selector>": hover that element before the shot
-				// (to look at a tooltip); the file name gains a `-hover` suffix.
-				const hoverSel = process.env.MFW_SHOTS_HOVER;
-				if (hoverSel && !(await browser.hover(hoverSel))) {
-					log(`  (hover: nothing matches ${hoverSel} on ${section.name})`);
-				}
-				await Bun.sleep(250);
-				const file = fileName(section.name, theme, size);
-				await browser.screenshot(join(input.outDir, file));
-				for (const issue of browser.takeIssues()) {
+					if (section.action) {
+						const action = ACTIONS[section.action];
+						if (!action) throw new Error(`unknown action '${section.action}'`);
+						const r = await action(browser, {
+							base: input.base,
+							stopServer: async () => {
+								daemonStopped = true;
+								stoppedBy = section.name;
+								await input.stopServer();
+							},
+							project: section.project
+								? (input.ids.projects[section.project] ?? null)
+								: null,
+							route,
+						});
+						await browser.settle(500, 10_000);
+						if (r?.skip) {
+							if (section.optional) {
+								skipped.push({
+									name: section.name,
+									title: section.title,
+									reason: r.skip,
+								});
+								skippedNames.add(section.name);
+								log(`  - ${section.name}: ${r.skip}`);
+								continue;
+							}
+							problems.push(`${section.name}: ${r.skip}`);
+						}
+					}
+					if (section.waitFor && !(await browser.waitFor(section.waitFor))) {
+						problems.push(
+							`${section.name}: '${section.waitFor}' never appeared`,
+						);
+					}
+					const wholePage =
+						section.full &&
+						(section.fullPage || opts.fullPage) &&
+						browser instanceof ChromeBrowser;
+					if (section.full && !wholePage) {
+						const height = await browser.eval<number>(
+							"Math.max(document.documentElement.scrollHeight, ...[...document.querySelectorAll('main, [data-scroll], .overflow-auto, .overflow-y-auto')].map((e) => e.scrollHeight))",
+						);
+						if (height > MAX_FULL_CSS_PX)
+							log(
+								`  (${section.name}: ${height} css px is taller than the ${MAX_FULL_CSS_PX} cap; --chrome with --full-page photographs it whole)`,
+							);
+						await browser.setViewport(
+							size.w,
+							Math.min(Math.max(height, size.h), MAX_FULL_CSS_PX),
+							opts.scale,
+						);
+						await browser.settle(500, 8_000);
+					}
+					// MFW_SHOTS_HOVER="<css selector>": hover that element before the shot
+					// (to look at a tooltip); the file name gains a `-hover` suffix.
+					const hoverSel = process.env.MFW_SHOTS_HOVER;
+					if (hoverSel && !(await browser.hover(hoverSel))) {
+						log(`  (hover: nothing matches ${hoverSel} on ${section.name})`);
+					}
+					await Bun.sleep(250);
+					const file = fileName(section.name, theme, size);
+					const files =
+						wholePage && browser instanceof ChromeBrowser
+							? (
+									await browser.screenshotFullPage(join(input.outDir, file))
+								).map((f) => basename(f))
+							: [file];
+					if (!(wholePage && browser instanceof ChromeBrowser))
+						await browser.screenshot(join(input.outDir, file));
+					let expectedDrops = 0;
+					for (const issue of browser.takeIssues()) {
+						// The daemon was stopped on purpose: its open streams ending is the state being photographed.
+						if (
+							section.action === "offline" &&
+							issue.kind === "fetch" &&
+							/ERR_(INCOMPLETE_CHUNKED_ENCODING|CONNECTION_(REFUSED|RESET|CLOSED)|EMPTY_RESPONSE)/.test(
+								issue.text,
+							)
+						) {
+							expectedDrops++;
+							continue;
+						}
+						problems.push(
+							`${section.name} (${theme}, ${sizeName(size)}): ${issue.kind}: ${issue.text}`,
+						);
+					}
+					if (expectedDrops > 0)
+						log(
+							`  (${expectedDrops} stream(s) dropped with the daemon, expected)`,
+						);
+					for (const f of files) {
+						entries.push({
+							name: section.name,
+							title: section.title,
+							path: f,
+							file: f,
+							viewport: size,
+							scale: opts.scale,
+							theme,
+							route,
+						});
+						log(`  ${f}`);
+					}
+				} catch (e) {
+					// One section failing is reported and the batch goes on.
 					problems.push(
-						`${section.name} (${theme}, ${sizeName(size)}): ${issue.kind}: ${issue.text}`,
+						`${section.name} (${theme}, ${sizeName(size)}): ${e instanceof Error ? e.message : String(e)}`,
+					);
+					log(
+						`  ! ${section.name}: ${e instanceof Error ? e.message : String(e)}`,
 					);
 				}
-				entries.push({
-					name: section.name,
-					title: section.title,
-					path: file,
-					file,
-					viewport: size,
-					scale: opts.scale,
-					theme,
-					route,
-				});
-				log(`  ${file}`);
 			}
 		}
 	}

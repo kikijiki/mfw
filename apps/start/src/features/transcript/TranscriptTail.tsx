@@ -24,7 +24,7 @@ export function tailItems(
  * The live tail inside `RunConsole` (dock rows, the task panel).
  *
  * Same data path as the full viewer: one `runs.entries` snapshot plus the
- * `live.runOutput` delta stream, rendered dense and pinned to the bottom. It
+ * `runOutput` topic of the live stream, rendered dense and pinned to the bottom. It
  * shows the last few entries because that is what answers "is it stuck?";
  * the full transcript is one click away and does not need to be loaded twice.
  * Mount it only while it is visible: each mounted tail holds one stream.

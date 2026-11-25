@@ -37,6 +37,9 @@ worktrees/
 
 # skills installed for other agent CLIs by `mfw board skill install` (generated)
 /.agents/
+# written by the board skill installer (and the tests that exercise it) when run from a checkout
+/.opencode/
+/.pi/
 
 # editor / os
 .DS_Store

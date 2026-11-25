@@ -409,8 +409,17 @@ const MARKS: Record<ClaimAuthor, string> = {
 	agent: "(agent says, no host record)",
 	records: "(claimed, no host record)",
 };
-const MARK_AHEAD =
-	/^\s*\((?:brain's claim|agent says|claimed), no host record\)/;
+/**
+ * A strong word is covered by a marker straight after it, or by the one marker
+ * that closes a run of strong words joined by "and", "or" or commas ("verified
+ * and passing (claimed, no host record)"): one marker per run, not per word.
+ */
+const RUN_JOIN = "\\s*(?:,\\s*(?:(?:and|or)\\s+)?|(?:and|or)\\s+)";
+const MARK_AHEAD = new RegExp(
+	`^(?:${RUN_JOIN}(?:${STRONG_WORDS.join("|")})(?![\\p{L}\\p{N}_]))*\\s*\\((?:brain's claim|agent says|claimed), no host record\\)`,
+	"u",
+);
+const ONLY_JOIN = new RegExp(`^${RUN_JOIN}$`, "u");
 
 const NEGATORS = new Set([
 	"not",
@@ -669,7 +678,8 @@ export function guardText(
 ): GuardResult {
 	const { folded, map } = foldText(text);
 	const findings: GuardFinding[] = [];
-	const inserts: number[] = [];
+	/** An unbacked word: where a marker would go after it, and where it starts and ends in the folded text. */
+	const unbacked: { at: number; from: number; to: number }[] = [];
 	for (const [start, stop] of sentenceSpans(folded)) {
 		const raw = folded.slice(start, stop);
 		const question = /\?+\s*$/.test(raw);
@@ -698,9 +708,23 @@ export function guardText(
 				findings.push({ word, index, outcome: "backed" });
 			} else {
 				findings.push({ word, index, outcome: "annotated" });
-				inserts.push(map[start + end] ?? text.length);
+				unbacked.push({
+					at: map[start + end] ?? text.length,
+					from: start + at,
+					to: start + end,
+				});
 			}
 		}
+	}
+	// One marker per run: a word whose successor is the next unbacked word, joined only by
+	// "and", "or" or a comma, leaves the marker to the last of the run. Every word is still
+	// annotated (covered by that marker), so none can read as fact.
+	const inserts: number[] = [];
+	for (const [i, u] of unbacked.entries()) {
+		const next = unbacked[i + 1];
+		const joined =
+			next !== undefined && ONLY_JOIN.test(folded.slice(u.to, next.from));
+		if (!joined) inserts.push(u.at);
 	}
 	if (inserts.length === 0) return { text, changed: false, findings };
 	let out = "";

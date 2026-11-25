@@ -14,6 +14,7 @@ import { holdsRouter } from "./router/holds.ts";
 import { hostResourcesRouter } from "./router/host-resources.ts";
 import { hostsRouter } from "./router/hosts.ts";
 import { inboxRouter } from "./router/inbox.ts";
+import { leadRouter } from "./router/lead.ts";
 import { liveRouter } from "./router/live.ts";
 import { nodeRouter } from "./router/node.ts";
 import { openrouterAccountRouter } from "./router/openrouter-account.ts";
@@ -54,6 +55,7 @@ export const appRouter = createTRPCRouter({
 	inbox: inboxRouter,
 	system: systemRouter,
 	projects: projectsRouter,
+	lead: leadRouter,
 	live: liveRouter,
 	hostResources: hostResourcesRouter,
 	hosts: hostsRouter,

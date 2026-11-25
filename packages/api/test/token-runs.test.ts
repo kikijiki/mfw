@@ -1,16 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import type { TokenPrincipal } from "@mfw/daemon/auth/service";
 import type { Orchestrator, ProjectServices } from "@mfw/daemon/services";
-import { appRouter } from "../src/root.ts";
-import { createCallerFactory, type TokenAuditSink } from "../src/trpc.ts";
+import { callerFor, openLive } from "./live-harness.ts";
 
 /** `runs:act` covers task runs. The brain's and other internal runs are not its. */
 
-const audit: TokenAuditSink = {
-	begin: async () => 1,
-	finish: async () => {},
-	refuse: async () => {},
-};
 const project = "demo";
 const OTHER_KINDS = ["brain", "plan", "action", "import", "repair"];
 
@@ -55,22 +49,18 @@ function fixture() {
 		list: () => [svc],
 		get: () => svc,
 	} as unknown as Orchestrator;
-	const factory = createCallerFactory(appRouter);
-	const token = factory({
-		orchestrator,
-		tokenAudit: audit,
-		principal: {
-			kind: "token",
-			id: "token:t1",
-			tokenId: "t1",
-			name: "ci",
-			scopes: ["runs:act"],
-			project: null,
-		} satisfies TokenPrincipal,
-	});
-	const owner = factory({
-		orchestrator,
-		principal: { kind: "owner", id: "o1", sessionId: "s1" },
+	const token = callerFor(orchestrator, {
+		kind: "token",
+		id: "token:t1",
+		tokenId: "t1",
+		name: "ci",
+		scopes: ["runs:act", "status:read"],
+		project: null,
+	} satisfies TokenPrincipal);
+	const owner = callerFor(orchestrator, {
+		kind: "owner",
+		id: "o1",
+		sessionId: "s1",
 	});
 	return { token, owner, reads, stops };
 }
@@ -102,11 +92,22 @@ describe("a token and a run that is not a task run", () => {
 			expect(f.stops).toEqual([]);
 		});
 
-		test(`live.runOutput refuses a ${kind} run`, async () => {
+		test(`the runOutput topic refuses a ${kind} run`, async () => {
 			const f = fixture();
+			const live = await openLive(f.token);
 			await expect(
-				f.token.live.runOutput({ project, runId }),
+				live.set([
+					{
+						kind: "runOutput",
+						key: "k",
+						project,
+						runId,
+						file: "events.jsonl",
+						offset: 0,
+					},
+				]),
 			).rejects.toMatchObject({ code: "NOT_FOUND" });
+			await live.close();
 		});
 	}
 
@@ -133,7 +134,18 @@ describe("a task run", () => {
 		expect(f.reads).toEqual([runId]);
 		await f.token.runs.stop({ project, runId });
 		expect(f.stops).toEqual([runId]);
-		await f.token.live.runOutput({ project, runId });
+		const live = await openLive(f.token);
+		await live.set([
+			{
+				kind: "runOutput",
+				key: "k",
+				project,
+				runId,
+				file: "events.jsonl",
+				offset: 0,
+			},
+		]);
+		await live.close();
 	});
 });
 

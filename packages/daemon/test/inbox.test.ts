@@ -21,6 +21,7 @@ import { RunRegistry } from "../src/run-registry.ts";
 import { SessionService } from "../src/session.ts";
 import type { TaskService } from "../src/task-service.ts";
 import { makeTasks } from "./fixtures/board.ts";
+import { installPlainCardCheck } from "./support/plain-card.ts";
 
 interface F {
 	root: string;
@@ -29,6 +30,8 @@ interface F {
 	setMainRed: (causeTaskId?: string) => Promise<void>;
 	cleanup: () => Promise<void>;
 }
+
+const seenKinds = installPlainCardCheck();
 
 async function fixture(): Promise<F> {
 	const root = await mkdtemp(join(tmpdir(), "mfw-inbox-"));
@@ -1037,5 +1040,20 @@ describe("inbox: the brain needs a person", () => {
 			(await inbox.list()).filter((i) => i.kind.startsWith("brain")),
 		).toEqual([]);
 		await f.cleanup();
+	});
+});
+
+describe("the real inbox put a plain card on these kinds", () => {
+	test("the seeded tests above reached the kinds that were only hand-made in lead-cards", () => {
+		for (const kind of [
+			"auth_hold",
+			"brain_stuck",
+			"draft_failed",
+			"ownership_conflict",
+			"failed_run",
+			"sweep_infra",
+			"followups",
+		])
+			expect(seenKinds.has(kind)).toBe(true);
 	});
 });

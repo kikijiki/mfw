@@ -225,7 +225,7 @@ export interface ColumnViewOptions {
  * The tasks a column shows after its menu. Pure and stable: with both
  * switches off the input is returned in order, untouched.
  */
-export function columnView<T extends { statusChangedAt?: unknown }>(
+export function columnView<T extends { updatedAt?: unknown }>(
 	tasks: readonly T[],
 	options: ColumnViewOptions,
 	signals: {
@@ -239,8 +239,9 @@ export function columnView<T extends { statusChangedAt?: unknown }>(
 	}
 	if (options.byActivity) {
 		const changed = (t: T) => {
-			const v = t.statusChangedAt;
+			const v = t.updatedAt;
 			if (v instanceof Date) return v.getTime();
+			if (typeof v === "string") return Date.parse(v) || 0;
 			return typeof v === "number" ? v : 0;
 		};
 		out = out

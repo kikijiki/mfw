@@ -12,7 +12,7 @@ import { guardRequest, REQUEST_KEY_HEADER } from "./auth-guard";
 import { serveTrpc } from "./trpc-handler";
 
 /**
- * LEAD-PLAN §7: an open `live.events` stream ends with its credential. The
+ * LEAD-PLAN §7: the ONE `live.stream` ends with its credential, whatever topics it carries. The
  * REAL procedure runs here (the router, the transport wrapper and the real
  * AuthService); only the project behind it is a stub bus. For every way a
  * credential can stop being valid, the stream must end within a bounded time
@@ -51,8 +51,8 @@ const orchestrator = (async () => ({
 	get: () => project,
 })) as unknown as () => Promise<Orchestrator>;
 
-const INPUT = `?input=${encodeURIComponent(JSON.stringify({ json: { project: "p", sinceSeq: 0 } }))}`;
-const URL_ = `${ORIGIN}/api/trpc/live.events${INPUT}`;
+const URL_ = `${ORIGIN}/api/trpc/live.stream`;
+const SUBSCRIBE = `${ORIGIN}/api/trpc/live.subscribe`;
 
 beforeEach(async () => {
 	dir = mkdtempSync(join(tmpdir(), "mfw-live-revoke-"));
@@ -72,10 +72,7 @@ afterEach(() => {
 	rmSync(dir, { recursive: true, force: true });
 });
 
-async function open(headers: Record<string, string>, bearer = false) {
-	const req = new Request(URL_, {
-		headers: { host: "localhost:7777", ...headers },
-	});
+async function send(req: Request, bearer: boolean) {
 	return serveTrpc(
 		req,
 		await guardRequest(req, {
@@ -89,6 +86,21 @@ async function open(headers: Record<string, string>, bearer = false) {
 	);
 }
 
+async function open(headers: Record<string, string>, bearer = false) {
+	const res = await send(
+		new Request(URL_, { headers: { host: "localhost:7777", ...headers } }),
+		bearer,
+	);
+	credentials.set(res, { headers, bearer });
+	return res;
+}
+
+/** The headers a stream was opened with, so its topics are set as the same caller. */
+const credentials = new WeakMap<
+	Response,
+	{ headers: Record<string, string>; bearer: boolean }
+>();
+
 const asOwner = (s: IssuedSession) => ({
 	cookie: `mfw_session=${s.token}`,
 	[REQUEST_KEY_HEADER]: s.requestKey,
@@ -96,6 +108,12 @@ const asOwner = (s: IssuedSession) => ({
 
 const event = (seq: number) =>
 	({ seq, ts: seq, type: "x", payload: {} }) as unknown as StoredEvent;
+
+/** A read that timed out is still waiting: the next drain must take its chunk, not lose it. */
+const waiting = new WeakMap<
+	ReadableStreamDefaultReader<Uint8Array>,
+	ReturnType<ReadableStreamDefaultReader<Uint8Array>["read"]>
+>();
 
 /** Read until the stream is done or `ms` pass. Returns what arrived and whether it ended. */
 async function drain(
@@ -106,11 +124,14 @@ async function drain(
 	let text = "";
 	const deadline = Date.now() + ms;
 	while (Date.now() < deadline) {
+		const read = waiting.get(reader) ?? reader.read();
+		waiting.set(reader, read);
 		const r = await Promise.race([
-			reader.read(),
+			read,
 			Bun.sleep(Math.max(1, deadline - Date.now())).then(() => null),
 		]);
 		if (r === null) break;
+		waiting.delete(reader);
 		if (r.done) return { text, ended: true };
 		text += dec.decode(r.value);
 	}
@@ -121,12 +142,40 @@ async function started(res: Response) {
 	expect(res.status).toBe(200);
 	expect(res.headers.get("content-type")).toContain("text/event-stream");
 	const reader = (res.body as ReadableStream<Uint8Array>).getReader();
-	// The stream is live: a published event arrives.
+	// hello names the stream; the topics are then set as the same credential.
+	const hello = await drain(reader, 300);
+	const streamId = /"streamId":"([^"]+)"/.exec(hello.text)?.[1];
+	expect(streamId).toBeDefined();
+	const who = credentials.get(res) as {
+		headers: Record<string, string>;
+		bearer: boolean;
+	};
+	const set = await send(
+		new Request(SUBSCRIBE, {
+			method: "POST",
+			headers: {
+				host: "localhost:7777",
+				origin: ORIGIN,
+				"content-type": "application/json",
+				...who.headers,
+			},
+			body: JSON.stringify({
+				json: {
+					streamId,
+					topics: [{ kind: "events", key: "e", project: "p", sinceSeq: 0 }],
+				},
+			}),
+		}),
+		who.bearer,
+	);
+	expect(set.status).toBe(200);
+	// The stream is live: a published event arrives, tagged with its topic.
 	for (let i = 0; i < 100 && subscribers === 0; i++) await Bun.sleep(10);
 	expect(subscribers).toBe(1);
 	publish(event(1));
 	const first = await drain(reader, 300);
 	expect(first.text).toContain('"seq":1');
+	expect(first.text).toContain('"topic":"e"');
 	return reader;
 }
 
@@ -144,7 +193,7 @@ async function expectEnds(reader: ReadableStreamDefaultReader<Uint8Array>) {
 	expect(auth.watchedStreams).toBe(0);
 }
 
-describe("live.events ends with the owner's session", () => {
+describe("live.stream ends with the owner's session", () => {
 	test("sign-out", async () => {
 		const reader = await started(await open(asOwner(session)));
 		await auth.logout(session.token);
@@ -177,9 +226,13 @@ describe("live.events ends with the owner's session", () => {
 	});
 });
 
-describe("live.events ends with an API token", () => {
+describe("live.stream ends with an API token", () => {
 	const mint = () =>
-		auth.createToken({ name: "t", scopes: ["board:read"], project: "p" });
+		auth.createToken({
+			name: "t",
+			scopes: ["status:read", "board:read"],
+			project: "p",
+		});
 
 	test("revoking the token", async () => {
 		const t = await mint();

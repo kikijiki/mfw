@@ -1,9 +1,10 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 
 import { Button } from "~/components/ui/button";
 import { ConfirmDialog } from "../../components/ConfirmDialog";
 import { Panel } from "../../components/Page";
+import { useAllTasks } from "../../lib/tasks";
 import { useToast } from "../../lib/toast";
 import type { RouterOutputs } from "../../lib/trpc";
 import { useTRPC } from "../../lib/trpc";
@@ -28,7 +29,7 @@ export function WipeBoard({ project }: { project: string }) {
 	const { toast } = useToast();
 	const [open, setOpen] = useState(false);
 
-	const tasks = useQuery(trpc.tasks.list.queryOptions({ project }));
+	const tasks = useAllTasks(project);
 	const taskIds = tasks.data?.map((t) => t.id) ?? [];
 
 	const wipe = useMutation(

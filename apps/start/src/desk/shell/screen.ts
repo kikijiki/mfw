@@ -21,6 +21,12 @@ import { scaffoldEnabled } from "./scaffold-flag";
 
 export const SCAFFOLD_PREFIX = "/_scaffold";
 
+/** The primitives catalog's address: a page of its own, not a screen, and present only while scaffolds are. */
+export const CATALOG_PATH = `${SCAFFOLD_PREFIX}/catalog`;
+export function isCatalogPath(pathname: string): boolean {
+	return pathname.replace(/\/$/, "").endsWith(CATALOG_PATH);
+}
+
 export interface BoardSearch extends NodeSearch {
 	q?: string;
 	label?: string;
@@ -46,7 +52,18 @@ export type Screen =
 	| { kind: "home" }
 	| { kind: "capacity"; tab: CapacityTab }
 	| { kind: "settings"; tab?: string }
-	| { kind: "plan" }
+	/**
+	 * The plan and where it is looking, so Back and Forward move inside it and a
+	 * drill-in can be linked: the epics lens (`epic` is the container opened),
+	 * the cards near one card, and an open fold.
+	 */
+	| {
+			kind: "plan";
+			lens?: "epics";
+			focus?: string;
+			around?: string;
+			expand?: "done" | "parked";
+	  }
 	| { kind: "board"; search: BoardSearch }
 	| { kind: "timeline"; search: NodeSearch }
 	| { kind: "task"; id: string; tab?: string; t?: string }
@@ -196,6 +213,17 @@ function boardSearchOf(s: Record<string, unknown>): BoardSearch {
 	};
 }
 
+/** The plan's view from its search: `?lens=epics&epic=ID`, `?near=ID`, `?fold=done|parked`. Anything else is the plain plan. */
+function planOf(s: Record<string, unknown>): Screen {
+	const near = str(s.near, 200);
+	if (near) return { kind: "plan", around: near };
+	// `epic` is what the plan writes; `focus` (the name of the `lead.plan` input) is read too, so either link works.
+	const focus = str(s.epic, 200) ?? str(s.focus, 200);
+	const lens = s.lens === "epics" || focus ? ("epics" as const) : undefined;
+	const fold = s.fold === "done" || s.fold === "parked" ? s.fold : undefined;
+	return compact({ kind: "plan" as const, lens, focus, expand: fold });
+}
+
 /** Drop `undefined` keys so equal screens compare equal. */
 function compact<T extends object>(o: T): T {
 	return Object.fromEntries(
@@ -245,7 +273,7 @@ export function placeOf(pathname: string, search?: SearchInput): Place {
 	const project = second;
 	const [section, arg, ...more] = rest;
 	const on = (screen: Screen) => at(screen, project);
-	if (section === undefined) return on({ kind: "plan" });
+	if (section === undefined) return on(planOf(s));
 	switch (section) {
 		case "board":
 			if (arg !== undefined) return NOT_FOUND;
@@ -381,7 +409,12 @@ function plainHref(screen: Screen, project?: string | null): string {
 		case "settings":
 			return `${href.settings()}${query({ tab: screen.tab })}`;
 		case "plan":
-			return href.project(need(project, screen));
+			return `${href.project(need(project, screen))}${query({
+				lens: screen.around ? undefined : screen.lens,
+				epic: screen.around ? undefined : screen.focus,
+				near: screen.around,
+				fold: screen.around ? undefined : screen.expand,
+			})}`;
 		case "board":
 			return href.board(need(project, screen), screen.search);
 		case "timeline":

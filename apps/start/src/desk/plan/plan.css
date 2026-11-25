@@ -1,0 +1,813 @@
+/*
+ * The plan screen (LEAD-PLAN P1.4; prototype `style.css` "route" and the scale
+ * variant's `scale.css`). Colours come from the surface roles only: this lives
+ * on the chalk screen, so --surf-fg is chalk, --surf-alive is the sun and
+ * --surf-need is the warm "needs you". State is NEVER colour alone: every
+ * state has its own shape (see `STATE_LOOK`), and the words are printed.
+ */
+
+.dk-plan {
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+	height: 100%;
+	min-height: 600px;
+}
+
+/* Words someone else wrote, inside a sentence: a quotation, never the lead's voice. */
+.dk-said {
+	quotes: "\201C" "\201D";
+	font-style: italic;
+}
+
+/* ---- the goal ---- */
+.dk-plan__goal {
+	padding: 2px 0 0;
+}
+.dk-plan__kicker {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	margin: 0;
+	padding: 0;
+	border: 0;
+	background: none;
+	color: var(--surf-fg2);
+	font: inherit;
+	font-style: italic;
+	font-size: var(--fs-m);
+	cursor: pointer;
+}
+.dk-plan__kicker:hover,
+.dk-plan__kicker:focus-visible {
+	color: var(--surf-fg);
+}
+.dk-plan__title {
+	margin: 0;
+	font-weight: 400;
+	font-size: var(--fs-3xl);
+	line-height: 1.12;
+	overflow-wrap: anywhere;
+}
+
+/* ---- the bar: lens, find, zoom ---- */
+.dk-plan__bar {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 10px 16px;
+	position: relative;
+	z-index: 2;
+}
+.dk-plan__spacer {
+	flex: 1 1 0;
+}
+.dk-plan__zoom {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	border: 0;
+	margin: 0;
+	padding: 0;
+	min-width: 0;
+}
+.dk-plan__zb {
+	border: 1px solid var(--surf-line, currentColor);
+	border-radius: 50%;
+	width: 28px;
+	height: 28px;
+}
+.dk-plan__zv {
+	min-width: 42px;
+	text-align: center;
+	color: var(--surf-fg2);
+	font-size: var(--fs-s);
+}
+
+/* ---- find ---- */
+.dk-pfind {
+	position: relative;
+	flex: 1 1 180px;
+	max-width: 300px;
+	min-width: 160px;
+}
+.dk-pfind__list {
+	position: absolute;
+	top: 100%;
+	left: 0;
+	z-index: 25;
+	min-width: min(430px, 86vw);
+	margin: 4px 0 0;
+	padding: 5px;
+	list-style: none;
+	background: var(--paper);
+	color: var(--ink);
+	border: 1px solid var(--line);
+	border-radius: var(--r-m);
+	box-shadow: var(--shadow);
+}
+.dk-pfind__hit {
+	display: block;
+	width: 100%;
+	text-align: left;
+	padding: 7px 9px;
+	border: 0;
+	border-radius: var(--r-s);
+	background: none;
+	color: inherit;
+	font: inherit;
+	cursor: pointer;
+}
+.dk-pfind__hit:hover,
+.dk-pfind__hit:focus-visible {
+	background: var(--room2);
+}
+.dk-pfind__hit b {
+	font-weight: 400;
+	display: block;
+	overflow-wrap: anywhere;
+}
+.dk-pfind__hit small,
+.dk-pfind__none {
+	display: block;
+	color: var(--ink2);
+	font-size: var(--fs-s);
+}
+.dk-pfind__none {
+	padding: 7px 9px;
+	font-style: italic;
+}
+
+/* ---- breadcrumb ---- */
+.dk-plan__crumbs {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: baseline;
+	gap: 2px 4px;
+	color: var(--surf-fg2);
+	font-size: var(--fs-m);
+}
+.dk-plan__crumbs button {
+	border: 0;
+	background: none;
+	padding: 4px 2px;
+	color: var(--surf-fg);
+	font: inherit;
+	text-decoration: underline;
+	text-decoration-color: var(--surf-fg3);
+	text-underline-offset: 3px;
+	cursor: pointer;
+}
+.dk-plan__crumbs button:hover {
+	text-decoration-color: var(--surf-fg);
+}
+.dk-plan__crumbs button:focus-visible {
+	outline: 2px solid var(--surf-focus);
+	outline-offset: 1px;
+}
+
+/* ---- the canvas ---- */
+.dk-plan__canvas {
+	flex: 1 1 340px;
+	min-height: 240px;
+	overflow: auto;
+	border-radius: var(--r-m);
+	/* room under the last row, so it scrolls fully clear of the fade */
+	padding-bottom: 44px;
+	scrollbar-width: thin;
+	scrollbar-color: var(--surf-fg3) transparent;
+}
+.dk-plan__canvas[data-more] {
+	mask-image: linear-gradient(to bottom, #000 calc(100% - 34px), transparent);
+}
+.dk-plan__canvas[data-phone] {
+	overflow: visible;
+	min-height: 0;
+}
+.dk-plan__foot {
+	margin: 0;
+	color: var(--surf-fg2);
+	font-style: italic;
+	font-size: var(--fs-s);
+}
+.dk-plan__empty {
+	min-height: 240px;
+}
+
+/* ---- the route ---- */
+.dk-route {
+	display: block;
+	max-width: none;
+	overflow: visible;
+}
+.dk-route__edge {
+	fill: none;
+	stroke: var(--surf-fg3);
+	stroke-width: 1.5;
+	stroke-dasharray: 4 5;
+	opacity: 0.45;
+}
+.dk-route__edge[data-long] {
+	opacity: 0.18;
+}
+.dk-route__edge[data-done] {
+	stroke: var(--surf-fg2);
+	stroke-dasharray: none;
+	opacity: 0.85;
+}
+.dk-route__edge[data-done][data-long] {
+	opacity: 0.22;
+}
+.dk-route__edge[data-active] {
+	stroke: var(--surf-alive);
+	stroke-dasharray: none;
+	opacity: 1;
+}
+.dk-route__edge[data-hot] {
+	opacity: 1;
+	stroke: var(--surf-fg2);
+	stroke-width: 2;
+}
+/* Many links: only the ones of the card pointed at, focused or open are drawn; the rest are a faint trace. */
+.dk-route[data-dense] .dk-route__edge:not([data-hot]):not([data-active]) {
+	opacity: 0.07;
+}
+.dk-route__edge[data-self] {
+	stroke-dasharray: 3 3;
+}
+
+.dk-pn {
+	cursor: pointer;
+	outline: none;
+}
+.dk-pn.dk-mo {
+	animation: dk-pn-in var(--t-arrive) var(--ease-settle) both;
+	transition: transform var(--t-move) var(--ease-move);
+}
+.dk-pn__hit {
+	fill: transparent;
+	stroke: transparent;
+	rx: 12;
+}
+.dk-pn:focus-visible .dk-pn__hit {
+	stroke: var(--surf-focus);
+	stroke-width: 2;
+}
+.dk-pn[data-selected] .dk-pn__hit {
+	stroke: var(--surf-fg3);
+	stroke-width: 1;
+	stroke-dasharray: 3 4;
+}
+.dk-pn__mark {
+	transform-box: fill-box;
+	transform-origin: center;
+}
+.dk-pn.dk-mo .dk-pn__mark {
+	animation: dk-pn-swap var(--t-move) var(--ease-settle);
+}
+.dk-pn text {
+	fill: var(--surf-fg);
+	font-size: 14.5px;
+	text-anchor: middle;
+	paint-order: stroke;
+	stroke: var(--surf-ground);
+	stroke-width: 4px;
+	stroke-linejoin: round;
+}
+.dk-pn .dk-pn__sub {
+	fill: var(--surf-fg2);
+	font-size: 13px; /* x0.85 at the smallest automatic zoom = 11px */
+	font-style: italic;
+}
+
+/* the marks: a shape per state (the same selectors dress the beads and the phone path) */
+.dk-pn__dot {
+	fill: var(--surf-fg);
+	stroke: var(--surf-fg);
+	stroke-width: 1.2;
+}
+[data-state="live"] .dk-pn__dot {
+	fill: var(--sun);
+	stroke: var(--sun);
+}
+[data-state="wait"] .dk-pn__dot {
+	fill: var(--surf-ground);
+	stroke: var(--surf-fg3);
+	stroke-width: 1.8;
+}
+[data-state="idle"] .dk-pn__dot {
+	fill: var(--surf-ground);
+	stroke: var(--surf-fg2);
+	stroke-width: 1.8;
+}
+[data-state="held"] .dk-pn__dot {
+	fill: var(--surf-ground);
+	stroke: var(--surf-need);
+	stroke-width: 2;
+}
+[data-state="failed"] .dk-pn__dot {
+	fill: var(--surf-ground);
+	stroke: var(--surf-need);
+	stroke-width: 1.8;
+}
+[data-state="review"] .dk-pn__dot {
+	fill: var(--surf-ground);
+	stroke: var(--surf-fg);
+	stroke-width: 1.6;
+}
+[data-state="blocked"] .dk-pn__dot {
+	fill: var(--surf-ground);
+	stroke: var(--surf-fg2);
+	stroke-width: 1.8;
+}
+[data-state="drafting"] .dk-pn__dot {
+	fill: var(--surf-ground);
+	stroke: var(--surf-fg2);
+	stroke-width: 1.6;
+	stroke-dasharray: 3 3;
+}
+[data-state="parked"] .dk-pn__dot {
+	fill: var(--surf-ground);
+	stroke: var(--surf-fg3);
+	stroke-width: 1.4;
+	stroke-dasharray: 2 3;
+}
+[data-state="goal"] .dk-pn__dot {
+	fill: var(--surf-ground);
+	stroke: var(--surf-fg3);
+	stroke-width: 1.2;
+}
+[data-state="done"] .dk-pn__dot,
+[data-state="goaldone"] .dk-pn__dot {
+	fill: var(--surf-fg);
+	stroke: var(--surf-fg);
+}
+.dk-pn:hover .dk-pn__dot {
+	stroke: var(--surf-fg);
+}
+.dk-pn__eye {
+	fill: var(--sun-ink);
+}
+.dk-pn__flat {
+	fill: none;
+	stroke: var(--surf-fg2);
+	stroke-width: 1.8;
+	stroke-linecap: round;
+}
+[data-state="live"] .dk-pn__flat {
+	stroke: var(--sun-ink);
+}
+.dk-pn__ask {
+	fill: none;
+	stroke: var(--surf-need);
+	stroke-width: 1.6;
+}
+.dk-pn__tab rect {
+	fill: var(--surf-ground);
+	stroke: var(--surf-fg);
+	stroke-width: 1;
+}
+.dk-pn__tab text {
+	stroke: none;
+	fill: var(--surf-fg);
+	font-size: 10px; /* the harness letter in its tab: a cue, never the only one (the sentence names the agent); 10px is the smallest a letter stays legible at */
+	font-weight: 600;
+	paint-order: normal;
+}
+.dk-pn__inner {
+	fill: var(--surf-need);
+}
+.dk-pn__glass {
+	fill: none;
+	stroke: var(--surf-fg);
+	stroke-width: 1.3;
+}
+.dk-pn__cross {
+	fill: none;
+	stroke: var(--surf-need);
+	stroke-width: 1.8;
+	stroke-linecap: round;
+}
+[data-state="blocked"] .dk-pn__cross {
+	stroke: var(--surf-fg2);
+}
+.dk-pn__tick {
+	fill: none;
+	stroke: var(--surf-ground);
+	stroke-width: 1.8;
+	stroke-linecap: round;
+	stroke-linejoin: round;
+}
+.dk-pn__ring {
+	fill: none;
+	stroke: var(--surf-line);
+	stroke-width: 3;
+}
+.dk-pn__ringp {
+	fill: none;
+	stroke: var(--surf-fg);
+	stroke-width: 3;
+	stroke-linecap: round;
+	transform: rotate(-90deg);
+}
+.dk-pn__badge circle {
+	fill: var(--surf-ground);
+	stroke: var(--surf-fg);
+	stroke-width: 1;
+}
+.dk-pn__badge text {
+	stroke: none;
+	font-size: 10px; /* the run-count badge: the sentence says how many */
+	paint-order: normal;
+}
+.dk-pn__fdot {
+	fill: var(--surf-ground);
+	stroke: var(--surf-fg3);
+	stroke-width: 1.4;
+}
+.dk-pn__mark[data-fold="done"] .dk-pn__fdot {
+	fill: color-mix(in srgb, var(--surf-fg) 26%, var(--surf-ground));
+}
+.dk-pn__mark[data-fold="parked"] .dk-pn__fdot {
+	stroke-dasharray: 2 3;
+}
+.dk-pn[data-kind="fold"]:hover .dk-pn__fdot {
+	stroke: var(--surf-fg);
+}
+
+/* the glyphs on the phone path and in the beads share the marks */
+.dk-bead,
+.dk-path__mark {
+	flex: none;
+	overflow: visible;
+}
+
+/* ---- beads ---- */
+.dk-beads {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 6px 14px;
+	padding: 2px 0 10px;
+}
+.dk-beads__row {
+	display: inline-flex;
+	flex-wrap: wrap;
+	gap: 3px;
+}
+.dk-beads__line {
+	color: var(--surf-fg2);
+	font-style: italic;
+	font-size: var(--fs-s);
+}
+
+/* ---- the phone's path ---- */
+.dk-path {
+	list-style: none;
+	margin: 0;
+	padding: 0;
+	position: relative;
+}
+.dk-path__item {
+	position: relative;
+}
+
+/* The epics lens: cards that sit in no epic, as a tray under the route, not as a column among the epics. */
+.dk-plan__tray {
+	flex: none;
+	margin-top: 4px;
+}
+.dk-plan__trayhead {
+	margin: 0 0 4px;
+	font-weight: 400;
+	font-style: italic;
+	font-size: var(--fs-s);
+	color: var(--surf-fg2);
+}
+.dk-path__item + .dk-path__item::before {
+	content: "";
+	position: absolute;
+	left: 14px;
+	top: -8px;
+	height: 16px;
+	border-left: 1.5px dotted var(--surf-fg3);
+}
+.dk-path__row {
+	display: flex;
+	align-items: center;
+	gap: 14px;
+	width: 100%;
+	min-height: 52px;
+	padding: 8px 4px;
+	border: 0;
+	border-radius: var(--r-s);
+	background: none;
+	color: inherit;
+	font: inherit;
+	text-align: left;
+	cursor: pointer;
+}
+.dk-path__row:hover {
+	background: var(--surf-hover);
+}
+.dk-path__row:focus-visible {
+	outline: 2px solid var(--surf-focus);
+	outline-offset: 1px;
+}
+.dk-path__text {
+	display: flex;
+	flex-direction: column;
+	min-width: 0;
+}
+.dk-path__text b {
+	font-weight: 400;
+	font-size: var(--fs-b);
+	overflow-wrap: anywhere;
+}
+.dk-path__text small {
+	color: var(--surf-fg2);
+	font-style: italic;
+	font-size: var(--fs-s);
+}
+.dk-path--tray {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 2px 18px;
+	/* two whole rows (a row is about 46px), then it scrolls by whole rows: never a row cut through */
+	max-height: 94px;
+	overflow-y: auto;
+	scroll-snap-type: y mandatory;
+}
+.dk-path--tray .dk-path__item {
+	scroll-snap-align: start;
+}
+.dk-path--tray .dk-path__item + .dk-path__item::before {
+	display: none;
+}
+.dk-path--tray .dk-path__row {
+	min-height: 0;
+	padding-block: 3px;
+	width: auto;
+}
+
+/* ---- the now row ---- */
+.dk-now {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: flex-end;
+	justify-content: space-between;
+	gap: 10px 24px;
+	margin-top: auto;
+	padding-top: 12px;
+	border-top: 1px solid var(--surf-line);
+}
+.dk-now__agents {
+	flex: 1 1 380px;
+	min-width: 0;
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	max-height: min(38vh, 300px);
+	overflow-y: auto;
+	scrollbar-width: thin;
+	scrollbar-color: var(--surf-fg3) transparent;
+}
+.dk-now__agents[data-more] {
+	mask-image: linear-gradient(to bottom, #000 calc(100% - 30px), transparent);
+}
+.dk-now__running {
+	margin-top: 2px;
+}
+.dk-now__idle {
+	margin: 0;
+	color: var(--surf-fg2);
+	font-style: italic;
+}
+.dk-now__row {
+	display: flex;
+	align-items: center;
+	gap: 12px;
+	min-width: 0;
+}
+.dk-now__what {
+	flex: 1 1 auto;
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+.dk-now__task {
+	color: var(--surf-fg);
+	text-decoration: none;
+}
+.dk-now__task:hover {
+	text-decoration: underline;
+}
+.dk-now__act {
+	color: var(--surf-fg2);
+	font-style: italic;
+	font-size: var(--fs-s);
+}
+.dk-now__head,
+.dk-now__ghead {
+	display: flex;
+	align-items: center;
+	gap: 14px;
+	width: 100%;
+	padding: 7px 8px;
+	margin-inline: -8px;
+	border: 0;
+	border-radius: 8px;
+	background: none;
+	color: inherit;
+	font: inherit;
+	text-align: left;
+	cursor: pointer;
+}
+.dk-now__head:hover,
+.dk-now__ghead:hover {
+	background: var(--surf-hover);
+}
+.dk-now__head:focus-visible,
+.dk-now__ghead:focus-visible {
+	outline: 2px solid var(--surf-focus);
+}
+.dk-now__faces {
+	display: inline-flex;
+	align-items: center;
+	padding-left: 6px;
+}
+.dk-now__faces {
+	flex: none;
+}
+/* Eight faces at most, each in its own ring and only a little overlapped, so they read as a row of agents, not a clump; the harness letters are in the lists below. */
+.dk-now__faces .dk-amark {
+	margin-left: -4px;
+	border-radius: 50%;
+	box-shadow: 0 0 0 2px var(--surf-ground);
+}
+.dk-now__faces .dk-amark__tab {
+	display: none;
+}
+.dk-now__more {
+	margin-left: 6px;
+	color: var(--surf-fg2);
+	font-size: var(--fs-s);
+}
+.dk-now__text {
+	flex: 1;
+	min-width: 0;
+}
+.dk-now__text b {
+	font-weight: 400;
+	font-size: var(--fs-l);
+}
+.dk-now__text em {
+	display: block;
+	color: var(--surf-fg2);
+	font-size: var(--fs-s);
+}
+.dk-now__chev {
+	color: var(--surf-fg2);
+	font-size: var(--fs-s);
+	white-space: nowrap;
+}
+.dk-now__groups {
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+	margin-left: 14px;
+	padding-left: 12px;
+	border-left: 1.5px solid var(--surf-line);
+}
+.dk-now__group {
+	display: flex;
+	flex-direction: column;
+	gap: 3px;
+}
+.dk-now__ghead {
+	gap: 10px;
+	padding: 5px 6px;
+}
+.dk-now__car {
+	width: 12px;
+	color: var(--surf-fg3);
+}
+.dk-now__ghead b {
+	font-weight: 400;
+}
+.dk-now__gcount {
+	color: var(--surf-fg2);
+	font-size: var(--fs-s);
+}
+.dk-now__group .dk-now__row {
+	padding-left: 22px;
+}
+.dk-now__spend {
+	flex: 0 1 250px;
+	min-width: 150px;
+	text-align: right;
+}
+.dk-now__amount {
+	margin: 0;
+	font-size: var(--fs-xl, 24px);
+}
+.dk-now__amount small {
+	font-size: var(--fs-b);
+	color: var(--surf-fg2);
+}
+.dk-now__cap {
+	margin: 2px 0 0;
+	color: var(--surf-fg2);
+	font-style: italic;
+	font-size: var(--fs-s);
+}
+.dk-now__meter {
+	height: 4px;
+	margin-top: 6px;
+	border-radius: 2px;
+	background: var(--surf-line);
+	overflow: hidden;
+}
+.dk-now__meter span {
+	display: block;
+	height: 100%;
+	background: var(--surf-fg);
+}
+
+@keyframes dk-pn-in {
+	from {
+		opacity: 0;
+	}
+	to {
+		opacity: 1;
+	}
+}
+@keyframes dk-pn-swap {
+	from {
+		transform: scale(0.72);
+		opacity: 0.4;
+	}
+	to {
+		transform: scale(1);
+		opacity: 1;
+	}
+}
+
+/* A new node and a state change do not animate under reduced motion (OS, unless Settings says Full; or Settings says Calm). */
+@media (prefers-reduced-motion: reduce) {
+	:root:not([data-motion="full"])
+		:is(.dk-pn, .dk-pn.dk-mo, .dk-pn.dk-mo .dk-pn__mark) {
+		animation: none;
+		transition: none;
+	}
+}
+:root[data-motion="reduce"]
+	:is(.dk-pn, .dk-pn.dk-mo, .dk-pn.dk-mo .dk-pn__mark) {
+	animation: none;
+	transition: none;
+}
+[data-stale] .dk-pn,
+[data-stale] .dk-pn * {
+	animation-play-state: paused;
+}
+
+@media (max-width: 820px) {
+	/* On a phone the page scrolls with its content; nothing is held to the height of the sheet. */
+	.dk-plan {
+		height: auto;
+		min-height: 0;
+	}
+	.dk-plan__canvas {
+		flex: none;
+	}
+	.dk-now__head {
+		flex-wrap: wrap;
+		gap: 8px 12px;
+	}
+	.dk-now__faces {
+		flex: 1 1 100%;
+	}
+	.dk-now__text {
+		flex: 1 1 60%;
+	}
+	.dk-now__agents {
+		flex-basis: 100%;
+	}
+	.dk-plan__title {
+		font-size: var(--fs-2xl);
+	}
+	.dk-pfind {
+		flex: 1 1 100%;
+	}
+	.dk-pfind__list {
+		position: static;
+		margin-top: 6px;
+	}
+	.dk-now__spend {
+		text-align: left;
+	}
+	.dk-now__wave {
+		display: none;
+	}
+}

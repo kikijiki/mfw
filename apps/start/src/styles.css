@@ -5,7 +5,10 @@
 @import "./desk/ui/tokens.css";
 @import "./desk/ui/legacy-bridge.css";
 @import "./desk/ui/primitives.css";
+@import "./desk/ui/catalogSpecimens.css";
 @import "./desk/shell/shell.css";
+@import "./desk/lead/lead.css";
+@import "./desk/plan/plan.css";
 @import "./desk/motion/motion.css";
 
 /* The dark variant is Lamp: `data-light` is always "day" or "lamp" (the boot script resolves "system"). */

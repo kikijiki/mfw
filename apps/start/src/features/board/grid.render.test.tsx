@@ -46,20 +46,18 @@ function task(id: string, status: string, over: Record<string, unknown> = {}) {
 	return {
 		id,
 		title: `Task ${id}`,
-		type: "implementation",
+		kind: "implementation",
 		priority: "high",
 		size: "s",
 		labels: ["api"],
 		dependsOn: [] as string[],
 		status,
-		statusChangedAt: new Date(0),
-		blockedReason: null,
-		verification: null,
-		draftPhase: null,
-		draftAttempts: 0,
+		num: 1,
+		ownsCount: 0,
+		acceptance: { done: 0, total: 0 },
+		createdAt: new Date(0).toISOString(),
+		updatedAt: new Date(0).toISOString(),
 		afterExpansion: "ready",
-		claimedByRunId: null,
-		claimedAt: null,
 		...over,
 	};
 }
@@ -69,8 +67,8 @@ const TASKS = [
 	task("A2", "backlog"),
 	task("A3", "backlog"),
 	task("B", "ready"),
-	task("C", "in_progress", { claimedByRunId: "R1" }),
-	task("D", "blocked", { blockedReason: "waiting for the schema" }),
+	task("C", "in_progress", { agent: "R1" }),
+	task("D", "blocked", { outcome: "waiting for the schema" }),
 	task("E", "review"),
 	task("F", "done"),
 ];
@@ -236,7 +234,7 @@ describe("the grid layout", () => {
 
 	test("the header carries the status icon, label, count and the live and needs-you signals", () => {
 		const html = section(byRole("in_progress"), [
-			task("C", "in_progress", { claimedByRunId: "R1" }),
+			task("C", "in_progress", { agent: "R1" }),
 		]);
 		expect(html).toContain(">In progress<");
 		expect(html).toContain('aria-label="1 live run"');
@@ -322,7 +320,7 @@ describe("nothing on the board moves", () => {
 			wrap(
 				<Column
 					column={COLUMNS[3] as BoardColumn}
-					tasks={[task("C", "in_progress", { claimedByRunId: "R1" })] as never}
+					tasks={[task("C", "in_progress", { agent: "R1" })] as never}
 					collapsed={false}
 					onToggle={() => {}}
 					onMoveAll={() => {}}
@@ -332,7 +330,7 @@ describe("nothing on the board moves", () => {
 			),
 			wrap(
 				<TaskCard
-					task={task("C", "in_progress", { claimedByRunId: "R1" }) as never}
+					task={task("C", "in_progress", { agent: "R1" }) as never}
 					project={PROJECT}
 					draggable
 					defaultExpanded

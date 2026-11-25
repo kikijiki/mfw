@@ -10,10 +10,7 @@ import {
 } from "react";
 
 import { cn } from "~/lib/utils";
-import {
-	VirtualList,
-	type VirtualListHandle,
-} from "../../components/VirtualList";
+import { VirtualList, type VirtualListHandle } from "../../desk/ui/VirtualList";
 import { useKeyBindings } from "../../lib/keyboard";
 import {
 	type FlowRow,
@@ -27,7 +24,7 @@ import {
  * The tree as a virtualized `role="treegrid"`: only the rows in (and just
  * around) the viewport mount, whatever the tree's size.
  *
- * Virtualization: this reuses `components/VirtualList` rather than adding
+ * Virtualization: this reuses `desk/ui/VirtualList` rather than adding
  * `@tanstack/react-virtual`. It already windows by measured offsets, takes a
  * `scrollToIndex` handle and runs under `react-dom/server` for the render
  * tests; the rows here are fixed-height (`--mfw-row-h`), the easy case for it.

@@ -77,6 +77,15 @@ class ToastBus {
 			action: input.action,
 			createdAt: Date.now(),
 		};
+		// A failure replaces the failure before it: one red message at a time, never a pile.
+		if (tone === "error") {
+			for (const old of this.toasts.filter((t) => t.tone === "error")) {
+				const timer = this.timers.get(old.id);
+				if (timer) clearTimeout(timer);
+				this.timers.delete(old.id);
+			}
+			this.toasts = this.toasts.filter((t) => t.tone !== "error");
+		}
 		this.toasts = [...this.toasts, toast].slice(-MAX_VISIBLE);
 		if (toast.duration > 0) {
 			this.timers.set(

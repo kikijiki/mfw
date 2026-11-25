@@ -1,3 +1,4 @@
+import { ADR_PAGE_DEFAULT, ADR_PAGE_MAX } from "@mfw/daemon/adrs";
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 import { createTRPCRouter, projectProcedure } from "../trpc.ts";
@@ -12,9 +13,19 @@ export const adrsRouter = createTRPCRouter({
 				status: z
 					.enum(["proposed", "accepted", "superseded", "rejected"])
 					.optional(),
+				cursor: z
+					.string()
+					.regex(/^\d{1,15}$/)
+					.optional(),
+				limit: z
+					.number()
+					.int()
+					.min(1)
+					.max(ADR_PAGE_MAX)
+					.default(ADR_PAGE_DEFAULT),
 			}),
 		)
-		.query(({ ctx, input }) => ctx.svc.adrs.list(input.status)),
+		.query(({ ctx, input }) => ctx.svc.adrs.listPage(input)),
 
 	get: projectProcedure
 		.input(z.object({ id }))

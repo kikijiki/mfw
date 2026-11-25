@@ -19,6 +19,12 @@ import { loadHostEvidence } from "./claims-evidence.ts";
 import { TASK_QUESTION_KIND } from "./clarify.ts";
 import { describeEnvCard, ENV_ALLOW_TOOL } from "./containment/dev-env-card.ts";
 import { EGRESS_BREACH_KEY_PREFIX } from "./egress-ledger.ts";
+import {
+	type CardFacts,
+	type DecisionCard,
+	describeCard,
+	type HeldCall,
+} from "./lead/cards.ts";
 import { ESCALATE_AFTER_SWEEPS } from "./maintenance.ts";
 import {
 	DEPENDENCY_CHANGES_KEY,
@@ -121,7 +127,14 @@ export interface InboxItem {
 	heldBack?: boolean;
 	/** Release position among held items; 0 comes back first. */
 	heldRank?: number;
+	/** The plain-language form of this note, built from host facts (`lead/cards.ts`). */
+	card?: DecisionCard;
 }
+
+/** What a collector builds: the item before `ref`, `attention` and `card` are derived, plus the facts its card reads. */
+type Collected = Omit<InboxItem, "ref" | "attention" | "card"> & {
+	cardFacts?: CardFacts;
+};
 
 export type InboxAnswer =
 	| { mode: "text" }
@@ -320,19 +333,20 @@ export class InboxService {
 
 	private async collect(): Promise<InboxItem[]> {
 		const items = await this.collectItems();
-		return items.map((item) => ({
-			...item,
-			ref: refOf(item),
-			attention: attentionOf(item.kind, item.severity),
-		}));
+		return items.map(({ cardFacts, ...item }) => {
+			const base = {
+				...item,
+				ref: refOf(item),
+				attention: attentionOf(item.kind, item.severity),
+			};
+			return { ...base, card: describeCard(base, cardFacts) };
+		});
 	}
 
-	private async collectItems(): Promise<
-		Omit<InboxItem, "ref" | "attention">[]
-	> {
+	private async collectItems(): Promise<Collected[]> {
 		const db = this.deps.handle.db;
 		const project = this.deps.project;
-		const items: Omit<InboxItem, "ref" | "attention">[] = [];
+		const items: Collected[] = [];
 		for (const issue of (await this.deps.admission?.issues()) ?? []) {
 			items.push({
 				id: `admission:${issue.id}`,
@@ -357,6 +371,7 @@ export class InboxService {
 				title: `${h.key} login failed: dispatch to it is held`,
 				detail: `A run could not authenticate. Every task routed to ${h.key} waits, in every project, and nothing is retried; the hold lapses ${new Date(h.until).toISOString()} unless cleared.`,
 				fix: `Log the fleet's ${h.key} account in again with the vendor's own login, then clear the hold in Settings → Routing.`,
+				cardFacts: { kind: "auth_hold", provider: h.key, until: h.until },
 				ts: h.since,
 			});
 		}
@@ -380,6 +395,14 @@ export class InboxService {
 						: `tasks that depend on ${b.key} are held`
 				} until ${new Date(b.resetsAt).toISOString()} or the limit is raised`,
 				fix: "Raise the budget in Settings → Budgets, or wait for the window to reset.",
+				cardFacts: {
+					kind: "budget",
+					scope: b.kind,
+					used: b.used,
+					limit: b.limit,
+					unit: b.unit,
+					resetsAt: b.resetsAt,
+				},
 				ts: b.ts,
 			});
 		}
@@ -409,6 +432,12 @@ export class InboxService {
 						: `The host's proxy saw this run send ${limit} to ${b.destination}, its limit per destination. Its connections were closed and new ones are refused.`,
 				fix: "Check what the run was sending. If it was legitimate, raise agentEgressUploadBudget in this project's config and run it again.",
 				runId: b.runId,
+				cardFacts: {
+					kind: "egress",
+					scope: b.scope,
+					destination: b.destination,
+					limitBytes: b.limitBytes,
+				},
 				ts: b.at,
 			});
 		}
@@ -434,6 +463,7 @@ export class InboxService {
 				title: v.escalated ? "main is red: repair has stalled" : "main is red",
 				detail: main.detail,
 				taskId: v.causeTaskId,
+				cardFacts: { kind: "main_red", escalated: v.escalated === true },
 				ts: v.since ?? Date.now(),
 			});
 		}
@@ -482,6 +512,7 @@ export class InboxService {
 				detail:
 					v.detail ??
 					"checks are failing the same way at the last known-good commit",
+				cardFacts: { kind: "ambient_infra", attempts },
 				ts: v.since ?? Date.now(),
 			});
 		}
@@ -515,6 +546,7 @@ export class InboxService {
 					"a check process was killed by a signal; this looks like a " +
 						"toolchain or infrastructure problem, not a code regression",
 				taskId,
+				cardFacts: { kind: "ambient_infra", attempts },
 				ts: v.since ?? Date.now(),
 			});
 		}
@@ -524,6 +556,7 @@ export class InboxService {
 				clarification: clarifications,
 				taskId: runs.taskId,
 				activityDetail: runs.activityDetail,
+				harness: runs.harness,
 			})
 			.from(clarifications)
 			.leftJoin(runs, eq(runs.id, clarifications.runId))
@@ -537,7 +570,12 @@ export class InboxService {
 			.from(brainSessions)
 			.where(ne(brainSessions.status, "retired"));
 		const brainDecides = !!session && session.status !== "failed";
-		for (const { clarification: c, taskId, activityDetail } of openClarify) {
+		for (const {
+			clarification: c,
+			taskId,
+			activityDetail,
+			harness,
+		} of openClarify) {
 			const unanswered = c.items.filter((i) => i.answer === null).length;
 			if (c.kind === TASK_QUESTION_KIND) {
 				if (taskId) questionTasks.add(taskId);
@@ -562,6 +600,13 @@ export class InboxService {
 					severity: SEVERITY.needs_answer,
 					title: "an agent is waiting for your answer",
 					detail: c.items[0]?.question ?? "",
+					cardFacts: {
+						kind: "asked",
+						harness: harness ?? null,
+						taskTitle: taskId
+							? ((await this.deps.tasks.get(taskId))?.title ?? null)
+							: null,
+					},
 					answer:
 						options.length > 0
 							? { mode: "options", options }
@@ -583,6 +628,7 @@ export class InboxService {
 						: "Answers saved; continuation needs retry",
 				detail: c.goal ?? c.kind,
 				answer: { mode: "text" },
+				cardFacts: { kind: "clarify", unanswered },
 				...(taskId ? { taskId } : {}),
 				runId: c.runId,
 				ts: c.createdAt.getTime(),
@@ -742,6 +788,7 @@ export class InboxService {
 				severity: SEVERITY.followups,
 				title: `${group.length} follow-up${group.length === 1 ? "" : "s"} from ${source} to triage`,
 				detail: group.map((t) => `${t.id}: ${t.title}`).join("; "),
+				cardFacts: { kind: "followups", count: group.length },
 				taskId: source,
 				ts: Math.max(...group.map((t) => t.createdAt.getTime())),
 			});
@@ -793,6 +840,17 @@ export class InboxService {
 							...(requestId ? { requestId } : {}),
 						}
 					: {}),
+				...(approval
+					? {}
+					: {
+							cardFacts: {
+								kind: "stalled" as const,
+								cause:
+									detail.stallCause === "background"
+										? ("background" as const)
+										: ("quiet" as const),
+							},
+						}),
 				...(r.taskId ? { taskId: r.taskId } : {}),
 				runId: r.id,
 				ts: detail.lastEventAt
@@ -838,6 +896,14 @@ export class InboxService {
 						? `import needs approval: ${r.label}`
 						: `run failed: ${r.label}`,
 				detail: r.note ?? r.state,
+				cardFacts: {
+					kind: "failed_run",
+					mode: pendingCleanup
+						? "cleanup"
+						: r.state === "needs_review"
+							? "import"
+							: "failed",
+				},
 				taskId: r.taskId ?? undefined,
 				runId: r.id,
 				ts: r.finishedAt.getTime(),
@@ -854,10 +920,10 @@ export class InboxService {
 	 * `proposed` notice counts too: in shadow mode nothing else would deliver
 	 * it, and the owner must see what the brain asked for.
 	 */
-	private async brainItems(): Promise<Omit<InboxItem, "ref" | "attention">[]> {
+	private async brainItems(): Promise<Collected[]> {
 		const db = this.deps.handle.db;
 		const project = this.deps.project;
-		const out: Omit<InboxItem, "ref" | "attention">[] = [];
+		const out: Collected[] = [];
 		const [failed] = await db
 			.select()
 			.from(brainSessions)
@@ -924,6 +990,17 @@ export class InboxService {
 			.where(eq(brainActions.status, "held"));
 		for (const h of held) {
 			const card = describeHeld(h);
+			const call: HeldCall =
+				h.tool === HOST_MERGE_TOOL
+					? { flavour: "host_merge", args: h.args }
+					: h.tool === ENV_ALLOW_TOOL
+						? { flavour: "env_allow", args: h.args }
+						: {
+								flavour: "tool",
+								tool: h.tool,
+								args: h.args,
+								effects: h.effects,
+							};
 			out.push({
 				id: decisionCardId(h.id),
 				project,
@@ -933,6 +1010,7 @@ export class InboxService {
 				detail: card.detail,
 				answer: { mode: "approve", requestId: h.id },
 				requestId: h.id,
+				cardFacts: { kind: "held", call },
 				...(card.taskId ? { taskId: card.taskId } : {}),
 				ts: h.createdAt.getTime(),
 			});

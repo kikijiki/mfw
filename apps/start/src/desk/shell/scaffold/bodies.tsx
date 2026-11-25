@@ -22,7 +22,6 @@ import {
 	Inspector,
 	InspectorDockLayout,
 } from "../../../features/inspector/Inspector";
-import { LeadPage } from "../../../features/lead/LeadPage";
 import { OpenRouterGlobalPage } from "../../../features/openrouter/OpenRouterGlobalPage";
 import { RepoPage } from "../../../features/repo/RepoPage";
 import { ResourcesPage } from "../../../features/resources/ResourcesPage";
@@ -64,10 +63,6 @@ function useMove(project: string) {
 
 function Home() {
 	return <HomePage />;
-}
-
-function Plan({ project }: BodyProps) {
-	return <LeadPage project={project} />;
 }
 
 function Capacity({ screen }: { screen: Of<"capacity"> }) {
@@ -305,7 +300,6 @@ const BODIES: Record<
 	home: Home,
 	capacity: Capacity,
 	settings: Settings,
-	plan: Plan,
 	board: Board,
 	timeline: Timeline,
 	task: Task,

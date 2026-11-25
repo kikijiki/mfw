@@ -29,6 +29,11 @@ import {
 	chatTransportRefused,
 } from "./brain-runtime/chat.ts";
 import { ChatBudget, chatBudgetPath } from "./brain-runtime/chat-budget.ts";
+import {
+	fakeBrain,
+	fakeBrainEnabled,
+	fakeBrainRefusal,
+} from "./brain-runtime/fake-brain.ts";
 import { BrainRuntime, resolveBrainConfig } from "./brain-runtime/runtime.ts";
 import { BudgetService } from "./budgets.ts";
 import { ClarifyService, continuationTerminalError } from "./clarify.ts";
@@ -1368,6 +1373,12 @@ export async function attachProject(
 	// decides what runs: the scheduler launches only its accepted spawns.
 	// Settings replace this live: the runtime reads it on every tick.
 	let liveBrainConfig = cfg.brain;
+	// The scripted chat model exists for the screenshot tool's throwaway home only (see fake-brain.ts): it needs the variable AND the marker file there.
+	const fakeChat = fakeBrainEnabled(process.env, opts.mfwHome);
+	const fakeRefused = fakeBrainRefusal(process.env, opts.mfwHome);
+	if (fakeRefused) plog.warn(fakeRefused);
+	if (fakeChat)
+		plog.warn("chat is answered by the scripted fake model (MFW_FAKE_BRAIN)");
 	const brainRuntime = new BrainRuntime({
 		handle,
 		bus,
@@ -1382,11 +1393,13 @@ export async function attachProject(
 		config: () => resolveBrainConfig(liveBrainConfig),
 		chat: {
 			inference: (route) =>
-				chatInferenceFor(route, {
-					projectRoot: root,
-					mfwHome: opts.mfwHome,
-					stateDir: mfwDir,
-				}),
+				fakeChat
+					? fakeBrain
+					: chatInferenceFor(route, {
+							projectRoot: root,
+							mfwHome: opts.mfwHome,
+							stateDir: mfwDir,
+						}),
 			refusesTransport: chatTransportRefused,
 			budget: new ChatBudget(chatBudgetPath(opts.mfwHome)),
 			inbox: () => inbox.list(),

@@ -17,7 +17,6 @@ export const SCAFFOLD_SURFACES = [
 	"home",
 	"capacity",
 	"settings",
-	"plan",
 	"board",
 	"timeline",
 	"task",

@@ -32,8 +32,10 @@ import {
 	type ChatEntry,
 	ChatError,
 	type ChatFallbackReason,
+	type ChatIntent,
 	type ChatQuestion,
 	ChatThread,
+	intentOf,
 } from "./chat-thread.ts";
 import {
 	CHAT_READ_TOOLS,
@@ -53,6 +55,23 @@ import {
 import { memoryTainted } from "./provenance.ts";
 import type { BrainReadService } from "./reads.ts";
 import type { BrainConfig, BrainLauncher } from "./runtime.ts";
+
+/**
+ * What the host says when the owner's words are a plain request: one fixed
+ * sentence. It holds no strong word and does not quote the owner, so the claim
+ * guard never touches owner text and nothing here can be made to say more.
+ */
+export const REQUEST_REPLY =
+	"That sounds like a request. Want me to take it on? I'll draft the work, and anything that needs your decision comes back to you.";
+
+/**
+ * A request with no question in it ("please add a status page"): the host
+ * answers it itself, with no model call. With a "?" it is asked as a question
+ * ("can you merge MFW-3?"), so the model answers and the offer is raised too.
+ */
+export function isPlainRequest(text: string): boolean {
+	return wantsAction(text) && !text.trim().endsWith("?");
+}
 
 /**
  * Chat turns (DESIGN W2 "Conversation"): the owner asks, the brain answers,
@@ -89,10 +108,13 @@ export interface BrainChatDeps {
 	now?: () => number;
 }
 
+/** An answer as the owner's screen gets it: `intent` is always present. */
+export type ChatAnswerView = ChatAnswer & { intent: ChatIntent };
+
 export interface ChatThreadView {
 	entries: (
 		| Omit<ChatQuestion, "key">
-		| ChatAnswer
+		| ChatAnswerView
 		| Extract<ChatEntry, { kind: "direction" }>
 	)[];
 	/** Questions still being answered. */
@@ -206,6 +228,7 @@ export class BrainChat {
 		const open = await this.thread.open();
 		return {
 			entries: entries.map((e) => {
+				if (e.kind === "answer") return { ...e, intent: intentOf(e) };
 				if (e.kind !== "question") return e;
 				const { key: _key, ...rest } = e;
 				return rest;
@@ -253,9 +276,11 @@ export class BrainChat {
 	): Promise<void> {
 		let draft: AnswerDraft | null = null;
 		let reason: ChatFallbackReason | undefined = forced;
+		// Both are the OWNER's own words matching the regex; the model never decides this.
 		const asksAction = wantsAction(q.text);
+		const plainRequest = isPlainRequest(q.text);
 		let flagged = false;
-		if (!reason && asksAction) reason = "action_request";
+		if (!reason && plainRequest) reason = "action_request";
 		if (!reason) {
 			const gate = await this.admit().catch((err) => {
 				this.deps.log.warn({ err }, "chat admission failed");
@@ -294,7 +319,7 @@ export class BrainChat {
 			draft =
 				reason === "action_request"
 					? {
-							text: "I can't act from chat: answers here are read-only. Give this as a direction and the brain will take it up, subject to your decision rights.",
+							text: REQUEST_REPLY,
 							citations: [],
 							grounded: true,
 							provenance: ["owner"],
@@ -305,6 +330,14 @@ export class BrainChat {
 							this.fallbackSources(),
 						);
 		}
+		// A plain request is only a request. Otherwise an offer means the words
+		// also asked for something: `both` when the model answered the question
+		// part, `request` when only the records could reply.
+		const intent: ChatIntent = !wanted
+			? "question"
+			: plainRequest || reason
+				? "request"
+				: "both";
 		const cited = draft.citations.filter((c) => c.kind === "task");
 		const subject: ClaimSubject | null =
 			cited.length === 1 && cited[0] ? { kind: "task", id: cited[0].id } : null;
@@ -330,6 +363,7 @@ export class BrainChat {
 				grounded: draft.grounded,
 				provenance: draft.provenance,
 				...(wanted ? { offer: q.text } : {}),
+				intent,
 			},
 			this.now(),
 		);

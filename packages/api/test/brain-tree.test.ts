@@ -118,7 +118,7 @@ async function fixture(opts: { session?: "idle" | "turn" | "failed" } = {}) {
 	const svc = {
 		name: "demo",
 		handle,
-		tasks: { list: async () => taskRows },
+		tasks: { flowInputs: () => taskRows },
 		registry: { runDir: (id: string) => join("/nonexistent", id) },
 	} as unknown as ProjectServices;
 	const orchestrator = {

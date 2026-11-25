@@ -36,7 +36,7 @@ backing procedures, allowed search params) and owns every link target via
 | `styles/tokens.css` | the whole design system (ui.md §6) |
 | `styles.css` | Tailwind entry, the shadcn variables, and the `@custom-variant` declarations |
 | `components/AppShell.tsx` | shell: nav, inbox badge, project switcher, health dot + banner, the usage block under the nav and the phone usage strip |
-| `features/usage/` | subscription usage meters: `usageModel.ts` (pure: `severityOf` warn at 80 and critical at 95, `formatResetIn` / `resetPhrase` "resets in 2h13m", `subscriptionOf` view with stale and unavailable notes), `UsageMeters.tsx` (`useUsageFeed` mounted ONCE by the shell: the single 60 s `usage.subscriptions` refetch plus the `usage.changes` subscription; `useUsage` reads the cache; `UsageRail` expanded meters or collapsed monogram + worst percent, `UsageStrip` on the phone, `UsagePanelBody` on Fleet). Every severity is also a word and a glyph, stale bars are hatched |
+| `features/usage/` | subscription usage meters: `usageModel.ts` (pure: `severityOf` warn at 80 and critical at 95, `formatResetIn` / `resetPhrase` "resets in 2h13m", `subscriptionOf` view with stale and unavailable notes), `UsageMeters.tsx` (`useUsageFeed` mounted ONCE by the shell: the single 60 s `usage.subscriptions` refetch plus the `usage` topic of the live stream; `useUsage` reads the cache; `UsageRail` expanded meters or collapsed monogram + worst percent, `UsageStrip` on the phone, `UsagePanelBody` on Fleet). Every severity is also a word and a glyph, stale bars are hatched |
 | `features/shell/` sidebar | `projectRail.ts` (pure: the ONE status badge by priority needs-you > blocked > brain stuck/paused > live runs > dispatch running, the one-sentence tile tooltip, the expanded row's stats chips and idle line), `SidebarProject.tsx` (`ProjectEntry`: collapsed = one avatar tile with one corner badge, expanded = avatar, name, badge, hover/running dispatch toggle and a stats line; the actions menu opens on right-click, long-press, the hover chevron, or Shift+F10 / Menu key; `useRailRows` mixes `projects.summary`, refetched every 45 s and on live changes, with the live runs/inbox/fleet/brain caches) |
 | `features/projects/ProjectAvatar.tsx`, `ProjectAppearance.tsx` | the one `ProjectAvatar` (curated icon key, 1-2 character mark, or the derived monogram, on a muted swatch from `tokens.css`), and the picker: a card at the top of project settings and a "Change icon..." dialog from the tile menu; rules in `@mfw/daemon/project-appearance`, stored as `icon`/`color` on the project's config entry |
 | `components/ui/tooltip.tsx` | the one tooltip and its policy: `Tip label=...` / `TipSpan tip=...` (never native `title=`, enforced by `tooltipPolicy.test.ts`); it must add what is not visible (delete it when it repeats text or an `aria-label`), one line + at most one sentence, `clipped` for truncated text, `side="right"` so it never covers what it describes; portalled, 400 ms open, instant close, no touch. Keep `aria-label` on icon-only controls. `Button`, `AppLink`, `Chip`, `Cost` turn their `title` prop into a Tip |
@@ -127,7 +127,7 @@ nothing.
 | `/p/$project/files` | redirects to `/p/$project/repo/files`, search kept |
 | `/p/$project/settings` | `settings/ProjectSettingsPage` → `ProjectConfig` + `board/SeedRuns` + `ResourcesPanel` + `board/WipeBoard` |
 
-`/p/$project` is **Lead** (`lead/LeadPage`): the mechanical headline (`inbox.headlines`, each number a link), the brain's paragraph (its latest plan, labelled "brain's words") and standing intent (`brain.intents`), this project's needs (`inbox.list` through `useInbox`) and live runs, then one-click drill-down to Board, Flow, docs, repo and triggers; pure rules in `lead/lead.ts`. It stacks to one column on a phone and takes two from `lg`. The page that was `/fleet` is labelled **Capacity** everywhere (the route path is unchanged). There are no Now, Inbox, History, Agents or review-list routes: Home is the queue.
+`/p/$project` is **the desk** (`desk/shell/DeskShell`): on the left the lead's side (`desk/lead/LeadSide`: the face and what it is doing, the one line from `lead.glance`, the one note, the conversation and the one input), on the right the plan. The conversation (`desk/lead/Conversation`, `Talk`) is one input: every send is `brain.chatAsk`, a sentence that asks for something is heard as a request and offered back with the owner's own words in a quote frame, and only the offer's "Take it on" button (`brain.chatGiveDirection`) gives direction; direction progress appears as asides, and the receipts of answered notes appear in the same thread. Pure rules: `chatRows`, `citationLink`, `answerBadges`, `directions`, `quickReplies`, `talkRules`; every failure is a host sentence from `deskError`. The page that was `/fleet` is labelled **Capacity** everywhere (the route path is unchanged). There are no Now, Inbox, History, Agents or review-list routes: Home is the queue.
 
 Note: `/settings` covers projects, providers and appearance (no server
 section), and **per-project configuration is a route, not a tab of
@@ -317,18 +317,36 @@ attribute is always `data-light="day"` or `"lamp"` on `<html>`.
 
 ## The live channel
 
-One SSE subscription **per attached project** (`live.events` is a
-`projectProcedure`), opened by the shell, alive for the app's lifetime.
+**ONE SSE connection per tab** (`live.stream`), whatever the number of desks and
+open transcripts. A browser holds about six HTTP/1.1 connections per origin and
+plain http (loopback, `tailscale serve`) is not guaranteed to be HTTP/2, so a
+stream per desk starved ordinary requests (a plain query took seconds). The
+tab's `LiveHub` (`lib/live-hub.ts`, one per tRPC client) owns it. Components
+subscribe to TOPICS, refcounted and deduped by key: `events:<project>`,
+`usage`, and a transcript (`runOutput`, by project, run, file and start
+offset). The hub tells the server the whole set with `live.subscribe`
+(coalesced per tick); the server tags every envelope with its topic and
+authorizes it again against the stream's credential. Caps: 64 topics, 8
+transcripts per stream (a topic past a cap is refused locally, not sent).
+Several tabs of one browser hold one stream each; sharing one across tabs
+(BroadcastChannel / Web Locks) was left out because a leader that is
+throttled or closed mid-stream leaves followers silently stale.
 
-- Resume: each subscription starts at the last seq this browser applied,
-  persisted at `localStorage["mfw:v2:live:seq:<project>"]`. Events are deduped
-  by seq, because the transport's own reconnect redials with the original
-  `sinceSeq`. There is no `tracked()` on the server side, so resume is entirely
-  the client's job.
-- Frames are `{ kind: "event" | "gap" | "ping" }`. **`ping` is a 5s keepalive**:
+- Resume: the hub keeps a cursor per topic (last audit seq, last byte offset)
+  advanced only by frames it hands out, and sends it with the set after a
+  reconnect, so nothing is missed; anything at or behind the cursor is dropped,
+  so nothing is delivered twice. The shell starts each project at the last seq
+  this browser applied, persisted at `localStorage["mfw:v2:live:seq:<project>"]`.
+- The hub redials itself (the transport's own redial is replaced): exponential
+  backoff from 0.5 s to 30 s, jittered, reset by the stream's `hello`. A
+  revoked credential is refused (401/403 on the stream or on `live.subscribe`)
+  and the hub goes to `signed-out` and stays there: `useLive().signedOut` is
+  true, the status is `offline`, and the desk banner says so.
+- Frames: `hello` (the stream id), `ping` (**a 5s heartbeat**, only when idle;
   `Bun.serve` defaults to `idleTimeout: 10` and kills a response that has
-  written nothing for ten seconds (a 15s ping made every subscription die
-  before its first ping).
+  written nothing for ten seconds), `events` / `usage` / `output` (tagged with
+  their topic) and `topic_error` (the topic stopped, e.g. an unknown project).
+  An `events` frame is an `event` or a `gap`.
 - `gap` means the daemon could not backfill (>500 events behind, `MAX_BACKFILL`):
   `invalidateQueries()` with no filter, then resume from `gap.lastSeq`.
 - Invalidations are coalesced over 60ms, so a 500-event backfill costs one
@@ -347,8 +365,8 @@ One SSE subscription **per attached project** (`live.events` is a
 
 ### Transcript streams
 
-Separate from the event channel, every mounted `TranscriptTail` or `RunPage`
-holds one `live.runOutput` subscription. The server shares ONE reader per
+Every mounted `TranscriptTail` or `RunPage` holds one `runOutput` topic on the
+tab's stream (so it costs no connection). The server shares ONE reader per
 run across them (`packages/api/src/run-output-hub.ts`: one poll every 500 ms
 into a 4 MiB window, each subscriber served by byte offset; a stream behind
 the window catches up with direct reads), so a run visible in a card, the

@@ -56,6 +56,25 @@ export interface ChatQuestion {
 	key: string;
 }
 
+/**
+ * What the owner's words were, said back to them under their line:
+ *  - `question`: answered, nothing offered;
+ *  - `request`: asks for something to be done; the reply is the canned one (or
+ *    the records' answer) and the owner's own words are offered as a direction;
+ *  - `both`: the model answered the question part and the words also ask for
+ *    something, so the same offer is raised.
+ * Only the owner's click on the offer ever gives a direction.
+ */
+export type ChatIntent = "question" | "request" | "both";
+
+/** An answer written before `intent` existed reads as what its offer says. */
+export function intentOf(a: {
+	intent?: ChatIntent;
+	offer?: string;
+}): ChatIntent {
+	return a.intent ?? (a.offer ? "request" : "question");
+}
+
 export interface ChatAnswer {
 	id: string;
 	kind: "answer";
@@ -75,6 +94,8 @@ export interface ChatAnswer {
 	provenance: Provenance[];
 	/** The owner's own words, offered as a direction. Never model-authored. */
 	offer?: string;
+	/** Written at append time; absent on older entries (`intentOf` derives it). */
+	intent?: ChatIntent;
 }
 
 export interface ChatDirectionGiven {

@@ -333,8 +333,12 @@ export async function seedHistory(input: HistoryInput): Promise<HistoryResult> {
 			: id;
 		const sessionId = randomUUID();
 		sessionIds.set(r.alias, sessionId);
-		const state =
-			r.end === "merged" || r.end === "failed"
+		// `crashed`: the run itself failed (state failed), not a check; nothing is finalized.
+		const crashed = r.crashed === true;
+		const unsettled = r.end === "interrupted" || crashed;
+		const state = crashed
+			? "failed"
+			: r.end === "merged" || r.end === "failed"
 				? "completed"
 				: r.end === "review"
 					? "needs_review"
@@ -374,8 +378,13 @@ export async function seedHistory(input: HistoryInput): Promise<HistoryResult> {
 				],
 				initialPrompt: `Task ${tid}: ${titleOf.get(r.task) ?? ""}`,
 				state,
-				outcome:
-					r.end === "interrupted" ? "interrupted" : live ? null : "completed",
+				outcome: crashed
+					? "start_failed"
+					: r.end === "interrupted"
+						? "interrupted"
+						: live
+							? null
+							: "completed",
 				capabilities: {
 					steer: true,
 					verified: true,
@@ -386,7 +395,13 @@ export async function seedHistory(input: HistoryInput): Promise<HistoryResult> {
 					commandProgress: true,
 					mcp: true,
 				},
-				exitCode: live ? null : r.end === "interrupted" ? null : 0,
+				exitCode: live
+					? null
+					: crashed
+						? 1
+						: r.end === "interrupted"
+							? null
+							: 0,
 				usage: live ? null : usage,
 				usageLive: live ? usage : null,
 				startedAt: new Date(startMs),
@@ -477,8 +492,9 @@ export async function seedHistory(input: HistoryInput): Promise<HistoryResult> {
 			ev(endMs + 1000, {
 				type: "run.state_changed",
 				...base,
-				payload:
-					r.end === "interrupted"
+				payload: crashed
+					? { from: "running", to: "failed", exitCode: 1 }
+					: r.end === "interrupted"
 						? {
 								from: "running",
 								to: "interrupted",
@@ -486,7 +502,7 @@ export async function seedHistory(input: HistoryInput): Promise<HistoryResult> {
 							}
 						: { from: "running", to: "ended", exitCode: 0 },
 			});
-			if (r.end !== "interrupted") {
+			if (!unsettled) {
 				ev(endMs + 5000, {
 					type: "run.state_changed",
 					...base,
@@ -556,7 +572,7 @@ export async function seedHistory(input: HistoryInput): Promise<HistoryResult> {
 					tokensOut: r.tokensOut,
 					ts: new Date(finishedMs),
 				});
-				if (r.end !== "interrupted") {
+				if (!unsettled) {
 					const verify = (r.checks ?? []).map((c) => ({
 						check: c.check,
 						ok: c.passed,
@@ -872,7 +888,7 @@ export async function seedHistory(input: HistoryInput): Promise<HistoryResult> {
 				args,
 				status,
 				rejection: null,
-				effects: null,
+				effects: a.effects ?? null,
 				decisionId: d?.id ?? null,
 				createdAt: new Date(ts),
 				appliedAt: status === "applied" ? new Date(ts) : null,

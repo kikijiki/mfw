@@ -1,4 +1,4 @@
-import type { TokenPrincipal } from "@mfw/daemon/auth/service";
+import type { Principal, TokenPrincipal } from "@mfw/daemon/auth/service";
 import type { TokenScope } from "@mfw/daemon/auth/tokens";
 
 /**
@@ -24,8 +24,12 @@ type Check = (
 
 interface TokenRule {
 	scope: TokenScope;
-	/** `global` reads across projects, so a project-restricted token cannot call it. */
-	binding: "project" | "global";
+	/**
+	 * `global` reads across projects, so a project-restricted token cannot call
+	 * it. `stream` names no project in its input: each TOPIC it carries is
+	 * checked against the token's project and scope (`topicRefusal`).
+	 */
+	binding: "project" | "global" | "stream";
 	check?: Check;
 }
 
@@ -142,6 +146,9 @@ export const TOKEN_PROCEDURES: ReadonlyMap<string, TokenRule> = new Map([
 	["tasks.list", boardRead],
 	["tasks.get", boardRead],
 	["tasks.graph", boardRead],
+	["tasks.rollup", boardRead],
+	["tasks.now", boardRead],
+	["tasks.search", boardRead],
 	["tasks.getSpec", boardRead],
 	["board.schema", boardRead],
 	["adrs.list", boardRead],
@@ -152,7 +159,14 @@ export const TOKEN_PROCEDURES: ReadonlyMap<string, TokenRule> = new Map([
 	["system.taskTrace", boardRead],
 	["events.list", boardRead],
 	["events.latestSeq", boardRead],
-	["live.events", boardRead],
+	// The one push stream per tab. Opening it needs only status:read; what it
+	// CARRIES is gated per topic by `topicRefusal` (board:read for a project's
+	// events, runs:act for a task run's transcript, no usage meters).
+	["live.stream", status("stream")],
+	[
+		"live.subscribe",
+		{ ...status("stream"), check: onlyFields(["streamId", "topics"]) },
+	],
 
 	["tasks.create", boardWrite(checkCreate)],
 	["tasks.update", boardWrite(checkUpdate)],
@@ -163,13 +177,16 @@ export const TOKEN_PROCEDURES: ReadonlyMap<string, TokenRule> = new Map([
 	["runs.list", runs(onlyFields(["taskId", "limit"]))],
 	["runs.get", runs()],
 	["runs.entries", runs()],
-	["live.runOutput", runs()],
 	["runs.startTask", runs(onlyFields(["taskId"]))],
 	["runs.stop", runs(onlyFields(["runId"]))],
 ]);
 
 /** Reachable by an owner session only. Adding here is the safe default. */
 export const OWNER_ONLY_PROCEDURES: ReadonlySet<string> = new Set([
+	// The desk home (LEAD-PLAN 3.3): narration, the note and the seen cursor are the owner's.
+	"lead.glance",
+	// The plan graph: titles, states and the owner's held cards (LEAD-PLAN 3.3).
+	"lead.plan",
 	"tasks.ownershipConflicts",
 	"tasks.template",
 	"tasks.captureQuick",
@@ -354,7 +371,6 @@ export const OWNER_ONLY_PROCEDURES: ReadonlySet<string> = new Set([
 	"stats.reviewers",
 	"usage.subscriptions",
 	"usage.refresh",
-	"usage.changes",
 ]);
 
 /** Why this token may not make this call, or null when it may. */
@@ -368,11 +384,33 @@ export function tokenRefusal(
 	if (!principal.scopes.includes(rule.scope))
 		return `'${path}' needs the ${rule.scope} scope`;
 	const fields = isRecord(input) ? input : {};
-	if (principal.project !== null) {
+	if (principal.project !== null && rule.binding !== "stream") {
 		if (rule.binding !== "project")
 			return `'${path}' spans projects and is not available to a project token`;
 		if (fields.project !== principal.project)
 			return "the token was not issued for that project";
 	}
 	return rule.check?.(fields, principal.scopes) ?? null;
+}
+
+/**
+ * Why `principal` may not have this topic on the live stream, or null. Runs
+ * when the topic is set and again on EVERY envelope queued for it, so a topic
+ * can never carry another project's data to a project-bound token.
+ */
+export function topicRefusal(
+	principal: Principal,
+	topic: { kind: "events" | "usage" | "runOutput"; project?: string },
+): string | null {
+	if (principal.kind === "owner" || principal.kind === "internal") return null;
+	if (principal.kind !== "token")
+		return "the live stream is not available here";
+	if (topic.kind === "usage")
+		return "the usage meters are not available to API tokens";
+	const need: TokenScope = topic.kind === "events" ? "board:read" : "runs:act";
+	if (!principal.scopes.includes(need))
+		return `the ${topic.kind} topic needs the ${need} scope`;
+	if (principal.project !== null && principal.project !== topic.project)
+		return "the token was not issued for that project";
+	return null;
 }

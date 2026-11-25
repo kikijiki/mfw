@@ -21,3 +21,17 @@ describe("humanizeError", () => {
 		expect(humanizeError(error)).toBe("boom (INTERNAL_SERVER_ERROR)");
 	});
 });
+
+describe("toast bus: one failure at a time", () => {
+	test("a new error replaces the one before it; other tones stay", async () => {
+		const { toastBus } = await import("./toast");
+		toastBus.clear();
+		toastBus.push({ tone: "success", title: "ok" });
+		toastBus.push({ tone: "error", title: "first" });
+		toastBus.push({ tone: "error", title: "second" });
+		toastBus.push({ tone: "error", title: "third" });
+		const titles = toastBus.getSnapshot().map((t) => t.title);
+		expect(titles).toEqual(["ok", "third"]);
+		toastBus.clear();
+	});
+});

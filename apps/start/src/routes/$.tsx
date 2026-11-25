@@ -1,5 +1,6 @@
 import { createFileRoute, notFound } from "@tanstack/react-router";
-import { placeOf } from "~/desk/shell/screen";
+import { scaffoldEnabled } from "~/desk/shell/scaffold-flag";
+import { isCatalogPath, placeOf } from "~/desk/shell/screen";
 
 /**
  * Catches every path no other route owns. The desk shows its not-found screen
@@ -10,6 +11,8 @@ import { placeOf } from "~/desk/shell/screen";
  */
 export const Route = createFileRoute("/$")({
 	beforeLoad: ({ location }) => {
+		// The primitives catalog (scaffold only): a page the root renders itself.
+		if (isCatalogPath(location.pathname) && scaffoldEnabled()) return;
 		const place = placeOf(location.pathname, location.search);
 		if (place.screen.kind === "not-found") throw notFound();
 	},

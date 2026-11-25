@@ -238,7 +238,7 @@ describe("column header counts", () => {
 describe("columnView (the column menu)", () => {
 	const t = (id: string, changed: number) => ({
 		id,
-		statusChangedAt: new Date(changed),
+		updatedAt: new Date(changed),
 	});
 	const tasks = [t("A", 1), t("B", 5), t("C", 3), t("D", 9)];
 	const live: Record<string, number> = { A: 0, B: 1, C: 2, D: 0 };

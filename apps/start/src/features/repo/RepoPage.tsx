@@ -4,6 +4,7 @@ import { TipSpan } from "~/components/ui/tooltip";
 import { cn } from "~/lib/utils";
 import { AppLink } from "../../components/AppLink";
 import { Page } from "../../components/Page";
+import { useAllTasks } from "../../lib/tasks";
 import { useTRPC } from "../../lib/trpc";
 import { href } from "../../routes";
 import { FilesPage } from "../files/FilesPage";
@@ -45,7 +46,7 @@ export function RepoPage({
 		...trpc.repo.summary.queryOptions({ project }),
 		refetchInterval: 30_000,
 	});
-	const tasks = useQuery(trpc.tasks.list.queryOptions({ project }));
+	const tasks = useAllTasks(project);
 	const known = useMemo(
 		() => new Set((tasks.data ?? []).map((t) => t.id)),
 		[tasks.data],

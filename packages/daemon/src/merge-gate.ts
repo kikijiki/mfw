@@ -281,6 +281,14 @@ export async function recordHostMergeApproval(
 		});
 }
 
+/** The card no longer holds a merge: the job was settled or removed since the card was raised. */
+export class HostMergeGoneError extends Error {
+	constructor(cardId: string) {
+		super(`card ${cardId} holds no merge`);
+		this.name = "HostMergeGoneError";
+	}
+}
+
 /**
  * The job's side of the owner's answer, inside the transaction that moves the
  * card out of `held`, so an answer and its effect cannot separate.
@@ -292,7 +300,7 @@ export async function applyHostMergeDecision(
 	reason: string,
 ): Promise<void> {
 	const hold = (row.effects as { hostMerge?: HostMergeHold } | null)?.hostMerge;
-	if (!hold) throw new Error(`card ${row.id} holds no merge`);
+	if (!hold) throw new HostMergeGoneError(row.id);
 	const now = new Date();
 	if (approved) {
 		await recordHostMergeApproval(tx, hold.runId, hold.fingerprint, row.id);

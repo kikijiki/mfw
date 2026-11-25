@@ -19,6 +19,7 @@ import { Chip, Page, PageHeader, Panel } from "../../components/Page";
 import { RelativeTime } from "../../components/RelativeTime";
 import { useKeyBindings } from "../../lib/keyboard";
 import { useGo } from "../../lib/nav";
+import { useAllTasks } from "../../lib/tasks";
 import { useTRPC } from "../../lib/trpc";
 import { href } from "../../routes";
 import { AdrEditor } from "./AdrEditor";
@@ -86,7 +87,7 @@ export function DocsPage({
 	>(false);
 	const [managing, setManaging] = useState(false);
 
-	const tasksQuery = useQuery(trpc.tasks.list.queryOptions({ project }));
+	const tasksQuery = useAllTasks(project);
 	const knownIds = useMemo(
 		() =>
 			new Set([

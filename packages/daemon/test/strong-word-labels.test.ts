@@ -29,6 +29,13 @@ const VIEW_MODEL_FILES = [
 	"brain-runtime/facts.ts",
 	"brain-runtime/digest.ts",
 	"finalize/machine.ts",
+	"lead/types.ts",
+	"lead/narration.ts",
+	"lead/glance.ts",
+	"lead/cards.ts",
+	"lead/note-order.ts",
+	"lead/plan.ts",
+	"lead/plan-source.ts",
 ].map((f) => join(ROOT, "packages/daemon/src", f));
 
 const WORD = new RegExp(`\\b(${STRONG_WORDS.join("|")})\\b`, "i");

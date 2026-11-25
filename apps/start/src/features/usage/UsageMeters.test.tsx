@@ -155,6 +155,6 @@ describe("wiring", () => {
 		expect((meters.match(/refetchInterval/g) ?? []).length).toBe(1);
 		expect((shell.match(/useUsageFeed\(\)/g) ?? []).length).toBe(1);
 		expect(read("features/fleet/FleetPage.tsx")).toContain("useUsage()");
-		expect(meters).toContain("client.usage.changes.subscribe");
+		expect(meters).toContain("hub.usage(");
 	});
 });

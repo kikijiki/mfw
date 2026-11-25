@@ -4,7 +4,7 @@ import { useId, useMemo, useState } from "react";
 import { Input } from "~/components/ui/input";
 import { AppLink } from "../../components/AppLink";
 import { StatusPill } from "../../components/StatusPill";
-import type { RouterOutputs } from "../../lib/trpc";
+import type { TaskRow } from "../../lib/tasks";
 import { href } from "../../routes";
 
 /**
@@ -25,7 +25,7 @@ export function DepsPicker({
 }: {
 	project: string;
 	value: string[];
-	options: RouterOutputs["tasks"]["list"];
+	options: TaskRow[];
 	selfId: string;
 	onChange: (next: string[]) => void;
 	/** Server-side rejection (a cycle) belongs under the field, not in a toast. */

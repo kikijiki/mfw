@@ -76,7 +76,7 @@ class Bidi {
 
 /** URLs that are long-lived streams, so "network idle" must not wait for them. */
 const STREAMING =
-	/(live\.events|usage\.changes|runOutput|\.changes\b|text\/event-stream)/;
+	/(live\.stream|live\.events|usage\.changes|runOutput|\.changes\b|text\/event-stream)/;
 /** Dev-server plumbing that is not the app's own traffic. */
 const PLUMBING =
 	/\/(@vite|@react-refresh|__vite|node_modules\/\.vite|@id|@fs)\b|\.(?:woff2?|map)(\?|$)|favicon/;
@@ -118,7 +118,7 @@ export class Browser {
 				'user_pref("toolkit.telemetry.enabled", false);',
 				'user_pref("browser.startup.homepage_override.mstone", "ignore");',
 				'user_pref("general.smoothScroll", false);',
-				'user_pref("ui.prefersReducedMotion", 1);',
+				`user_pref("ui.prefersReducedMotion", ${process.env.MFW_SHOTS_MOTION === "1" ? 0 : 1});`,
 				"",
 			].join("\n"),
 		);
@@ -363,6 +363,42 @@ export class Browser {
 	}
 
 	/**
+	 * Type text one character at a time with real key events (a person's keyboard,
+	 * not a value set from script), so the page's own key handling runs: Enter
+	 * sends, Shift+Enter breaks the line. `\n` is Shift+Enter; end with
+	 * `submit` to press a plain Enter.
+	 */
+	async type(text: string, submit = false): Promise<void> {
+		const ENTER = "\uE007";
+		const SHIFT = "\uE008";
+		const actions: { type: string; value: string }[] = [];
+		for (const ch of text) {
+			if (ch === "\n") {
+				actions.push(
+					{ type: "keyDown", value: SHIFT },
+					{ type: "keyDown", value: ENTER },
+					{ type: "keyUp", value: ENTER },
+					{ type: "keyUp", value: SHIFT },
+				);
+			} else {
+				actions.push(
+					{ type: "keyDown", value: ch },
+					{ type: "keyUp", value: ch },
+				);
+			}
+		}
+		if (submit)
+			actions.push(
+				{ type: "keyDown", value: ENTER },
+				{ type: "keyUp", value: ENTER },
+			);
+		await this.bidi.send("input.performActions", {
+			context: this.ctx,
+			actions: [{ type: "key", id: "kb", actions }],
+		});
+	}
+
+	/**
 	 * Move the pointer over the first visible element matching `selector` (its
 	 * centre), then wait `waitMs` so a hover tooltip has opened. False when
 	 * nothing matches.
@@ -479,9 +515,34 @@ export function freezeClockScript(fixedMs: number): string {
 	window.Date = MockDate;`;
 }
 
+/**
+ * A page clock that runs, plus `window.__shotsAdvance(ms)`, which moves it forward at once.
+ * For states that only arise after a time-out: the app calls itself offline after 30 s without
+ * contact, and the capture moves the clock instead of waiting 30 s of real time for it.
+ */
+export function steerClockScript(): string {
+	return `
+	const RealDate = Date;
+	let offset = 0;
+	function SteeredDate(...args) {
+		if (!new.target) return new RealDate(RealDate.now() + offset).toString();
+		return args.length === 0 ? new RealDate(RealDate.now() + offset) : new RealDate(...args);
+	}
+	SteeredDate.prototype = RealDate.prototype;
+	SteeredDate.now = () => RealDate.now() + offset;
+	SteeredDate.parse = RealDate.parse;
+	SteeredDate.UTC = RealDate.UTC;
+	window.Date = SteeredDate;
+	window.__shotsAdvance = (ms) => { offset += ms; return offset; };`;
+}
+
 /** localStorage entries and quiet CSS applied before the app boots. */
 export function storageScript(entries: Record<string, string>): string {
 	return `
+	// A blocked script, eval or style says where it came from, so "blocked eval" is a file and a column.
+	document.addEventListener('securitypolicyviolation', (e) => {
+		console.error('CSP violation: ' + e.violatedDirective + ' blocked ' + (e.blockedURI || 'eval') + ' at ' + e.sourceFile + ':' + e.lineNumber + ':' + e.columnNumber + ' sample=' + (e.sample || ''));
+	});
 	try {
 		const entries = ${JSON.stringify(entries)};
 		for (const [k, v] of Object.entries(entries)) localStorage.setItem(k, v);

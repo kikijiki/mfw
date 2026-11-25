@@ -221,7 +221,7 @@ describe("authenticated SSE", () => {
 				subscribe: () => () => {},
 			},
 		} as unknown as Orchestrator;
-		const req = new Request(`${ORIGIN}/api/trpc/usage.changes`, {
+		const req = new Request(`${ORIGIN}/api/trpc/live.stream`, {
 			headers: {
 				host: "localhost:7777",
 				cookie: `mfw_session=${session.token}`,
@@ -259,7 +259,7 @@ describe("authenticated SSE", () => {
 		const orchestrator = {
 			usage: { subscribe: () => () => {} },
 		} as unknown as Orchestrator;
-		const req = new Request(`${ORIGIN}/api/trpc/usage.changes`, {
+		const req = new Request(`${ORIGIN}/api/trpc/live.stream`, {
 			headers: {
 				host: "localhost:7777",
 				cookie: `mfw_session=${session.token}`,
@@ -571,11 +571,11 @@ describe("stream lifetime (reviewer M1)", () => {
 	};
 
 	for (const path of [
-		"/api/trpc/usage.changes/",
-		"/api/TRPC/usage.changes",
-		"/API/trpc/usage.changes",
+		"/api/trpc/live.stream/",
+		"/api/TRPC/live.stream",
+		"/API/trpc/live.stream",
 		"/api/trpc/usage%2Echanges",
-		"/api/trpc//usage.changes",
+		"/api/trpc//live.stream",
 	])
 		test(`refuses the non-canonical spelling ${path}`, async () => {
 			const token = (await auth.beginFirstRun()) as string;
