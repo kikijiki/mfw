@@ -98,14 +98,6 @@ export function attentionOf(
 	return null;
 }
 
-export const ATTENTION_LABEL: Record<AttentionReason, string> = {
-	question: "question",
-	approval: "approval",
-	stalled: "stalled",
-	escalated: "escalated",
-	inbox: "needs you",
-};
-
 const ACTIVE = new Set([
 	"starting",
 	"running",

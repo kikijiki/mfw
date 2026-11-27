@@ -1,12 +1,17 @@
 import type { Glance } from "@mfw/daemon/lead/types";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
+import type { BeatEngine } from "../beats/engine";
+import { runKey } from "../beats/series";
+import { useSeries } from "../beats/useDeskBeats";
 import { AgentMark, Waveform } from "../motion";
+import { sinceWords, soFarWords } from "../screens/spend/spendView";
 import { DeskLink } from "../shell/DeskLink";
 import { linkTo } from "../shell/scaffold-links";
 import { cx } from "../ui/cx";
 import { Cost } from "../ui/Format";
-import { dataLabel, dataTitle } from "./data";
+import { AskAbout } from "./AskAbout";
+import { dataLabel, said, shownTitle } from "./data";
 import {
 	type AgentGroup,
 	agentActivityWord,
@@ -23,8 +28,10 @@ export interface NowRowProps {
 	groups: readonly AgentGroup[];
 	/** Cards waiting on other cards, when the plan says (null: unknown, so nothing is claimed). */
 	waiting: number | null;
-	/** Real events seen per run, oldest first (`ActivityLedger.counts`). */
-	counts: (runId: string) => number[];
+	/** Where each row's strip comes from: the host's counts of real events (`lead.pulse`), appended to by each live event. */
+	engine: BeatEngine;
+	/** The moment the screen reads "now" as (the server render and hydration agree). */
+	now?: number;
 	spend: Glance["spend"] | null;
 	navigate: (to: string) => void;
 }
@@ -38,8 +45,10 @@ const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
  * a sentence ("10 agents working, 8 in Architecture, 2 in Performance") that
  * opens to groups, then to the agents.
  *
- * Honest: the strip counts only events this screen saw from the live channel;
- * a quiet agent is a flat line. The cost is as the agents' tools report it.
+ * Honest: the strip counts only events the host recorded (`lead.pulse` for the
+ * past twelve minutes, the live channel after); a quiet agent is a flat line,
+ * and with the channel down the strips freeze and dim. The cost is as the
+ * agents' tools report it.
  */
 export function NowRow(props: NowRowProps) {
 	const { runs, groups } = props;
@@ -79,6 +88,7 @@ export function NowRow(props: NowRowProps) {
 									<AgentMark
 										key={r.runId}
 										harness={dataLabel(r.model) || dataLabel(r.label)}
+										name={agentNameOf(r)}
 										state={agentStateOf(r.activity)}
 										size={20}
 									/>
@@ -119,7 +129,7 @@ export function NowRow(props: NowRowProps) {
 														<ChevronRight size={14} />
 													)}
 												</span>
-												<b>{dataTitle(g.name, 60)}</b>
+												<b>{shownTitle(g.name, 60)}</b>
 												<span className="dk-now__gcount">
 													{plural(g.runs.length, "agent")}
 												</span>
@@ -139,24 +149,45 @@ export function NowRow(props: NowRowProps) {
 					runs.map((r) => <Row key={r.runId} run={r} {...props} />)
 				)}
 			</div>
-			<Spend spend={props.spend} running={runningUsd(runs)} />
+			<Spend
+				spend={props.spend}
+				now={props.now ?? Date.now()}
+				running={runningUsd(runs)}
+				project={props.project}
+				navigate={props.navigate}
+			/>
 		</section>
 	);
+}
+
+/** The agent's name is data: in an accessible name it sits inside quotation marks, never bare ("“label”, working"). */
+function agentNameOf(run: RunLite): string {
+	const who = dataLabel(run.label) || dataLabel(run.model);
+	return who ? said(who) : "An agent";
 }
 
 function Row({
 	run,
 	project,
-	counts,
+	engine,
+	now,
 	navigate,
-}: { run: RunLite } & Pick<NowRowProps, "project" | "counts" | "navigate">) {
+}: { run: RunLite } & Pick<
+	NowRowProps,
+	"project" | "engine" | "now" | "navigate"
+>) {
 	const state = agentStateOf(run.activity);
-	const events = counts(run.runId);
+	const agentName = agentNameOf(run);
+	const {
+		counts: events,
+		frozen,
+		still,
+	} = useSeries(engine, runKey(run.runId), now);
 	return (
 		<div className="dk-now__row" data-state={state}>
 			<AgentMark
 				harness={dataLabel(run.model) || dataLabel(run.label)}
-				name={dataLabel(run.label)}
+				name={agentName}
 				state={state}
 				size={20}
 			/>
@@ -166,7 +197,7 @@ function Row({
 					navigate={navigate}
 					className="dk-now__task"
 				>
-					{dataTitle(run.taskTitle ?? run.label)}
+					{said(run.taskTitle ?? run.label)}
 				</DeskLink>
 				<span className="dk-now__act">
 					{" "}
@@ -178,11 +209,22 @@ function Row({
 						</>
 					) : null}
 				</span>
+				{run.taskId ? (
+					<>
+						{" "}
+						<AskAbout
+							about={`task:${run.taskId}`}
+							name={run.taskTitle ?? run.label}
+						/>
+					</>
+				) : null}
 			</span>
 			<Waveform
 				className="dk-now__wave"
 				counts={events}
-				unit="since you opened the plan"
+				unit="in the last 12 minutes"
+				frozen={frozen}
+				still={still}
 				height={18}
 			/>
 		</div>
@@ -196,15 +238,19 @@ function runningUsd(runs: readonly RunLite[]): number {
 	return sum;
 }
 
-const WINDOWS = new Set(["hour", "day", "week", "month"]);
-
 /** The spend meter slot: today's spend, and the fullest dollar budget when there is one. */
 function Spend({
 	spend,
 	running,
+	project,
+	navigate,
+	now,
 }: {
+	now: number;
 	spend: Glance["spend"] | null;
 	running: number;
+	project: string;
+	navigate: (to: string) => void;
 }) {
 	if (!spend) return <div className="dk-now__spend" aria-hidden="true" />;
 	const b = spend.budget;
@@ -212,7 +258,12 @@ function Spend({
 	const so = (booked: number) => booked + running;
 	const pct = b ? Math.max(0, Math.min(1, so(b.usedUsd) / b.limitUsd)) : 0;
 	return (
-		<div className={cx("dk-now__spend")}>
+		// The meter opens the spending screen: the same figures, as bars.
+		<DeskLink
+			className={cx("dk-now__spend")}
+			to={linkTo({ kind: "spend" }, project)}
+			navigate={navigate}
+		>
 			{b ? (
 				<>
 					<p className="dk-now__amount">
@@ -232,9 +283,7 @@ function Spend({
 						<span style={{ width: `${pct * 100}%` }} />
 					</div>
 					<p className="dk-now__cap">
-						so far{" "}
-						{WINDOWS.has(b.window) ? `this ${b.window}` : `per ${b.window}`}, as
-						the agents report it
+						{`${soFarWords(sinceWords(b.windowStart, now))}, as the agents report it`}
 					</p>
 					<Booked booked={b.usedUsd} running={running} />
 				</>
@@ -247,7 +296,7 @@ function Spend({
 					<Booked booked={spend.todayUsd} running={running} />
 				</>
 			)}
-		</div>
+		</DeskLink>
 	);
 }
 

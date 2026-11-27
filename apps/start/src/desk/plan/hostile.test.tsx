@@ -12,9 +12,12 @@ import {
 	u,
 	unmarked,
 } from "../../../../../packages/daemon/test/support/hostile";
+import { createIdleEngine } from "../beats/engine";
+import { PulseLine } from "../beats/PulseLine";
 import { dataLabel, dataTitle, LABEL_MAX, TITLE_MAX } from "./data";
 import { layoutRoute } from "./layoutRoute";
 import { NodePeek } from "./NodePeek";
+import { NowRow } from "./NowRow";
 import { PhonePath } from "./PhonePath";
 import { FoundText } from "./PlanFind";
 import { groupSummary, nodeSentence, routeOrder } from "./planView";
@@ -210,8 +213,7 @@ function surfaces(title: string, label: string, model: string, where: string) {
 		onCursor: () => {},
 		selected: null,
 		point: null,
-		beats: {},
-		lands: {},
+		engine: createIdleEngine(),
 		onPick: () => {},
 		onEscape: () => {},
 	};
@@ -256,12 +258,32 @@ function surfaces(title: string, label: string, model: string, where: string) {
 	// the route: every aria-label is a sentence with its data in quotation marks
 	for (const l of labels(svg)) checkSentence(l, `${where} svg label`);
 	// the drawn names are sanitised data: nothing invisible, no quote mark, nothing split in half
-	for (const t of svg.matchAll(/<text[^>]*>([^<]*)<\/text>/g)) {
-		const s = text(t[1] ?? "");
-		expect(s, `${where} svg text`).not.toMatch(HAS_INVISIBLE);
-		expect(s, `${where} svg text`).not.toMatch(LONE_SURROGATE);
-		expect(hasQuote(s), `${where} svg text ${s}`).toBe(false);
-		expect(points(s), `${where} svg text`).toBeLessThanOrEqual(40);
+	for (const group of svg.matchAll(
+		/<g class="dk-pn__label"[^>]*>([\s\S]*?)<\/g>/g,
+	)) {
+		const lines = [
+			...(group[1] ?? "").matchAll(/<text([^>]*)>([^<]*)<\/text>/g),
+		].map((m) => ({
+			sub: (m[1] ?? "").includes("dk-pn__sub"),
+			s: text(m[2] ?? ""),
+		}));
+		for (const { s } of lines) {
+			expect(s, `${where} svg text`).not.toMatch(HAS_INVISIBLE);
+			expect(s, `${where} svg text`).not.toMatch(LONE_SURROGATE);
+			expect(points(s), `${where} svg text`).toBeLessThanOrEqual(40);
+		}
+		// A title that could pass for speech wears one pair of the host's quotes round all its lines; nothing inside holds a mark.
+		const title = lines
+			.filter((l) => !l.sub)
+			.map((l) => l.s)
+			.join(" ");
+		expect(title.startsWith(OPEN), `${where} svg title ${title}`).toBe(
+			title.endsWith(CLOSE),
+		);
+		const bare = title.startsWith(OPEN) ? title.slice(1, -1) : title;
+		expect(hasQuote(bare), `${where} svg title ${title}`).toBe(false);
+		for (const { s } of lines.filter((l) => l.sub))
+			expect(hasQuote(s), `${where} svg note ${s}`).toBe(false);
 	}
 	// the phone path and the screen-reader list
 	for (const l of labels(phone)) checkSentence(l, `${where} phone`);
@@ -270,7 +292,8 @@ function surfaces(title: string, label: string, model: string, where: string) {
 	for (const t of phone.matchAll(/<b>([^<]*)<\/b>/g)) {
 		const s = text(t[1] ?? "");
 		expect(s, `${where} phone name`).not.toMatch(HAS_INVISIBLE);
-		expect(hasQuote(s), `${where} phone name`).toBe(false);
+		const bare = s.replace(/^“([\s\S]*)”$/, "$1");
+		expect(hasQuote(bare), `${where} phone name ${s}`).toBe(false);
 	}
 	// the peeks: the sentence's data is in `<q>` frames, nothing of it outside
 	for (const n of [a, b, g]) {
@@ -287,14 +310,60 @@ function surfaces(title: string, label: string, model: string, where: string) {
 		const head = /<h4 class="dk-peek__title">([^<]*)<\/h4>/.exec(html);
 		const h = text(head?.[1] ?? "");
 		expect(h, `${where} peek title`).not.toMatch(HAS_INVISIBLE);
-		expect(hasQuote(h), `${where} peek title`).toBe(false);
-		expect(points(h)).toBeLessThanOrEqual(TITLE_MAX);
+		const bare2 = h.replace(/^“([\s\S]*)”$/, "$1");
+		expect(hasQuote(bare2), `${where} peek title ${h}`).toBe(false);
+		expect(points(bare2)).toBeLessThanOrEqual(TITLE_MAX);
 	}
 	// the search result
 	const ff = frames(found);
 	for (const t of ff.inside) checkData(t, `${where} found frame`);
 	for (const leak of LEAKS)
 		expect(text(ff.outside), `${where} found: ${leak}`).not.toContain(leak);
+	// the now row and the pulse line: the run's words are data, the strip is counts and host words only
+	const engine = createIdleEngine();
+	const run = {
+		runId: "run-1",
+		taskId: "A-1",
+		taskTitle: title,
+		label,
+		model,
+		activity: "working",
+		startedAt: NOW,
+		liveCostUsd: 1,
+	};
+	const row = renderToString(
+		<NowRow
+			project="harbor"
+			runs={[run]}
+			groups={[]}
+			waiting={null}
+			engine={engine}
+			now={NOW}
+			spend={null}
+			navigate={() => {}}
+		/>,
+	);
+	const pulse = renderToString(
+		<PulseLine counts={engine.counts("total", engine.series.slotOf(NOW))} />,
+	);
+	// every accessible name in the row (the agent mark's, the strip's) is a sentence with the agent's words inside quotation marks
+	const rowLabels = labels(row);
+	expect(rowLabels.length, `${where} now row labels`).toBeGreaterThan(0);
+	for (const l of rowLabels) checkSentence(l, `${where} now row label`);
+	// the visible task link is the title inside quotation marks, nothing of it outside
+	const link = /<a[^>]*class="dk-now__task"[^>]*>([^<]*)<\/a>/.exec(row);
+	expect(link, `${where} now row link`).not.toBeNull();
+	const linkText = text(link?.[1] ?? "");
+	expect(outsideQuotes(linkText), `${where} now row link`).toBe("");
+	expect(text(row), `${where} now row`).not.toMatch(HAS_INVISIBLE);
+	expect(text(row), `${where} now row`).not.toMatch(LONE_SURROGATE);
+	for (const html of [row, pulse])
+		for (const w of html.matchAll(
+			/class="dk-wave[^"]*"[^>]*aria-label="([^"]*)"/g,
+		))
+			expect(w[1], `${where} strip label`).toMatch(
+				/^(No activity|\d+ events?) in the last 12 minutes( \(all desks\))?$/,
+			);
 	// the sentence for a node, directly
 	checkSentence(nodeSentence(b, p, NOW), `${where} sentence`);
 	checkSentence(nodeSentence(a, p, NOW), `${where} sentence`);

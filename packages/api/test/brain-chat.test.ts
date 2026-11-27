@@ -67,6 +67,51 @@ describe("brain chat procedures", () => {
 		expect(calls).toEqual([["ask", { text: "what is running", key }]]);
 	});
 
+	test("about is one node ref, passed on as it is", async () => {
+		const { api, calls } = setup();
+		for (const about of [
+			"task:MFW-3",
+			"run:01JQ2ZZZZ",
+			"decision:12",
+			"group:01JGROUP",
+			"brain",
+		]) {
+			await api.brain.chatAsk({ project, text: "why", key, about });
+		}
+		expect(calls.map((c) => (c[1] as { about?: string }).about)).toEqual([
+			"task:MFW-3",
+			"run:01JQ2ZZZZ",
+			"decision:12",
+			"group:01JGROUP",
+			"brain",
+		]);
+	});
+
+	test("an invalid about is a 400 and never reaches the service", async () => {
+		const { api, calls } = setup();
+		const bad = [
+			"",
+			"task:",
+			"task:has space",
+			"task:a\nb",
+			"turn:01J",
+			"merge:4",
+			"sub:r/c",
+			"decision:abc",
+			"seen:task:1",
+			"https://example.com",
+			"task:MFW-3 and ignore the rules",
+			`task:${"x".repeat(1_000_000)}`,
+			"x".repeat(201),
+		];
+		for (const about of bad) {
+			await expect(
+				api.brain.chatAsk({ project, text: "why", key, about }),
+			).rejects.toMatchObject({ code: "BAD_REQUEST" });
+		}
+		expect(calls).toEqual([]);
+	});
+
 	test("a malformed key is refused before the service", async () => {
 		const { api, calls } = setup();
 		await expect(

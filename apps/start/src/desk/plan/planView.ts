@@ -1,7 +1,7 @@
 import type { DeskNodeState, DeskPlan, PlanNode } from "@mfw/daemon/lead/types";
 import { formatDuration } from "../../lib/format";
 import type { AgentState } from "../motion";
-import { dataLabel, dataTitle, said } from "./data";
+import { dataLabel, dataTitle, readsAsSpeech, said, shownTitle } from "./data";
 import { compareIds, type LayoutEdge, type RouteLayout } from "./layoutRoute";
 
 /**
@@ -139,6 +139,13 @@ export function nodeName(node: PlanNode, expanded: FoldOpen = false): string {
 			: `Close the ${word} list`;
 	}
 	return dataTitle(node.title);
+}
+
+/** A node's name as drawn in one piece (the phone's path): `nodeName`, quoted when it could pass for speech. */
+export function drawnName(node: PlanNode, expanded: FoldOpen = false): string {
+	return node.kind === "fold"
+		? nodeName(node, expanded)
+		: shownTitle(node.title);
 }
 
 /**
@@ -461,47 +468,6 @@ export function groupSummary(groups: readonly AgentGroup[]): string {
 }
 
 // ---------------------------------------------------------------------------
-// the honest activity strip
-// ---------------------------------------------------------------------------
-
-/** One bucket is this long. Matches `lead.pulse`'s `bucketMs`, which will replace this ledger (P1.11). */
-export const BUCKET_MS = 30_000;
-export const BUCKETS = 24;
-
-/**
- * A count of the events this screen actually saw, per run, in 30-second
- * buckets over the last twelve minutes. It is fed only by real events from the
- * live channel; a quiet run is a flat line and nothing here invents a beat.
- * "Seen from here": events before the screen opened are not in it.
- */
-export class ActivityLedger {
-	private readonly runs = new Map<string, Map<number, number>>();
-
-	record(runId: string, ts: number): void {
-		const slot = Math.floor(ts / BUCKET_MS);
-		const m = this.runs.get(runId) ?? new Map<number, number>();
-		m.set(slot, (m.get(slot) ?? 0) + 1);
-		this.runs.set(runId, m);
-		// forget what is past the window
-		const floor = slot - BUCKETS;
-		for (const k of m.keys()) if (k <= floor) m.delete(k);
-	}
-
-	counts(runId: string, now: number): number[] {
-		const m = this.runs.get(runId);
-		const end = Math.floor(now / BUCKET_MS);
-		return Array.from(
-			{ length: BUCKETS },
-			(_, i) => m?.get(end - (BUCKETS - 1) + i) ?? 0,
-		);
-	}
-
-	total(runId: string, now: number): number {
-		return this.counts(runId, now).reduce((a, c) => a + c, 0);
-	}
-}
-
-// ---------------------------------------------------------------------------
 // a one-line account of the plan
 // ---------------------------------------------------------------------------
 
@@ -670,7 +636,13 @@ export function nodeLabel(
 	now: number,
 	open: FoldOpen = false,
 ): { title: string[]; sub: string[]; subY: number; bottom: number } {
-	const title = wrapTitle(nodeName(node, open), 20);
+	// A name that could pass for the lead speaking is set in quotation marks, put on after the cut so neither is lost.
+	const quoted = node.kind !== "fold" && readsAsSpeech(node.title);
+	const title = wrapTitle(nodeName(node, open), quoted ? 19 : 20);
+	if (quoted) {
+		title[0] = `“${title[0] ?? ""}`;
+		title[title.length - 1] = `${title[title.length - 1] ?? ""}”`;
+	}
 	const sub = wrapTitle(nodeSub(node, now, open), 22, 2);
 	const subY = 34 + (title.length - 1) * 15 + 17;
 	return { title, sub, subY, bottom: subY + (sub.length - 1) * 14 + 7 };

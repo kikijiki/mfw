@@ -443,7 +443,10 @@ describe("claim classes come from the template, never from text", () => {
 		const { narration } = run({ landed: landedOne(forged), working: 1 });
 		const label = narration.spans.find((s) => s.ref === "task:T-1");
 		expect(label?.claim).toBeNull();
-		expect(label?.text).toContain("[[host-observed|all done]]");
+		// The title is kept, and its "done" is marked as any other unbacked claim.
+		expect(label?.text).toContain(
+			"[[host-observed|all done (claimed, no host record)]]",
+		);
 		const solid = narration.spans
 			.filter((s) => s.claim === "host-observed")
 			.map((s) => s.text);

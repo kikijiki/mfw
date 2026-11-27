@@ -2,6 +2,7 @@ import { useRouter } from "@tanstack/react-router";
 import { useCallback, useEffect, useState } from "react";
 
 import { scaffoldPath } from "../desk/shell/scaffold-links";
+import { hrefOf, screenOf } from "../desk/shell/screen";
 import { withBase } from "../routes";
 
 /**
@@ -21,6 +22,24 @@ export function useGo(): (to: string, opts?: { replace?: boolean }) => void {
 	);
 }
 
+/** The path that docks a task beside the board that is open at `pathname`, keeping that board's filters. */
+export function dockOnBoard(
+	project: string,
+	pathname: string,
+	search: Record<string, unknown>,
+	taskId: string,
+): string {
+	const here = screenOf(pathname, search);
+	const kept = here.kind === "board" ? here.search : {};
+	return hrefOf(
+		{
+			kind: "board",
+			search: { ...kept, node: `task:${taskId}`, tab: undefined },
+		},
+		project,
+	);
+}
+
 /**
  * Open a task from the board. Where the inspector docks beside the board
  * (>= 1280px, `DOCK_BREAKPOINTS.right`) it is `?node=task:ID` on the board,
@@ -31,21 +50,23 @@ export function useOpenTaskFromBoard(
 	project: string,
 ): (taskId: string) => void {
 	const router = useRouter();
+	// Through `useGo`, so a board shown as the old view stays the old view.
+	const go = useGo();
 	return useCallback(
 		(taskId: string) => {
 			const docked =
 				typeof window !== "undefined" &&
 				window.matchMedia("(min-width: 1280px)").matches;
 			if (docked) {
-				void router.navigate({
-					to: "/p/$project/board",
-					params: { project },
-					search: ((prev: Record<string, unknown>) => ({
-						...prev,
-						node: `task:${taskId}`,
-						tab: undefined,
-					})) as never,
-				});
+				const { pathname, search } = router.state.location;
+				go(
+					dockOnBoard(
+						project,
+						pathname,
+						search as Record<string, unknown>,
+						taskId,
+					),
+				);
 				return;
 			}
 			void router.navigate({
@@ -53,7 +74,7 @@ export function useOpenTaskFromBoard(
 				params: { project, taskId },
 			});
 		},
-		[router, project],
+		[router, go, project],
 	);
 }
 

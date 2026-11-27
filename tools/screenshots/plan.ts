@@ -55,6 +55,12 @@ export interface Section {
 	steeredClock?: boolean;
 	/** localStorage entries to set before navigation (e.g. the collapsed sidebar). */
 	storage?: Record<string, string>;
+	/**
+	 * The one procedure this section makes the host refuse on purpose: an HTTP
+	 * 400 from it is the thing exercised, not a problem. Any other status, from
+	 * it or from anything else, still is one.
+	 */
+	refuses?: string;
 }
 
 /**
@@ -120,7 +126,8 @@ export const SECTIONS: readonly Section[] = [
 		name: "board-columns",
 		title: "Board, columns layout",
 		project: "harbor",
-		path: "/p/{p:harbor}/board",
+		// The old board lives at its scaffold route until the desk's board is built (needs MFW_UI_SCAFFOLD=1).
+		path: "/_scaffold/p/{p:harbor}/board",
 		action: "boardColumns",
 		optional: true,
 	},
@@ -146,15 +153,17 @@ export const SECTIONS: readonly Section[] = [
 		name: "flow",
 		title: "Flow: work tree and timeline",
 		project: "harbor",
-		path: "/p/{p:harbor}/flow?w=7d",
+		path: "/_scaffold/p/{p:harbor}/flow?w=7d",
 		action: "waitFlow",
+		optional: true,
 	},
 	{
 		name: "flow-run",
 		title: "Flow with a run inspector",
 		project: "harbor",
-		path: "/p/{p:harbor}/flow?node=run:{r:headersRun}&w=7d",
+		path: "/_scaffold/p/{p:harbor}/flow?node=run:{r:headersRun}&w=7d",
 		action: "waitFlow",
+		optional: true,
 	},
 	{
 		name: "brain",
@@ -338,6 +347,7 @@ export const SECTIONS: readonly Section[] = [
 		path: "/p/{p:harbor}",
 		action: "noteDoubleClick",
 		realClock: true,
+		refuses: "brain.resolveDecision",
 	},
 	{
 		name: "note-phone",
@@ -364,6 +374,17 @@ export const SECTIONS: readonly Section[] = [
 		size: PHONE_SIZE,
 		action: "noteHoldChecks",
 		realClock: true,
+		refuses: "brain.resolveDecision",
+	},
+	{
+		name: "note-hold-checks-wide",
+		title: "Hold to approve, same checks on a 1440 wide note",
+		project: "harbor",
+		path: "/p/{p:harbor}",
+		size: { w: 1440, h: 900 },
+		action: "noteHoldChecksWide",
+		realClock: true,
+		refuses: "brain.resolveDecision",
 	},
 	{
 		name: "note-phone-held",
@@ -380,7 +401,7 @@ export const SECTIONS: readonly Section[] = [
 		project: "harbor",
 		path: "/p/{p:harbor}",
 		action: "offline",
-		realClock: true,
+		steeredClock: true,
 		waitFor: ".dk-note",
 	},
 	{
@@ -441,7 +462,22 @@ export const SECTIONS: readonly Section[] = [
 		action: "pausedTabStops",
 		waitFor: ".dk-narr",
 	},
-	// Last: it stops the daemon, so nothing after it could be photographed.
+	// Since you left (P1.8): the story from the server's cursor, then the same screen once the owner has caught up.
+	{
+		name: "since",
+		title: "Since you left: moments with their times and claim marks",
+		project: "harbor",
+		path: "/p/{p:harbor}/since",
+		waitFor: ".dk-since__moment",
+	},
+	{
+		name: "since-empty",
+		title: "Since you left, after 'I'm caught up': nothing since",
+		project: "northwind",
+		path: "/p/{p:northwind}/since",
+		action: "sinceEmpty",
+	},
+	// It stops the daemon; the next section starts from a fresh one, as after any section that does something.
 	{
 		name: "lead-offline",
 		title: "A desk with the connection lost",
@@ -489,6 +525,8 @@ export interface Options {
 	keepRun: boolean;
 	/** Every tall (`full`) section is captured whole, in bands, instead of cut at the cap. Chrome only. */
 	fullPage: boolean;
+	/** Capture the sections in a pseudo-random order made from this number (the same number, the same order); null = the listed order. */
+	shuffle: number | null;
 	help: boolean;
 }
 
@@ -510,6 +548,7 @@ const VALUE_FLAGS = new Set([
 	"firefox",
 	"chrome",
 	"port",
+	"shuffle",
 ]);
 const BOOL_FLAGS = new Set(["dry-run", "keep-run", "help", "full-page"]);
 
@@ -558,6 +597,7 @@ export function parseArgs(argv: readonly string[]): Options {
 		port: port === undefined ? null : Number(port),
 		keepRun: bools.has("keep-run"),
 		fullPage: bools.has("full-page"),
+		shuffle: parseShuffle(values.get("shuffle")),
 		help: bools.has("help"),
 	};
 }
@@ -575,7 +615,33 @@ export const USAGE = `bun run screenshots [options]
   --chrome PATH       use headless Chrome at PATH instead of Firefox
   --port N            dev server port (default: a free one)
   --full-page         capture tall pages whole, in bands (headless Chrome only); the catalog always is
+  --shuffle N         capture the sections in a pseudo-random order seeded by N (printed); each is independent
 `;
+
+function parseShuffle(text: string | undefined): number | null {
+	if (text === undefined) return null;
+	if (!/^\d{1,9}$/.test(text))
+		throw new UsageError("--shuffle must be a whole number (the order's seed)");
+	return Number(text);
+}
+
+/** `items` in the order the seed gives: the same seed, the same order (mulberry32 and Fisher-Yates). */
+export function shuffled<T>(items: readonly T[], seed: number): T[] {
+	let state = seed >>> 0;
+	const next = () => {
+		state = (state + 0x6d2b79f5) >>> 0;
+		let t = state;
+		t = Math.imul(t ^ (t >>> 15), t | 1);
+		t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+		return ((t ^ (t >>> 14)) >>> 0) / 4_294_967_296;
+	};
+	const out = [...items];
+	for (let i = out.length - 1; i > 0; i--) {
+		const j = Math.floor(next() * (i + 1));
+		[out[i], out[j]] = [out[j] as T, out[i] as T];
+	}
+	return out;
+}
 
 /** The sections a run will capture, or throws naming the unknown ones. */
 export function selectSections(
@@ -1035,4 +1101,15 @@ export function validateSections(
 		}
 	}
 	return problems;
+}
+
+/**
+ * The whole-tool check runs the desk's sections as three lists, so each stays
+ * under about eight minutes: the plan screen's own (`plan`), the long peek
+ * sweeps (`peeks`) and the rest (`screens`: the task, since and spending
+ * screens).
+ */
+export function deskPartOf(name: string): "plan" | "screens" | "peeks" {
+	if (name.startsWith("plan-peek-clamp")) return "peeks";
+	return name.startsWith("plan-") ? "plan" : "screens";
 }

@@ -1,3 +1,4 @@
+import { ABOUT_MAX_CHARS, isAboutRef, parseAboutRef } from "@mfw/core/node-ref";
 import { HeldCardError } from "@mfw/daemon/brain-runtime/actions";
 import type { ChatErrorCode } from "@mfw/daemon/brain-runtime/chat-thread";
 import type { DirectionErrorCode } from "@mfw/daemon/brain-runtime/directions";
@@ -31,6 +32,12 @@ const CHAT_CODES: Record<ChatErrorCode, TRPCError["code"]> = {
 	not_found: "NOT_FOUND",
 	no_offer: "PRECONDITION_FAILED",
 };
+
+/** What a note to the brain may concern: one record, spelled by the shared grammar. */
+function isMessageAbout(ref: string): boolean {
+	const kind = parseAboutRef(ref)?.kind;
+	return kind === "task" || kind === "run" || kind === "decision";
+}
 
 /**
  * A typed refusal by name and code rather than by `instanceof`: the built app
@@ -175,7 +182,15 @@ export const brainRouter = createTRPCRouter({
 		.input(
 			z.object({
 				text: z.string().trim().min(1).max(4000),
-				about: z.string().min(1).max(200).optional(),
+				about: z
+					.string()
+					.min(1)
+					.max(ABOUT_MAX_CHARS)
+					.refine(
+						isMessageAbout,
+						"about must be task:<id>, run:<id> or decision:<n>",
+					)
+					.optional(),
 			}),
 		)
 		.mutation(({ ctx, input }) =>
@@ -227,6 +242,13 @@ export const brainRouter = createTRPCRouter({
 			z.object({
 				text: z.string().min(1).max(2000),
 				key: z.string().regex(/^[A-Za-z0-9_-]{8,64}$/),
+				/** One node ref the owner is pointing at (`task:<id>`); anything else is a 400. */
+				about: z
+					.string()
+					.min(1)
+					.max(ABOUT_MAX_CHARS)
+					.refine(isAboutRef, "not a node the lead can be asked about")
+					.optional(),
 			}),
 		)
 		.mutation(async ({ ctx, input }) => {
@@ -234,6 +256,7 @@ export const brainRouter = createTRPCRouter({
 				return await ctx.svc.brainRuntime.chat.ask({
 					text: input.text,
 					key: input.key,
+					...(input.about !== undefined ? { about: input.about } : {}),
 				});
 			} catch (e) {
 				throw chatRefusal(e);

@@ -1,4 +1,5 @@
 import type { TaskStatus } from "@mfw/core/types";
+import { isWaiting } from "./lead/note-order.ts";
 
 /**
  * One cheap per-project digest for the sidebar: how much work is where, what
@@ -25,7 +26,7 @@ export interface ProjectSummary {
 		/** Workspaces still on disk whose run has ended (parked work). */
 		parked: number;
 	};
-	/** `inbox.list` length for this project. */
+	/** The notes of this project that wait (`inbox.list` without the set-aside ones). */
 	needsYou: number;
 	brain: {
 		enabled: boolean;
@@ -55,7 +56,7 @@ export interface SummaryInputs {
 	taskStatuses: readonly TaskStatus[];
 	runs: readonly { id: string; kind: string; state: string }[];
 	workspaces: readonly { runId: string; state: string }[];
-	inboxItems: readonly { runId?: string }[];
+	inboxItems: readonly { runId?: string; deferred?: boolean }[];
 	brain: { enabled: boolean; state: ProjectSummary["brain"]["state"] };
 	spendTodayUsd: number;
 	lastActivityAt: number | null;
@@ -71,8 +72,9 @@ export function buildProjectSummary(input: SummaryInputs): ProjectSummary {
 		(r) => r.kind !== "brain" && LIVE_RUN_STATES.has(r.state),
 	);
 	const liveIds = new Set(live.map((r) => r.id));
+	const waiting = input.inboxItems.filter(isWaiting);
 	const waitingIds = new Set(
-		input.inboxItems
+		waiting
 			.map((i) => i.runId)
 			.filter((id): id is string => id !== undefined && liveIds.has(id)),
 	);
@@ -87,7 +89,7 @@ export function buildProjectSummary(input: SummaryInputs): ProjectSummary {
 		tasks,
 		sessions: { live: live.length, waiting: waitingIds.size },
 		workspaces: { active, parked },
-		needsYou: input.inboxItems.length,
+		needsYou: waiting.length,
 		brain: input.brain,
 		spendTodayUsd: input.spendTodayUsd,
 		lastActivityAt: input.lastActivityAt,
@@ -106,7 +108,7 @@ export interface SummarySource {
 	workspace: {
 		workspaces(): Promise<readonly { runId: string; state: string }[]>;
 	};
-	inbox: { list(): Promise<readonly { runId?: string }[]> };
+	inbox: { list(): Promise<readonly { runId?: string; deferred?: boolean }[]> };
 	brainState(): Promise<ProjectSummary["brain"]>;
 	spendSince(since: Date): Promise<number>;
 	lastEventAt(): Promise<number | null>;

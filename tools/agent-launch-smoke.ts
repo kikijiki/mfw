@@ -38,8 +38,8 @@ import {
 } from "../packages/daemon/src/containment/host-script.ts";
 import { installBuild } from "./install-build.ts";
 
-const ROOT = resolve(import.meta.dir, "..");
-const ENTRY =
+export const ROOT = resolve(import.meta.dir, "..");
+export const ENTRY =
 	process.env.MFW_SMOKE_ENTRY ??
 	join(ROOT, "apps/start/.output/server/index.mjs");
 /**
@@ -51,13 +51,13 @@ const ENTRY =
  */
 const COMPILED = process.env.MFW_SMOKE_COMPILED === "1";
 const LAUNCHER_MARK = "compiled-launcher.json";
-const FIXTURES = join(ROOT, ".live-sandbox");
-const SUPPORT = join(ROOT, "packages/daemon/test/support");
-const BRIDGE = join(
+export const FIXTURES = join(ROOT, ".live-sandbox");
+export const SUPPORT = join(ROOT, "packages/daemon/test/support");
+export const BRIDGE = join(
 	ROOT,
 	"packages/daemon/src/agents/bridges/claude-app-server.ts",
 );
-const PASSWORD = "agent smoke owner passphrase";
+export const PASSWORD = "agent smoke owner passphrase";
 const AGENT_CLI =
 	/^(claude|codex|gemini|opencode|aider|goose|qwen|cursor-agent)$/;
 const PROOF = "agent-proof.json";
@@ -81,11 +81,11 @@ for await (const bytes of Bun.stdin.stream()) {
 }
 `;
 
-function fail(message: string): never {
+export function fail(message: string): never {
 	throw new Error(message);
 }
 
-function liveSandboxOrFail(): void {
+export function liveSandboxOrFail(): void {
 	const bwrap = Bun.which("bwrap");
 	const reason = !bwrap
 		? "no bwrap on PATH"
@@ -114,7 +114,7 @@ function liveSandboxOrFail(): void {
 }
 
 /** One store directory per tool, so an agent CLI elsewhere is not on PATH. */
-function toolPath(bin: string): string {
+export function toolPath(bin: string): string {
 	const dirs = new Set<string>([bin]);
 	for (const tool of [
 		...AGENT_BASE_TOOLS,
@@ -143,7 +143,7 @@ function toolPath(bin: string): string {
 	return [...dirs].join(":");
 }
 
-const freePort = () =>
+export const freePort = () =>
 	new Promise<number>((done, reject) => {
 		const s = net.createServer();
 		s.once("error", reject);
@@ -154,7 +154,7 @@ const freePort = () =>
 		});
 	});
 
-function git(cwd: string, ...args: string[]): void {
+export function git(cwd: string, ...args: string[]): void {
 	const r = Bun.spawnSync(
 		["git", "-c", "user.name=smoke", "-c", "user.email=s@s.invalid", ...args],
 		{ cwd, stdout: "ignore", stderr: "pipe" },
@@ -167,7 +167,7 @@ function git(cwd: string, ...args: string[]): void {
  * its manifest. The server accepts no script override, so this is how the smoke
  * gets a fake CLI without a test seam in production code.
  */
-function buildWithBridge(base: string, bridge: string): string {
+export function buildWithBridge(base: string, bridge: string): string {
 	const output = join(base, "apps/start/.output");
 	cpSync(dirname(dirname(ENTRY)), output, { recursive: true });
 	const dir = join(output, HOST_SCRIPTS_DIR);

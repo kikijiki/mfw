@@ -14,11 +14,14 @@
  */
 
 import { spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import {
 	copyFileSync,
+	cpSync,
 	existsSync,
 	mkdirSync,
 	readFileSync,
+	rmSync,
 	writeFileSync,
 } from "node:fs";
 import { chmod, mkdir, writeFile } from "node:fs/promises";
@@ -41,6 +44,7 @@ import {
 } from "./screenshots/browser.ts";
 import { chatActions } from "./screenshots/chatActions.ts";
 import { ChromeBrowser } from "./screenshots/chrome.ts";
+import { runHoldChecks } from "./screenshots/holdChecks.ts";
 import {
 	buildManifest,
 	DEFAULT_OUT,
@@ -57,6 +61,7 @@ import {
 	type SeedProject,
 	type SkippedEntry,
 	selectSections,
+	shuffled,
 	sizeName,
 	sizesFor,
 	USAGE,
@@ -66,6 +71,7 @@ import {
 	yesterdayAt,
 } from "./screenshots/plan.ts";
 import { planActions } from "./screenshots/planActions.ts";
+import { pointingActions } from "./screenshots/pointingActions.ts";
 import {
 	CHAT_SECTIONS,
 	seedChatThread,
@@ -74,6 +80,9 @@ import {
 import { DESK_SECTIONS, withDeskProjects } from "./screenshots/seedDesk.ts";
 import { seedHistory } from "./screenshots/seedHistory.ts";
 import { SEED_PLAN as BASE_SEED_PLAN } from "./screenshots/seedPlan.ts";
+import { sinceActions } from "./screenshots/sinceActions.ts";
+import { seedBulkLedger, spendActions } from "./screenshots/spendActions.ts";
+import { taskActions } from "./screenshots/taskActions.ts";
 
 /** `MFW_SHOTS_DESK=1` photographs the plan screen's own desks and sections (`seedDesk.ts`) instead of the usual ones; the default run is unchanged. */
 const CHAT_MODE = process.env.MFW_SHOTS_CHAT === "1";
@@ -330,6 +339,8 @@ async function main(): Promise<number> {
 
 	// 2. attach the projects through the real API ------------------------------
 	t = Date.now();
+	// The built app is a production launch: the fake model also wants this run's own nonce, in the variable and in the marker.
+	const fakeNonce = randomBytes(24).toString("hex");
 	const fakeEnv = {
 		MFW_HOME: mfwHome,
 		MFW_TMUX_SOCKET: tmuxSocket,
@@ -344,12 +355,13 @@ async function main(): Promise<number> {
 		...(CHAT_MODE
 			? {
 					MFW_FAKE_BRAIN: "1",
+					MFW_FAKE_BRAIN_NONCE: fakeNonce,
 					MFW_FAKE_BRAIN_CALLS: join(runDir, "fake-brain-calls.txt"),
 				}
 			: {}),
 	};
 	if (CHAT_MODE) {
-		writeFileSync(join(mfwHome, ".fake-brain-ok"), "");
+		writeFileSync(join(mfwHome, ".fake-brain-ok"), fakeNonce);
 		// The checks count the fake model's calls, and need the old pages' scaffold routes to test the keys on them.
 		process.env.MFW_FAKE_BRAIN_CALLS = join(runDir, "fake-brain-calls.txt");
 		process.env.MFW_UI_SCAFFOLD ??= "1";
@@ -514,15 +526,129 @@ async function main(): Promise<number> {
 
 	// 6. the server the screenshots are taken from -----------------------------
 	t = Date.now();
-	const usageFile = join(runDir, "usage-fixture.json");
-	const shots = await startServer(
-		{ ...fakeEnv, MFW_USAGE_FIXTURE: usageFile },
+	const world = await seededWorld({
 		runDir,
-		"capture",
-		opts.port,
+		keep: [mfwHome, reposDir],
+		tmuxSocket,
+		boot: () =>
+			bootCapture({
+				env: {
+					...fakeEnv,
+					MFW_USAGE_FIXTURE: join(runDir, "usage-fixture.json"),
+				},
+				runDir,
+				port: opts.port,
+				tmuxSocket,
+				seeded,
+			}),
+		...(CHAT_MODE ? { forget: [join(runDir, "fake-brain-calls.txt")] } : {}),
+	});
+	lap("server", t);
+
+	// Ids the section paths use.
+	const ids: IdMaps = { projects: {}, tasks: {}, runs: {}, groups: {} };
+	for (const s of seeded) {
+		ids.projects[s.project.key] = s.name;
+		ids.tasks[s.project.key] = Object.fromEntries(s.taskIds);
+		for (const [alias, id] of s.runIds) ids.runs[alias] = id;
+		for (const [alias, id] of s.groupIds) ids.groups[alias] = id;
+	}
+	writeFileSync(
+		join(runDir, "seed-info.json"),
+		JSON.stringify(
+			{
+				seedNow,
+				ids,
+				seen: Object.fromEntries(seeded.map((s) => [s.name, s.seenSeq])),
+			},
+			null,
+			2,
+		),
 	);
-	cleanups.push(() => shots.stop());
-	// Live runs: a tmux session each, then attach their project so its reconcile adopts them.
+
+	// 7. capture -----------------------------------------------------------------
+	t = Date.now();
+	const seen: Record<string, string> = {};
+	for (const s of seeded)
+		seen[`mfw:v2:history:seen:${s.name}`] = String(s.seenSeq);
+	const ordered =
+		opts.shuffle === null ? sections : shuffled(sections, opts.shuffle);
+	log(
+		`order (${opts.shuffle === null ? "listed" : `shuffle ${opts.shuffle}`}): ${ordered.map((x) => x.name).join(",")}`,
+	);
+	const result = await capture({
+		world,
+		sections: ordered,
+		opts,
+		ids,
+		outDir,
+		clockMs: seedNow,
+		storage: seen,
+	});
+	lap("capture", t);
+
+	// 8. manifest, publish -------------------------------------------------------
+	const manifest = buildManifest({
+		generatedAt: new Date().toISOString(),
+		commit: gitSha(),
+		scale: opts.scale,
+		themes: opts.themes,
+		screenshots: result.entries,
+		skipped: result.skipped,
+	});
+	writeFileSync(
+		join(outDir, "index.json"),
+		`${JSON.stringify(manifest, null, 2)}\n`,
+	);
+	if (opts.publishDir) {
+		const dest = resolve(opts.publishDir);
+		mkdirSync(dest, { recursive: true });
+		for (const e of manifest.screenshots)
+			copyFileSync(join(outDir, e.file), join(dest, e.file));
+		copyFileSync(join(outDir, "index.json"), join(dest, "index.json"));
+		log(`published ${manifest.screenshots.length} images to ${dest}`);
+	}
+
+	// ---- report ----
+	log(`\nscreenshots: ${outDir}`);
+	log(
+		`captured ${manifest.screenshots.length}, skipped ${manifest.skipped.length}`,
+	);
+	for (const s of manifest.skipped) log(`  skipped ${s.name}: ${s.reason}`);
+	log(
+		`timings (s): ${Object.entries(timings)
+			.map(([k, v]) => `${k} ${v}`)
+			.join(", ")}, total ${Math.round((Date.now() - t0) / 100) / 10}`,
+	);
+	if (result.problems.length > 0) {
+		console.error(`\n${result.problems.length} problem(s) while capturing:`);
+		for (const p of result.problems) console.error(`  - ${p}`);
+		return 1;
+	}
+	log("no console errors, failed requests or exceptions");
+	return 0;
+}
+
+// ---- the capture server, and the way back to the seed -------------------------
+
+/**
+ * The server a section is photographed against. Live runs get a tmux session
+ * each, then their project is attached so its reconcile adopts them.
+ */
+async function bootCapture(input: {
+	env: Record<string, string>;
+	runDir: string;
+	port: number | null;
+	tmuxSocket: string;
+	seeded: SeededProject[];
+}): Promise<DevServer> {
+	const { seeded, tmuxSocket } = input;
+	const shots = await startServer(
+		input.env,
+		input.runDir,
+		"capture",
+		input.port,
+	);
 	const live = seeded.find((x) => x.name === LIVE_PROJECT);
 	if (live) {
 		for (const r of live.project.runs.filter((x) => x.end === "live")) {
@@ -588,86 +714,51 @@ async function main(): Promise<number> {
 		});
 	}
 	await Bun.sleep(4_000); // let the supervisor's first pass settle
-	lap("server", t);
+	return shots;
+}
 
-	// Ids the section paths use.
-	const ids: IdMaps = { projects: {}, tasks: {}, runs: {}, groups: {} };
-	for (const s of seeded) {
-		ids.projects[s.project.key] = s.name;
-		ids.tasks[s.project.key] = Object.fromEntries(s.taskIds);
-		for (const [alias, id] of s.runIds) ids.runs[alias] = id;
-		for (const [alias, id] of s.groupIds) ids.groups[alias] = id;
-	}
-	writeFileSync(
-		join(runDir, "seed-info.json"),
-		JSON.stringify(
-			{
-				seedNow,
-				ids,
-				seen: Object.fromEntries(seeded.map((s) => [s.name, s.seenSeq])),
-			},
-			null,
-			2,
-		),
-	);
+/** The seeded throwaway mfw: its running server, and `fresh()`, which puts the seed back. */
+interface World {
+	server(): DevServer;
+	/** Stop the server, put every kept folder back as it was seeded, and start again. */
+	fresh(): Promise<void>;
+}
 
-	// 7. capture -----------------------------------------------------------------
-	t = Date.now();
-	const seen: Record<string, string> = {};
-	for (const s of seeded)
-		seen[`mfw:v2:history:seen:${s.name}`] = String(s.seenSeq);
-	const result = await capture({
-		base: shots.base,
-		sections,
-		opts,
-		ids,
-		outDir,
-		clockMs: seedNow,
-		storage: seen,
-		stopServer: () => shots.stop(),
-	});
-	lap("capture", t);
-
-	// 8. manifest, publish -------------------------------------------------------
-	const manifest = buildManifest({
-		generatedAt: new Date().toISOString(),
-		commit: gitSha(),
-		scale: opts.scale,
-		themes: opts.themes,
-		screenshots: result.entries,
-		skipped: result.skipped,
-	});
-	writeFileSync(
-		join(outDir, "index.json"),
-		`${JSON.stringify(manifest, null, 2)}\n`,
-	);
-	if (opts.publishDir) {
-		const dest = resolve(opts.publishDir);
-		mkdirSync(dest, { recursive: true });
-		for (const e of manifest.screenshots)
-			copyFileSync(join(outDir, e.file), join(dest, e.file));
-		copyFileSync(join(outDir, "index.json"), join(dest, "index.json"));
-		log(`published ${manifest.screenshots.length} images to ${dest}`);
-	}
-
-	// ---- report ----
-	log(`\nscreenshots: ${outDir}`);
-	log(
-		`captured ${manifest.screenshots.length}, skipped ${manifest.skipped.length}`,
-	);
-	for (const s of manifest.skipped) log(`  skipped ${s.name}: ${s.reason}`);
-	log(
-		`timings (s): ${Object.entries(timings)
-			.map(([k, v]) => `${k} ${v}`)
-			.join(", ")}, total ${Math.round((Date.now() - t0) / 100) / 10}`,
-	);
-	if (result.problems.length > 0) {
-		console.error(`\n${result.problems.length} problem(s) while capturing:`);
-		for (const p of result.problems) console.error(`  - ${p}`);
-		return 1;
-	}
-	log("no console errors, failed requests or exceptions");
-	return 0;
+async function seededWorld(input: {
+	runDir: string;
+	/** The folders a section can change: the daemon's home and the repositories. */
+	keep: string[];
+	tmuxSocket: string;
+	boot: () => Promise<DevServer>;
+	/** Files a run adds beside them, removed on the way back. */
+	forget?: string[];
+}): Promise<World> {
+	const saved = input.keep.map((dir) => ({
+		dir,
+		copy: join(input.runDir, "seed", basename(dir)),
+	}));
+	const copy = (from: string, to: string) =>
+		cpSync(from, to, {
+			recursive: true,
+			verbatimSymlinks: true,
+			preserveTimestamps: true,
+		});
+	// Taken before the first capture server has touched anything.
+	for (const s of saved) copy(s.dir, s.copy);
+	let server = await input.boot();
+	return {
+		server: () => server,
+		async fresh() {
+			await server.stop();
+			await killTmuxServer(input.tmuxSocket);
+			for (const s of saved) {
+				rmSync(s.dir, { recursive: true, force: true });
+				copy(s.copy, s.dir);
+			}
+			for (const f of input.forget ?? []) rmSync(f, { force: true });
+			server = await input.boot();
+		},
+	};
 }
 
 // ---- configuration -----------------------------------------------------------
@@ -748,6 +839,9 @@ async function configure(
 			return Number(r?.usd ?? 0);
 		};
 		weekSpend += await sum(week.start, week.end);
+		// `MFW_SHOTS_SPEND_BULK=1`: 100,000 more ledger rows on the `ledger` desk (an account key the budgets do not match), for the spend timing check.
+		if (process.env.MFW_SHOTS_SPEND_BULK === "1" && s.project.key === "ledger")
+			await seedBulkLedger(handle.db, Date.now());
 
 		// The brain's wake cursor sits at the end of history: nothing is pending.
 		await handle.db.update(brainSessions).set({ cursor: 1_000_000_000 });
@@ -815,14 +909,13 @@ async function startServer(
 const OFFLINE_WAIT_MS = 10_000;
 
 interface CaptureInput {
-	base: string;
+	world: World;
 	sections: Section[];
 	opts: Options;
 	ids: IdMaps;
 	outDir: string;
 	clockMs: number;
 	storage: Record<string, string>;
-	stopServer: () => Promise<void>;
 }
 
 type ActionResult = { skip?: string } | undefined;
@@ -888,6 +981,8 @@ interface ActionContext {
 	stopServer: () => Promise<void>;
 	project: string | null;
 	route: string;
+	/** The Chrome binary of this run (null with Firefox), for a check that needs a second browser. */
+	chrome: string | null;
 }
 
 /** Bring one of the desk's notes to the front through the Notes sheet (the owner's own path). */
@@ -912,7 +1007,54 @@ const pointer = (type: string) =>
 
 const ACTIONS: Record<string, Action> = {
 	...planActions(),
+	...sinceActions(),
 	...chatActions(),
+	...taskActions(),
+	...spendActions(),
+	...pointingActions(),
+	/** The spending screen's period menu, with the real pointer: week -> 14 days -> 30 days, bars follow. */
+	async spendPeriod(b) {
+		if (!(b instanceof ChromeBrowser)) return { skip: "needs headless Chrome" };
+		const realClick = async (selector: string, text: string) => {
+			const at = await b.eval<{ x: number; y: number } | null>(`(() => {
+				const el = [...document.querySelectorAll(${JSON.stringify(selector)})].find((e) => {
+					const r = e.getBoundingClientRect();
+					return r.width > 0 && r.height > 0 && (e.textContent || '').includes(${JSON.stringify(text)});
+				});
+				if (!el) return null;
+				const r = el.getBoundingClientRect();
+				return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+			})()`);
+			if (!at) return false;
+			await b.mouse("mouseMoved", at.x - 3, at.y);
+			await b.mouse("mouseMoved", at.x, at.y);
+			await b.mouse("mousePressed", at.x, at.y);
+			await b.mouse("mouseReleased", at.x, at.y);
+			await b.settle(500, 4_000);
+			return true;
+		};
+		for (const [item, kicker, days] of [
+			["The last 14 days", "Spending in 14 days", 14],
+			["The last 30 days", "Spending in 30 days", 30],
+		] as const) {
+			if (!(await realClick(".dk-spend__kicker", "Spending")))
+				return { skip: "no period menu" };
+			if (!(await realClick("[role=menuitem]", item)))
+				return { skip: `no menu item ${item}` };
+			await b.settle(600, 4_000);
+			const head = await b.eval<string>(
+				`document.querySelector('.dk-spend__kicker')?.textContent ?? ''`,
+			);
+			if (!head.includes(kicker))
+				return { skip: `head says '${head}', not '${kicker}'` };
+			const rows = await b.eval<number>(
+				`document.querySelectorAll('.dk-spend__chart tbody tr').length`,
+			);
+			if (rows < days || rows > days + 1)
+				return { skip: `${rows} table rows for ${days} days` };
+		}
+		return undefined;
+	},
 	async openNotes(b) {
 		if (!(await b.clickText("more can wait", "button")))
 			return { skip: "no folded notes" };
@@ -967,113 +1109,31 @@ const ACTIONS: Record<string, Action> = {
 		return undefined;
 	},
 	/**
-	 * Hold to approve, driven through the browser's own input pipeline (mouse, touch and keyboard
-	 * events, not dispatched DOM events). Completion is a `brain.resolveDecision` request leaving the
-	 * page; the environment note's approval is refused by the server, so the note stays and the
-	 * sequences can run one after the other on it. Throws when any sequence misbehaves.
+	 * Hold to approve, driven through the browser's input pipeline (`holdChecks.ts`).
+	 * Throws when any sequence misbehaves or the button moves.
 	 */
 	async noteHoldChecks(b) {
 		if (!(b instanceof ChromeBrowser))
 			return { skip: "needs Chrome input events" };
 		const s = await promoteNote(b, "environment");
 		if (s) return s;
-		const calls = () =>
-			b.eval<number>(
-				`performance.getEntriesByType('resource').filter((r) => r.name.includes('brain.resolveDecision')).length`,
-			);
-		const centre = async (scroll = true) => {
-			const at = await b.eval<{ x: number; y: number } | null>(`(() => {
-				const e = document.querySelector('.dk-hold__btn');
-				if (!e) return null;
-				if (${scroll}) e.scrollIntoView({ block: 'center' });
-				const r = e.getBoundingClientRect();
-				return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
-			})()`);
-			if (!at) throw new Error("HOLD-CHECK: no hold button");
-			return at;
-		};
-		const hint = () =>
-			b.eval<boolean>(
-				`document.querySelector('.dk-hold__hint')?.dataset.shown === 'true'`,
-			);
-		const results: string[] = [];
-		const expectCalls = async (name: string, before: number, add: number) => {
-			await Bun.sleep(700);
-			const got = (await calls()) - before;
-			const ok = got === add;
-			results.push(
-				`${ok ? "ok  " : "FAIL"} ${name}: ${got} request(s), wanted ${add}`,
-			);
-			if (!ok)
-				throw new Error(`HOLD-CHECK ${name}: ${got} request(s), wanted ${add}`);
-		};
-		try {
-			let n = await calls();
-			let at = await centre();
-			// 1. mouse: press, hold, release after it completed
-			await b.mouse("mouseMoved", at.x, at.y);
-			await b.mouse("mousePressed", at.x, at.y);
-			await Bun.sleep(950);
-			await b.mouse("mouseReleased", at.x, at.y);
-			await expectCalls("mouse hold completes", n, 1);
-			log(
-				`  hold: the note says: ${JSON.stringify(await b.eval<string | null>(`document.querySelector('.dk-note__error')?.textContent ?? null`))}`,
-			);
-			log(
-				`  hold: red toasts on screen: ${await b.eval<number>(`document.querySelectorAll('[data-tone="error"], .dk-toast[data-tone="error"]').length`)}`,
-			);
-			await Bun.sleep(600);
-
-			// 2. release early, the hint appears, then a retry completes
-			n = await calls();
-			at = await centre();
-			await b.mouse("mousePressed", at.x, at.y);
-			await Bun.sleep(250);
-			await b.mouse("mouseReleased", at.x, at.y);
-			await Bun.sleep(150);
-			if (!(await hint()))
-				throw new Error("HOLD-CHECK: no hint after an early release");
-			await expectCalls("early release does nothing", n, 0);
-			const again = await centre(false);
-			if (Math.abs(again.y - at.y) > 1)
-				throw new Error(
-					`HOLD-CHECK: the button moved ${again.y - at.y}px when the hint appeared`,
-				);
-			await b.mouse("mousePressed", again.x, again.y);
-			await Bun.sleep(950);
-			await b.mouse("mouseReleased", again.x, again.y);
-			await expectCalls("retry after an early release completes", n, 1);
-			await Bun.sleep(600);
-
-			// 3. a quick tap approves nothing
-			n = await calls();
-			at = await centre();
-			await b.mouse("mousePressed", at.x, at.y);
-			await Bun.sleep(30);
-			await b.mouse("mouseReleased", at.x, at.y);
-			await expectCalls("a quick tap approves nothing", n, 0);
-			await Bun.sleep(300);
-
-			// 4. keyboard: Enter held down
-			n = await calls();
-			await centre();
-			await b.eval(`document.querySelector('.dk-hold__btn').focus()`);
-			await b.keyEvent("down", "Enter");
-			await Bun.sleep(950);
-			await b.keyEvent("up", "Enter");
-			await expectCalls("keyboard hold completes", n, 1);
-			await Bun.sleep(600);
-
-			// 5. touch: a finger held down
-			n = await calls();
-			at = await centre();
-			await b.touch("touchStart", at.x, at.y);
-			await Bun.sleep(950);
-			await b.touch("touchEnd", at.x, at.y);
-			await expectCalls("touch hold completes", n, 1);
-		} finally {
-			for (const r of results) log(`  hold: ${r}`);
-		}
+		await runHoldChecks(b, log);
+		return undefined;
+	},
+	/**
+	 * The same on a 1440 wide page. The desk draws hold-to-approve on the phone
+	 * layout only, so the layout store is told the window is 390 wide (the CSS stays
+	 * the desktop CSS): this measures the component in the wide note.
+	 */
+	async noteHoldChecksWide(b) {
+		if (!(b instanceof ChromeBrowser))
+			return { skip: "needs Chrome input events" };
+		await b.eval(
+			`(() => { Object.defineProperty(window, 'innerWidth', { configurable: true, get: () => 390 }); window.dispatchEvent(new Event('resize')); return 1; })()`,
+		);
+		const s = await promoteNote(b, "environment");
+		if (s) return s;
+		await runHoldChecks(b, log);
 		return undefined;
 	},
 	/** Two clicks at once on the same answer: the server must see one call. */
@@ -1082,7 +1142,8 @@ const ACTIONS: Record<string, Action> = {
 		if (s) return s;
 		const n = await b.eval<number>(`(async () => {
 			const before = performance.getEntriesByType('resource').filter((r) => r.name.includes('brain.resolveDecision')).length;
-			const btn = [...document.querySelectorAll('.dk-note button')].find((x) => x.textContent === 'Keep refusing');
+			// The yes, which this note's daemon refuses: the note stays for the sections after this one. A no would clear it.
+			const btn = [...document.querySelectorAll('.dk-note button')].find((x) => x.textContent === 'Allow this environment');
 			if (!btn) return -1;
 			btn.click(); btn.click();
 			await new Promise((r) => setTimeout(r, 2500));
@@ -1156,8 +1217,8 @@ const ACTIONS: Record<string, Action> = {
 	 * The desk loads and connects, then the daemon goes away. The app calls itself offline after
 	 * 30 s without contact; the capture moves the page's steered clock past that instead of waiting
 	 * for it, and then waits on the DOM, bounded, for the banner. When it does not appear the
-	 * section is skipped with what the banner said instead. The daemon is gone afterwards, so this
-	 * section is last, and a run takes ONE size and ONE theme of it.
+	 * section is skipped with what the banner said instead. The daemon is gone afterwards; the
+	 * next section gets a new one, as after any section with an action.
 	 */
 	async offline(b, ctx) {
 		await b.settle();
@@ -1190,15 +1251,15 @@ const ACTIONS: Record<string, Action> = {
 		return undefined;
 	},
 	async addProjectStep1(b) {
-		if (!(await b.clickText("add project")))
-			return { skip: "no Add project control found" };
+		if (!(await b.clickText("new desk")))
+			return { skip: "no 'New desk' control found" };
 		if (!(await b.waitFor("[role=dialog]", 5_000)))
 			return { skip: "the Add project dialog did not open" };
 		return undefined;
 	},
 	async addProjectStep2(b) {
-		if (!(await b.clickText("add project")))
-			return { skip: "no Add project control found" };
+		if (!(await b.clickText("new desk")))
+			return { skip: "no 'New desk' control found" };
 		if (!(await b.waitFor("[role=dialog]", 5_000)))
 			return { skip: "the Add project dialog did not open" };
 		await b.settle(500, 8_000);
@@ -1230,33 +1291,48 @@ async function capture(input: CaptureInput): Promise<{
 	const skipped: SkippedEntry[] = [];
 	const problems: string[] = [];
 	const skippedNames = new Set<string>();
-	const browser: Browser | ChromeBrowser = opts.chrome
-		? new ChromeBrowser()
-		: new Browser();
-	cleanups.push(() => browser.close());
-	await browser.launch({
-		binary: opts.chrome ?? opts.firefox,
-		env: { TZ: "UTC", LANG: "en_US.UTF-8" },
-	});
-	await browser.goto(`${input.base}/login`);
-	const signedIn = await browser.eval<number>(browserSignInScript(input.base));
-	if (signedIn !== 200)
-		throw new Error(`the browser could not sign in: HTTP ${signedIn}`);
+	let knownWarnings = 0;
+	let open: Browser | ChromeBrowser | null = null;
+	const closeBrowser = async () => {
+		const b = open;
+		open = null;
+		knownWarnings += b?.knownWarnings ?? 0;
+		await b?.close();
+	};
+	cleanups.push(closeBrowser);
+	/** A browser nothing has been in: its own profile, signed in to the server as it is now. */
+	const newBrowser = async (base: string) => {
+		const b: Browser | ChromeBrowser = opts.chrome
+			? new ChromeBrowser()
+			: new Browser();
+		open = b;
+		await b.launch({
+			binary: opts.chrome ?? opts.firefox,
+			env: { TZ: "UTC", LANG: "en_US.UTF-8" },
+		});
+		await b.goto(`${base}/login`);
+		const signedIn = await b.eval<number>(browserSignInScript(base));
+		if (signedIn !== 200)
+			throw new Error(`the browser could not sign in: HTTP ${signedIn}`);
+		return b;
+	};
 
-	let daemonStopped = false;
-	let stoppedBy = "";
+	// Every capture is independent of what ran before it: a new browser each time, and, after any capture that did something (any action), the seed put back and the server restarted.
+	let changed = false;
 	for (const section of input.sections) {
 		for (const theme of opts.themes) {
 			for (const size of sizesFor(section, opts.sizes)) {
 				if (skippedNames.has(section.name)) continue;
-				if (daemonStopped) {
-					const reason = `the daemon was stopped by an earlier section (${stoppedBy}), nothing is left to photograph`;
-					skipped.push({ name: section.name, title: section.title, reason });
-					skippedNames.add(section.name);
-					log(`  - ${section.name}: ${reason}`);
-					continue;
-				}
 				try {
+					await closeBrowser();
+					if (changed) {
+						await input.world.fresh();
+						changed = false;
+					}
+					const base = input.world.server().base;
+					const browser = await newBrowser(base);
+					let stoppedOnPurpose = false;
+					changed = section.action !== undefined;
 					const route = resolvePath(section.path, input.ids);
 					const storage: Record<string, string> = {
 						...input.storage,
@@ -1272,7 +1348,7 @@ async function capture(input: CaptureInput): Promise<{
 					);
 					browser.takeIssues();
 
-					const status = await browser.goto(`${input.base}${route}`);
+					const status = await browser.goto(`${base}${route}`);
 					await browser.settle();
 					const missing = await browser.eval<boolean>(
 						`/\\b(page not found|not found)\\b/i.test(document.body.innerText) && document.body.innerText.length < 400`,
@@ -1296,16 +1372,16 @@ async function capture(input: CaptureInput): Promise<{
 						const action = ACTIONS[section.action];
 						if (!action) throw new Error(`unknown action '${section.action}'`);
 						const r = await action(browser, {
-							base: input.base,
-							stopServer: async () => {
-								daemonStopped = true;
-								stoppedBy = section.name;
-								await input.stopServer();
+							base,
+							stopServer: () => {
+								stoppedOnPurpose = true;
+								return input.world.server().stop();
 							},
 							project: section.project
 								? (input.ids.projects[section.project] ?? null)
 								: null,
 							route,
+							chrome: opts.chrome ?? null,
 						});
 						await browser.settle(500, 10_000);
 						if (r?.skip) {
@@ -1366,13 +1442,22 @@ async function capture(input: CaptureInput): Promise<{
 					for (const issue of browser.takeIssues()) {
 						// The daemon was stopped on purpose: its open streams ending is the state being photographed.
 						if (
-							section.action === "offline" &&
+							stoppedOnPurpose &&
 							issue.kind === "fetch" &&
 							/ERR_(INCOMPLETE_CHUNKED_ENCODING|CONNECTION_(REFUSED|RESET|CLOSED)|EMPTY_RESPONSE)/.test(
 								issue.text,
 							)
 						) {
 							expectedDrops++;
+							continue;
+						}
+						if (
+							section.refuses &&
+							issue.kind === "http" &&
+							issue.text.startsWith("HTTP 400: ") &&
+							issue.text.includes(`/api/trpc/${section.refuses}?`)
+						) {
+							log(`  (expected refusal: ${issue.text.slice(0, 120)})`);
 							continue;
 						}
 						problems.push(
@@ -1408,11 +1493,11 @@ async function capture(input: CaptureInput): Promise<{
 			}
 		}
 	}
-	if (browser.knownWarnings > 0)
+	await closeBrowser();
+	if (knownWarnings > 0)
 		log(
-			`  (ignored ${browser.knownWarnings} known React hydration warning(s): saved theme applied before hydration)`,
+			`  (ignored ${knownWarnings} known React hydration warning(s): saved theme applied before hydration)`,
 		);
-	await browser.close();
 	return { entries, skipped, problems };
 }
 

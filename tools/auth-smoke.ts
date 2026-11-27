@@ -2118,6 +2118,52 @@ async function scopedTokens(
 		"tokens: owner-only refused with every scope",
 		(await status(everything.token, "query", "settings.get", project)) === 403,
 	);
+	// lead.pulse (P1.11): owner only, over the production stack
+	const pulseOwner = await raw(
+		port,
+		trpcRequest("query", "lead.pulse", project, session),
+	);
+	let pulseJson: { events?: string[]; total?: number[] } = {};
+	try {
+		pulseJson = JSON.parse(pulseOwner.body).result.data.json;
+	} catch {}
+	check(
+		"lead.pulse: the owner session reads it, counted event names included, a small body",
+		pulseOwner.status === 200 &&
+			(pulseJson.events ?? []).includes("run.usage_sampled") &&
+			pulseJson.total?.length === 24 &&
+			pulseOwner.body.length < 4000,
+		`${pulseOwner.status} ${pulseOwner.body.length} bytes`,
+	);
+	check(
+		"lead.pulse: a token with every scope is refused (owner-only)",
+		(await status(everything.token, "query", "lead.pulse", project)) === 403,
+	);
+	check(
+		"lead.pulse: a read token is refused",
+		(await status(reader.token, "query", "lead.pulse", project)) === 403,
+	);
+	check(
+		"lead.pulse: no credential is refused (401)",
+		(await raw(port, trpcRequest("query", "lead.pulse", project, {})))
+			.status === 401,
+	);
+	for (const bad of [0, -5, 100_000, 1.5, null, "10", "NaN"]) {
+		check(
+			`lead.pulse: windowMinutes ${JSON.stringify(bad)} is refused (400)`,
+			(
+				await raw(
+					port,
+					trpcRequest(
+						"query",
+						"lead.pulse",
+						{ ...project, windowMinutes: bad },
+						session,
+					),
+				)
+			).status === 400,
+		);
+	}
 	check(
 		"tokens: another project's token refused",
 		(await status(otherProject.token, "query", "tasks.list", project)) === 403,

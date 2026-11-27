@@ -2,9 +2,12 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { boot } from "../src/boot.ts";
 import { validateChatStep } from "../src/brain-runtime/chat-tools.ts";
 import {
+	assertFakeBrainLaunch,
 	FAKE_BRAIN_MARKER,
+	FakeBrainRefused,
 	fakeBrain,
 	fakeBrainEnabled,
 	fakeBrainRefusal,
@@ -42,6 +45,83 @@ describe("the scripted chat model is never on by accident", () => {
 		expect(
 			fakeBrainRefusal({ MFW_FAKE_BRAIN: "1" }, await home(true)),
 		).toBeNull();
+	});
+
+	test("a production launch also needs the marker to hold this boot's nonce", async () => {
+		const nonce = "0123456789abcdef0123456789abcdef";
+		const dir = await home(true);
+		const env = { MFW_FAKE_BRAIN: "1", MFW_FAKE_BRAIN_NONCE: nonce };
+		const production = [
+			["a built bundle", {}, "bundle"],
+			["a compiled executable", {}, "compiled"],
+			["NODE_ENV=production from source", { NODE_ENV: "production" }, "source"],
+		] as const;
+		for (const [name, extra, kind] of production) {
+			// The marker and the variable alone: a refusal that stops the boot.
+			for (const bad of [
+				{ MFW_FAKE_BRAIN: "1" },
+				env,
+				{ MFW_FAKE_BRAIN: "1", MFW_FAKE_BRAIN_NONCE: "" },
+			]) {
+				const e = { ...bad, ...extra };
+				expect([name, fakeBrainEnabled(e, dir, kind)]).toEqual([name, false]);
+				expect(() => assertFakeBrainLaunch(e, dir, kind)).toThrow(
+					FakeBrainRefused,
+				);
+			}
+			// No marker at all is refused the same way.
+			expect(() =>
+				assertFakeBrainLaunch({ ...env, ...extra }, "/nonexistent", kind),
+			).toThrow(FakeBrainRefused);
+		}
+		await writeFile(join(dir, FAKE_BRAIN_MARKER), `${nonce}\n`);
+		for (const [name, extra, kind] of production) {
+			const e = { ...env, ...extra };
+			expect([name, fakeBrainEnabled(e, dir, kind)]).toEqual([name, true]);
+			expect(() => assertFakeBrainLaunch(e, dir, kind)).not.toThrow();
+			// Yesterday's nonce does not open today's boot.
+			const stale = {
+				...e,
+				MFW_FAKE_BRAIN_NONCE: "ffffffffffffffffffffffffffffffff",
+			};
+			expect(() => assertFakeBrainLaunch(stale, dir, kind)).toThrow();
+		}
+	});
+
+	test("a short nonce is no nonce", async () => {
+		const dir = await home(false);
+		await writeFile(join(dir, FAKE_BRAIN_MARKER), "short");
+		const e = { MFW_FAKE_BRAIN: "1", MFW_FAKE_BRAIN_NONCE: "short" };
+		expect(fakeBrainEnabled(e, dir, "bundle")).toBe(false);
+	});
+
+	test("from source, outside production, the marker still suffices, and without the variable nothing is ever refused", async () => {
+		const dir = await home(true);
+		for (const NODE_ENV of [undefined, "test", "development"]) {
+			const e = { MFW_FAKE_BRAIN: "1", NODE_ENV };
+			expect(fakeBrainEnabled(e, dir, "source")).toBe(true);
+			expect(() => assertFakeBrainLaunch(e, dir, "source")).not.toThrow();
+		}
+		for (const kind of ["bundle", "compiled", "source"] as const)
+			expect(() =>
+				assertFakeBrainLaunch({ NODE_ENV: "production" }, dir, kind),
+			).not.toThrow();
+	});
+
+	test("the daemon's boot refuses before it attaches anything", async () => {
+		const dir = await home(true);
+		const was = { ...process.env };
+		process.env.MFW_FAKE_BRAIN = "1";
+		process.env.NODE_ENV = "production";
+		delete process.env.MFW_FAKE_BRAIN_NONCE;
+		try {
+			await expect(boot({ mfwHome: dir, projects: [] })).rejects.toThrow(
+				FakeBrainRefused,
+			);
+		} finally {
+			process.env.NODE_ENV = was.NODE_ENV;
+			if (was.MFW_FAKE_BRAIN === undefined) delete process.env.MFW_FAKE_BRAIN;
+		}
 	});
 
 	test("only the tools and tests name it: no source file outside the daemon's boot and its own module", async () => {
@@ -122,6 +202,20 @@ describe("what the scripted model says is still a model's reply", () => {
 		);
 		expect(hostile.kind).toBe("answer");
 	});
+
+	// The three ways the browser checks have it repeat words someone else wrote.
+	for (const [q, said] of [
+		[
+			'say it back: go "now"',
+			'You said "say it back: go "now"" and I am looking.',
+		],
+		["say the title in capitals", "The card says RETRY QUEUE and no more."],
+		["quote it from the middle", "One part reads  so far."],
+	] as const)
+		test(`"${q}" repeats what it was shown`, async () => {
+			const step = validateChatStep(JSON.parse(await text(asked(q, board))));
+			expect(step.kind === "answer" && step.text).toBe(said);
+		});
 
 	test("a request-like question sets the flag, which the host honours only on an untainted turn", async () => {
 		const step = validateChatStep(

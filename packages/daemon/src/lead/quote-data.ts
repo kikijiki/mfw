@@ -45,6 +45,20 @@ const NAMED_QUOTES = new Set(
 		"\u301F", // double prime quotes
 		"\uFF02", // fullwidth "
 		"\uFF40", // fullwidth `
+		// Letters and "other punctuation" that are drawn as quotation marks.
+		"\u02BA", // modifier double prime
+		"\u02EE", // modifier double apostrophe
+		"\u05F4", // gershayim
+		"\u3003", // ditto mark
+		"\u2035", // reversed prime (what NFKC leaves of the double and triple ones)
+		"\u02f5", // modifier middle double grave \u02f5
+		"\u02f6", // modifier middle double acute \u02f6
+		"\ua78b", // capital saltillo
+		"\ua78c", // saltillo \ua78c
+		"\u02ca", // modifier acute \u02ca
+		"\u02cb", // modifier grave \u02cb
+		"\u055a", // Armenian apostrophe
+		"\u05f3", // geresh
 	].map((c) => String.fromCodePoint(c.codePointAt(0) ?? 0)),
 );
 
@@ -57,7 +71,7 @@ const quoteLike = (ch: string): boolean =>
 /** Apostrophes cannot close a double quotation, but all are turned into one plain mark so none can pose as another. */
 const APOSTROPHE = /['\u2018\u2019\u201A\u201B\u2032\u02BC\u02BB\u02BD\uFF07]/u;
 
-/**
+/*
  * Every character that changes how text is drawn, read or ordered, or that is
  * not a character at all: format (Cf: bidi, zero-width, joiners, the byte-order
  * mark, interlinear marks, TAG characters), control (Cc), surrogate (Cs),
@@ -70,10 +84,40 @@ const INVISIBLE =
 /** At most this many combining marks follow one base character: more is a flood that smears the line. */
 export const MAX_MARKS = 2;
 
+const EVERY_INVISIBLE = new RegExp(INVISIBLE.source, "gu");
+
+/**
+ * `text` without anything that cannot be seen, and nothing else changed: what a
+ * length cap must count over, so hidden padding cannot use the cap up. Line
+ * breaks and tabs stay; any other control character is a gap between words.
+ */
+export const stripInvisible = (text: string): string =>
+	text.replace(EVERY_INVISIBLE, (ch) =>
+		ch === "\n" || ch === "\t" || ch === "\r"
+			? ch
+			: /\p{Cc}/u.test(ch)
+				? " "
+				: "",
+	);
+
+/**
+ * A spacing accent (\u00b4 \u02dd \u00a8 and their like) is drawn like a quotation mark, and
+ * NFKC turns it into a space and a combining mark that no quote rule sees. So
+ * it is made into the mark it looks like BEFORE normalising: \u00b4 an apostrophe,
+ * any other a closing quote, which every one-line sanitizer removes.
+ */
+const spacingAccent = (ch: string): string =>
+	ch === "\u00b4"
+		? "\u2019"
+		: /^ \p{M}/u.test(ch.normalize("NFKC"))
+			? "\u201d"
+			: ch;
+
 /** NFKC first, so fullwidth and compatibility forms are what they look like before anything is checked. */
 export const normalise = (text: string): string =>
 	// Our own ellipsis is kept as it is: NFKC would spell it as three dots and the cap would then add another.
 	text
+		.replace(/\p{Sk}/gu, spacingAccent)
 		.split("\u2026")
 		.map((part) => part.normalize("NFKC"))
 		.join("\u2026");
@@ -153,13 +197,21 @@ export function sanitizeData(raw: unknown, max: number): string {
  * and every run of them, is dropped: two of them side by side read as a
  * closing quotation mark, and a lone one at a word's edge can too.
  */
-function lonelyApostrophes(text: string): string {
+function lonelyApostrophes(
+	text: string,
+	/** The characters on either side, when `text` is cut from a longer line. */
+	before?: string,
+	after?: string,
+): string {
 	const chars = Array.from(text);
 	const wordy = (c: string | undefined) =>
 		c !== undefined && /[\p{L}\p{N}]/u.test(c);
 	return chars
 		.filter(
-			(c, i) => c !== "\u2019" || (wordy(chars[i - 1]) && wordy(chars[i + 1])),
+			(c, i) =>
+				c !== "\u2019" ||
+				(wordy(i === 0 ? before : chars[i - 1]) &&
+					wordy(i === chars.length - 1 ? after : chars[i + 1])),
 		)
 		.join("");
 }
@@ -221,6 +273,50 @@ export function quoteData(
 	return fitGuarded(sanitizeData(raw, max), max, (t) => guarded(t, source));
 }
 
+/** The start of any of the claim guard's marks, cut off before its end. */
+const HALF_MARK = (() => {
+	const marks = ["brain's claim", "agent says", "claimed"].map(
+		(who) => `(${who}, no host record)`,
+	);
+	const starts = new Set(
+		marks.flatMap((m) =>
+			Array.from({ length: m.length - 2 }, (_, i) => m.slice(0, i + 2)),
+		),
+	);
+	return (text: string): boolean => {
+		const open = text.lastIndexOf("(");
+		// The screen draws the mark's apostrophe as its one plain apostrophe.
+		return open >= 0 && starts.has(text.slice(open).replace(/’/g, "'"));
+	};
+})();
+
+/**
+ * Text the claim guard has already marked, cut to at most `max` code points
+ * with an ellipsis. A cut made after the guard can take a mark away from its
+ * strong word, or leave half a mark, so this one falls back, a word at a time,
+ * to where neither happens: where the guard finds nothing left to mark. It
+ * never adds a mark; it only ends the text sooner.
+ */
+export function capGuarded(text: string, max: number): string {
+	const points = Array.from(text);
+	if (points.length <= max) return text;
+	let head = points.slice(0, Math.max(0, max - 1)).join("");
+	while (head) {
+		head = head.trimEnd();
+		const out = `${head}${ELLIPSIS}`;
+		const again = guarded(out, "lead");
+		if (again === out && !HALF_MARK(head)) return out;
+		// The first place the guard would write is just after a word that lost its mark.
+		let from = 0;
+		while (from < head.length && again[from] === head[from]) from++;
+		const before = head.slice(0, Math.max(0, Math.min(from, head.length) - 1));
+		const space = before.lastIndexOf(" ");
+		const next = space < 0 ? "" : before.slice(0, space);
+		head = next.length < head.length ? next : "";
+	}
+	return max > 0 ? ELLIPSIS : "";
+}
+
 /**
  * Run `guard` over a sanitised line and keep the result within `max`. The
  * guard only ever adds marks after strong words, so when it makes the line too
@@ -246,7 +342,57 @@ export function fitGuarded(
 		);
 		if (text && !text.endsWith(ELLIPSIS)) text = `${text}${ELLIPSIS}`;
 	}
-	return text ? cap(guard(text), max) : "";
+	return text ? capGuarded(guard(text), max) : "";
+}
+
+/**
+ * One run of a longer text (a phrase inside an answer): the same characters
+ * are gone as in `sanitizeBlock`, but nothing is trimmed or collapsed, so the
+ * runs put end to end read as the text they were cut from. Line breaks stay,
+ * tabs are spaces. Not capped here: the caller counts across runs.
+ */
+export function sanitizeRun(raw: unknown): string {
+	if (typeof raw !== "string") return "";
+	let out = "";
+	let marks = 0;
+	for (const ch of normalise(raw)) {
+		if (/\p{M}/u.test(ch)) {
+			marks++;
+			if (marks <= MAX_MARKS && !INVISIBLE.test(ch)) out += ch;
+			continue;
+		}
+		marks = 0;
+		if (ch === "\n" || ch === " " || ch === " ") out += "\n";
+		else if (ch === "\t") out += " ";
+		else if (INVISIBLE.test(ch)) continue;
+		else out += ch;
+	}
+	return out;
+}
+
+/**
+ * A run of text that is drawn in the lead's own voice but was written by a
+ * model (a chat answer, or a stretch of one): everything `sanitizeRun` removes,
+ * and every quote-like glyph too, so nothing in it can look as if it closes a
+ * frame the host drew around a title. Line breaks stay. `before` and `after`
+ * are the neighbouring runs, so an apostrophe at a cut ("the card" + "'s") is
+ * judged by the word it sits in.
+ */
+export function neutralizeRun(
+	raw: unknown,
+	before: unknown = "",
+	after: unknown = "",
+): string {
+	let out = "";
+	for (const ch of sanitizeRun(raw)) {
+		if (APOSTROPHE.test(ch)) out += "’";
+		else if (!NAMED_QUOTES.has(ch) && !quoteLike(ch)) out += ch;
+	}
+	return lonelyApostrophes(
+		out,
+		Array.from(sanitizeRun(before)).at(-1),
+		Array.from(sanitizeRun(after))[0],
+	);
 }
 
 /** A block of data for a quotation, claim-guarded for its source. */

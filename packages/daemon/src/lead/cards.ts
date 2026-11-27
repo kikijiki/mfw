@@ -35,8 +35,30 @@ export const CARD_ACTION_IDS = [
 	"reset_circuit",
 	"open",
 	"dismiss",
+	"later",
 ] as const;
 export type CardActionId = (typeof CARD_ACTION_IDS)[number];
+
+/**
+ * The notes whose approval the host can refuse. Each can be set aside ("Not
+ * now"): nothing is approved or declined, the note leaves the desk and stays
+ * among the notes. It is never hidden, and a new request under the same note
+ * brings it back.
+ */
+export const DEFERRABLE_KINDS: ReadonlySet<string> = new Set([
+	"brain_decision",
+	"approval_pending",
+	"needs_answer",
+	"merge_parked",
+]);
+
+const NOT_NOW: CardOption = {
+	id: "later",
+	label: "Not now",
+	consequence:
+		"Sets this note aside. Nothing is approved and nothing is declined, and whatever waits on it keeps waiting. It stays in your notes, marked set aside.",
+	done: "Set aside. Nothing was approved or declined. It is in your notes.",
+};
 
 export interface CardOption {
 	id: CardActionId;
@@ -376,6 +398,13 @@ export function describeCall(
 				labels: "the labels",
 				provider: "which agent runs it",
 				model: "which model runs it",
+				body_append: "the description",
+				body_prepend: "the description",
+				acceptance_edit: "what counts as finished",
+				checks_edit: "how it is checked",
+				labels_edit: "the labels",
+				owns_edit: "the files it may change",
+				depends_on_edit: "what it waits for",
 			};
 			const fields = Object.keys(patch)
 				.filter((k) => patch[k] !== undefined)
@@ -1190,9 +1219,12 @@ export function describeCard(
 	const body = builder ? builder(item, facts) : genericCard(item);
 	const critical = item.severity === "critical";
 	// A critical note is never hidden by a click: it clears when it is cured.
-	const options = body.options.filter(
-		(o) => o.id !== "dismiss" || (!critical && !NO_DISMISS.has(item.kind)),
-	);
+	const options = [
+		...body.options.filter(
+			(o) => o.id !== "dismiss" || (!critical && !NO_DISMISS.has(item.kind)),
+		),
+		...(DEFERRABLE_KINDS.has(item.kind) ? [NOT_NOW] : []),
+	];
 	// Exactly one primary, and at most one.
 	let seen = false;
 	const normalized = options.map((o) => {

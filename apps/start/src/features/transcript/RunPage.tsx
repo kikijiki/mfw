@@ -1,7 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import {
 	ArrowDownToLine,
-	ArrowLeft,
 	ChevronDown,
 	ChevronRight,
 	Cpu,
@@ -363,13 +362,6 @@ export function RunPage({
 	return (
 		<Page className="h-full">
 			<PageHeader
-				back={
-					<Button size="xs" variant="ghost" asChild>
-						<AppLink to={href.board(project)}>
-							<ArrowLeft aria-hidden /> Board
-						</AppLink>
-					</Button>
-				}
 				title={
 					<span className="flex min-w-0 flex-wrap items-center gap-2">
 						{run ? <StatusPill kind="run" value={run.state} /> : null}

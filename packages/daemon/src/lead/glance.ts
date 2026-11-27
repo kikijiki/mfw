@@ -16,8 +16,14 @@ import {
 	type NarrationFacts,
 	noteTitle,
 } from "./narration.ts";
-import { compareNotes } from "./note-order.ts";
+import { compareNotes, isWaiting } from "./note-order.ts";
 import { sanitizeBlock } from "./quote-data.ts";
+import {
+	fullestUsdBudget,
+	localDayNumber,
+	localDayStart,
+	type TzInput,
+} from "./spend.ts";
 import { type Glance, glanceSchema } from "./types.ts";
 
 /**
@@ -87,8 +93,10 @@ export interface GlanceSource {
 				unit: string;
 				limit: number;
 				used: number;
+				reported?: { value: number };
 				fraction: number;
 				window: string;
+				windowStart?: number;
 			}[]
 		>;
 	};
@@ -102,6 +110,8 @@ export interface GlanceInput {
 	now: number;
 	/** The hour (0-23) for the greeting; the server's local hour when absent. */
 	localHour?: number;
+	/** The owner's clock: "today" starts at their midnight. The server's own midnight when absent. */
+	tz?: TzInput;
 }
 
 /** Pure: the one note, and how many act items sit behind it. Held-back items are never the note. */
@@ -109,7 +119,7 @@ export function pickNote(items: readonly InboxItem[]): {
 	note: InboxItem | null;
 	folded: number;
 } {
-	const act = items.filter((i) => i.attention === "act");
+	const act = items.filter((i) => i.attention === "act" && isWaiting(i));
 	const candidates = act.filter((i) => !i.heldBack).sort(compareNotes);
 	const note = candidates[0] ?? null;
 	return { note, folded: note ? act.length - 1 : act.length };
@@ -253,7 +263,7 @@ export async function collectGlance(
 	]);
 
 	const items = input.items.filter((i) => i.project === src.name);
-	const act = items.filter((i) => i.attention === "act");
+	const act = items.filter((i) => i.attention === "act" && isWaiting(i));
 	const heldBack = act.filter((i) => i.heldBack).length;
 	const { note, folded } = pickNote(items);
 	const has = (kind: InboxItem["kind"]) => items.some((i) => i.kind === kind);
@@ -366,13 +376,16 @@ export async function collectGlance(
 	};
 	const { narration, meeting } = buildNarration(facts, evidence);
 
+	const midnight = input.tz
+		? new Date(localDayStart(input.tz, localDayNumber(input.tz, now)))
+		: startOfLocalDay(now);
 	const [today, agent, brainSpend] = await Promise.all([
-		spendTotals(db, { since: startOfLocalDay(now) }),
-		spendTotals(db, { since: startOfLocalDay(now), kind: "agent" }),
-		spendTotals(db, { since: startOfLocalDay(now), kind: "brain" }),
+		spendTotals(db, { since: midnight }),
+		spendTotals(db, { since: midnight, kind: "agent" }),
+		spendTotals(db, { since: midnight, kind: "brain" }),
 	]);
-	const usd = budgets.filter((b) => b.unit === "usd");
-	const fullest = usd.sort((a, b) => b.fraction - a.fraction)[0];
+	// The same pick the spend screen makes, so the two never show different budgets.
+	const fullest = fullestUsdBudget(budgets);
 
 	const guard = (t: string) =>
 		guardText(t, evidence, { author: "records" }).text;
@@ -420,9 +433,13 @@ export async function collectGlance(
 			budget: fullest
 				? {
 						limitUsd: fullest.limit,
-						usedUsd: fullest.used,
+						// Everything counted against the cap: the host's measurement plus the agents' booked figures.
+						usedUsd: fullest.totalUsd,
+						hostUsd: fullest.hostUsd,
+						reportedUsd: fullest.reportedUsd,
 						fraction: fullest.fraction,
 						window: fullest.window,
+						windowStart: fullest.windowStart,
 					}
 				: null,
 			claim: "agent-reported",

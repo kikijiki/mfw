@@ -26,7 +26,13 @@ const ids = (list: InboxItem[]) => list.map((i) => i.id);
 describe("pickNote", () => {
 	test("nothing to answer: no note, nothing folded", () => {
 		const p = pickNote([]);
-		expect(p).toEqual({ note: null, folded: [], heldBack: [], reading: [] });
+		expect(p).toEqual({
+			note: null,
+			folded: [],
+			heldBack: [],
+			reading: [],
+			aside: [],
+		});
 	});
 
 	test("exactly one note is prominent; the rest are folded behind it, in order", () => {

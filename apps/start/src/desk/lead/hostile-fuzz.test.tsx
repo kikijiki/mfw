@@ -441,6 +441,7 @@ describe("hostile fuzz through the rendered desk", () => {
 					holdToApprove={round % 2 === 0}
 					navigate={() => {}}
 					press={noop}
+					bringBack={noop}
 					onReceipt={() => {}}
 					onPromote={() => {}}
 					sheetOpen={true}
@@ -475,6 +476,127 @@ describe("hostile fuzz through the rendered desk", () => {
 				// a line the host itself wrote (a host-labelled quote) is not a claim to mark
 				if (!hostLine) expect(unmarked(inner, "agent")).toBe(false);
 			}
+		}
+	});
+});
+
+describe("hostile fuzz through the rendered task screen", () => {
+	test("a card's title, checklist, runs and steps show agent text only inside quotation frames or labels", async () => {
+		const { deskTask, liveTask, renderTask } = await import(
+			"../screens/task/testing"
+		);
+		const rng = mulberry32(777);
+		for (let round = 0; round < 300; round++) {
+			const t = () => hostileString(rng);
+			const base = liveTask();
+			const html = renderTask(
+				deskTask({
+					...base,
+					task: { ...base.task, title: t(), labels: [t()] },
+					facts: [
+						{
+							claim: "agent-reported",
+							text: "The agent is asking",
+							quote: t(),
+						},
+					],
+					criteria: {
+						total: 1,
+						met: 0,
+						items: [{ text: t(), checked: false }],
+					},
+					steps: {
+						runId: "run-live",
+						rows: [{ at: 1, name: t(), detail: t(), ok: false }],
+					},
+					runs: {
+						...base.runs,
+						rows: base.runs.rows.map((r) => ({ ...r, label: t(), model: t() })),
+					},
+				}),
+				{ phone: round % 2 === 0 },
+			);
+			expect(html, `round ${round}`).not.toMatch(
+				/<(script|img|iframe|style)\b|\son(error|load|click)=|href="javascript:/i,
+			);
+			const seen = textOf(html);
+			expect(
+				Array.from(seen).filter((c) => HAS_INVISIBLE_BLOCK.test(c)),
+				`round ${round}`,
+			).toEqual([]);
+			// a title in the head is a label; everything else someone wrote is in a frame
+			const bare = outsideQuotes(
+				textOf(
+					withoutFrames(html).replace(
+						/<(h1|h2) class="dk-task__title">[^<]*<\/\1>/g,
+						"",
+					),
+				),
+			);
+			for (const leak of LEAKS)
+				expect(bare, `round ${round}: ${leak}`).not.toContain(leak);
+		}
+	});
+});
+
+describe("hostile fuzz through the rendered spending screen", () => {
+	test("a tool key, card title, desk name and run label show agent text only inside quotation frames", async () => {
+		const { renderSpend, spendData } = await import("../screens/spend/testing");
+		const rng = mulberry32(4242);
+		for (let round = 0; round < 300; round++) {
+			const t = () => hostileString(rng);
+			const html = renderSpend(
+				spendData({
+					scope: "room",
+					byProject: [{ project: t(), usd: 3, runningUsd: 1 }],
+					byAgent: {
+						items: [
+							{ key: t(), name: null, kind: "agent", usd: 5, hostUsd: 0 },
+							{ key: t(), name: null, kind: "brain", usd: 1, hostUsd: 0 },
+						],
+						othersCount: 0,
+						othersUsd: 0,
+					},
+					byTask: {
+						items: [
+							{
+								project: t(),
+								taskId: t(),
+								title: t(),
+								usd: 5,
+								runningUsd: 1,
+							},
+						],
+						othersCount: 0,
+						othersUsd: 0,
+						untaggedUsd: 0,
+					},
+					running: {
+						usd: 1,
+						runs: 1,
+						items: [
+							{ project: t(), runId: "r", taskId: null, label: t(), usd: 1 },
+						],
+						othersUsd: 0,
+						othersCount: 0,
+					},
+				}),
+				{ scope: { room: true } },
+			);
+			expect(html, `round ${round}`).not.toMatch(
+				/<(script|img|iframe|style)\b|\son(error|load|click)=|href="javascript:/i,
+			);
+			const seen = textOf(html);
+			expect(
+				Array.from(seen).filter((c) => HAS_INVISIBLE_BLOCK.test(c)),
+				`round ${round}`,
+			).toEqual([]);
+			const bare = outsideQuotes(textOf(withoutFrames(html)));
+			for (const leak of LEAKS)
+				expect(bare, `round ${round}: ${leak}`).not.toContain(leak);
+			// a quotation frame holds no quotation mark
+			for (const m of html.matchAll(/<q class="dk-said">([^<]*)<\/q>/g))
+				expect(m[1] ?? "", `round ${round}`).not.toMatch(/[“”"]/);
 		}
 	});
 });

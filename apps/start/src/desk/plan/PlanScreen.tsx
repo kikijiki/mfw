@@ -4,7 +4,6 @@ import {
 	useQuery,
 	useQueryClient,
 } from "@tanstack/react-query";
-import { ChevronDown } from "lucide-react";
 import {
 	type RefObject,
 	useCallback,
@@ -15,31 +14,36 @@ import {
 	useState,
 } from "react";
 import { createPortal } from "react-dom";
-import { useLive } from "../../lib/live";
+import { taskIdOf } from "../../lib/nodeRef";
 import { useTRPC } from "../../lib/trpc";
-import { useBeat } from "../motion";
+import { useDeskBeats } from "../beats/useDeskBeats";
+import { glanceInput } from "../lead/glanceInput";
+import { isResizing, onResizeEnd } from "../shell/resizing";
 import { ScreenHeadSlot } from "../shell/ScreenHead";
 import { linkTo } from "../shell/scaffold-links";
 import type { Screen } from "../shell/screen";
-import { useDeskLayout } from "../shell/useDeskLayout";
+import { goToTalk, useDeskLayout } from "../shell/useDeskLayout";
 import { Button, IconButton } from "../ui/Button";
+import { CardTitle } from "../ui/CardTitle";
 import { useNow } from "../ui/clock";
 import { cx } from "../ui/cx";
 import { Segmented } from "../ui/Form";
-import { Menu } from "../ui/Menu";
 import type { Anchorable } from "../ui/Peek";
 import { Empty, ErrorLine, Loading } from "../ui/States";
 import { Beads } from "./Beads";
-import { dataTitle } from "./data";
-import { PlanFeed, type PlanSinks } from "./feed";
-import { LAYOUT_DEFAULTS, layoutRoute, type RouteLayout } from "./layoutRoute";
+import { dataTitle, shownTitle } from "./data";
+import {
+	LAYOUT_DEFAULTS,
+	layoutRoute,
+	layoutToFit,
+	type RouteLayout,
+} from "./layoutRoute";
 import { NodePeek } from "./NodePeek";
 import { NowRow } from "./NowRow";
 import { PhonePath } from "./PhonePath";
 import { type FoundCard, isOpenStatus, PlanFind } from "./PlanFind";
 import { screenOfView, viewOfScreen } from "./planUrl";
 import {
-	ActivityLedger,
 	FOLD_PAGE,
 	type FoldOpen,
 	groupAgents,
@@ -51,7 +55,7 @@ import {
 	routeOrder,
 	splitLoose,
 } from "./planView";
-import { usePointing } from "./pointing";
+import { FOCUS_TTL_MS, usePointing } from "./pointing";
 import { DENSE_LINKS, RouteSvg } from "./RouteSvg";
 
 // ---------------------------------------------------------------------------
@@ -98,7 +102,11 @@ const ZOOM_STEP = 0.15;
 const clamp = (n: number, lo: number, hi: number) =>
 	Math.min(hi, Math.max(lo, n));
 
-/** The size of an element's box, measured after mount (null before, and always null on the server). */
+/**
+ * The size of an element's box, measured after mount (null before, and always
+ * null on the server). While the desk's divider is dragged it holds still and
+ * reads once at the end: the route is laid out again once, not every frame.
+ */
 function useBox(
 	ref: RefObject<HTMLElement | null>,
 ): { w: number; h: number } | null {
@@ -106,17 +114,23 @@ function useBox(
 	useEffect(() => {
 		const el = ref.current;
 		if (!el) return;
-		const read = () =>
+		const read = () => {
+			if (isResizing()) return;
 			setBox((b) =>
 				b && b.w === el.clientWidth && b.h === el.clientHeight
 					? b
 					: { w: el.clientWidth, h: el.clientHeight },
 			);
+		};
 		read();
-		if (typeof ResizeObserver === "undefined") return;
+		const settled = onResizeEnd(read);
+		if (typeof ResizeObserver === "undefined") return settled;
 		const ro = new ResizeObserver(read);
 		ro.observe(el);
-		return () => ro.disconnect();
+		return () => {
+			ro.disconnect();
+			settled();
+		};
 	}, [ref]);
 	return box;
 }
@@ -125,6 +139,8 @@ type Box = { w: number; h: number } | null;
 
 /** Labels are never drawn smaller than this unless the owner asks to see it all. */
 const READABLE = 0.85;
+/** Room above the epics' drawing: its marks need less than a route of cards. */
+const EPICS_PAD_Y = 12;
 /** Few finished cards are drawn on the route as beads; many are one counted node. */
 const BEADS_MAX = 6;
 
@@ -146,10 +162,25 @@ function layoutOf(
 	}));
 	const maxRows =
 		box && box.h > 0 ? clamp(Math.floor((box.h - 60) / 100), 4, 8) : 5;
-	const natural = layoutRoute(nodes, plan.edges, { maxRows });
+	// The epics are few, large nodes over a tray: their drawing is made to fit the pane (at the smallest readable zoom if it must), with less room above it, so no ring is cut. The route of cards may be taller, scrolls, and fades at the edge with more.
+	const epics = plan.lens === "epics" && box !== null && box.h > 0;
+	const options = {
+		maxRows,
+		padY: epics ? EPICS_PAD_Y : LAYOUT_DEFAULTS.padY,
+	};
+	let used = maxRows;
+	let natural: RouteLayout;
+	if (epics && box) {
+		natural = layoutToFit(nodes, plan.edges, options, {
+			width: box.w / READABLE,
+			height: box.h / READABLE,
+		});
+		used = natural.rows;
+	} else natural = layoutRoute(nodes, plan.edges, options);
 	if (box && natural.cols > 1 && box.w > natural.width)
 		return layoutRoute(nodes, plan.edges, {
-			maxRows,
+			...options,
+			maxRows: used,
 			colWidth: Math.min(
 				300,
 				(box.w - 2 * LAYOUT_DEFAULTS.padX) / (natural.cols - 1),
@@ -158,10 +189,13 @@ function layoutOf(
 	return natural;
 }
 
-/** The scale the plan opens at: full size, down to the smallest a label stays readable at when the route is wider than the pane. */
-function autoZoom(box: Box, layout: RouteLayout | null): number {
+/** The scale the plan opens at: full size, down to the smallest a label stays readable at when the route is wider than the pane (or, with `tall`, taller). */
+function autoZoom(box: Box, layout: RouteLayout | null, tall: boolean): number {
 	if (!box || !layout || layout.width <= 0 || box.w === 0) return 1;
-	return clamp(box.w / layout.width, READABLE, 1);
+	const wide = box.w / layout.width;
+	const high =
+		tall && box.h > 0 && layout.height > 0 ? box.h / layout.height : 1;
+	return clamp(Math.min(wide, high), READABLE, 1);
 }
 
 /** "Fit all": the whole route in the pane, however small that makes it. */
@@ -212,9 +246,8 @@ export function PlanScreen({
 	const trpc = useTRPC();
 	const queryClient = useQueryClient();
 	const layoutState = useDeskLayout();
-	const live = useLive();
 	const clock = useNow();
-	const { ask } = usePointing();
+	const { ask, sketch, focus, report } = usePointing();
 
 	const [localView, setLocalView] = useState<PlanViewState>(initialView);
 	const view = screen ? viewOfScreen(screen) : localView;
@@ -257,7 +290,7 @@ export function PlanScreen({
 		placeholderData: keepPreviousData,
 	});
 	const active = useQuery(trpc.runs.active.queryOptions());
-	const glance = useQuery(trpc.lead.glance.queryOptions({ project }));
+	const glance = useQuery(trpc.lead.glance.queryOptions(glanceInput(project)));
 
 	// An open fold is drawn a page at a time; the host sends up to forty of its cards and the screen draws the first 24, then 24 more.
 	const openFold = view.lens !== "around" ? view.expand : null;
@@ -284,30 +317,11 @@ export function PlanScreen({
 	const now = mounted ? clock : (plan?.asOf ?? clock);
 
 	// --- live: ripples, the activity strip, landing, and reading the plan again ---
-	const beats = useBeat();
-	const lands = useBeat();
-	const strip = useBeat();
-	const ledger = useRef(new ActivityLedger());
-	const { emit: emitBeat } = beats;
-	const { emit: emitLand } = lands;
-	const { emit: emitStrip } = strip;
-	// The feed lives for the screen's life; the channel object changes on every render, so only its stable `onEnvelope` is used.
-	const { onEnvelope } = live;
-	const sinks: PlanSinks = {
-		project,
-		beat: emitBeat,
-		land: emitLand,
-		strip: (runId, ts) => {
-			ledger.current.record(runId, ts);
-			emitStrip("strip");
-		},
+	// One listener on the single live channel (see `useDeskBeats`); a beat repaints the one node or row it is for, not this screen.
+	const { engine } = useDeskBeats(project, {
 		refetch: () =>
 			void queryClient.invalidateQueries(trpc.lead.plan.pathFilter()),
-	};
-	const feed = useRef<PlanFeed | null>(null);
-	if (feed.current === null) feed.current = new PlanFeed(sinks);
-	feed.current.sinks = sinks;
-	useEffect(() => feed.current?.attach(onEnvelope), [onEnvelope]);
+	});
 
 	// --- the layout of what is on screen ---
 	const foldState = (cls: "done" | "parked"): FoldOpen =>
@@ -324,7 +338,7 @@ export function PlanScreen({
 		[plan, minute, foldNow.done, foldNow.parked, box?.w, box?.h],
 	);
 	const order = useMemo(() => (layout ? routeOrder(layout) : []), [layout]);
-	const scale = zoom ?? autoZoom(box, layout);
+	const scale = zoom ?? autoZoom(box, layout, plan?.lens === "epics");
 
 	// A drawing taller than its box scrolls inside it; say so with a fade at the edge that has more.
 	const [more, setMore] = useState(false);
@@ -424,6 +438,57 @@ export function PlanScreen({
 		setView,
 	]);
 
+	// --- the talk: what the plan draws, circles from answers, phrases opened ---
+	// The screen-turn rule reads what is drawn and whether a peek is open; nothing here moves the plan.
+	const drawnIds = useMemo(
+		() =>
+			fullPlan
+				? new Set(
+						fullPlan.nodes
+							.filter((n) => n.kind === "card" || n.kind === "group")
+							.map((n) => n.id),
+					)
+				: null,
+		[fullPlan],
+	);
+	const peeking = peekId !== null;
+	useEffect(() => {
+		report({ drawn: drawnIds, peek: peeking });
+	}, [report, drawnIds, peeking]);
+	useEffect(() => () => report({ drawn: null, peek: false }), [report]);
+
+	// The lead's answer cites a card, or the owner opened a phrase: draw the circle once it is drawn here.
+	const sketchN = useRef(0);
+	useEffect(() => {
+		if (!sketch || sketch.n === sketchN.current) return;
+		const id = taskIdOf(sketch.ref);
+		if (id === null || !drawnIds?.has(id)) return;
+		sketchN.current = sketch.n;
+		setPoint((p) => ({ id, n: (p?.n ?? 0) + 1 }));
+	}, [sketch, drawnIds]);
+
+	// An opened phrase naming a card shows its peek. Until the card is drawn it waits, but not for long.
+	const focusN = useRef(0);
+	useEffect(() => {
+		if (!focus || focus.n === focusN.current) return;
+		if (Date.now() - focus.at > FOCUS_TTL_MS) return;
+		const id = taskIdOf(focus.ref);
+		if (id === null || !drawnIds?.has(id) || planQuery.isPlaceholderData)
+			return;
+		focusN.current = focus.n;
+		const el = canvas.current?.querySelector<HTMLElement>(
+			`[data-id="${CSS.escape(id)}"]`,
+		);
+		if (el) {
+			anchor.current = {
+				getBoundingClientRect: () => el.getBoundingClientRect(),
+			};
+			el.scrollIntoView?.({ block: "center", inline: "center" });
+		}
+		setCursor(id);
+		setPeekId(id);
+	}, [focus, drawnIds, planQuery.isPlaceholderData]);
+
 	// --- the agents at work ---
 	const runs: RunLite[] = useMemo(
 		() =>
@@ -464,13 +529,6 @@ export function PlanScreen({
 				(n) => n.kind === "card" && n.note.kind === "later",
 			).length
 		: null;
-	// Re-read the ledger whenever the strip beat counter moves.
-	// biome-ignore lint/correctness/useExhaustiveDependencies: the counter is the trigger
-	const counts = useCallback(
-		(runId: string) => ledger.current.counts(runId, Date.now()),
-		[strip.beats.strip],
-	);
-
 	const peekNode =
 		peekId && fullPlan
 			? fullPlan.nodes.find((n) => n.id === peekId)
@@ -479,7 +537,7 @@ export function PlanScreen({
 
 	return (
 		<div className="dk-plan" data-lens={view.lens}>
-			<GoalLine plan={plan} lens={view.lens} onLens={toLens} />
+			<GoalLine plan={plan} />
 			<div className="dk-plan__bar">
 				<Segmented
 					label="What the plan shows"
@@ -596,8 +654,7 @@ export function PlanScreen({
 							onCursor={setCursor}
 							selected={peekId}
 							point={point}
-							beats={beats.beats}
-							lands={lands.beats}
+							engine={engine}
 							onPick={pick}
 							onEscape={closePeek}
 							onAsk={
@@ -651,7 +708,8 @@ export function PlanScreen({
 				runs={runs}
 				groups={groups}
 				waiting={waiting}
-				counts={counts}
+				engine={engine}
+				now={now}
 				spend={glance.data?.spend ?? null}
 				navigate={navigate}
 			/>
@@ -661,6 +719,7 @@ export function PlanScreen({
 					plan={fullPlan}
 					node={peekNode}
 					anchor={anchor}
+					boundary={canvas.current?.closest(".dk-plan") ?? null}
 					project={project}
 					now={now}
 					navigate={navigate}
@@ -679,52 +738,32 @@ export function PlanScreen({
 	);
 }
 
-const LENS_WORD = {
-	now: "what matters now",
-	epics: "epics",
-	around: "near this card",
-} as const;
-
 /**
- * The goal: the plan's title, under a kicker that names what is shown and
- * switches it ("The plan · what matters now"). A title is data, never a claim,
- * and the kicker never says how it is going: nothing here is "all landed" or
- * "on track"; the nodes and their words say that, from the host.
+ * The goal: the plan's title. What the plan shows is chosen by the lens control
+ * under it. A title is data, never a claim, and nothing here says how it is
+ * going: the nodes and their words say that, from the host.
  */
-function GoalLine({
-	plan,
-	lens,
-	onLens,
-}: {
-	plan: DeskPlan | undefined;
-	lens: PlanViewState["lens"];
-	onLens: (lens: "now" | "epics") => void;
-}) {
+function GoalLine({ plan }: { plan: DeskPlan | undefined }) {
 	const slot = useContext(ScreenHeadSlot);
 	if (!plan) return null;
 	const title = dataTitle(plan.title?.text ?? plan.goal.title);
-	// In the shell the kicker and the goal are the screen's head, beside Back and Forward; on its own they sit above the plan.
+	// A parent card's title as the heading is a card's words; the project's name is the owner's own.
+	const fromCard = plan.title !== null || plan.goal.kind === "parent";
+	const heading = fromCard ? <CardTitle title={title} /> : title;
+	const mark = fromCard ? "card-title" : undefined;
+	// In the shell the goal is the screen's head, directly under the tabs; on its own it sits above the plan.
 	const head = (
 		<div className="dk-plan__goal" data-in-head={slot ? "" : undefined}>
-			<Menu
-				trigger={
-					<button type="button" className="dk-plan__kicker">
-						{`The plan · ${LENS_WORD[lens]}`}
-						<ChevronDown size={13} aria-hidden="true" />
-					</button>
-				}
-				items={LENS_OPTIONS.map((o) => ({
-					id: o.value,
-					label: o.label,
-					current: lens === o.value,
-					onSelect: () => onLens(o.value),
-				}))}
-			/>
 			{slot ? (
-				<h1 className="dk-plan__title">{title}</h1>
+				<h1 className="dk-plan__title" data-data={mark}>
+					{heading}
+				</h1>
 			) : (
-				<h2 className="dk-plan__title">{title}</h2>
+				<h2 className="dk-plan__title" data-data={mark}>
+					{heading}
+				</h2>
 			)}
+			{fromCard ? <p className="dk-plan__from">card title</p> : null}
 		</div>
 	);
 	return slot ? createPortal(head, slot) : head;
@@ -759,20 +798,20 @@ function Crumbs({
 				<span key={p.id}>
 					<span aria-hidden="true"> › </span>
 					<button type="button" onClick={() => go(p.id)}>
-						{dataTitle(p.title)}
+						{shownTitle(p.title)}
 					</button>
 				</span>
 			))}
 			{view.lens === "epics" && plan.scope ? (
 				<span aria-current="page">
 					<span aria-hidden="true"> › </span>
-					{dataTitle(plan.scope.title)}
+					{shownTitle(plan.scope.title)}
 				</span>
 			) : null}
 			{view.lens === "around" && centre ? (
 				<span aria-current="page">
 					<span aria-hidden="true"> › </span>
-					{dataTitle(centre.title)}
+					{shownTitle(centre.title)}
 				</span>
 			) : null}
 		</nav>
@@ -782,14 +821,15 @@ function Crumbs({
 /** An empty plan, in the lead's voice. A scope with nothing open says so differently. */
 function EmptyPlan({ plan }: { plan: DeskPlan }) {
 	const scoped = plan.scope !== null;
+	const layout = useDeskLayout();
 	return (
 		<Empty
 			className={cx("dk-plan__empty")}
 			action={
 				scoped ? undefined : (
-					<a className="dk-btn" data-variant="link" href="#dk-lead-input">
+					<Button variant="link" onClick={() => goToTalk(layout)}>
 						Tell me
-					</a>
+					</Button>
 				)
 			}
 		>

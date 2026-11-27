@@ -9,7 +9,7 @@ import {
 	useRef,
 	useState,
 } from "react";
-
+import { readOnSignal } from "./cursorMoves";
 import {
 	applySpanChange,
 	insertRun,
@@ -20,6 +20,8 @@ import {
 	spanChangesFor,
 } from "./flowPatch";
 import { type EventsFrame, getLiveHub, type LiveClient } from "./live-hub";
+import { browserRestoreHost, guardRestore } from "./restore-guard";
+import { catchUpOnReconnect, readSeenAgain, wroteHere } from "./seen";
 import type { TaskRow } from "./tasks";
 import type { RouterOutputs, TRPCProxy } from "./trpc";
 import { useTRPC, useTRPCClient } from "./trpc";
@@ -46,8 +48,67 @@ export interface LiveEnvelope {
 
 /** Return the frame's new cursor, or null when it was already applied. */
 export function nextLiveSeq(current: number, frame: LiveFrame): number | null {
+	// A signal has no seq: it never moves the cursor.
+	if (frame.kind === "signal") return null;
 	const incoming = frame.kind === "gap" ? frame.lastSeq : frame.event.seq;
 	return incoming > current ? incoming : null;
+}
+
+/** A burst of marks is read once, this long after the last one... */
+const SIGNAL_QUIET_MS = 250;
+/** ...and marks that never pause are still read this often. */
+const SIGNAL_MAX_WAIT_MS = 1_000;
+
+interface SeenBurst {
+	timer: ReturnType<typeof setTimeout>;
+	since: number;
+	/** Some mark in the burst was not this tab's own: the story is rewritten. */
+	foreign: boolean;
+	/** The furthest cursor the burst named. */
+	seq: number;
+}
+const seenBursts = new WeakMap<QueryClient, Map<string, SeenBurst>>();
+
+/**
+ * The owner's seen cursor moved (`owner.seen`, owner sessions only). Read the
+ * cursor again; and unless this tab wrote it itself (then the story the owner
+ * is reading stays as it is), the story and the glance with it. A burst of
+ * these (the other device pressing again and again, a script) is one read: a
+ * trailing wait of `SIGNAL_QUIET_MS`, never longer than `SIGNAL_MAX_WAIT_MS`.
+ */
+export function applySignal(
+	queryClient: QueryClient,
+	trpc: TRPCProxy,
+	project: string,
+	signal: Extract<LiveFrame, { kind: "signal" }>,
+): void {
+	if (signal.name !== "owner.seen") return;
+	let desks = seenBursts.get(queryClient);
+	if (!desks) {
+		desks = new Map();
+		seenBursts.set(queryClient, desks);
+	}
+	const pending = desks.get(project);
+	if (pending) clearTimeout(pending.timer);
+	const since = pending?.since ?? Date.now();
+	// Asked now, while the mark is fresh: whether this tab wrote it.
+	const foreign =
+		(pending?.foreign ?? false) || !wroteHere(queryClient, project, signal.seq);
+	const wait = Math.max(
+		0,
+		Math.min(SIGNAL_QUIET_MS, since + SIGNAL_MAX_WAIT_MS - Date.now()),
+	);
+	const seq = Math.max(pending?.seq ?? 0, signal.seq);
+	desks.set(project, {
+		since,
+		foreign,
+		seq,
+		timer: setTimeout(() => {
+			desks.delete(project);
+			readOnSignal(queryClient, project, seq);
+			readSeenAgain(queryClient, trpc, project, foreign);
+		}, wait),
+	});
 }
 
 export type LiveStatus = "connected" | "reconnecting" | "offline";
@@ -548,6 +609,23 @@ export function invalidateEverything(queryClient: QueryClient): void {
 	void queryClient.invalidateQueries();
 }
 
+/**
+ * After a deliberate close (a cached page come back, a hidden tab shown): read
+ * what is on screen again. The audit events replay from their cursors, but not
+ * everything the screen shows comes from them. A transcript's snapshot is left
+ * alone: its stream catches up from the offset it reached, and taking the
+ * snapshot again would read the whole log.
+ */
+export function refetchAfterPause(
+	queryClient: QueryClient,
+	trpc: TRPCProxy,
+): void {
+	const transcript = JSON.stringify(trpc.runs.entries.pathKey()[0]);
+	void queryClient.invalidateQueries({
+		predicate: (query) => JSON.stringify(query.queryKey[0]) !== transcript,
+	});
+}
+
 type FlowTreeData = RouterOutputs["flow"]["tree"];
 type FlowSpansData = RouterOutputs["flow"]["spans"];
 
@@ -782,6 +860,13 @@ export function useLiveChannel(): LiveChannel {
 		[],
 	);
 
+	// Neither Back nor a tab that was paused may show the desk to someone who
+	// has since signed out.
+	useEffect(
+		() => guardRestore(browserRestoreHost(hub, () => queryClient.clear())),
+		[hub, queryClient],
+	);
+
 	useEffect(() => {
 		// --- batched invalidation -------------------------------------------
 		const pending = new Map<string, QueryFilters>();
@@ -811,6 +896,15 @@ export function useLiveChannel(): LiveChannel {
 			}, ms);
 		};
 		const recompute = () => {
+			if (hub.state === "paused") {
+				// Closed on purpose (the page left, or hidden): what the owner is
+				// told stays as it was, and no outage clock runs.
+				if (timer) {
+					clearTimeout(timer);
+					timer = null;
+				}
+				return;
+			}
 			if (hub.state === "signed-out") {
 				// The server revoked this credential: say so, and do not redial.
 				if (timer) {
@@ -841,7 +935,9 @@ export function useLiveChannel(): LiveChannel {
 				return;
 			}
 			const contact = hub.lastContactAt ?? 0;
-			const downFor = Date.now() - (contact || Date.now());
+			// Time spent closed on purpose is not time spent disconnected.
+			const since = hub.outageSince ?? 0;
+			const downFor = Date.now() - (since || Date.now());
 			if (downFor >= OFFLINE_AFTER_MS) {
 				wasOfflineRef.current = true;
 				setLastContactAt(contact || null);
@@ -859,6 +955,10 @@ export function useLiveChannel(): LiveChannel {
 			at(OFFLINE_AFTER_MS - downFor + 100);
 		};
 		const stopState = hub.onState(recompute);
+		const stopReconnected = catchUpOnReconnect(hub, queryClient, trpc, names);
+		const stopResumed = hub.onResumed(() =>
+			refetchAfterPause(queryClient, trpc),
+		);
 		const release = hub.hold();
 
 		// --- topics -----------------------------------------------------------
@@ -870,6 +970,11 @@ export function useLiveChannel(): LiveChannel {
 				hub.events(project, sinceSeq, (frame) => {
 					if (frame.kind === "error") {
 						console.error(`[live] ${project} stopped: ${frame.code}`);
+						return;
+					}
+					// Another device moved the owner's seen cursor: read it, the story and the glance again.
+					if (frame.kind === "signal") {
+						applySignal(queryClient, trpc, project, frame);
 						return;
 					}
 					const currentSeq = seqRef.current[project] ?? 0;
@@ -908,6 +1013,8 @@ export function useLiveChannel(): LiveChannel {
 			for (const leave of leaves) leave();
 			release();
 			stopState();
+			stopReconnected();
+			stopResumed();
 			if (flushTimer !== null) {
 				clearTimeout(flushTimer);
 				flush();

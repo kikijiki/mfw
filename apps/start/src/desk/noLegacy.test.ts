@@ -2,7 +2,9 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import {
+	inProduction,
 	PRODUCTION_SCAFFOLDS,
+	READ_REBUILT,
 	SCAFFOLD_SURFACES,
 } from "./shell/scaffold/surfaces";
 import { setScaffoldFromServer } from "./shell/scaffold-flag";
@@ -55,13 +57,19 @@ export const PRODUCTION_SCAFFOLD_LIST: readonly string[] = [
 	"home",
 	"capacity",
 	"desk-settings",
-	"task",
 	"run",
 	"review",
 	"compare",
 	"decision",
 	"node",
 ];
+
+/**
+ * Screens rebuilt for reading whose scaffold stays for editing (a desk link to
+ * them opens the rebuilt screen). EXACTLY this list; each must still be a
+ * scaffold and must not be a production scaffold.
+ */
+export const READ_REBUILT_LIST: readonly string[] = ["task"];
 
 const SRC = join(import.meta.dir, "..");
 const SCAFFOLD_DIR = join(SRC, "desk", "shell", "scaffold");
@@ -176,6 +184,62 @@ describe("the scaffold registry", () => {
 	});
 });
 
+describe("the old Home and History are deleted (P1.8)", () => {
+	test("their directories are gone, and the per-device marker's functions with them", () => {
+		for (const dir of ["features/home", "features/history"])
+			expect(() => statSync(join(SRC, dir))).toThrow();
+		const seen = readFileSync(join(SRC, "lib", "seen.ts"), "utf8");
+		for (const gone of ["readSeenSeq", "writeSeenSeq", "readSeenMap"])
+			expect(seen).not.toContain(gone);
+	});
+
+	/** The names that left with them. A sweep of every source in the repo's three code trees (this file excepted: it names them). */
+	const DELETED = [
+		"HomePage",
+		"SinceYouLeft",
+		"NeedsQueue",
+		"LiveSection",
+		"ProjectEventFeed",
+		"useNeedActions",
+		"readSeenSeq",
+		"writeSeenSeq",
+		"readSeenMap",
+		"features/home",
+		"features/history",
+	];
+
+	test("no source, test or doc refers to a deleted name", () => {
+		const root = join(SRC, "..", "..", "..");
+		const files: string[] = [];
+		const walk = (dir: string) => {
+			for (const name of readdirSync(dir)) {
+				if (name === "node_modules" || name === ".git" || name.startsWith("."))
+					continue;
+				const path = join(dir, name);
+				if (statSync(path).isDirectory()) walk(path);
+				else if (/\.(ts|tsx|md|json|css)$/.test(name)) files.push(path);
+			}
+		};
+		for (const tree of ["apps/start/src", "packages", "tools"])
+			walk(join(root, tree));
+		const found: string[] = [];
+		for (const file of files) {
+			if (file === join(import.meta.dir, "noLegacy.test.ts")) continue;
+			const text = readFileSync(file, "utf8");
+			for (const name of DELETED)
+				if (text.includes(name)) found.push(`${relative(root, file)}: ${name}`);
+		}
+		expect(found).toEqual([]);
+	});
+
+	test("the room keeps exactly one scaffold body of the old Home: the escalations", () => {
+		const text = readFileSync(join(SCAFFOLD_DIR, "bodies.tsx"), "utf8");
+		expect(text).toContain("EscalationsPanel");
+		expect(SCAFFOLDS).toContain("home");
+		expect(PRODUCTION_SCAFFOLD_LIST).toContain("home");
+	});
+});
+
 describe("the production allow-list", () => {
 	test("is exactly the listed screens, each of which has a scaffold body", () => {
 		expect([...(PRODUCTION_SCAFFOLDS as readonly string[])].sort()).toEqual(
@@ -187,6 +251,37 @@ describe("the production allow-list", () => {
 
 	test("settings is on it: passkeys, tokens, providers and sessions must stay manageable", () => {
 		expect(PRODUCTION_SCAFFOLD_LIST).toContain("settings");
+	});
+
+	test("the task left it: the rebuilt screen reads it, and nothing the old page does is on this list", () => {
+		expect(PRODUCTION_SCAFFOLD_LIST).not.toContain("task");
+		expect(inProduction("task")).toBe(false);
+		// approving and rejecting still live on the review screen's old page
+		expect(PRODUCTION_SCAFFOLD_LIST).toContain("review");
+	});
+});
+
+describe("screens rebuilt for reading", () => {
+	test("are exactly the listed ones, still scaffolds, never production scaffolds", () => {
+		expect([...(READ_REBUILT as readonly string[])].sort()).toEqual(
+			[...READ_REBUILT_LIST].sort(),
+		);
+		for (const kind of READ_REBUILT_LIST) {
+			expect(SCAFFOLDS).toContain(kind);
+			expect(PRODUCTION_SCAFFOLD_LIST).not.toContain(kind);
+		}
+	});
+
+	test("a desk link to one opens the rebuilt screen, even while scaffolds are on", async () => {
+		const { linkTo } = await import("./shell/scaffold-links");
+		setScaffoldFromServer(true);
+		expect(linkTo({ kind: "task", id: "MFW-1" }, "harbor")).toBe(
+			"/p/harbor/tasks/MFW-1",
+		);
+		// a screen that still has only its old page opens that
+		expect(linkTo({ kind: "decision", id: 3 }, "harbor")).toMatch(
+			/^\/_scaffold\//,
+		);
 	});
 });
 

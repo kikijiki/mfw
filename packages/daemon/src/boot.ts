@@ -30,6 +30,7 @@ import {
 } from "./brain-runtime/chat.ts";
 import { ChatBudget, chatBudgetPath } from "./brain-runtime/chat-budget.ts";
 import {
+	assertFakeBrainLaunch,
 	fakeBrain,
 	fakeBrainEnabled,
 	fakeBrainRefusal,
@@ -2329,6 +2330,8 @@ export async function boot(opts: BootOptions): Promise<Orchestrator> {
 	const startedAt = Date.now();
 	const log = (opts.log ?? rootLogger()).child({ bootId });
 	const home = resolve(opts.mfwHome ?? configuredMfwHome());
+	// Before anything is touched: a production launch may not ask for the scripted chat model without this boot's nonce.
+	assertFakeBrainLaunch(process.env, home);
 	// Per-run unix sockets live in a short host-owned directory. Refuse to start
 	// where none can exist, rather than fail the first sandboxed run with network.
 	ensureSocketRoot(home);

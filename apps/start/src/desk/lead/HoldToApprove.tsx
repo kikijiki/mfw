@@ -118,12 +118,24 @@ export function HoldToApprove({
 						style={{ transitionDuration: holding ? `${HOLD_MS}ms` : "120ms" }}
 					/>
 				</svg>
-				<span>{holding && reduced ? "Holding…" : label}</span>
+				{/* Both wordings share one cell, so the button is as wide as the wider one whichever shows. */}
+				<span className="dk-hold__words">
+					<span>{holding && reduced ? "Holding…" : label}</span>
+					<span
+						className="dk-hold__ghost"
+						aria-hidden="true"
+						data-ghost={holding && reduced ? label : "Holding…"}
+					/>
+				</span>
 			</button>
 			<span id={helpId} className="dk-sr">
 				Press and hold, or hold Enter, to approve. Or tap once and use Confirm.
 			</span>
-			{/* The hint's room is always there, so it appearing never moves the button under a finger that is still down. */}
+			{/*
+			 * The hint is laid OVER the note, just above the button (lead.css): it
+			 * takes no room, so it cannot move the button under a finger that is
+			 * still down, leaves no gap while it is not there, and covers no control.
+			 */}
 			<span
 				className="dk-hold__hint"
 				role="status"

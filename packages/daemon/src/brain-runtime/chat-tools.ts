@@ -50,7 +50,7 @@ function refusal(tool: string): ChatToolRefused | null {
 }
 
 interface ReadPort {
-	read(tool: string, args: unknown): Promise<unknown>;
+	read(tool: string, args: unknown, opts: { forChat: true }): Promise<unknown>;
 	provenanceOf(tool: ReadTool, args: unknown): Promise<Provenance[]>;
 }
 
@@ -81,7 +81,11 @@ export class ChatToolRegistry {
 		}
 		const provenance = await this.reads.provenanceOf(tool as ReadTool, args);
 		// No turn id: chat reads must not count against, or taint, a work turn.
-		return { result: await this.reads.read(tool, args), provenance };
+		// This registry is the chat's: its reads are the chat model's (`clip.ts` FOR_CHAT).
+		return {
+			result: await this.reads.read(tool, args, { forChat: true }),
+			provenance,
+		};
 	}
 }
 

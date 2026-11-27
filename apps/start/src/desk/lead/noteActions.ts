@@ -117,7 +117,13 @@ export interface Resolution {
 	alreadyResolved?: boolean;
 	/** The code is read; the message is written by the daemon from the call's own text and is never shown. */
 	rejection?: { code?: string; message?: string } | undefined;
+	/** A decline that cleared the card but could not be written down. */
+	unrecorded?: boolean;
 }
+
+/** What the owner reads when a decline cleared the note but the host could not keep a record of it. */
+export const DECLINED_UNWRITTEN =
+	"Declined. I couldn’t write it down. Runs here stay refused until you allow an environment from the terminal (mfw env allow).";
 
 /**
  * Why the daemon turned a held call down, in the host's own words, by the
@@ -178,11 +184,16 @@ export function receiptFor(
 			tone:
 				option.id === "decline" || option.id === "decline_run"
 					? "declined"
-					: "done",
+					: option.id === "later"
+						? "already"
+						: "done",
 		};
 	}
 	if (resolution.alreadyResolved) {
 		return { text: "Already answered.", tone: "already" };
+	}
+	if (resolution.unrecorded) {
+		return { text: DECLINED_UNWRITTEN, tone: "declined" };
 	}
 	if (resolution.status === "failed") {
 		const code = resolution.rejection?.code;
@@ -268,6 +279,12 @@ export interface AnswerInput {
 	text?: string;
 }
 
+/** What the owner reads once a set-aside note is waiting again. */
+export const BROUGHT_BACK = "Brought back. It is waiting for you again.";
+/** And when there was nothing to bring back: it was answered, or it changed. */
+export const NOTHING_TO_BRING_BACK =
+	"That note is not set aside any more. I’ve refreshed your notes.";
+
 export interface NoteActions {
 	/** Press an option on a note. Resolves with what to show; a repeat while it is in flight resolves undefined. */
 	press: (
@@ -275,6 +292,8 @@ export interface NoteActions {
 		option: Pick<CardOption, "id" | "done" | "queued">,
 		input?: AnswerInput,
 	) => Promise<NoteResult | undefined>;
+	/** Take back a "Not now": the daemon counts the note as waiting again. */
+	bringBack: (item: InboxItem) => Promise<NoteResult | undefined>;
 	/** The ids of the notes whose answer is in flight. */
 	busy: ReadonlySet<string>;
 }
@@ -324,6 +343,9 @@ export function useNoteActions(): NoteActions {
 	);
 	const dismiss = useMutation(
 		trpc.inbox.dismiss.mutationOptions({ meta: NO_TOAST }),
+	);
+	const restore = useMutation(
+		trpc.inbox.bringBack.mutationOptions({ meta: NO_TOAST }),
 	);
 
 	const perform = useCallback(
@@ -403,6 +425,8 @@ export function useNoteActions(): NoteActions {
 					await resetCircuit.mutateAsync({ project });
 					return done();
 				case "dismiss":
+				// "Not now" is the same call: the daemon sets an answerable note aside instead of hiding it.
+				case "later":
 					await dismiss.mutateAsync({ project, itemId: item.id });
 					return done();
 			}
@@ -450,5 +474,25 @@ export function useNoteActions(): NoteActions {
 		[perform, refresh],
 	);
 
-	return { press, busy };
+	const bringBack: NoteActions["bringBack"] = useCallback(
+		(item) =>
+			flight.current.run(item.id, async (): Promise<NoteResult> => {
+				try {
+					const r = await restore.mutateAsync({
+						project: item.project,
+						itemId: item.id,
+					});
+					return r.restored
+						? { kind: "receipt", text: BROUGHT_BACK, tone: "done" }
+						: { kind: "error", message: NOTHING_TO_BRING_BACK };
+				} catch (error) {
+					return { kind: "error", message: noteError(error) };
+				} finally {
+					refresh();
+				}
+			}),
+		[restore, refresh],
+	);
+
+	return { press, bringBack, busy };
 }

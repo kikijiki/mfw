@@ -1,16 +1,21 @@
 import { lazy, type ReactNode, Suspense, useState } from "react";
 import { withBase } from "~/routes";
 import { PlanScreen } from "../plan/PlanScreen";
+import { SpendScreen } from "../screens/spend/SpendScreen";
+import { TaskScreen } from "../screens/task/TaskScreen";
+import { SinceScreen } from "../since/SinceScreen";
 import { IconButton } from "../ui/Button";
 import { cx } from "../ui/cx";
-import { Menu, type MenuItem } from "../ui/Menu";
 import { Empty, Loading } from "../ui/States";
-import { type TabItem, TabPanel, Tabs } from "../ui/Tabs";
+import { type TabItem, TabPanel } from "../ui/Tabs";
+import type { Crumb } from "./crumb";
 import { DeskLink } from "./DeskLink";
 import type { DeskTab } from "./deskStrip";
-import { BackIcon, ForwardIcon, LeanIcon } from "./icons";
+import { LeanIcon } from "./icons";
 import { MiniFace } from "./MiniFace";
+import { ScreenCrumb } from "./ScreenCrumb";
 import { ScreenHeadSlot } from "./ScreenHead";
+import { ScreenTabRow } from "./ScreenTabRow";
 import { hasScaffold, inProduction } from "./scaffold/surfaces";
 import { scaffoldEnabled } from "./scaffold-flag";
 import { linkTo } from "./scaffold-links";
@@ -19,7 +24,6 @@ import {
 	DESK_TABS,
 	HOME_TABS,
 	isHomeKind,
-	MORE_PAGES,
 	screenWords,
 	tabOf,
 } from "./screenTabs";
@@ -28,21 +32,14 @@ import type { DeskLayout } from "./useDeskLayout";
 /** The old pages load only when a scaffold is actually shown. */
 const ScaffoldBody = lazy(() => import("./scaffold/bodies"));
 
-export interface ScreenHistory {
-	canBack: boolean;
-	canForward: boolean;
-	back: () => void;
-	forward: () => void;
-}
-
 /**
- * The lead's screen (right): always-visible folder tabs, the head (back and
- * forward, what this is, lean in), and the page.
+ * The lead's screen (right): the folder tabs with lean in at the end of their
+ * row, the head (the way back on a detail, then what this is), and the page.
  *
- * The tabs are the discoverable answer to "where is the board?": every page of
- * the desk is one click away, and More holds the few that are not tabs. The
- * folder tabs are the P0.1 `Tabs` primitive; they are links, so open in a new
- * tab works.
+ * The tabs are the one way to switch screens: every page of the desk is a tab,
+ * and "More" appears only when they do not fit (`ScreenTabRow`). They are links,
+ * so open in a new tab works. There are no Back and Forward buttons: the
+ * browser's do that, and so do Alt+Left and Alt+Right.
  *
  * On a phone the screen is a sheet over the conversation with a 54px strip on
  * top (the lead's face and its latest line); tapping the strip lowers it.
@@ -51,7 +48,8 @@ export function ScreenFrame({
 	place,
 	deskTab,
 	layout,
-	history,
+	crumb,
+	onBack,
 	navigate,
 	notFound,
 	line,
@@ -59,7 +57,9 @@ export function ScreenFrame({
 	place: Place;
 	deskTab: DeskTab | undefined;
 	layout: DeskLayout;
-	history: ScreenHistory;
+	/** The way back from a detail screen; `null` on a tab screen. */
+	crumb: Crumb | null;
+	onBack: () => void;
 	navigate: (to: string) => void;
 	notFound?: ReactNode;
 	/** The lead's latest line, for the phone strip. */
@@ -67,8 +67,7 @@ export function ScreenFrame({
 }) {
 	const { screen, project } = place;
 	const home = isHomeKind(screen.kind) || project === null;
-	const words = screenWords(screen, project);
-	const [moreOpen, setMoreOpen] = useState(false);
+	const words = screenWords(screen);
 	const [headSlot, setHeadSlot] = useState<HTMLElement | null>(null);
 	const specs = home ? HOME_TABS : DESK_TABS;
 	const selected = tabOf(screen.kind);
@@ -76,21 +75,12 @@ export function ScreenFrame({
 	const tabs: TabItem[] = specs.map((t) => ({
 		id: t.id,
 		label: t.label,
-		href: t.screen ? withBase(linkTo(t.screen, project)) : undefined,
+		href: withBase(linkTo(t.screen, project)),
 	}));
 	const onTab = (id: string) => {
 		const spec = specs.find((t) => t.id === id);
-		if (!spec) return;
-		if (!spec.screen) return setMoreOpen(true);
-		navigate(linkTo(spec.screen, project));
+		if (spec) navigate(linkTo(spec.screen, project));
 	};
-	const moreItems: MenuItem[] = MORE_PAGES.map((p) => ({
-		id: p.id,
-		label: p.label,
-		hint: p.hint,
-		current: p.screen?.kind === screen.kind,
-		onSelect: () => p.screen && navigate(linkTo(p.screen, project)),
-	}));
 
 	return (
 		<section
@@ -110,51 +100,16 @@ export function ScreenFrame({
 			</button>
 
 			<div className="dk-screen__tabs">
-				<Tabs
+				<ScreenTabRow
 					tabs={tabs}
 					value={selected}
 					onValueChange={onTab}
 					label={home ? "Pages of Home" : `Pages of ${project}`}
 					idBase="dk-screen"
+					phone={layout.phone}
 				/>
-				{home ? null : (
-					<Menu
-						open={moreOpen}
-						onOpenChange={setMoreOpen}
-						align="end"
-						trigger={<span className="dk-screen__more-anchor" />}
-						items={moreItems}
-					/>
-				)}
-			</div>
-
-			<div className="dk-screen__head">
-				<div className="dk-screen__nav">
-					<IconButton
-						label="Back"
-						tip="Back (Alt ←)"
-						icon={<BackIcon />}
-						size="sm"
-						disabled={!history.canBack}
-						onClick={history.back}
-					/>
-					<IconButton
-						label="Forward"
-						tip="Forward (Alt →)"
-						icon={<ForwardIcon />}
-						size="sm"
-						disabled={!history.canForward}
-						onClick={history.forward}
-					/>
-				</div>
-				<div className="dk-screen__title" ref={setHeadSlot}>
-					{words.kicker ? (
-						<p className="dk-screen__kicker">{words.kicker}</p>
-					) : null}
-					{words.title ? <h1>{words.title}</h1> : null}
-				</div>
 				<IconButton
-					label={layout.lean ? "Sit back" : "Lean in"}
+					label="Lean in"
 					tip={
 						layout.lean
 							? "Sit back: give the conversation its room (\\)"
@@ -166,6 +121,21 @@ export function ScreenFrame({
 					className="dk-screen__lean"
 					onClick={layout.toggleLean}
 				/>
+			</div>
+
+			<div className="dk-screen__head">
+				<div className="dk-screen__title">
+					{crumb && project !== null ? (
+						<ScreenCrumb crumb={crumb} project={project} onBack={onBack} />
+					) : null}
+					{/* A screen that draws its own head fills this (`ScreenHeadSlot`). */}
+					<div ref={setHeadSlot}>
+						{words.kicker ? (
+							<p className="dk-screen__kicker">{words.kicker}</p>
+						) : null}
+						{words.title ? <h1>{words.title}</h1> : null}
+					</div>
+				</div>
 				<button
 					type="button"
 					className="dk-screen__close"
@@ -195,6 +165,27 @@ export function ScreenFrame({
 				) : screen.kind === "plan" && project !== null ? (
 					<ScreenHeadSlot.Provider value={headSlot}>
 						<PlanScreen project={project} navigate={navigate} screen={screen} />
+					</ScreenHeadSlot.Provider>
+				) : screen.kind === "since" && project !== null ? (
+					<ScreenHeadSlot.Provider value={headSlot}>
+						<SinceScreen project={project} navigate={navigate} />
+					</ScreenHeadSlot.Provider>
+				) : screen.kind === "task" && project !== null ? (
+					<ScreenHeadSlot.Provider value={headSlot}>
+						<TaskScreen
+							key={`${project}:${screen.id}`}
+							project={project}
+							id={screen.id}
+							navigate={navigate}
+						/>
+					</ScreenHeadSlot.Provider>
+				) : screen.kind === "spend" && project !== null ? (
+					<ScreenHeadSlot.Provider value={headSlot}>
+						<SpendScreen
+							key={project}
+							scope={{ project }}
+							navigate={navigate}
+						/>
 					</ScreenHeadSlot.Provider>
 				) : screen.kind === "not-found" ? (
 					(notFound ?? <NotFoundBody />)

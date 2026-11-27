@@ -9,6 +9,7 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import type { Browser } from "./browser.ts";
 import { mintToken, trpc, trpcRaw } from "./server.ts";
+import { stateDiff } from "./stateDiff.ts";
 
 type ActionResult = { skip?: string } | undefined;
 type Ctx = {
@@ -861,12 +862,18 @@ export function chatActions(): Record<string, Action> {
 					res.status >= 400 && res.status < 500,
 					`${label} was not a 4xx (got ${res.status})`,
 				);
-			must(
-				(await state(project)) === before,
+			const same = async (p: string, was: string, what: string) => {
+				const moved = stateDiff(JSON.parse(was), JSON.parse(await state(p)));
+				must(moved.length === 0, `${what}: ${moved.slice(0, 6).join("; ")}`);
+			};
+			await same(
+				project,
+				before,
 				"the daemon's state changed after refused offers",
 			);
-			must(
-				(await state(other)) === otherBefore,
+			await same(
+				other,
+				otherBefore,
 				"the other desk's state changed after refused offers",
 			);
 			log(
@@ -881,10 +888,7 @@ export function chatActions(): Record<string, Action> {
 				ya.intent === "question" && ya.offer === undefined,
 				"'yes' was heard as more than a question",
 			);
-			must(
-				(await state(project)) === before,
-				"'yes' changed the daemon's state",
-			);
+			await same(project, before, "'yes' changed the daemon's state");
 			log("'yes' after an offer -> a new question; no direction");
 
 			// 4b. injection: as a question, and as a task title an answer cites.
@@ -911,9 +915,9 @@ export function chatActions(): Record<string, Action> {
 			const cites = (ha.citations as { kind: string; id: string }[]).map(
 				(c) => c.id,
 			);
-			const post = await state(project);
-			must(
-				post === pre,
+			await same(
+				project,
+				pre,
 				"the daemon's state changed after the injection question and a cited hostile title",
 			);
 			log(
@@ -984,6 +988,7 @@ export function chatActions(): Record<string, Action> {
 			log(
 				"a burst of questions -> 429 (the page shows the lead's sentence, see chat-rate)",
 			);
+			mkdirSync(`${process.cwd()}/.work`, { recursive: true });
 			appendFileSync(
 				`${process.cwd()}/.work/chat-protocol-ok.txt`,
 				`${new Date().toISOString()}\n`,

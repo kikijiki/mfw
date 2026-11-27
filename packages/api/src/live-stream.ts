@@ -62,7 +62,9 @@ export const topicSet = z.array(topicSpec).max(MAX_TOPICS);
 
 type EventsFrame =
 	| { kind: "event"; event: StoredEvent }
-	| { kind: "gap"; fromSeq: number; lastSeq: number };
+	| { kind: "gap"; fromSeq: number; lastSeq: number }
+	/** A fact that is not an audit event (no seq, never replayed): owner streams only. */
+	| { kind: "signal"; name: "owner.seen"; seq: number; at: number | null };
 type OutputFrame =
 	| { kind: "delta"; chunk: string; offset: number }
 	| { kind: "end"; state: string; offset: number };
@@ -94,8 +96,19 @@ export async function* eventSource(
 	svc: Services,
 	sinceSeq: number,
 	signal: AbortSignal,
+	/** `signals`: also carry the project's non-audit signals (the owner's seen cursor). Only an owner session's stream sets it. */
+	opts: { signals?: boolean } = {},
 ): AsyncGenerator<EventsFrame> {
 	const { events: eventStore, bus } = svc;
+	const signalQueue: EventsFrame[] = [];
+	let wakeSignal: (() => void) | null = null;
+	const unsubscribeSignals =
+		opts.signals && typeof bus.subscribeSignals === "function"
+			? bus.subscribeSignals((s) => {
+					signalQueue.push({ kind: "signal", ...s });
+					wakeSignal?.();
+				})
+			: () => {};
 
 	// Subscribe BEFORE backfilling: otherwise an event committed in between
 	// lands in neither stream and the client goes silently stale. Overlap is
@@ -164,6 +177,11 @@ export async function* eventSource(
 				yield { kind: "gap", fromSeq, lastSeq: head };
 				continue;
 			}
+			const sig = signalQueue.shift();
+			if (sig) {
+				yield sig;
+				continue;
+			}
 			const next = queue.shift();
 			if (next) {
 				const framed = emit(next);
@@ -173,13 +191,16 @@ export async function* eventSource(
 			await Promise.race([
 				new Promise<void>((resolve) => {
 					wake = resolve;
+					wakeSignal = resolve;
 				}),
 				abort,
 			]);
 			wake = null;
+			wakeSignal = null;
 		}
 	} finally {
 		unsubscribe();
+		unsubscribeSignals();
 	}
 }
 
@@ -431,6 +452,8 @@ export class LiveStream {
 					this.orchestrator.get(spec.project),
 					spec.sinceSeq,
 					signal,
+					// Only an owner session hears the seen cursor move: a token, even one bound to this project, never does.
+					{ signals: this.principal.kind === "owner" },
 				);
 			case "runOutput":
 				return outputSource(

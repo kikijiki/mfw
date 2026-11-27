@@ -15,6 +15,18 @@ import type { InboxItem } from "../inbox.ts";
  *   4. oldest first, then by id, so the order is the same on every machine.
  */
 
+/**
+ * Whether the owner chose "Not now" on a note. Every count of what waits for the
+ * owner, in the daemon and on the screen, asks this one question (or
+ * `isWaiting`) and nothing else about it.
+ */
+export const isSetAside = (i: { deferred?: boolean | undefined }): boolean =>
+	i.deferred === true;
+
+/** Whether a listed note still counts as waiting for someone. */
+export const isWaiting = (i: { deferred?: boolean | undefined }): boolean =>
+	!isSetAside(i);
+
 /** Items that block an agent until a person answers. */
 const BLOCKED_KINDS: ReadonlySet<string> = new Set([
 	"needs_answer",

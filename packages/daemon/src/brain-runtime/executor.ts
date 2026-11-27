@@ -33,6 +33,7 @@ import {
 	specToCreateInput,
 } from "./board-effects.ts";
 import { type RunFacts, runFacts } from "./facts.ts";
+import { resolveUpdate, ShortenedWriteError } from "./shortened.ts";
 
 /**
  * The live half of the action service (design §2, §6): effects of an accepted
@@ -730,7 +731,10 @@ export class BrainActionExecutor {
 		} catch (e) {
 			if (isCrash(e)) throw e;
 			const error = e instanceof Error ? e.message : String(e);
-			const rejection = boardRefusal(e) ?? undefined;
+			const rejection =
+				e instanceof ShortenedWriteError
+					? e.refusal
+					: (boardRefusal(e) ?? undefined);
 			this.deps.log.warn(
 				{ err: e, actionId, tool: row.tool },
 				"brain effect failed",
@@ -778,7 +782,12 @@ export class BrainActionExecutor {
 			case "update_task": {
 				const t = await tasks.editByBrain(
 					String(a.id),
-					patchToEdit(a.patch as Record<string, unknown>),
+					// From the record the write is made on: an append or a list edit is applied to what is stored then.
+					(cur) => {
+						const r = resolveUpdate(cur, a.patch as Record<string, unknown>);
+						if (!r.ok) throw new ShortenedWriteError(r.refusal);
+						return r.edit;
+					},
 					{ baseRev: Number(a.baseRev), actionId },
 					{
 						beforeOwnsRecheck: async () => {

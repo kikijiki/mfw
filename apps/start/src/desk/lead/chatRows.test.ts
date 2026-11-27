@@ -71,6 +71,7 @@ describe("offerOpen", () => {
 		id: "q1",
 		at: 1,
 		question: "stop it",
+		about: null,
 		answer: answer(over),
 		directionGiven: given,
 	});
@@ -89,6 +90,7 @@ describe("offerOpen", () => {
 						id: "q",
 						at: 1,
 						question: "?",
+						about: null,
 						answer: null,
 						directionGiven: false,
 					},

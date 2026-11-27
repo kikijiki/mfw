@@ -55,6 +55,7 @@ import { BrainActionService } from "./actions.ts";
 import { pruneAwaiting } from "./awaiting.ts";
 import { type BrainSocket, brainSocketFor } from "./brain-socket.ts";
 import { BrainChat, type BrainChatDeps } from "./chat.ts";
+import { CLIP, clipText, clipTitle } from "./clip.ts";
 import {
 	type DigestInput,
 	type DigestRunFact,
@@ -958,7 +959,7 @@ export class BrainRuntime {
 			const t = await this.deps.tasks.get(taskId);
 			awaiting.push({
 				taskId,
-				title: t?.title ?? null,
+				title: t ? clipTitle(t.title) : null,
 				class: a.class,
 				runId: a.runId,
 				ageMs: Math.max(0, p.now - a.at),
@@ -1040,10 +1041,12 @@ export class BrainRuntime {
 			.where(isNull(clarifications.resolvedAt))
 			.limit(10);
 		const humanOpen = [
-			...openSessions.map((s) => `escalation ${s.source}: ${s.title}`),
+			...openSessions.map(
+				(s) => `escalation ${s.source}: ${clipTitle(s.title)}`,
+			),
 			...openClarifications.map(
 				(c) =>
-					`${c.kind} question on run ${c.runId}: ${c.items.find((i) => i.answer === null)?.question ?? ""}`,
+					`${c.kind} question on run ${c.runId}: ${clipText(c.items.find((i) => i.answer === null)?.question ?? "", CLIP.reason)}`,
 			),
 		];
 

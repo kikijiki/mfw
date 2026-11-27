@@ -6,7 +6,7 @@ import type { Dispatch } from "./dispatch";
 /**
  * The menu behind the lead's face. On a desk: Hold on or Carry on (the lead's
  * own pause, `brain.setPaused`: the agents keep working), What did I miss, The
- * lead's plan, Settings for this desk, and the desk's stop switch. At Home: the
+ * lead's plan, Desk settings, and the desk's stop switch. At Home: the
  * master stop, Capacity and Settings. The stop switches live here, not in the
  * bar, so a stray click on the chrome cannot stop anything.
  *
@@ -105,7 +105,7 @@ export function FaceMenu({
 					},
 					{
 						id: "settings",
-						label: "Settings for this desk",
+						label: "Desk settings",
 						onSelect: props.onSettings,
 					},
 					{ id: "sep", separator: true },

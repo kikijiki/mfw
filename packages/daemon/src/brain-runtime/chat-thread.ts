@@ -2,6 +2,7 @@ import type { ProjectDb, ProjectDbHandle, ProjectDbTx } from "@mfw/db/client";
 import { ulid } from "@mfw/db/ids";
 import { engineKv } from "@mfw/db/schema";
 import { eq } from "drizzle-orm";
+import type { Span } from "../lead/types.ts";
 import type { ChatCitation } from "./chat-tools.ts";
 import type { Provenance } from "./decision-rights.ts";
 
@@ -54,6 +55,8 @@ export interface ChatQuestion {
 	at: number;
 	text: string;
 	key: string;
+	/** The one node ref the owner was pointing at (`task:<id>`), validated on the way in. */
+	about?: string;
 }
 
 /**
@@ -96,6 +99,13 @@ export interface ChatAnswer {
 	offer?: string;
 	/** Written at append time; absent on older entries (`intentOf` derives it). */
 	intent?: ChatIntent;
+	/**
+	 * The answer's words with their phrase links, only when at least one link
+	 * survived the host's check: `claim` is the source's class (`inference` for
+	 * the brain, never `host-observed`) and `ref` a cited node. Absent: the
+	 * answer is one run of `text`.
+	 */
+	spans?: Span[];
 }
 
 export interface ChatDirectionGiven {
@@ -183,6 +193,7 @@ export class ChatThread {
 		text: string,
 		key: string,
 		now: number,
+		about?: string,
 	): Promise<{ question: ChatQuestion; duplicate: boolean }> {
 		return this.handle.withTx(async (tx) => {
 			const items = await read(tx);
@@ -190,7 +201,7 @@ export class ChatThread {
 				(e): e is ChatQuestion => e.kind === "question" && e.key === key,
 			);
 			if (twin) {
-				if (twin.text !== text) {
+				if (twin.text !== text || twin.about !== about) {
 					throw new ChatError(
 						"key_reused",
 						"This submit key was already used for different text.",
@@ -216,6 +227,7 @@ export class ChatThread {
 				at: now,
 				text,
 				key,
+				...(about ? { about } : {}),
 			};
 			await write(tx, pruneThread([...items, question]), now);
 			return { question, duplicate: false };

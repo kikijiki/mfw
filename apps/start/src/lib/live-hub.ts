@@ -1,3 +1,4 @@
+import { browserPage, followPage } from "./live-lifecycle";
 import { onStreamUnauthorized } from "./stream-auth";
 import type { RouterOutputs, YieldOf } from "./trpc";
 
@@ -16,7 +17,16 @@ import type { RouterOutputs, YieldOf } from "./trpc";
  * with the set, so nothing is missed, and it drops anything at or behind the
  * cursor, so nothing is delivered twice.
  *
- * The hub knows nothing about React or tRPC: the transport is injected.
+ * Lifecycle: the hub can be PAUSED, for reasons that stack (the page was left,
+ * frozen by the browser, or has been hidden for `HIDDEN_GRACE_MS`). A paused
+ * hub holds no connection, no timer and no call in flight, and its topics keep
+ * their cursors. When the last reason clears it opens a NEW stream (a new id,
+ * its credential checked like any other), resumes from the cursors and says
+ * `resumed`. A page kept in the back/forward cache would otherwise keep one of
+ * the origin's six connections. `live-lifecycle.ts` turns page events into
+ * these calls.
+ *
+ * The hub knows nothing about React, tRPC or the DOM: the transport is injected.
  */
 
 export type StreamFrame = YieldOf<RouterOutputs["live"]["stream"]>;
@@ -54,10 +64,24 @@ export interface StreamHandlers {
 export interface HubTransport {
 	/** Open the one stream. `close` must stop the transport's own redialing. */
 	open(handlers: StreamHandlers): { close(): void };
-	setTopics(streamId: string, topics: WireTopic[]): Promise<unknown>;
+	/** `signal` aborts the call when the hub closes the stream it is about. */
+	setTopics(
+		streamId: string,
+		topics: WireTopic[],
+		signal: AbortSignal,
+	): Promise<unknown>;
 }
 
-export type HubState = "connecting" | "connected" | "down" | "signed-out";
+/** `paused` is a deliberate close, never an outage: the owner is told nothing. */
+export type HubState =
+	| "connecting"
+	| "connected"
+	| "down"
+	| "paused"
+	| "signed-out";
+
+/** Why the hub holds no connection on purpose. It dials again when none is left. */
+export type PauseReason = "page" | "frozen" | "hidden";
 
 export interface HubOptions {
 	random?: () => number;
@@ -66,13 +90,30 @@ export interface HubOptions {
 	clearTimer?: (handle: unknown) => void;
 	/** Subscribe to "the credential was refused"; returns the way to stop. */
 	onUnauthorized?: (fn: () => void) => () => void;
+	/**
+	 * The hook for what will need the stream in a hidden tab (a voice or meeting
+	 * mode, a "keep live in background" preference). Nothing sets it yet. It
+	 * never keeps a stream for a page that was left or frozen.
+	 */
+	keepLiveWhenHidden?: () => boolean;
 }
+
+/**
+ * Why the hub aborts its own topic call. The client's logger (`trpc.ts`) knows
+ * this one abort from every other and does not print it.
+ */
+export const HUB_LET_GO = new DOMException(
+	"the live hub closed its stream",
+	"AbortError",
+);
 
 /** Mirrors the server's caps; past them a topic is refused here, not by failing the whole set. */
 export const MAX_TOPICS = 64;
 export const MAX_RUN_OUTPUT_TOPICS = 8;
 const BACKOFF_MIN_MS = 500;
 const BACKOFF_MAX_MS = 30_000;
+/** How long a tab may be hidden before its stream is closed. */
+export const HIDDEN_GRACE_MS = 20_000;
 /** Do not hammer a stream that is rate limiting topic changes. */
 const RATE_RETRY_MS = 1_500;
 
@@ -118,6 +159,21 @@ export function isUnauthorized(error: unknown): boolean {
 export class LiveHub {
 	private readonly entries = new Map<string, Entry>();
 	private readonly stateListeners = new Set<() => void>();
+	private readonly reconnectedListeners = new Set<() => void>();
+	private greeted = false;
+	/** A new stream replaced an earlier one and has not yet taken the set. */
+	private owesReconnected = false;
+	private readonly resumedListeners = new Set<() => void>();
+	private readonly dialListeners = new Set<() => void>();
+	private readonly pauses = new Set<PauseReason>();
+	/** A pause ended and the new stream has not yet taken the set. */
+	private owesResumed = false;
+	private resumedAt: number | null = null;
+	private hidden = false;
+	private hiddenTimer: unknown = null;
+	private readonly keepLiveWhenHidden: () => boolean;
+	/** Aborts the topic call in flight. */
+	private syncAbort: AbortController | null = null;
 	private readonly random: () => number;
 	private readonly now: () => number;
 	private readonly setTimer: (fn: () => void, ms: number) => unknown;
@@ -142,6 +198,7 @@ export class LiveHub {
 	) {
 		this.random = opts.random ?? Math.random;
 		this.now = opts.now ?? Date.now;
+		this.keepLiveWhenHidden = opts.keepLiveWhenHidden ?? (() => false);
 		this.setTimer = opts.setTimer ?? ((fn, ms) => setTimeout(fn, ms));
 		this.clearTimer =
 			opts.clearTimer ??
@@ -159,6 +216,15 @@ export class LiveHub {
 	get lastContactAt(): number | null {
 		return this.contact;
 	}
+	/**
+	 * Since when a stream that is not up can count as an outage: the last frame,
+	 * or the end of the last pause if that is later (time spent closed on purpose
+	 * is not time spent disconnected). Null before either.
+	 */
+	get outageSince(): number | null {
+		if (this.resumedAt === null) return this.contact;
+		return Math.max(this.contact ?? 0, this.resumedAt);
+	}
 	/** Topics now wanted, by key (for tests and diagnostics). */
 	get topicKeys(): string[] {
 		return [...this.entries.keys()];
@@ -175,10 +241,104 @@ export class LiveHub {
 		};
 	}
 
+	/**
+	 * Told once each time the stream comes back and carries the topics again.
+	 * What is not replayed (signals) may have been missed; told only after the
+	 * server took the set, so nothing sent after this can be missed too.
+	 */
+	onReconnected(listener: () => void): () => void {
+		this.reconnectedListeners.add(listener);
+		return () => {
+			this.reconnectedListeners.delete(listener);
+		};
+	}
+
+	/**
+	 * Told once after each pause, when the new stream has taken the topics: what
+	 * the screen shows may be old, and what is on it should be read again.
+	 */
+	onResumed(listener: () => void): () => void {
+		this.resumedListeners.add(listener);
+		return () => {
+			this.resumedListeners.delete(listener);
+		};
+	}
+
+	/** Told each time a stream is about to be opened. */
+	onDial(listener: () => void): () => void {
+		this.dialListeners.add(listener);
+		return () => {
+			this.dialListeners.delete(listener);
+		};
+	}
+
 	private setState(next: HubState): void {
 		if (this.stateNow === next) return;
 		this.stateNow = next;
 		for (const l of [...this.stateListeners]) l();
+	}
+
+	// -- lifecycle --------------------------------------------------------------
+
+	/** Close on purpose: stream, timers and the call in flight. Cursors stay. */
+	pause(reason: PauseReason): void {
+		const first = this.pauses.size === 0;
+		this.pauses.add(reason);
+		if (!first) return;
+		this.stop();
+		this.attempt = 0;
+		if (this.stateNow !== "signed-out") this.setState("paused");
+	}
+
+	/** One reason is gone; with none left, a new stream from the cursors. */
+	unpause(reason: PauseReason): void {
+		if (!this.pauses.delete(reason) || this.pauses.size > 0) return;
+		if (this.stateNow === "signed-out") return;
+		this.resumedAt = this.now();
+		this.owesResumed = true;
+		this.setState("connecting");
+		if (this.wanted()) this.connect();
+	}
+
+	/**
+	 * The tab was hidden or shown. Hidden for `HIDDEN_GRACE_MS` closes the
+	 * stream; `now` closes it at once (a page that loaded hidden).
+	 */
+	setHidden(hidden: boolean, opts: { now?: boolean } = {}): void {
+		this.hidden = hidden;
+		if (!hidden) {
+			this.dropHiddenTimer();
+			this.unpause("hidden");
+			return;
+		}
+		if (opts.now) {
+			this.letGo();
+			return;
+		}
+		if (this.hiddenTimer !== null || this.pauses.has("hidden")) return;
+		this.hiddenTimer = this.setTimer(() => {
+			this.hiddenTimer = null;
+			this.letGo();
+		}, HIDDEN_GRACE_MS);
+	}
+
+	/**
+	 * Another tab is opening its stream: a hidden one gives up its connection
+	 * without waiting out the grace (the tabs of a browser share about six).
+	 */
+	yieldIfHidden(): void {
+		if (this.hidden) this.letGo();
+	}
+
+	private letGo(): void {
+		if (this.keepLiveWhenHidden()) return;
+		this.dropHiddenTimer();
+		this.pause("hidden");
+	}
+
+	private dropHiddenTimer(): void {
+		if (this.hiddenTimer !== null) this.clearTimer(this.hiddenTimer);
+		this.hiddenTimer = null;
 	}
 
 	// -- subscribing ------------------------------------------------------------
@@ -313,7 +473,7 @@ export class LiveHub {
 	}
 
 	private wake(): void {
-		if (this.stateNow === "signed-out") return;
+		if (this.stateNow === "signed-out" || this.pauses.size > 0) return;
 		if (this.handle === null && this.retryTimer === null) this.connect();
 	}
 
@@ -321,7 +481,8 @@ export class LiveHub {
 		if (this.wanted()) return;
 		this.stop();
 		this.attempt = 0;
-		if (this.stateNow !== "signed-out") this.setState("connecting");
+		if (this.stateNow !== "signed-out" && this.pauses.size === 0)
+			this.setState("connecting");
 	}
 
 	private stop(): void {
@@ -333,13 +494,19 @@ export class LiveHub {
 		this.retryTimer = null;
 		if (this.syncTimer !== null) this.clearTimer(this.syncTimer);
 		this.syncTimer = null;
+		this.abortSync();
 		this.syncing = false;
 		this.dirty = false;
 	}
 
+	private abortSync(): void {
+		this.syncAbort?.abort(HUB_LET_GO);
+		this.syncAbort = null;
+	}
+
 	/** Dial now, forgetting the backoff (the "try again" button). */
 	reconnect(): void {
-		if (!this.wanted()) return;
+		if (!this.wanted() || this.pauses.size > 0) return;
 		this.stop();
 		this.attempt = 0;
 		if (this.stateNow === "signed-out") this.stateNow = "down";
@@ -347,7 +514,8 @@ export class LiveHub {
 	}
 
 	private connect(): void {
-		if (this.stateNow === "signed-out") return;
+		if (this.stateNow === "signed-out" || this.pauses.size > 0) return;
+		for (const l of [...this.dialListeners]) l();
 		const gen = ++this.generation;
 		this.setState(this.attempt === 0 ? "connecting" : "down");
 		for (const e of this.entries.values()) if (!e.refused) e.dead = false;
@@ -370,6 +538,7 @@ export class LiveHub {
 		this.handle = null;
 		this.streamId = null;
 		this.generation += 1;
+		this.abortSync();
 		this.syncing = false;
 		this.dirty = false;
 		this.setState("down");
@@ -397,7 +566,11 @@ export class LiveHub {
 		this.stop();
 		this.unauthorizedOff?.();
 		this.unauthorizedOff = null;
+		this.dropHiddenTimer();
+		this.resumedListeners.clear();
+		this.dialListeners.clear();
 		this.stateListeners.clear();
+		this.reconnectedListeners.clear();
 	}
 
 	// -- frames -----------------------------------------------------------------
@@ -408,6 +581,8 @@ export class LiveHub {
 			case "hello":
 				this.streamId = frame.streamId;
 				this.attempt = 0;
+				if (this.greeted) this.owesReconnected = true;
+				this.greeted = true;
 				this.setState("connected");
 				this.dirty = false;
 				this.sync();
@@ -418,6 +593,11 @@ export class LiveHub {
 				const entry = this.entries.get(frame.topic);
 				if (!entry) return;
 				const f = frame.frame;
+				// A signal has no seq and is never replayed: it does not move the resume cursor.
+				if (f.kind === "signal") {
+					this.tell(entry, f);
+					return;
+				}
 				const incoming = f.kind === "gap" ? f.lastSeq : f.event.seq;
 				// Already delivered (a redial replayed it, or a gap behind the cursor).
 				if (incoming <= entry.cursor) return;
@@ -487,10 +667,20 @@ export class LiveHub {
 		}
 		this.syncing = true;
 		const gen = this.generation;
-		this.transport.setTopics(id, this.wire()).then(
+		const abort = new AbortController();
+		this.syncAbort = abort;
+		this.transport.setTopics(id, this.wire(), abort.signal).then(
 			() => {
 				if (gen !== this.generation) return;
 				this.syncing = false;
+				if (this.owesResumed) {
+					this.owesResumed = false;
+					for (const l of [...this.resumedListeners]) l();
+				}
+				if (this.owesReconnected) {
+					this.owesReconnected = false;
+					for (const l of [...this.reconnectedListeners]) l();
+				}
 				if (this.dirty) {
 					this.dirty = false;
 					this.sync();
@@ -551,10 +741,10 @@ export interface LiveClient {
 			): { unsubscribe(): void };
 		};
 		subscribe: {
-			mutate(input: {
-				streamId: string;
-				topics: WireTopic[];
-			}): Promise<unknown>;
+			mutate(
+				input: { streamId: string; topics: WireTopic[] },
+				opts?: { signal?: AbortSignal },
+			): Promise<unknown>;
 		};
 	};
 }
@@ -573,8 +763,8 @@ export function trpcTransport(client: LiveClient): HubTransport {
 			});
 			return { close: () => sub.unsubscribe() };
 		},
-		setTopics: (streamId, topics) =>
-			client.live.subscribe.mutate({ streamId, topics }),
+		setTopics: (streamId, topics, signal) =>
+			client.live.subscribe.mutate({ streamId, topics }, { signal }),
 	};
 }
 
@@ -588,6 +778,8 @@ export function getLiveHub(client: LiveClient): LiveHub {
 			onUnauthorized: onStreamUnauthorized,
 		});
 		hubs.set(client, hub);
+		// The server render has no page to follow.
+		if (typeof window !== "undefined") followPage(hub, browserPage());
 	}
 	return hub;
 }

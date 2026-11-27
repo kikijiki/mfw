@@ -1,3 +1,4 @@
+import { PLAIN } from "@mfw/daemon/lead/plain-errors";
 import {
 	listAttemptOutcomes,
 	listReviewVerdicts,
@@ -37,7 +38,7 @@ export const statsRouter = createTRPCRouter({
 			if (input.project && projects.length === 0)
 				throw new TRPCError({
 					code: "NOT_FOUND",
-					message: `unknown project '${input.project}'`,
+					message: PLAIN.projectUnknown,
 				});
 			const since =
 				input.since !== undefined ? new Date(input.since) : undefined;
@@ -68,7 +69,7 @@ export const statsRouter = createTRPCRouter({
 			if (input.project && projects.length === 0)
 				throw new TRPCError({
 					code: "NOT_FOUND",
-					message: `unknown project '${input.project}'`,
+					message: PLAIN.projectUnknown,
 				});
 			const since =
 				input.since !== undefined ? new Date(input.since) : undefined;

@@ -36,6 +36,11 @@ const VIEW_MODEL_FILES = [
 	"lead/note-order.ts",
 	"lead/plan.ts",
 	"lead/plan-source.ts",
+	"lead/spend.ts",
+	"lead/spend-source.ts",
+	"lead/since.ts",
+	"lead/task.ts",
+	"lead/task-source.ts",
 ].map((f) => join(ROOT, "packages/daemon/src", f));
 
 const WORD = new RegExp(`\\b(${STRONG_WORDS.join("|")})\\b`, "i");
@@ -125,10 +130,6 @@ const ALLOWED: Record<string, [number, string]> = {
 		1,
 		"branch merged-ness comes from git ancestry",
 	],
-	"apps/start/src/features/home/SinceYouLeft.tsx": [
-		1,
-		"digest entry kind 'merged' is built from merge events",
-	],
 	"apps/start/src/features/brain/brain.ts": [
 		3,
 		"outcome fold: `final === 'merged'` comes from the merge record",
@@ -145,6 +146,14 @@ const ALLOWED: Record<string, [number, string]> = {
 	"packages/daemon/src/flow.ts": [
 		1,
 		"run_groups.status 'merged' is written by the merge queue (host)",
+	],
+	"packages/daemon/src/lead/types.ts": [
+		1,
+		"'merged' is the digest's kind id for merge.completed events (history.ts), an enum value never drawn as a label",
+	],
+	"packages/daemon/src/lead/since.ts": [
+		3,
+		"'merged' is the digest's kind id for merge.completed events, used as a key and a switch case; the sentences say 'landed on main'",
 	],
 	"packages/daemon/src/history.ts": [
 		3,

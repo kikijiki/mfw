@@ -4,7 +4,7 @@ import { DeskLink } from "../shell/DeskLink";
 import { linkTo } from "../shell/scaffold-links";
 import { Button } from "../ui/Button";
 import { type Anchorable, Peek } from "../ui/Peek";
-import { dataTitle, Framed, saidList } from "./data";
+import { Framed, saidList, shownTitle } from "./data";
 import { agentSaid, nodeSub, STATE_LOOK, waitingOn } from "./planView";
 
 /**
@@ -82,6 +82,8 @@ export interface NodePeekProps {
 	onAsk?: ((node: PlanNode) => void) | undefined;
 	/** Test seam: render in place instead of in a portal. */
 	portal?: boolean;
+	/** The plan's pane, which the peek stays inside. */
+	boundary?: Element | null;
 }
 
 /**
@@ -101,6 +103,7 @@ export function NodePeek({
 	onClose,
 	onAsk,
 	portal = true,
+	boundary,
 }: NodePeekProps) {
 	const lines = peekLines(node, plan, now);
 	const run = node.owner?.runId ?? node.runIds[node.runIds.length - 1] ?? null;
@@ -112,7 +115,8 @@ export function NodePeek({
 			}}
 			anchor={anchor}
 			portal={portal}
-			title={dataTitle(node.title)}
+			boundary={boundary}
+			title={shownTitle(node.title)}
 			status={STATE_LOOK[node.state].word}
 			closeLabel="Close"
 			actions={

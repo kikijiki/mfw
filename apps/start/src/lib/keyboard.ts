@@ -28,6 +28,8 @@ export interface KeyBinding {
 	allowInInput?: boolean;
 	/** A binding that is registered but currently inert (e.g. no selection). */
 	enabled?: boolean;
+	/** Asked at the key press: `false` leaves the key unconsumed, for whatever else wants it. */
+	when?: (event: KeyboardEvent) => boolean;
 	/** Hide from the cheat sheet without disabling it. */
 	hidden?: boolean;
 }
@@ -137,6 +139,7 @@ function dispatch(
 			if (m === "none") continue;
 			const first = pressed[0] ?? "";
 			if (inText && !binding.allowInInput && !first.startsWith("mod")) continue;
+			if (binding.when && !binding.when(e)) continue;
 			if (m === "prefix") {
 				sawPrefix = true;
 				continue;

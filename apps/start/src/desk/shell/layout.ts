@@ -80,6 +80,20 @@ export function writeLeanChoice(
 }
 
 /**
+ * Does a move open the phone's sheet? Every move does (the owner asked to see
+ * something) except a QUIET one: the lead turning the screen, or "Put it back".
+ * Those happen while the owner reads the conversation, and the sheet would
+ * cover the very line that says what happened; it says so there, with
+ * "Open it".
+ */
+export function sheetOpensOnMove(input: {
+	phone: boolean;
+	quiet: boolean;
+}): boolean {
+	return input.phone && !input.quiet;
+}
+
+/**
  * The phone's sheet starts open when the URL names something other than the
  * desk's own front page (a deep link to a run is a sheet over the
  * conversation), and closed on the plan and on Home.

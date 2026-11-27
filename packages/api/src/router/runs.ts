@@ -6,10 +6,12 @@ import {
 import { ModelId } from "@mfw/core/model-id";
 import { parseAgentEvents } from "@mfw/daemon/agents/events";
 import { recordHumanAction, taskOfRun } from "@mfw/daemon/human-actions";
+import { PLAIN } from "@mfw/daemon/lead/plain-errors";
 import { rerouteRun } from "@mfw/daemon/reroute";
 import { parseRoutingRecord } from "@mfw/daemon/routing";
 import { runPipsByTask } from "@mfw/daemon/run-pips";
 import type { ProjectServices } from "@mfw/daemon/services";
+import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 import {
 	createTRPCRouter,
@@ -17,6 +19,26 @@ import {
 	publicProcedure,
 	tokenTaskRunOnly,
 } from "../trpc.ts";
+
+/** The engine's refusals of a tool approval, each a plain `Error`, as the typed answer a note can read. */
+const APPROVAL_REFUSALS: readonly [RegExp, TRPCError["code"], string][] = [
+	[/^unknown run /, "NOT_FOUND", PLAIN.runGone],
+	[/^run is not live$/, "CONFLICT", PLAIN.runNotLive],
+	[/cannot resolve approvals$/, "BAD_REQUEST", PLAIN.approvalUnsupported],
+	[/ is not pending$/, "CONFLICT", PLAIN.approvalNotWaiting],
+];
+
+/** A click on an approval that moved on is the owner's to read; any other failure is still a server fault. */
+async function answeredApproval(run: () => Promise<void>): Promise<void> {
+	try {
+		await run();
+	} catch (error) {
+		const message = error instanceof Error ? error.message : "";
+		const hit = APPROVAL_REFUSALS.find(([re]) => re.test(message));
+		if (hit) throw new TRPCError({ code: hit[1], message: hit[2] });
+		throw error;
+	}
+}
 
 /** What the UI shows of a run's routing decision: where it ran and why. Null on pre-routing rows. */
 function routeOf(row: { routing: Record<string, unknown> | null }): {
@@ -258,10 +280,12 @@ export const runsRouter = createTRPCRouter({
 			}),
 		)
 		.mutation(async ({ ctx, input }) => {
-			await ctx.svc.engine.respondApproval(
-				input.runId,
-				input.requestId,
-				input.decision,
+			await answeredApproval(() =>
+				ctx.svc.engine.respondApproval(
+					input.runId,
+					input.requestId,
+					input.decision,
+				),
 			);
 			return { ok: true };
 		}),

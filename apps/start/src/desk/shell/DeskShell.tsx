@@ -1,18 +1,43 @@
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import {
+	type CSSProperties,
+	type ReactNode,
+	useCallback,
+	useEffect,
+	useRef,
+	useState,
+} from "react";
 import { useKeyBindings } from "../../lib/keyboard";
 import { LiveContext, useLive, useLiveChannel } from "../../lib/live";
 import { ToastProvider } from "../../lib/toast";
 import { HomeSide, LeadSide } from "../lead/LeadSide";
+import { PointingProvider } from "../lead/PointingProvider";
+import { seeTurns } from "../lead/turnStore";
 import { Button } from "../ui/Button";
 import { ChromeView, useDeskStrip } from "./Chrome";
-import { type DeskStripView, type DeskTab, tabTitle } from "./deskStrip";
-import { sheetStartsOpen } from "./layout";
-import { ScreenFrame, type ScreenHistory } from "./ScreenFrame";
+import { backBinding, crumbFor, overlayOpen, type Trail } from "./crumb";
+import { type DeskStripView, tabTitle } from "./deskStrip";
+import { sheetOpensOnMove, sheetStartsOpen } from "./layout";
+import { PeekScreen } from "./PeekScreen";
+import { ScreenFrame } from "./ScreenFrame";
+import { Splitter } from "./Splitter";
 import { LegacyOverlays } from "./scaffold/overlays";
 import { linkTo } from "./scaffold-links";
 import type { Place } from "./screen";
 import { chordTarget, isHomeKind } from "./screenTabs";
 import { DeskLayoutProvider, useDeskLayoutState } from "./useDeskLayout";
+
+/** The pane the divider sizes. */
+const LEAD_PANE_ID = "dk-lead-pane";
+
+/** The router's own history: where in it we are, and how to move. */
+export interface ScreenHistory {
+	index: number;
+	canBack: boolean;
+	canForward: boolean;
+	back: () => void;
+	forward: () => void;
+	go: (delta: number) => void;
+}
 
 export interface DeskShellProps {
 	/** Where the owner is: the desk (or Home) and what is on its screen. */
@@ -64,14 +89,26 @@ function Frame({ place, navigate, history, notFound }: DeskShellProps) {
 
 	// The phone's sheet starts open for a deep link, and opens on every move after.
 	const layout = useDeskLayoutState(screen.kind, sheetStartsOpen(screen.kind));
-	const { setSheetOpen, phone } = layout;
+	const { setSheetOpen, sheetOpen, phone, quiet } = layout;
 	const here = `${place.scaffold}:${project}:${JSON.stringify(screen)}`;
+	const link = linkTo(screen, project);
 	const seen = useRef(here);
 	useEffect(() => {
 		if (seen.current === here) return;
 		seen.current = here;
-		if (phone) setSheetOpen(true);
-	}, [here, phone, setSheetOpen]);
+		if (sheetOpensOnMove({ phone, quiet: quiet.take(link) }))
+			setSheetOpen(true);
+	}, [here, link, phone, setSheetOpen, quiet]);
+
+	// The open sheet covers the conversation. Nothing under it keeps or takes focus (a keyboard would type into a box nobody can see): it is `inert`, and what asks for the input brings the sheet down first (`goToTalk`).
+	const lead = useRef<HTMLElement>(null);
+	const covered = phone && sheetOpen;
+	useEffect(() => {
+		if (!covered) return;
+		if (project !== null) seeTurns(project);
+		const el = document.activeElement;
+		if (el instanceof HTMLElement && lead.current?.contains(el)) el.blur();
+	}, [covered, project]);
 
 	// The tab title is the badge for a backgrounded window.
 	useEffect(() => {
@@ -80,94 +117,106 @@ function Frame({ place, navigate, history, notFound }: DeskShellProps) {
 
 	const strip =
 		layout.phone && !layout.sheetOpen ? (
-			<PeekScreen tab={deskTab} view={view} onOpen={() => setSheetOpen(true)} />
+			<PeekScreen
+				project={project}
+				tab={deskTab}
+				view={view}
+				onOpen={() => setSheetOpen(true)}
+			/>
 		) : null;
 	const [addDesk, setAddDesk] = useState(false);
-	useShellKeys({ navigate, history, layout, project });
+
+	// The place seen at each history index, which is what a detail's breadcrumb names.
+	const trail = useRef<Trail>([]);
+	trail.current[history.index] = place;
+	const crumb = crumbFor(place, trail.current, history.index);
+	const goBack = useCallback(() => {
+		if (!crumb) return;
+		if (crumb.steps !== null) history.go(-crumb.steps);
+		else navigate(linkTo(crumb.to, project));
+	}, [crumb, history, navigate, project]);
+	useShellKeys({
+		navigate,
+		history,
+		layout,
+		project,
+		// On a phone with the sheet down, the screen is not what the owner is looking at.
+		onEscape: crumb && !(phone && !layout.sheetOpen) ? goBack : null,
+	});
 
 	return (
 		<DeskLayoutProvider value={layout}>
-			<div
-				className="dk-desk"
-				data-lean={layout.lean}
-				data-phone={layout.phone}
-				data-sheet={layout.sheetOpen}
-				data-stale={live.status === "offline" ? "" : undefined}
-			>
-				<a className="dk-skip" href="#dk-lead-input">
-					Skip to the conversation
-				</a>
-				<ChromeView
-					project={project}
-					atHome={atHome}
-					view={view}
-					navigate={navigate}
-					onAddDesk={() => setAddDesk(true)}
-				/>
-				<LiveBanner />
-				<main className="dk-desk__main">
-					<aside className="dk-desk__lead" aria-label="The lead's side">
-						{project !== null && !atHome ? (
-							<LeadSide
-								project={project}
-								names={view.tabs.map((t) => t.project)}
-								tab={deskTab}
-								navigate={navigate}
-								strip={strip}
-							/>
-						) : (
-							<HomeSide view={view} navigate={navigate} strip={strip} />
-						)}
-					</aside>
-					<ScreenFrame
-						place={place}
-						deskTab={deskTab}
-						layout={layout}
-						history={history}
+			<PointingProvider project={project} place={place} navigate={navigate}>
+				<div
+					className="dk-desk"
+					data-lean={layout.lean}
+					data-split={layout.split.applied ? "set" : undefined}
+					data-ease={layout.split.ease ? "" : undefined}
+					style={
+						layout.split.applied
+							? ({
+									"--dk-lead-w": `${layout.split.sitting}px`,
+								} as CSSProperties)
+							: undefined
+					}
+					data-phone={layout.phone}
+					data-sheet={layout.sheetOpen}
+					data-stale={live.status === "offline" ? "" : undefined}
+				>
+					{/* Only where there is an input to skip to: not on Home, and not while the phone's sheet covers it. */}
+					{project !== null && !atHome && !covered ? (
+						<a className="dk-skip" href="#dk-lead-input">
+							Skip to the conversation
+						</a>
+					) : null}
+					<ChromeView
+						project={project}
+						atHome={atHome}
+						view={view}
 						navigate={navigate}
-						notFound={notFound}
-						line={leadLine(view, project)}
+						onAddDesk={() => setAddDesk(true)}
 					/>
-				</main>
-				<LegacyOverlays
-					project={project ?? undefined}
-					addDeskOpen={addDesk}
-					onAddDeskOpenChange={setAddDesk}
-				/>
-			</div>
+					<LiveBanner />
+					<main className="dk-desk__main">
+						<aside
+							ref={lead}
+							id={LEAD_PANE_ID}
+							className="dk-desk__lead"
+							aria-label="The lead's side"
+							inert={covered}
+						>
+							{project !== null && !atHome ? (
+								<LeadSide
+									project={project}
+									names={view.tabs.map((t) => t.project)}
+									tab={deskTab}
+									navigate={navigate}
+									strip={strip}
+								/>
+							) : (
+								<HomeSide view={view} navigate={navigate} strip={strip} />
+							)}
+						</aside>
+						<Splitter layout={layout} controls={LEAD_PANE_ID} />
+						<ScreenFrame
+							place={place}
+							deskTab={deskTab}
+							layout={layout}
+							crumb={crumb}
+							onBack={goBack}
+							navigate={navigate}
+							notFound={notFound}
+							line={leadLine(view, project)}
+						/>
+					</main>
+					<LegacyOverlays
+						project={project ?? undefined}
+						addDeskOpen={addDesk}
+						onAddDeskOpenChange={setAddDesk}
+					/>
+				</div>
+			</PointingProvider>
 		</DeskLayoutProvider>
-	);
-}
-
-/**
- * The phone's 54px strip between the conversation and the talk row: what is
- * going on, in the records' own counts, and a tap opens the screen as a sheet.
- */
-function PeekScreen({
-	tab,
-	view,
-	onOpen,
-}: {
-	tab: DeskTab | undefined;
-	view: DeskStripView;
-	onOpen: () => void;
-}) {
-	const runs = tab ? tab.runs : view.runsTotal;
-	const needs = tab ? tab.needs : view.needsTotal;
-	const parts = [
-		runs > 0 ? `${runs} working` : null,
-		needs > 0 ? `${needs} for you` : null,
-	].filter((x): x is string => x !== null);
-	return (
-		<button type="button" className="dk-peekstrip" onClick={onOpen}>
-			<span className="dk-peekstrip__text">
-				{parts.length > 0 ? parts.join(" \u00b7 ") : "Nothing running"}
-			</span>
-			<span className="dk-peekstrip__chev" aria-hidden="true">
-				{"\u203a"}
-			</span>
-			<span className="dk-sr">Show the screen</span>
-		</button>
 	);
 }
 
@@ -183,11 +232,14 @@ function useShellKeys({
 	history,
 	layout,
 	project,
+	onEscape,
 }: {
 	navigate: (to: string) => void;
 	history: ScreenHistory;
 	layout: { toggleLean: () => void };
 	project: string | null;
+	/** The breadcrumb's way back; `null` where there is none. */
+	onEscape: (() => void) | null;
 }) {
 	const go = (key: string) => () => {
 		const target = chordTarget(key, project !== null);
@@ -204,6 +256,11 @@ function useShellKeys({
 			group: "Desk",
 			run: layout.toggleLean,
 		},
+		backBinding({
+			enabled: onEscape !== null,
+			run: () => onEscape?.(),
+			overlayOpen,
+		}),
 		{
 			key: "alt+ArrowLeft",
 			label: "Back on the screen",

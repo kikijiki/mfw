@@ -18,9 +18,12 @@ import { type LiveChannel, LiveContext } from "../../lib/live";
 import { ToastProvider } from "../../lib/toast";
 import { makeQueryClient, TRPCProvider } from "../../lib/trpc";
 import { deskStripView } from "../shell/deskStrip";
+import { testSplit } from "../shell/testing";
 import { type DeskLayout, DeskLayoutProvider } from "../shell/useDeskLayout";
+import { glanceInput } from "./glanceInput";
 import { HomeSide, LeadSide } from "./LeadSide";
 import { Narration } from "./Narration";
+import { NavToken } from "./screenTurn";
 
 const layout: DeskLayout = {
 	lean: false,
@@ -30,6 +33,8 @@ const layout: DeskLayout = {
 	phone: false,
 	sheetOpen: false,
 	setSheetOpen: () => {},
+	quiet: new NavToken(),
+	split: testSplit(),
 };
 
 const live = (status: LiveChannel["status"]): LiveChannel => ({
@@ -113,7 +118,11 @@ function withClients(
 	const queryClient = makeQueryClient();
 	const trpc = createTRPCOptionsProxy({ client, queryClient });
 	for (const [project, g] of Object.entries(seed))
-		if (g) queryClient.setQueryData(trpc.lead.glance.queryKey({ project }), g);
+		if (g)
+			queryClient.setQueryData(
+				trpc.lead.glance.queryKey(glanceInput(project)),
+				g,
+			);
 	if (inbox)
 		queryClient.setQueryData(trpc.inbox.list.queryKey(), {
 			items: inbox,
@@ -504,10 +513,12 @@ describe("LeadSide", () => {
 			"Carry on",
 			"What did I miss?",
 			"The lead's plan",
-			"Settings for this desk",
+			"Desk settings",
 			"Stop starting new work everywhere",
 		])
 			expect(menu).toContain(label);
+		// One name for the page: the tab's.
+		expect(menu).not.toContain("Settings for this desk");
 		const chrome = await Bun.file(
 			new URL("../shell/Chrome.tsx", import.meta.url),
 		).text();

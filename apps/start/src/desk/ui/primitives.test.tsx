@@ -169,7 +169,7 @@ describe("Tabs", () => {
 		expect(out).toContain('<a role="tab"');
 		expect(out).toContain('href="/runs"');
 	});
-	test("always one click: no menu, no overflow control", () => {
+	test("the row itself draws every tab it is given: no menu, no overflow control", () => {
 		const many = Array.from({ length: 14 }, (_, i) => ({
 			id: `p${i}`,
 			label: `Page ${i}`,

@@ -1,4 +1,5 @@
 import { recordHumanAction, taskOfRun } from "@mfw/daemon/human-actions";
+import { PLAIN } from "@mfw/daemon/lead/plain-errors";
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 import {
@@ -6,6 +7,27 @@ import {
 	projectProcedure,
 	publicProcedure,
 } from "../trpc.ts";
+
+/** The service's refusals carry a run id: each is answered with the host's own sentence, under the code it had. */
+const REFUSALS = {
+	NotFoundError: ["NOT_FOUND", PLAIN.questionGone],
+	ClarificationConflictError: ["CONFLICT", PLAIN.questionChanged],
+	ClarificationContinuationClaimedError: [
+		"PRECONDITION_FAILED",
+		PLAIN.questionTaken,
+	],
+} as const;
+
+function inPlainWords(error: unknown): never {
+	// By name: the bundled server can hold two copies of a module, and `instanceof` fails across them.
+	const name = (error as { name?: unknown } | null)?.name;
+	if (typeof name === "string" && Object.hasOwn(REFUSALS, name)) {
+		const [code, message] = REFUSALS[name as keyof typeof REFUSALS];
+		// No `cause`: the shared error mapping (`trpc.ts`) would take a daemon error's own message back from it.
+		throw new TRPCError({ code, message });
+	}
+	throw error;
+}
 
 /**
  * Clarify router: the read/answer half of the gate `ClarifyService` writes.
@@ -89,9 +111,11 @@ export const clarifyRouter = createTRPCRouter({
 			}),
 		)
 		.mutation(async ({ ctx, input }) => {
-			const result = await ctx.svc.clarify.answer(input.runId, input.answers, {
-				continuePlanning: input.continuePlanning,
-			});
+			const result = await ctx.svc.clarify
+				.answer(input.runId, input.answers, {
+					continuePlanning: input.continuePlanning,
+				})
+				.catch(inPlainWords);
 			await recordHumanAction(ctx.svc, {
 				action: "runs.answer",
 				runId: input.runId,
@@ -116,33 +140,30 @@ export const clarifyRouter = createTRPCRouter({
 			if (!clarification) {
 				throw new TRPCError({
 					code: "NOT_FOUND",
-					message: `unknown clarification ${input.runId}`,
+					message: PLAIN.questionGone,
 				});
 			}
 			const source = await ctx.svc.registry.get(input.runId);
 			if (!source?.taskId) {
 				throw new TRPCError({
 					code: "PRECONDITION_FAILED",
-					message: "these questions do not belong to a draft task",
+					message: PLAIN.notDraft,
 				});
 			}
 			const before = await ctx.svc.tasks.get(source.taskId);
 			if (!before) {
-				throw new TRPCError({
-					code: "NOT_FOUND",
-					message: `draft task ${source.taskId} no longer exists`,
-				});
+				throw new TRPCError({ code: "NOT_FOUND", message: PLAIN.taskGone });
 			}
 			if (clarification.resolvedAt && before.status !== "archived") {
 				throw new TRPCError({
 					code: "PRECONDITION_FAILED",
-					message: "these questions are already closed",
+					message: PLAIN.questionGone,
 				});
 			}
 			if (before.status !== "draft" && before.status !== "archived") {
 				throw new TRPCError({
 					code: "PRECONDITION_FAILED",
-					message: `${source.taskId} is already ${before.status}`,
+					message: PLAIN.notDraft,
 				});
 			}
 
@@ -158,7 +179,7 @@ export const clarifyRouter = createTRPCRouter({
 				if (!moved) {
 					throw new TRPCError({
 						code: "PRECONDITION_FAILED",
-						message: `${source.taskId} started expanding; stop that run before archiving`,
+						message: PLAIN.taskClaimed,
 					});
 				}
 				archived = moved;

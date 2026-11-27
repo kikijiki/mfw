@@ -226,6 +226,59 @@ describe("live.stream ends with the owner's session", () => {
 	});
 });
 
+/**
+ * A tab that closed its stream on purpose opens a new one later. That reopening
+ * is checked like any first stream, and the id it had is worth nothing.
+ */
+describe("reopening after a deliberate close", () => {
+	const subscribe = (streamId: string, headers: Record<string, string>) =>
+		send(
+			new Request(SUBSCRIBE, {
+				method: "POST",
+				headers: {
+					host: "localhost:7777",
+					origin: ORIGIN,
+					"content-type": "application/json",
+					...headers,
+				},
+				body: JSON.stringify({ json: { streamId, topics: [] } }),
+			}),
+			false,
+		);
+	const openAndName = async () => {
+		const res = await open(asOwner(session));
+		const reader = (res.body as ReadableStream<Uint8Array>).getReader();
+		const hello = await drain(reader, 300);
+		return {
+			reader,
+			id: /"streamId":"([^"]+)"/.exec(hello.text)?.[1] as string,
+		};
+	};
+
+	test("the closed stream's id is refused, to the same signed-in session", async () => {
+		const first = await openAndName();
+		expect((await subscribe(first.id, asOwner(session))).status).toBe(200);
+		await first.reader.cancel();
+		await Bun.sleep(50);
+		expect((await subscribe(first.id, asOwner(session))).status).toBe(404);
+		const second = await openAndName();
+		expect(second.id).not.toBe(first.id);
+		expect((await subscribe(first.id, asOwner(session))).status).toBe(404);
+		await second.reader.cancel();
+	});
+
+	test("a session ended while closed: no new stream, and no use for the old id", async () => {
+		const first = await openAndName();
+		await first.reader.cancel();
+		await auth.logout(session.token);
+		const again = await open(asOwner(session));
+		expect(again.status).toBe(401);
+		expect(again.headers.get("content-type")).not.toContain("event-stream");
+		expect((await subscribe(first.id, asOwner(session))).status).toBe(401);
+		expect(auth.watchedStreams).toBe(0);
+	});
+});
+
 describe("live.stream ends with an API token", () => {
 	const mint = () =>
 		auth.createToken({

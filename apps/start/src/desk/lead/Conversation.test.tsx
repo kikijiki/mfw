@@ -403,3 +403,77 @@ describe("the container", () => {
 		expect(off).toContain("can&#x27;t reach the daemon".replace("&#x27;", "’"));
 	});
 });
+
+describe("pointing in the thread", () => {
+	test("the owner's line says what it was about, the title quoted, beside what it was", () => {
+		const html = view(
+			[
+				{ ...question("q1", "why is it slow"), about: "task:MFW-3" },
+				answer({ questionId: "q1" }),
+			],
+			{
+				titles: {
+					tasks: new Map([["MFW-3", "Retry queue"]]),
+					runs: new Map(),
+				},
+			},
+		);
+		expect(html).toContain("asked · about “Retry queue”");
+	});
+
+	test("an about with no title in hand names the kind", () => {
+		const html = view([
+			{ ...question("q1", "why"), about: "run:01J" },
+			answer({ questionId: "q1" }),
+		]);
+		expect(html).toContain("about this run");
+	});
+
+	test("an about the lead cannot take is not said", () => {
+		const html = view([
+			{ ...question("q1", "why"), about: "turn:01J" },
+			answer({ questionId: "q1" }),
+		]);
+		expect(html).not.toContain("about this");
+		expect(html).toContain(">asked<");
+	});
+
+	test("the lead's 'I put it on the screen' is a line in the thread, after its answer, with the way back", () => {
+		const rows = chatRows([question("q1", "what is slow"), answer()] as never);
+		const items = threadItems(
+			rows,
+			[],
+			[],
+			[
+				{
+					id: "a1",
+					project: "harbor",
+					at: 3,
+					text: "I put “Retry queue” on the screen.",
+					back: "/p/harbor",
+					to: "/p/harbor?near=MFW-3",
+				},
+			],
+		);
+		expect(items.map((i) => i.kind)).toEqual(["turn", "turned"]);
+		const html = renderToString(
+			<ConversationView
+				project="harbor"
+				items={items}
+				earlier={0}
+				onEarlier={() => {}}
+				offline={false}
+				cannotGive={null}
+				givingId={null}
+				problem={null}
+				folded={new Set()}
+				onGive={() => {}}
+				onFold={() => {}}
+				onSeeNote={() => {}}
+				navigate={() => {}}
+			/>,
+		);
+		expect(html).toContain("I put “Retry queue” on the screen.");
+		expect(html).toContain("Put it back");
+	});
+});

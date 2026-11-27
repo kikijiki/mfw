@@ -187,6 +187,17 @@ export const OWNER_ONLY_PROCEDURES: ReadonlySet<string> = new Set([
 	"lead.glance",
 	// The plan graph: titles, states and the owner's held cards (LEAD-PLAN 3.3).
 	"lead.plan",
+	// Since you left: the story after the owner's cursor, and the cursor itself (one per project, on the server). Only the owner reads or moves it.
+	"lead.since",
+	"lead.seen",
+	"lead.markSeen",
+	// One card, read, and its body: titles, the owner's held cards and the agent's own transcript tail.
+	"lead.task",
+	"lead.taskBody",
+	// Counts of host-recorded events per run and card: the waveform's levels.
+	"lead.pulse",
+	// What the desk (or every desk) has spent: the ledger's totals, per card and per tool, and the owner's budgets.
+	"lead.spend",
 	"tasks.ownershipConflicts",
 	"tasks.template",
 	"tasks.captureQuick",
@@ -278,6 +289,7 @@ export const OWNER_ONLY_PROCEDURES: ReadonlySet<string> = new Set([
 	"review.comments.remove",
 	"review.repairBrief",
 	"inbox.dismiss",
+	"inbox.bringBack",
 	"inbox.prune",
 	"system.scheduler.set",
 	"system.scheduler.all",

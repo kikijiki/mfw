@@ -173,6 +173,101 @@ describe("refcounted, deduped topics", () => {
 	});
 });
 
+describe("reconnected: the stream came back and carries the topics again", () => {
+	const watch = () => {
+		const r = rig();
+		let times = 0;
+		const off = r.hub.onReconnected(() => {
+			times += 1;
+		});
+		r.hub.events("p1", 0, () => {});
+		return { r, off, times: () => times };
+	};
+
+	test("not for the first connection", async () => {
+		const w = watch();
+		w.r.hello("s1");
+		await w.r.tick();
+		expect(w.times()).toBe(0);
+	});
+
+	test("once per comeback, and only after the new stream took the set (so nothing falls between)", async () => {
+		const w = watch();
+		w.r.hello("s1");
+		await w.r.tick();
+		w.r.drop();
+		await w.r.tick();
+		w.r.hello("s2");
+		// the set is on its way, not taken yet
+		expect(w.times()).toBe(0);
+		await w.r.tick();
+		expect(w.times()).toBe(1);
+		// later changes of the set are not comebacks
+		w.r.hub.usage(() => {});
+		await w.r.tick();
+		expect(w.times()).toBe(1);
+		w.r.drop();
+		await w.r.tick();
+		w.r.hello("s3");
+		await w.r.tick();
+		expect(w.times()).toBe(2);
+	});
+
+	test("a comeback whose set was refused is still owed when it succeeds; a listener can leave", async () => {
+		const w = watch();
+		w.r.hello("s1");
+		await w.r.tick();
+		w.r.drop();
+		await w.r.tick();
+		w.r.failSets({ data: { code: "TOO_MANY_REQUESTS" } });
+		w.r.hello("s2");
+		await w.r.tick();
+		expect(w.times()).toBe(0);
+		w.r.failSets(null);
+		await w.r.tick();
+		expect(w.times()).toBe(1);
+		w.off();
+		w.r.drop();
+		await w.r.tick();
+		w.r.hello("s3");
+		await w.r.tick();
+		expect(w.times()).toBe(1);
+	});
+});
+
+describe("signals: facts that are not audit events", () => {
+	const signal = (seq: number): StreamFrame => ({
+		kind: "events",
+		topic: "events:p1",
+		project: "p1",
+		frame: { kind: "signal", name: "owner.seen", seq, at: 5 },
+	});
+
+	test("a signal reaches the listener every time and never moves the resume cursor", async () => {
+		const r = rig();
+		const kinds: string[] = [];
+		r.hub.events("p1", 5, (f) => kinds.push(f.kind));
+		r.hello();
+		await r.tick();
+		// a signal with a seq at or below the cursor is still told (it is not an event)
+		r.send(signal(3));
+		r.send(signal(3));
+		r.send(ev(6));
+		r.send(signal(99));
+		// the next event is still the next one: the signal's seq did not become the cursor
+		r.send(ev(7));
+		expect(kinds).toEqual(["signal", "signal", "event", "signal", "event"]);
+		// a redial resumes from the last EVENT, not from a signal
+		r.drop();
+		await r.tick();
+		r.hello("s2");
+		await r.tick();
+		expect(r.sets.at(-1)?.topics).toEqual([
+			expect.objectContaining({ kind: "events", sinceSeq: 7 }),
+		]);
+	});
+});
+
 describe("resume: resubscribe after a reconnect, no duplicate, no gap", () => {
 	test("the new stream is told the cursors the hub reached", async () => {
 		const r = rig();

@@ -12,13 +12,18 @@ import {
 } from "react";
 import { useKeyBindings } from "../../lib/keyboard";
 import { useLive } from "../../lib/live";
+import { usePointing } from "../plan/pointing";
 import { SendIcon } from "../shell/icons";
+import { goToTalk, useDeskLayout } from "../shell/useDeskLayout";
 import { Chip } from "../ui/Chip";
+import { AboutChip } from "./AboutChip";
+import { titleOfRef } from "./aboutLabel";
 import { CHAT_CHARS, chatRows, offerOpen } from "./chatRows";
 import { talkError } from "./deskError";
 import { type QuickReply, quickReplies } from "./quickReplies";
 import {
 	boxHeight,
+	ChipKeys,
 	canSend,
 	charsLeft,
 	enterSends,
@@ -26,6 +31,7 @@ import {
 	rowsFor,
 } from "./talkRules";
 import { useAsk, useChatThread, useFoldedOffers } from "./useChat";
+import { useTitles } from "./useTitles";
 
 /** Why the box is asleep when the daemon cannot be heard; the words stay where they are. */
 export const OFFLINE_WHY =
@@ -63,14 +69,21 @@ export function Talk({
 	const thread = useChatThread(project);
 	const folded = useFoldedOffers(project);
 	const ask = useAsk(project);
+	const { about, clearAbout } = usePointing();
+	const titles = useTitles(project);
+	const aboutRef = useRef(about);
+	aboutRef.current = about;
 	const [text, setText] = useState("");
 	const [problem, setProblem] = useState<string | null>(null);
 	const key = useRef<string | null>(null);
+	const [chips] = useState(() => new ChipKeys());
 	const latest = useRef(text);
 	latest.current = text;
 	const own = useRef<HTMLTextAreaElement | null>(null);
 	const box = inputRef ?? own;
 	const whyId = useId();
+	const layout = useDeskLayout();
+	const toBox = () => goToTalk(layout, () => box.current?.focus());
 
 	const offline = live.status === "offline";
 	const pending = (thread.data?.pending ?? 0) > 0;
@@ -100,7 +113,7 @@ export function Talk({
 			group: "Desk",
 			run: (e) => {
 				e.preventDefault();
-				box.current?.focus();
+				toBox();
 			},
 		},
 		{
@@ -110,29 +123,45 @@ export function Talk({
 			hidden: true,
 			run: (e) => {
 				e.preventDefault();
-				box.current?.focus();
+				toBox();
 			},
 		},
 	]);
+
+	// The submit key belongs to the text AND what it is about: a new target is a new question.
+	// biome-ignore lint/correctness/useExhaustiveDependencies: the target changing is the trigger
+	useEffect(() => {
+		key.current = null;
+	}, [about]);
 
 	const send = useCallback(
 		(words: string, sendKey: string, fromBox: boolean) => {
 			if (offline || ask.isPending || !canSend(words, CHAT_CHARS)) return;
 			setProblem(null);
+			// Only what is typed in the box carries the chip; a quick reply is a plain question.
+			const pointedAt = fromBox ? aboutRef.current : null;
 			ask.mutate(
-				{ project, text: words, key: sendKey },
+				{
+					project,
+					text: words,
+					key: sendKey,
+					...(pointedAt ? { about: pointedAt } : {}),
+				},
 				{
 					onSuccess: () => {
 						if (!fromBox) return;
 						key.current = null;
 						// Only what was sent is cleared: words typed while it was in flight stay.
-						if (latest.current === words) setText("");
+						if (latest.current === words) {
+							setText("");
+							if (aboutRef.current === pointedAt) clearAbout();
+						}
 					},
 					onError: (error) => setProblem(talkError(error, "ask")),
 				},
 			);
 		},
-		[ask, offline, project],
+		[ask, offline, project, clearAbout],
 	);
 	const submit = () => {
 		key.current ??= newKey();
@@ -144,6 +173,12 @@ export function Talk({
 		setText(e.target.value);
 	};
 	const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+		// Escape in an empty-handed box takes the chip off; with words in it the words stay.
+		if (e.key === "Escape" && about && !e.nativeEvent.isComposing) {
+			e.preventDefault();
+			clearAbout();
+			return;
+		}
 		if (!enterSends({ ...e, isComposing: e.nativeEvent.isComposing })) return;
 		e.preventDefault();
 		submit();
@@ -159,13 +194,22 @@ export function Talk({
 						<Chip
 							key={q.id}
 							kind="default"
-							onClick={() => send(q.text, newKey(), false)}
+							onClick={() =>
+								send(q.text, chips.keyFor(q.text, Date.now()), false)
+							}
 							aria-disabled={ask.isPending ? true : undefined}
 						>
 							{q.label}
 						</Chip>
 					))}
 				</nav>
+			) : null}
+			{about ? (
+				<AboutChip
+					about={about}
+					title={titleOfRef(about, titles)}
+					onClear={clearAbout}
+				/>
 			) : null}
 			<form
 				className="dk-composer"

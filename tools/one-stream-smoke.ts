@@ -19,18 +19,27 @@ import {
 	rmSync,
 	writeFileSync,
 } from "node:fs";
-import net from "node:net";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { RunRegistry } from "@mfw/daemon/run-registry";
 import { openProjectDb } from "@mfw/db/client";
 import { EventBus } from "@mfw/db/eventlog";
+import {
+	BASE_PATH,
+	browserLogin,
+	checker,
+	chromeBinary,
+	exitWithoutChrome,
+	freePort,
+	git,
+	launchChrome,
+	rpcCaller,
+	setupOwner,
+	startServer,
+	stopServer,
+} from "./browser-harness.ts";
 import { validateTestHome } from "./root-test.ts";
 
-const ROOT = resolve(import.meta.dir, "..");
-const ENTRY =
-	process.env.MFW_SMOKE_ENTRY ??
-	join(ROOT, "apps/start/.output/server/index.mjs");
 const PASSWORD = "one stream smoke passphrase";
 const DESKS = 7;
 const line = (seq: number, text: string) => ({
@@ -40,203 +49,15 @@ const line = (seq: number, text: string) => ({
 	role: "assistant",
 	text,
 });
-const BASE_PATH = "/mfw";
 /** The bound the task sets for an ordinary request with everything open. */
 const FAST_MS = 200;
 
-let passed = 0;
-const failures: string[] = [];
-function check(name: string, ok: boolean, detail: unknown = ""): void {
-	if (ok) {
-		passed += 1;
-		console.log(`  ok   ${name}`);
-	} else {
-		failures.push(`${name} ${String(detail)}`);
-		console.log(`  FAIL ${name} ${String(detail)}`);
-	}
-}
-
-async function freePort(): Promise<number> {
-	return new Promise((done, fail) => {
-		const s = net.createServer();
-		s.once("error", fail);
-		s.listen(0, "127.0.0.1", () => {
-			const a = s.address();
-			const port = typeof a === "object" && a ? a.port : 0;
-			s.close(() => done(port));
-		});
-	});
-}
-
-function chromeBinary(): string | null {
-	return (
-		Bun.which("google-chrome") ??
-		Bun.which("google-chrome-stable") ??
-		Bun.which("chromium")
-	);
-}
-
-// ---------------------------------------------------------------------------
-// A minimal DevTools-protocol client
-// ---------------------------------------------------------------------------
-
-type Json = Record<string, unknown>;
-class Cdp {
-	private id = 0;
-	private pending = new Map<number, (r: Json) => void>();
-	readonly listeners: Array<(method: string, params: Json) => void> = [];
-	constructor(private readonly ws: WebSocket) {
-		ws.addEventListener("message", (m) => {
-			const msg = JSON.parse(String(m.data)) as {
-				id?: number;
-				method?: string;
-				params?: Json;
-				result?: Json;
-				error?: { message: string };
-			};
-			if (msg.id !== undefined) {
-				const done = this.pending.get(msg.id);
-				this.pending.delete(msg.id);
-				done?.(msg.error ? { __error: msg.error.message } : (msg.result ?? {}));
-			} else if (msg.method) {
-				for (const l of this.listeners) l(msg.method, msg.params ?? {});
-			}
-		});
-	}
-	send(method: string, params: Json = {}): Promise<Json> {
-		const id = ++this.id;
-		this.ws.send(JSON.stringify({ id, method, params }));
-		return new Promise((resolve) => this.pending.set(id, resolve));
-	}
-	async eval<T>(expression: string): Promise<T> {
-		const r = (await this.send("Runtime.evaluate", {
-			expression,
-			awaitPromise: true,
-			returnByValue: true,
-		})) as {
-			result?: { value?: T };
-			exceptionDetails?: { text: string; exception?: { description?: string } };
-			__error?: string;
-		};
-		if (r.exceptionDetails)
-			throw new Error(
-				r.exceptionDetails.exception?.description ?? r.exceptionDetails.text,
-			);
-		return r.result?.value as T;
-	}
-}
-
-async function launchChrome(scratch: string, bin: string) {
-	const cdpPort = await freePort();
-	const proc = Bun.spawn(
-		[
-			bin,
-			"--headless=new",
-			"--no-sandbox",
-			"--disable-gpu",
-			"--disable-dev-shm-usage",
-			"--no-first-run",
-			"--disable-background-networking",
-			"--disable-component-update",
-			"--no-proxy-server",
-			`--user-data-dir=${join(scratch, "chrome")}`,
-			`--remote-debugging-port=${cdpPort}`,
-			"--remote-debugging-address=127.0.0.1",
-			"about:blank",
-		],
-		{
-			env: { PATH: process.env.PATH ?? "", HOME: join(scratch, "home") },
-			stdout: "ignore",
-			stderr: "ignore",
-		},
-	);
-	const newPage = async (): Promise<Cdp> => {
-		for (let i = 0; i < 150; i++) {
-			try {
-				const res = await fetch(
-					`http://127.0.0.1:${cdpPort}/json/new?about:blank`,
-					{
-						method: "PUT",
-					},
-				);
-				const target = (await res.json()) as { webSocketDebuggerUrl: string };
-				const ws = new WebSocket(target.webSocketDebuggerUrl);
-				await new Promise<void>((ok, fail) => {
-					ws.addEventListener("open", () => ok(), { once: true });
-					ws.addEventListener("error", () => fail(new Error("cdp socket")), {
-						once: true,
-					});
-				});
-				return new Cdp(ws);
-			} catch {
-				await Bun.sleep(100);
-			}
-		}
-		throw new Error("Chrome did not come up");
-	};
-	return { proc, newPage };
-}
-
-// ---------------------------------------------------------------------------
-// The server and its fixtures
-// ---------------------------------------------------------------------------
-
-function git(cwd: string, ...argv: string[]): void {
-	Bun.spawnSync(
-		[
-			"git",
-			"-c",
-			"user.name=smoke",
-			"-c",
-			"user.email=smoke@localhost",
-			...argv,
-		],
-		{ cwd },
-	);
-}
-
-async function startServer(
-	env: Record<string, string>,
-	logFile: string,
-	port: number,
-) {
-	const server = Bun.spawn([process.execPath, "run", ENTRY], {
-		cwd: ROOT,
-		env,
-		stdout: Bun.file(logFile),
-		stderr: Bun.file(logFile),
-	});
-	for (let i = 0; i < 300; i++) {
-		const up = await fetch(`http://127.0.0.1:${port}${BASE_PATH}/api/health`)
-			.then((r) => r.status === 200)
-			.catch(() => false);
-		if (up) return server;
-		await Bun.sleep(100);
-	}
-	throw new Error(
-		`server did not start:\n${readFileSync(logFile, "utf8").slice(-1500)}`,
-	);
-}
-
-async function stopServer(server: ReturnType<typeof Bun.spawn>) {
-	server.kill("SIGTERM");
-	await Promise.race([server.exited, Bun.sleep(5000)]);
-	server.kill("SIGKILL");
-	await server.exited;
-}
+const { check, report } = checker();
 
 async function main(): Promise<number> {
-	const chrome = chromeBinary();
-	if (!chrome) {
-		if (process.env.MFW_SMOKE_CHROME === "1") {
-			console.error(
-				"one-stream-smoke: MFW_SMOKE_CHROME=1 but Chrome is not on PATH",
-			);
-			return 1;
-		}
-		console.log("one-stream-smoke: no Chrome on PATH, not run");
-		return 0;
-	}
+	const skip = exitWithoutChrome("one-stream-smoke");
+	if (skip !== null) return skip;
+	const chrome = chromeBinary() as string;
 	const scratch = validateTestHome(mkdtempSync(join(tmpdir(), "mfw-test-")));
 	const fakeHome = join(scratch, "home");
 	const mfwHome = join(scratch, "mfw");
@@ -257,55 +78,13 @@ async function main(): Promise<number> {
 	let browser: Awaited<ReturnType<typeof launchChrome>> | null = null;
 	try {
 		server = await startServer(env, logFile, port);
-		const tokenFile = join(mfwHome, "setup-token");
-		for (let i = 0; i < 50; i++) {
-			try {
-				readFileSync(tokenFile);
-				break;
-			} catch {
-				await Bun.sleep(100);
-			}
-		}
-		const token = readFileSync(tokenFile, "utf8").trim();
-		const setup = await fetch(`${origin}${BASE_PATH}/api/auth/setup`, {
-			method: "POST",
-			headers: { "content-type": "application/json", "x-mfw-auth": "1" },
-			body: JSON.stringify({ token, password: PASSWORD }),
-		});
-		const setupBody = (await setup.json()) as { requestKey?: string };
-		// The session's cookie: the other Set-Cookie headers delete shadow cookies.
-		const cookie =
-			(
-				setup.headers.getSetCookie().find((c) => !/Max-Age=0/i.test(c)) ?? ""
-			).split(";")[0] ?? "";
-		const key = setupBody.requestKey ?? "";
+		const owner = await setupOwner(origin, mfwHome, PASSWORD);
 		check(
 			"setup signs the owner in",
-			setup.status === 200 && !!key,
-			setup.status,
+			owner.status === 200 && !!owner.key,
+			owner.status,
 		);
-		const call = async (
-			type: "query" | "mutation",
-			path: string,
-			input?: unknown,
-		) => {
-			const body = JSON.stringify({ json: input ?? null });
-			const url = `${origin}${BASE_PATH}/api/trpc/${path}`;
-			const res = await fetch(
-				type === "query" ? `${url}?input=${encodeURIComponent(body)}` : url,
-				{
-					method: type === "query" ? "GET" : "POST",
-					headers: {
-						cookie,
-						"x-mfw-key": key,
-						origin,
-						"content-type": "application/json",
-					},
-					...(type === "mutation" ? { body } : {}),
-				},
-			);
-			return (await res.json()) as { result?: { data?: { json?: unknown } } };
-		};
+		const call = rpcCaller(origin, owner.cookie, owner.key);
 
 		const templates = (await call("query", "system.boardTemplates")) as {
 			result?: { data?: { json?: Array<{ id: string }> } };
@@ -432,16 +211,7 @@ async function main(): Promise<number> {
 
 		// Sign in as the browser would, then use the app.
 		await load("/login");
-		const signedIn = await page.eval<boolean>(`(async () => {
-			const r = await fetch("${BASE_PATH}/api/auth/login", {
-				method: "POST", credentials: "same-origin",
-				headers: { "content-type": "application/json", "x-mfw-auth": "1" },
-				body: JSON.stringify({ password: ${JSON.stringify(PASSWORD)} }),
-			});
-			const d = await r.json();
-			localStorage.setItem("mfw:auth:request-key", d.requestKey);
-			return r.ok;
-		})()`);
+		const signedIn = await browserLogin(page, PASSWORD);
 		check("the browser signs in", signedIn);
 
 		// -- 7 desks, the usage feed and a transcript, in ONE tab -------------
@@ -635,9 +405,7 @@ async function main(): Promise<number> {
 		if (server) await stopServer(server);
 		rmSync(validateTestHome(scratch), { recursive: true, force: true });
 	}
-	console.log(`one-stream-smoke: ${passed} passed, ${failures.length} failed`);
-	for (const f of failures) console.log(`  FAIL ${f}`);
-	return failures.length ? 1 : 0;
+	return report("one-stream-smoke");
 }
 
 if (import.meta.main) process.exit(await main());

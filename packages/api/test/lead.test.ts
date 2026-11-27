@@ -38,8 +38,10 @@ interface Fixture {
 		unit: string;
 		limit: number;
 		used: number;
+		reported?: { value: number };
 		fraction: number;
 		window: string;
+		windowStart?: number;
 	}[];
 	stalledForMs?: number;
 }
@@ -67,7 +69,16 @@ async function setup(fx: Fixture = {}) {
 		name: "alpha",
 		handle,
 		inbox: { list: async () => fx.items ?? [] },
-		budgets: { list: async () => fx.budgets ?? [] },
+		budgets: {
+			list: async () =>
+				(fx.budgets ?? []).map((b, i) => ({
+					id: `b${i}`,
+					scope: "project",
+					windowStart: 0,
+					windowResetsAt: 4_000_000_000_000,
+					...b,
+				})),
+		},
 		tasks: {
 			graph: async () => ({
 				nodes: tasks.map((t) => ({
@@ -543,7 +554,14 @@ describe("lead.glance", () => {
 		const { api } = await setup({
 			budgets: [
 				{ unit: "tokens", limit: 1, used: 1, fraction: 1, window: "day" },
-				{ unit: "usd", limit: 50, used: 31, fraction: 0.62, window: "week" },
+				{
+					unit: "usd",
+					limit: 50,
+					used: 31,
+					fraction: 0.62,
+					window: "week",
+					windowStart: 1_700_000_000_000,
+				},
 				{ unit: "usd", limit: 10, used: 1, fraction: 0.1, window: "day" },
 			],
 		});
@@ -551,8 +569,39 @@ describe("lead.glance", () => {
 		expect(g.spend.budget).toEqual({
 			limitUsd: 50,
 			usedUsd: 31,
+			hostUsd: 31,
+			reportedUsd: 0,
 			fraction: 0.62,
 			window: "week",
+			// when the count began: the screen says "since ...", never a calendar period it cannot back
+			windowStart: 1_700_000_000_000,
+		});
+	});
+
+	test("the cap counts what the agents' tools reported as well as what the host measured", async () => {
+		// The real daemon's case: the host basis (`used`) is 0 and the agents booked $45 of a $50 cap.
+		const { api } = await setup({
+			budgets: [
+				{
+					unit: "usd",
+					limit: 50,
+					used: 0,
+					reported: { value: 45 },
+					fraction: 0,
+					window: "week",
+				},
+				{ unit: "usd", limit: 10, used: 4, fraction: 0.4, window: "day" },
+			],
+		});
+		const g = await api.lead.glance({ project: "alpha" });
+		expect(g.spend.budget).toEqual({
+			limitUsd: 50,
+			usedUsd: 45,
+			hostUsd: 0,
+			reportedUsd: 45,
+			fraction: 0.9,
+			window: "week",
+			windowStart: 0,
 		});
 	});
 });
@@ -747,4 +796,93 @@ describe("lead.glance at the owner's scale", () => {
 		expect(g.counts.working).toBe(10);
 		expect(JSON.stringify(g).length).toBeLessThan(8_000);
 	});
+});
+
+describe("today is the owner's day, on the glance and on the spending screen alike", () => {
+	for (const offset of [-600, 0, 540]) {
+		test(`at offset ${offset} the glance's today, the spend screen's today and a hand count agree`, async () => {
+			const { api, handle } = await setup();
+			const { recordSpend } = await import("@mfw/db/spend");
+			const now = Date.now();
+			const isoDay = (ts: number) =>
+				new Date(ts + offset * 60_000).toISOString().slice(0, 10);
+			// Rows spread over the last two days, one every 5 hours, each a different amount.
+			let expected = 0;
+			let n = 0;
+			for (
+				let t = now - 5 * 60_000;
+				t > now - 49 * 3_600_000;
+				t -= 5 * 3_600_000
+			) {
+				const usd = 0.25 * ++n;
+				await recordSpend(handle.db, {
+					kind: "agent",
+					accountKey: "claude-cli",
+					source: "run_usage",
+					runId: `r-${n}`,
+					usd,
+					ts: new Date(t),
+				});
+				if (isoDay(t) === isoDay(now)) expected += usd;
+			}
+			const g = await api.lead.glance({
+				project: "alpha",
+				tzOffsetMinutes: offset,
+			});
+			const s = await api.lead.spend({
+				project: "alpha",
+				days: 3,
+				tzOffsetMinutes: offset,
+			});
+			expect(g.spend.todayUsd).toBeCloseTo(expected, 6);
+			expect(s.totals.todayBookedUsd).toBeCloseTo(expected, 6);
+			expect(s.days[2]?.date).toBe(isoDay(now));
+		});
+	}
+});
+
+describe("the cap reads the same on the glance and on the spending screen, at every offset", () => {
+	for (const offset of [-600, 0, 540]) {
+		test(`offset ${offset}: the same budget, the same counted figure and fraction`, async () => {
+			const { api } = await setup({
+				budgets: [
+					{ unit: "usd", limit: 10, used: 7, fraction: 0.7, window: "day" },
+					{
+						unit: "usd",
+						limit: 50,
+						used: 5,
+						reported: { value: 40 },
+						fraction: 0.1,
+						window: "week",
+					},
+				],
+			});
+			const g = await api.lead.glance({
+				project: "alpha",
+				tzOffsetMinutes: offset,
+			});
+			const s = await api.lead.spend({
+				project: "alpha",
+				days: 2,
+				tzOffsetMinutes: offset,
+			});
+			// 5 measured + 40 reported = 45 of 50 (0.9) beats 7 of 10 (0.7)
+			expect(g.spend.budget).toMatchObject({
+				limitUsd: 50,
+				usedUsd: 45,
+				hostUsd: 5,
+				reportedUsd: 40,
+				window: "week",
+			});
+			expect(g.spend.budget?.fraction).toBeCloseTo(0.9, 9);
+			expect(s.budget).toMatchObject({
+				limitUsd: 50,
+				usedUsd: 45,
+				hostUsd: 5,
+				reportedUsd: 40,
+				window: "week",
+			});
+			expect(s.budget?.fraction).toBe(g.spend.budget?.fraction);
+		});
+	}
 });

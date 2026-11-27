@@ -6,6 +6,15 @@
 
 import { mkdirSync } from "node:fs";
 import type { Browser } from "./browser.ts";
+import {
+	DESKTOP_CARDS,
+	desktopSizes,
+	PHONE_CARDS,
+	PHONE_SIZES,
+	type Size,
+	sweepHere,
+	walkPhoneViews,
+} from "./peekSweep.ts";
 import { trpc } from "./server.ts";
 
 type ActionResult = { skip?: string } | undefined;
@@ -110,9 +119,137 @@ async function sheet(b: Browser): Promise<ActionResult> {
 	return { skip: "the sheet did not open" };
 }
 
+/**
+ * The peek sweep (`peekSweep.ts`) at one size after another, then one peek left
+ * open for the photograph. Any peek that leaves the window or the pane's sides,
+ * or has a link that cannot be clicked, fails the section.
+ */
+async function peekClamp(b: Browser, phone: boolean): Promise<ActionResult> {
+	const r = phone ? await sheet(b) : await ready(b);
+	if (r) return r;
+	const was = await b.eval<Size>(`[innerWidth, innerHeight]`);
+	const sizes = phone ? PHONE_SIZES : desktopSizes();
+	const cards = phone ? PHONE_CARDS : DESKTOP_CARDS;
+	// The full run takes the phone through every view the plan has, not only the one it opens on.
+	const everyView = phone && process.env.MFW_SHOTS_PEEK_FULL === "1";
+	const bad: string[] = [];
+	const names = new Set<string>();
+	const views = new Set<string>();
+	let opened = 0;
+	let drawn = 0;
+	for (const [w, h] of sizes) {
+		await b.setViewport(w, h, 1);
+		await Bun.sleep(700);
+		const sweep = async (view: string) => {
+			const found = await sweepHere(b, cards);
+			drawn = Math.max(drawn, found.cards);
+			opened += found.opened;
+			views.add(view);
+			for (const name of found.names) names.add(name);
+			bad.push(...found.bad.map((line) => `${w}x${h} ${view} ${line}`));
+		};
+		if (everyView) await walkPhoneViews(b, sweep);
+		else await sweep("now");
+	}
+	await b.setViewport(was[0], was[1], 1);
+	await Bun.sleep(700);
+	if (drawn === 0) return { skip: "no card on this screen" };
+	if (bad.length > 0)
+		throw new Error(
+			`plan peek: ${bad.length} bad of ${opened} opened: ${bad.slice(0, 12).join("; ")}`,
+		);
+	console.log(
+		`  peek: ${everyView ? `${names.size} different cards over ${views.size} views, ` : `${drawn} cards, `}${opened} peeks at ${sizes.map((s) => s.join("x")).join(" ")}: all inside, every link clickable`,
+	);
+	await b.eval(`(() => {
+		const node = document.querySelector(${JSON.stringify(cards)});
+		node?.scrollIntoView({ block: 'center', inline: 'nearest' });
+		node?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+	})()`);
+	await Bun.sleep(400);
+	return undefined;
+}
+
+/**
+ * Rows that are cut: every tray item and epic ring that is partly, not wholly,
+ * inside the box that clips it (the tray, the canvas, the screen's body and the
+ * window, whichever are above it and scroll).
+ */
+function cutRows(b: Browser): Promise<{ checked: number; cut: string[] }> {
+	return b.eval(`(() => {
+		const cut = [];
+		let checked = 0;
+		for (const el of document.querySelectorAll('.dk-plan__tray .dk-path__item, .dk-plan__canvas .dk-pn')) {
+			const r = el.getBoundingClientRect();
+			let top = 0, bottom = innerHeight, left = 0, right = innerWidth;
+			for (let p = el.parentElement; p; p = p.parentElement) {
+				const o = getComputedStyle(p);
+				if (o.overflowY === 'visible' && o.overflowX === 'visible') continue;
+				const c = p.getBoundingClientRect();
+				top = Math.max(top, c.top);
+				bottom = Math.min(bottom, c.bottom);
+				left = Math.max(left, c.left);
+				right = Math.min(right, c.right);
+			}
+			checked += 1;
+			const ring = !el.closest('.dk-plan__tray');
+			const name = (ring ? 'ring ' : 'tray ') + JSON.stringify((el.textContent || '').slice(0, 24));
+			const shown = Math.min(r.bottom, bottom) - Math.max(r.top, top);
+			const across = Math.min(r.right, right) - Math.max(r.left, left);
+			if (shown > 2 && shown < r.height - 2)
+				cut.push(name + ' shows ' + Math.round(shown) + ' of ' + Math.round(r.height) + 'px');
+			// A ring beside or under the pane is as lost as a cut one: every epic is in view when the lens opens.
+			else if (ring && (across < r.width - 2 || shown < r.height - 2))
+				cut.push(name + ' is out of view: ' + Math.max(0, Math.round(across)) + ' of ' + Math.round(r.width) + 'px across, ' + Math.max(0, Math.round(shown)) + ' of ' + Math.round(r.height) + 'px down');
+		}
+		// Every line of every ring's caption, on its own: a node's box can be all but whole with its last line cut.
+		for (const line of document.querySelectorAll('.dk-plan__canvas .dk-pn text, .dk-plan__canvas .dk-pn tspan')) {
+			if (line.children.length > 0) continue;
+			const r = line.getBoundingClientRect();
+			if (r.height === 0) continue;
+			let bottom = innerHeight;
+			for (let p = line.closest('svg').parentElement; p; p = p.parentElement) {
+				if (getComputedStyle(p).overflowY === 'visible') continue;
+				bottom = Math.min(bottom, p.getBoundingClientRect().bottom);
+			}
+			checked += 1;
+			if (r.bottom > bottom + 0.5)
+				cut.push('line ' + JSON.stringify((line.textContent || '').slice(0, 24)) + ' is cut by ' + (r.bottom - bottom).toFixed(1) + 'px');
+		}
+		return { checked, cut };
+	})()`);
+}
+
 export function planActions(): Record<string, Action> {
 	return {
 		planSettle: ready,
+		planPeekClamp: (b) => peekClamp(b, false),
+		planPeekClampPhone: (b) => peekClamp(b, true),
+		// The epics lens: nothing is cut at the bottom of what scrolls it, as it opens, at a tall and at two short windows.
+		async planEpicRows(b) {
+			const r = await lens(b, "Epics");
+			if (r) return r;
+			const was = await b.eval<Size>(`[innerWidth, innerHeight]`);
+			const sizes: Size[] = [[1280, 800], [1366, 768], was];
+			const bad: string[] = [];
+			let checked = 0;
+			for (const [w, h] of sizes) {
+				await b.setViewport(w, h, 1);
+				await Bun.sleep(900);
+				const found = await cutRows(b);
+				checked = Math.max(checked, found.checked);
+				bad.push(...found.cut.map((line) => `${w}x${h} ${line}`));
+			}
+			if (checked === 0) return { skip: "no epic and no tray" };
+			if (bad.length > 0)
+				throw new Error(
+					`plan rows: ${bad.length} cut: ${bad.slice(0, 8).join("; ")}`,
+				);
+			console.log(
+				`  rows: rings, caption lines and tray rows whole at ${sizes.map((x) => x.join("x")).join(" ")}`,
+			);
+			return undefined;
+		},
 		planSheet: sheet,
 		async planSheetEpics(b) {
 			const r = await sheet(b);

@@ -278,7 +278,33 @@ export function verificationCommands(v: unknown): string[] {
 	});
 }
 
-const SCOPE_FIELDS = ["title", "body", "spec", "acceptance", "owns"];
+/** An edit of part of a field (`shortened.ts`) is the same act as replacing it. */
+const SCOPE_FIELDS = [
+	"title",
+	"body",
+	"body_append",
+	"body_prepend",
+	"spec",
+	"acceptance",
+	"acceptance_edit",
+	"owns",
+	"owns_edit",
+];
+
+/** The checks an `update_task` patch puts on the card, or null when it leaves them alone. */
+function patchedChecks(patch: Record<string, unknown>): unknown[] | null {
+	const edit = patch.checks_edit as
+		| { add?: unknown[]; replace?: { item?: unknown }[] }
+		| undefined;
+	if (patch.verification === undefined && edit === undefined) return null;
+	const whole = (patch.verification as { checks?: unknown } | null | undefined)
+		?.checks;
+	return [
+		...(Array.isArray(whole) ? whole : []),
+		...(edit?.add ?? []),
+		...(edit?.replace ?? []).map((r) => r.item),
+	];
+}
 
 function hasNewCommand(v: unknown, facts: RightsFacts): boolean {
 	return verificationCommands(v).some((c) => !facts.knownCommands.has(c));
@@ -336,9 +362,10 @@ export function classifyAction(
 			if (owner(args.id) && SCOPE_FIELDS.some((f) => patch[f] !== undefined)) {
 				out.push("goal_scope");
 			}
+			const checks = patchedChecks(patch);
 			if (
-				patch.verification !== undefined &&
-				(owner(args.id) || hasNewCommand(patch.verification, facts))
+				checks !== null &&
+				(owner(args.id) || hasNewCommand({ checks }, facts))
 			) {
 				out.push("verification_change");
 			}

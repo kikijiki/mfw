@@ -9,6 +9,9 @@
 @import "./desk/shell/shell.css";
 @import "./desk/lead/lead.css";
 @import "./desk/plan/plan.css";
+@import "./desk/since/since.css";
+@import "./desk/screens/task/task.css";
+@import "./desk/screens/spend/spend.css";
 @import "./desk/motion/motion.css";
 
 /* The dark variant is Lamp: `data-light` is always "day" or "lamp" (the boot script resolves "system"). */

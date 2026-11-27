@@ -1,5 +1,13 @@
 import { Popover } from "radix-ui";
-import { Fragment, type ReactNode, type RefObject } from "react";
+import {
+	Fragment,
+	type ReactNode,
+	type RefObject,
+	useEffect,
+	useRef,
+} from "react";
+import { onResizeStart } from "../shell/resizing";
+import { peekPadding } from "./peekFit";
 
 /** Anything with a rectangle: a plan node's SVG element, or a virtual point. */
 export interface Anchorable {
@@ -27,6 +35,7 @@ export function Peek({
 	closeLabel = "Close",
 	portal = true,
 	side = "bottom",
+	boundary,
 }: {
 	open: boolean;
 	onOpenChange: (open: boolean) => void;
@@ -40,8 +49,27 @@ export function Peek({
 	closeLabel?: string;
 	portal?: boolean;
 	side?: "top" | "right" | "bottom" | "left";
+	/** The pane the peek stays inside from side to side; the window when absent. Top to bottom it is always the window. */
+	boundary?: Element | null;
 }) {
 	const Wrap = portal ? Popover.Portal : Fragment;
+	// Dragging the desk's divider moves what a peek is anchored to: it closes. (A touch drag raises no click, which is what the popover itself waits for.)
+	const close = useRef(onOpenChange);
+	close.current = onOpenChange;
+	useEffect(
+		() => (open ? onResizeStart(() => close.current(false)) : undefined),
+		[open],
+	);
+	const padding = peekPadding(boundary?.getBoundingClientRect() ?? null, {
+		width:
+			typeof document === "undefined"
+				? 0
+				: document.documentElement.clientWidth,
+		height:
+			typeof document === "undefined"
+				? 0
+				: document.documentElement.clientHeight,
+	});
 	return (
 		<Popover.Root open={open} onOpenChange={onOpenChange}>
 			{trigger ? <Popover.Trigger asChild>{trigger}</Popover.Trigger> : null}
@@ -51,12 +79,14 @@ export function Peek({
 					className="dk-peek"
 					side={side}
 					sideOffset={10}
-					collisionPadding={12}
+					collisionPadding={padding}
 					aria-label={title}
 				>
 					{status ? <span className="dk-peek__status">{status}</span> : null}
-					<h4 className="dk-peek__title">{title}</h4>
-					{children ? <p className="dk-peek__body">{children}</p> : null}
+					<div className="dk-peek__scroll">
+						<h4 className="dk-peek__title">{title}</h4>
+						{children ? <p className="dk-peek__body">{children}</p> : null}
+					</div>
 					{actions ? <div className="dk-peek__actions">{actions}</div> : null}
 					<Popover.Close className="dk-peek__close">{closeLabel}</Popover.Close>
 				</Popover.Content>

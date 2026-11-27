@@ -6,8 +6,10 @@ import {
 	useContext,
 	useEffect,
 	useMemo,
+	useRef,
 	useState,
 } from "react";
+import { NavToken } from "../lead/screenTurn";
 import {
 	type LeanChoice,
 	PHONE_MAX,
@@ -18,6 +20,39 @@ import {
 	writeLeanChoice,
 } from "./layout";
 import type { ScreenKind } from "./screen";
+import {
+	clearLeadFraction,
+	fractionOf,
+	LEAD_WIDTH_KEY,
+	leadWidth,
+	parseLeadFraction,
+	readLeadFraction,
+	splitLimits,
+	writeLeadFraction,
+} from "./split";
+
+/** The divider's state: the conversation's width while sitting back (leaning in is its own 300px preset). */
+export interface DeskSplit {
+	/** Can the divider move at all, in this window? */
+	enabled: boolean;
+	min: number;
+	max: number;
+	/** The width while sitting back, px: the owner's share of the window, or the default. */
+	sitting: number;
+	/** The shell draws `sitting` itself (after mount, where the divider can move); otherwise the stylesheet does. */
+	applied: boolean;
+	/** The one moment a change of width eases: leaning in or out, and a reset. */
+	ease: boolean;
+	/** A drag changed the width for the first time: that is the owner sitting back. */
+	startResize: () => void;
+	/** Keep this width. Sizing the panes is a manual choice: leaning in turns off, and stays off. */
+	resizeTo: (px: number) => void;
+	/** Back to the default width. */
+	reset: () => void;
+}
+
+/** How long the easing is on for: its 120ms (shell.css) and a margin. */
+const EASE_MS = 200;
 
 export interface DeskLayout {
 	/** Is the conversation a narrow rail right now? */
@@ -31,6 +66,27 @@ export interface DeskLayout {
 	phone: boolean;
 	sheetOpen: boolean;
 	setSheetOpen: (open: boolean) => void;
+	/** The move that must not open the phone's sheet (`sheetOpensOnMove`): say where it goes before making it. */
+	quiet: NavToken;
+	split: DeskSplit;
+}
+
+/** The shell takes focus and the pointer away from a conversation the sheet covers (`inert`); this is how long it takes to give them back. */
+const UNCOVER_MS = 60;
+
+/**
+ * Something asks for the lead's input (the `i` key, "Tell me").
+ * Under the phone's open sheet it cannot take focus: the sheet comes down
+ * first.
+ */
+export function goToTalk(
+	layout: Pick<DeskLayout, "phone" | "sheetOpen" | "setSheetOpen">,
+	focus: () => void = () => document.getElementById("dk-lead-input")?.focus(),
+): void {
+	if (layout.phone && layout.sheetOpen) {
+		layout.setSheetOpen(false);
+		setTimeout(focus, UNCOVER_MS);
+	} else focus();
 }
 
 const LeanContext = createContext<DeskLayout | null>(null);
@@ -56,14 +112,22 @@ export function useDeskLayoutState(
 	const [choice, setChoice] = useState<LeanChoice>("auto");
 	const [width, setWidth] = useState(1920);
 	const [sheetOpen, setSheetOpen] = useState(initialSheetOpen);
+	const [quiet] = useState(() => new NavToken());
+	const [fraction, setFraction] = useState<number | null>(null);
+	const [mounted, setMounted] = useState(false);
+	const [ease, setEase] = useState(false);
+	const easing = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
 	useEffect(() => {
 		setChoice(readLeanChoice(storage()));
+		setFraction(readLeadFraction(storage()));
 		setWidth(window.innerWidth);
+		setMounted(true);
 		const onResize = () => setWidth(window.innerWidth);
 		// Another tab changed the choice: follow it.
 		const onStorage = (e: StorageEvent) => {
 			if (e.key === "mfw:desk:lean") setChoice(parseLeanChoice(e.newValue));
+			if (e.key === LEAD_WIDTH_KEY) setFraction(parseLeadFraction(e.newValue));
 		};
 		window.addEventListener("resize", onResize);
 		window.addEventListener("storage", onStorage);
@@ -74,14 +138,63 @@ export function useDeskLayoutState(
 	}, []);
 
 	const lean = resolveLean({ choice, kind, width });
-	const set = useCallback((next: "in" | "out") => {
+	const keep = useCallback((next: "in" | "out") => {
 		setChoice(next);
 		writeLeanChoice(storage(), next);
 	}, []);
+	// Switched on in the same render as the width it eases, and off again after: nothing else moves smoothly (the first paint, a window resize, a drag).
+	const easeNow = useCallback(() => {
+		setEase(true);
+		clearTimeout(easing.current);
+		easing.current = setTimeout(() => setEase(false), EASE_MS);
+	}, []);
+	useEffect(() => () => clearTimeout(easing.current), []);
+	const set = useCallback(
+		(next: "in" | "out") => {
+			easeNow();
+			keep(next);
+		},
+		[easeNow, keep],
+	);
 	const toggle = useCallback(
 		() => set(toggleLean(lean) as "in" | "out"),
 		[set, lean],
 	);
+
+	const startResize = useCallback(() => {
+		clearTimeout(easing.current);
+		setEase(false);
+		keep("out");
+	}, [keep]);
+	const resizeTo = useCallback(
+		(px: number) => {
+			// The window as it is now: it may have changed under a drag.
+			const share = fractionOf(px, window.innerWidth);
+			setFraction(share);
+			writeLeadFraction(storage(), share);
+			startResize();
+		},
+		[startResize],
+	);
+	const reset = useCallback(() => {
+		easeNow();
+		setFraction(null);
+		clearLeadFraction(storage());
+		if (lean) keep("out");
+	}, [easeNow, keep, lean]);
+
+	const split = useMemo((): DeskSplit => {
+		const limits = splitLimits(width);
+		return {
+			...limits,
+			sitting: leadWidth(fraction, width),
+			applied: mounted && limits.enabled,
+			ease,
+			startResize,
+			resizeTo,
+			reset,
+		};
+	}, [width, fraction, mounted, ease, startResize, resizeTo, reset]);
 
 	return useMemo(
 		() => ({
@@ -92,8 +205,10 @@ export function useDeskLayoutState(
 			phone: width <= PHONE_MAX,
 			sheetOpen,
 			setSheetOpen,
+			quiet,
+			split,
 		}),
-		[lean, choice, toggle, set, width, sheetOpen],
+		[lean, choice, toggle, set, width, sheetOpen, quiet, split],
 	);
 }
 

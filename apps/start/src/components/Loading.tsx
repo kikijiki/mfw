@@ -56,39 +56,6 @@ export function LoadingRows({
 	);
 }
 
-/** Placeholder for a card grid (NOW, digest cards). */
-export function LoadingCards({
-	cards = 2,
-	className,
-}: {
-	cards?: number;
-	className?: string;
-}) {
-	return (
-		<output
-			aria-busy="true"
-			aria-label="Loading"
-			className={cn("grid w-full gap-3", className)}
-		>
-			{Array.from({ length: cards }, (_, i) => (
-				<div
-					// biome-ignore lint/suspicious/noArrayIndexKey: fixed-length placeholder, never reordered
-					key={i}
-					className="border p-3"
-					style={{
-						borderColor: "var(--mfw-border)",
-						borderRadius: "var(--mfw-radius-md)",
-					}}
-				>
-					<Skeleton className="mb-2 h-4 w-2/5" />
-					<Skeleton className="mb-3 h-3 w-1/4" />
-					<Skeleton className="h-16 w-full" />
-				</div>
-			))}
-		</output>
-	);
-}
-
 /**
  * Inline "working" marker for buttons awaiting a server-authoritative
  * mutation (`tasks.run`, `runs.stop`); no optimistic result.

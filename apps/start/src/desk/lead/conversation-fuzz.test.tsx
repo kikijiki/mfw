@@ -9,6 +9,7 @@ import {
 	points,
 	TOKEN,
 } from "../../../../../packages/daemon/test/support/hostile";
+import { NO_POINTING, PointingContext } from "../plan/pointing";
 import { ConversationView } from "./Conversation";
 import { chatRows, type DirectionView, threadItems } from "./chatRows";
 import type { NoteReceipt } from "./noteActions";
@@ -208,6 +209,156 @@ describe(`the thread under hostile text, ${ROUNDS} seeded rounds`, () => {
 			expect(html.match(/<button[^>]*>Take it on</g)?.length ?? 0, name).toBe(
 				offers,
 			);
+			expect(html, name).not.toContain(TOKEN);
+		}
+	});
+});
+
+// ---------------------------------------------------------------------------
+// Pointing (P1.7): the owner's `about` label and the phrase links in answers.
+// ---------------------------------------------------------------------------
+
+const POINT_ROUNDS = 300;
+
+function renderPointing(h: () => string, round: number) {
+	const entries: unknown[] = [];
+	const titles = new Map<string, string>();
+	let linked = 0;
+	let withAbout = 0;
+	const n = 1 + (round % 3);
+	for (let i = 0; i < n; i++) {
+		const taskId = `T${i}`;
+		titles.set(taskId, h());
+		// An `about` that is a real ref, a ref the lead does not take, or hostile text.
+		const about = [`task:${taskId}`, "turn:01J", h(), "brain", `run:R${i}`][
+			(round + i) % 5
+		] as string;
+		if ((round + i) % 5 === 0 || (round + i) % 5 === 3 || (round + i) % 5 === 4)
+			withAbout++;
+		entries.push({
+			id: `q${i}`,
+			kind: "question",
+			at: i * 10,
+			text: h(),
+			about,
+		});
+		const ref = `task:${taskId}`;
+		// One cited link, one the answer never cited (a stale or forged ref), and hostile words in both.
+		const spans = [
+			{ text: h(), claim: "inference" },
+			{ text: h(), claim: "inference", ref },
+			{ text: h(), claim: "host-observed", ref: `task:NOT-CITED-${i}` },
+			{ text: h(), claim: "host-observed" },
+			{ text: h(), claim: "inference", ref: h() },
+			// data the server framed: a linked title, an unlinked one
+			{ text: h(), claim: "inference", ref, data: true },
+			{ text: h(), claim: "inference", data: true },
+		];
+		linked += 2;
+		entries.push({
+			id: `a${i}`,
+			kind: "answer",
+			at: i * 10 + 1,
+			questionId: `q${i}`,
+			text: h(),
+			source: "brain",
+			citations: [{ kind: "task", id: taskId }],
+			grounded: true,
+			provenance: ["owner"],
+			intent: "question",
+			spans,
+		});
+	}
+	const items = threadItems(chatRows(entries as never), [], []);
+	const html = renderToString(
+		<PointingContext.Provider
+			value={{ ...NO_POINTING, ask: () => {}, hovered: null }}
+		>
+			<ConversationView
+				project="harbor"
+				items={items}
+				earlier={0}
+				onEarlier={() => {}}
+				offline={false}
+				cannotGive={null}
+				givingId={null}
+				problem={null}
+				folded={new Set()}
+				onGive={() => {}}
+				onFold={() => {}}
+				onSeeNote={() => {}}
+				navigate={() => {}}
+				titles={{ tasks: titles, runs: new Map() }}
+			/>
+		</PointingContext.Provider>,
+	);
+	return { html, linked, withAbout, answered: n };
+}
+
+describe(`pointing under hostile text, ${POINT_ROUNDS} seeded rounds`, () => {
+	test("a title or a phrase can neither break its quotes, nor forge a link, nor a class", () => {
+		const rng = mulberry32(2718);
+		const h = () => hostileString(rng);
+		for (let round = 0; round < POINT_ROUNDS; round++) {
+			const { html, linked } = renderPointing(h, round);
+			const where = `round ${round}`;
+			checkElements(html, where);
+			const bad = Array.from(textOf(html)).filter((c) =>
+				HAS_INVISIBLE_BLOCK.test(c),
+			);
+			expect(
+				bad.map((c) => c.codePointAt(0)?.toString(16)),
+				where,
+			).toEqual([]);
+			// Every reply: no quote-like glyph in the lead's words, nor inside a frame.
+			for (const m of html.matchAll(
+				/<p class="dk-narr dk-reply">([\s\S]*?)<\/p>/g,
+			)) {
+				// The screen reader's own suffix is not between two runs on screen.
+				const body = (m[1] ?? "")
+					.replace(/<!-- -->/g, "")
+					.replace(/<span class="dk-sr">[^<]*<\/span>/g, "");
+				const frames = [
+					...body.matchAll(/<q class="dk-said">([\s\S]*?)<\/q>/g),
+				].map((f) => f[1] ?? "");
+				const outside = body.replace(/<q class="dk-said">[\s\S]*?<\/q>/g, "");
+				for (const part of [outside, ...frames]) {
+					const words = textOf(part.replace(/<[^>]*>/g, ""));
+					expect(hasQuote(words), `${where}: ${words}`).toBe(false);
+				}
+			}
+			// At most two links per answer (none when their words are nothing but invisible characters): the cited ones. The uncited ref, the forged class and the hostile ref are plain words.
+			expect(
+				html.match(/<span role="button"[^>]*class="dk-phrase"/g)?.length ?? 0,
+				where,
+			).toBeLessThanOrEqual(linked);
+			for (const m of html.matchAll(/data-ref="([^"]*)"/g))
+				expect(m[1], where).toMatch(/^task:T\d$/);
+			// no solid mark, no dashed mark: nothing here is a record
+			expect(html, where).not.toContain('data-claim="host-observed"');
+			expect(html, where).not.toContain('data-claim="agent-reported"');
+			// the "about" label: the host's words around one quoted title that holds no quote mark
+			for (const m of html.matchAll(
+				/<p class="dk-you__label">([\s\S]*?)<\/p>/g,
+			)) {
+				const label = textOf(m[1] ?? "");
+				const quoted = label.match(/about “([^”]*)”/);
+				if (quoted)
+					expect(hasQuote(quoted[1] ?? ""), `${where}: ${label}`).toBe(false);
+				expect(label, where).not.toMatch(/\n/);
+				expect(points(label), where).toBeLessThanOrEqual(120);
+			}
+		}
+	});
+
+	test("every named hostile case as the title, the words and the ref", () => {
+		for (const [name, raw] of HOSTILE) {
+			const { html, linked } = renderPointing(() => raw, 0);
+			checkElements(html, name);
+			expect(
+				html.match(/<span role="button"[^>]*class="dk-phrase"/g)?.length ?? 0,
+				name,
+			).toBeLessThanOrEqual(linked);
 			expect(html, name).not.toContain(TOKEN);
 		}
 	});

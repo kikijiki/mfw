@@ -1,3 +1,9 @@
+import {
+	PULSE_EVENTS,
+	pulseTaskOf,
+	pulseTokensOf,
+} from "@mfw/daemon/lead/pulse-events";
+
 /**
  * Which live events the plan reacts to, and how. A table, so the rule "no
  * motion without an event" is one thing to read and test.
@@ -6,6 +12,10 @@
  * `live.events` channel). A beat is a ripple on a node, a landing is the ring
  * when a task's work reached the main line on a host record, a refetch is the
  * plan being read again. Nothing here is a timer.
+ *
+ * What COUNTS as activity is `PULSE_EVENTS` (`daemon/lead/pulse-events.ts`),
+ * the same table `lead.pulse` folds the audit log with, so the past minute
+ * (the server) and the next one (this channel) are counted by one rule.
  */
 
 /** The part of a stored event the plan reads. */
@@ -20,8 +30,12 @@ export interface PlanEvent {
 export interface Reaction {
 	/** Ripple this task's node (the batcher still limits it to one per 800 ms). */
 	beat: string | null;
-	/** Count this event in the run's activity strip. */
+	/** Count this event in the run's activity strip (the run id). */
 	run: string | null;
+	/** Count this event in the card's activity (the task id). */
+	task: string | null;
+	/** The event is activity at all: it counts in the project's pulse. */
+	counted: boolean;
 	/** The host recorded this task's work reaching the main line: play the landing ring. */
 	land: string | null;
 	/** The plan's data may have changed: read it again (batched by the caller). */
@@ -48,62 +62,60 @@ export const PLAN_EVENTS: ReadonlySet<string> = new Set([
 	"brain.action",
 ]);
 
-/** Events that are a beat on the card's node (an agent did something, or something happened to the card). */
-const BEAT_EVENTS: ReadonlySet<string> = new Set([
-	"run.started",
-	"run.state_changed",
-	"run.activity_changed",
-	"run.usage_sampled",
-	"task.status_changed",
-	"task.claimed",
-]);
+/** A counted event that is NOT a ripple on the node: the landing ring is its motion. */
+const LANDS_NOT_RIPPLES: ReadonlySet<string> = new Set(["merge.completed"]);
 
-const NONE: Reaction = { beat: null, run: null, land: null, refetch: false };
+const NONE: Reaction = {
+	beat: null,
+	run: null,
+	task: null,
+	counted: false,
+	land: null,
+	refetch: false,
+};
 
-function taskOf(e: PlanEvent): string | null {
-	if (e.taskId) return e.taskId;
-	const p = e.payload as { taskId?: unknown } | null | undefined;
-	return typeof p?.taskId === "string" ? p.taskId : null;
-}
+/** Runs whose last token total is remembered (the least recently seen is forgotten first). */
+const TOKEN_RUNS_MAX = 512;
 
 /**
  * Maps events to reactions. It remembers the last token total of each run so a
- * usage sample is a beat only when the agent actually did more (the sample
+ * usage sample is activity only when the agent actually did more (the sample
  * fires on a timer; an unchanged total is silence, and silence stays still).
  */
 export class BeatMapper {
 	private readonly tokens = new Map<string, number>();
 
 	react(e: PlanEvent): Reaction {
-		const task = taskOf(e);
+		const task = pulseTaskOf(e);
 		const run = e.runId ?? null;
-		let beat: string | null = null;
-		if (BEAT_EVENTS.has(e.type) && task) {
-			if (e.type === "run.usage_sampled") {
-				const p = e.payload as
-					| { tokensIn?: number; tokensOut?: number }
-					| undefined;
-				const total = (p?.tokensIn ?? 0) + (p?.tokensOut ?? 0);
-				const key = run ?? task;
-				const before = this.tokens.get(key) ?? 0;
-				this.tokens.set(key, total);
-				if (total > before) beat = task;
-			} else beat = task;
-		}
-		const inRun = run !== null && e.type.startsWith("run.");
-		if (
-			!beat &&
-			!inRun &&
-			!PLAN_EVENTS.has(e.type) &&
-			e.type !== "run.usage_sampled"
-		)
-			return NONE;
+		const kind = PULSE_EVENTS[e.type];
+		let counted = kind !== undefined;
+		if (kind === "tokens") counted = this.rose(run ?? task, e.payload);
+		const refetch = PLAN_EVENTS.has(e.type);
+		if (!counted && !refetch) return NONE;
 		return {
-			beat,
-			run:
-				inRun && (beat !== null || e.type !== "run.usage_sampled") ? run : null,
+			beat: counted && task && !LANDS_NOT_RIPPLES.has(e.type) ? task : null,
+			run: counted ? run : null,
+			task: counted ? task : null,
+			counted,
 			land: e.type === "merge.completed" && task ? task : null,
-			refetch: PLAN_EVENTS.has(e.type),
+			refetch,
 		};
+	}
+
+	/** Did this run's token total rise since the last sample? */
+	private rose(key: string | null, payload: unknown): boolean {
+		const total = pulseTokensOf(payload);
+		if (key === null || total === null) return false;
+		// The same rule as the server's fold (`lead/pulse.ts`): a FIRST sample is not a delta, it only sets the baseline; equal or lower totals (a reset) set a new baseline and are silence.
+		const before = this.tokens.get(key);
+		this.tokens.delete(key);
+		this.tokens.set(key, total);
+		while (this.tokens.size > TOKEN_RUNS_MAX) {
+			const oldest = this.tokens.keys().next().value;
+			if (oldest === undefined) break;
+			this.tokens.delete(oldest);
+		}
+		return before !== undefined && total > before;
 	}
 }

@@ -9,14 +9,12 @@
  * `screenOf` / `hrefOf` in place of that route's own search parsing.
  */
 
-import { useRouter } from "@tanstack/react-router";
 import type { ComponentType } from "react";
 import { BoardPage } from "../../../features/board/BoardPage";
 import { DocsPage } from "../../../features/docs/DocsPage";
 import { parseDocsSplat } from "../../../features/docs/docsModel";
 import { FleetPage } from "../../../features/fleet/FleetPage";
 import { FlowPage, type FlowSearch } from "../../../features/flow/FlowPage";
-import { HomePage } from "../../../features/home/HomePage";
 import { closeNodeSearch, useDockSide } from "../../../features/inspector/dock";
 import {
 	Inspector,
@@ -26,6 +24,7 @@ import { OpenRouterGlobalPage } from "../../../features/openrouter/OpenRouterGlo
 import { RepoPage } from "../../../features/repo/RepoPage";
 import { ResourcesPage } from "../../../features/resources/ResourcesPage";
 import { RunPodGlobalPage } from "../../../features/runpod/RunPodGlobalPage";
+import { EscalationsPanel } from "../../../features/sessions/SessionCard";
 import { ProjectSettingsPage } from "../../../features/settings/ProjectSettingsPage";
 import {
 	parseSettingsTab,
@@ -48,21 +47,31 @@ type Of<K extends Screen["kind"]> = Extract<Screen, { kind: K }>;
 /** The page's own `go`: the scaffold-aware navigator, and the screen it is on. */
 function useMove(project: string) {
 	const go = useGo();
-	const router = useRouter();
 	return {
 		/** Replace this screen's search (a filter or a tab is not a place to go back to). */
 		set: (screen: Screen, replace = true) =>
 			go(hrefOf(screen, project), { replace }),
-		push: (screen: Screen) => go(hrefOf(screen, project)),
-		back: (fallback: Screen) => {
-			if (router.history.canGoBack()) router.history.back();
-			else go(hrefOf(fallback, project), { replace: true });
-		},
 	};
 }
 
+/**
+ * What the room still needs from the old Home, and no more. The needs queue,
+ * the live runs, the project headlines and "since you left" are gone (the
+ * notes are on each desk and in the pile, the runs on the desks' now rows, the
+ * story on each desk's since screen). Only the escalations stay: a session an
+ * agent raised needs an owner's resolution, and nothing rebuilt shows it yet.
+ * R2.1 builds the room's own page and deletes this body.
+ */
 function Home() {
-	return <HomePage />;
+	return (
+		<div className="flex flex-col gap-4 p-3">
+			<p style={{ color: "var(--mfw-fg-muted)" }}>
+				Every desk has its own lead, and what needs you is on its desk and in
+				the pile of notes. This page is being rebuilt.
+			</p>
+			<EscalationsPanel />
+		</div>
+	);
 }
 
 function Capacity({ screen }: { screen: Of<"capacity"> }) {
@@ -166,7 +175,6 @@ function Task({ project, screen }: BodyProps & { screen: Of<"task"> }) {
 			nodeRef={ref.task(screen.id)}
 			tab={screen.tab}
 			t={screen.t}
-			fallback={{ kind: "board", search: {} }}
 		/>
 	);
 }
@@ -185,21 +193,18 @@ function Run({ project, screen }: BodyProps & { screen: Of<"run"> }) {
 	);
 }
 
-/** The inspector as a page, for any node the old UI could open. */
+/** The inspector as a page, for any node the old UI could open. The way back is the shell's breadcrumb. */
 function NodePage({
 	project,
 	nodeRef,
 	tab,
 	t,
-	fallback,
 }: {
 	project: string;
 	nodeRef: string;
 	tab?: string;
 	t?: string;
-	fallback: Screen;
 }) {
-	const move = useMove(project);
 	return (
 		<div className="flex h-full min-h-0 flex-col">
 			<Inspector
@@ -209,7 +214,6 @@ function NodePage({
 				presentation="page"
 				tab={tab}
 				at={t}
-				onClose={() => move.back(fallback)}
 			/>
 		</div>
 	);
@@ -221,49 +225,24 @@ function Review({ project, screen }: BodyProps & { screen: Of<"review"> }) {
 			project={project}
 			nodeRef={ref.task(screen.taskId)}
 			tab="changes"
-			fallback={{ kind: "board", search: {} }}
 		/>
 	);
 }
 
 function Compare({ project, screen }: BodyProps & { screen: Of<"compare"> }) {
-	return (
-		<NodePage
-			project={project}
-			nodeRef={ref.group(screen.id)}
-			fallback={{ kind: "plan" }}
-		/>
-	);
+	return <NodePage project={project} nodeRef={ref.group(screen.id)} />;
 }
 
 function Decision({ project, screen }: BodyProps & { screen: Of<"decision"> }) {
-	return (
-		<NodePage
-			project={project}
-			nodeRef={ref.decision(screen.id)}
-			fallback={{ kind: "plan" }}
-		/>
-	);
+	return <NodePage project={project} nodeRef={ref.decision(screen.id)} />;
 }
 
 function Notebook({ project }: BodyProps) {
-	return (
-		<NodePage
-			project={project}
-			nodeRef={ref.brain()}
-			fallback={{ kind: "plan" }}
-		/>
-	);
+	return <NodePage project={project} nodeRef={ref.brain()} />;
 }
 
 function Node({ project, screen }: BodyProps & { screen: Of<"node"> }) {
-	return (
-		<NodePage
-			project={project}
-			nodeRef={screen.ref}
-			fallback={{ kind: "plan" }}
-		/>
-	);
+	return <NodePage project={project} nodeRef={screen.ref} />;
 }
 
 function Docs({ project, screen }: BodyProps & { screen: Of<"docs"> }) {

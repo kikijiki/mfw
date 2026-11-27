@@ -34,7 +34,17 @@ import { join, relative } from "node:path";
 
 const ROOT = join(import.meta.dir, "..", "..", "..");
 const DIRS = ["packages/daemon/src/lead", "apps/start/src/desk"];
-const FILES = ["packages/daemon/src/inbox.ts"];
+const FILES = [
+	"packages/daemon/src/inbox.ts",
+	// what a chat answer's words are before the owner reads them
+	"packages/daemon/src/brain-runtime/chat-answer.ts",
+	"packages/daemon/src/brain-runtime/chat-spans.ts",
+	"packages/daemon/src/brain-runtime/clip.ts",
+	"packages/daemon/src/brain-runtime/chat-fallback.ts",
+	// the stream's lifecycle: one of them writes sentences into the page by hand
+	"apps/start/src/lib/restore-guard.ts",
+	"apps/start/src/lib/live-lifecycle.ts",
+];
 
 const walk = (d: string): string[] =>
 	readdirSync(d).flatMap((n) => {
@@ -109,6 +119,16 @@ export function scan(): Hit[] {
 
 /** [file, expression, why it is safe]. The file is matched as a prefix, the expression exactly or by pattern. */
 const REVIEWED: [string, string | RegExp, string][] = [
+	[
+		"packages/daemon/src/lead/since.ts",
+		"id",
+		"a task id inside a `task:<id>` node ref on a label span; the span schema holds it to NODE_REF, and it is never drawn as text",
+	],
+	[
+		"packages/daemon/src/lead/since.ts",
+		'n === 1 ? "question" : "questions"',
+		"a host-written plural word chosen by a count",
+	],
 	[
 		"packages/daemon/src/lead/narration.ts",
 		"sp.text",
@@ -187,6 +207,26 @@ const REVIEWED: [string, string | RegExp, string][] = [
 		"the sanitizer itself, working on already-sanitised text",
 	],
 	[
+		"apps/start/src/desk/beats/engine.ts",
+		"id",
+		"the listener key `beat:<id>` / `land:<id>` of an in-memory map: never drawn, never in a sentence",
+	],
+	[
+		"apps/start/src/desk/beats/series.ts",
+		"id",
+		"the series key `run:<id>` / `task:<id>` of an in-memory ring: never drawn, never in a sentence",
+	],
+	[
+		"apps/start/src/desk/beats/useDeskBeats.ts",
+		"id",
+		"the same listener key, built for `useSyncExternalStore`: never drawn, never in a sentence",
+	],
+	[
+		"apps/start/src/desk/beats/PulseLine.tsx",
+		"label",
+		"the whose-pulse phrase: callers pass host words or deskName() of the owner's own project name, and it goes into the text equivalent only",
+	],
+	[
 		"apps/start/src/desk/lead/LeadSide.tsx",
 		"name",
 		"deskName() of the owner's own project name, never agent text",
@@ -232,6 +272,11 @@ const REVIEWED: [string, string | RegExp, string][] = [
 		"card.title, already built from sanitised pieces, spoken once to assistive tech",
 	],
 	[
+		"apps/start/src/desk/shell/crumb.ts",
+		'name.replace(/^The /, "the ")',
+		"the breadcrumb's screen name, always one of the host's own literals in NAMES: no id or title can reach it",
+	],
+	[
 		"apps/start/src/desk/shell/",
 		/^(path|key|id|screen\.id|id\.slice\(.*\))$/,
 		"route parameters, URLs and DOM ids: addresses, not sentences",
@@ -255,6 +300,11 @@ const REVIEWED: [string, string | RegExp, string][] = [
 	// ---- the conversation (apps/start/src/desk/lead: chatRows, Conversation): every drawn string goes through the sanitizer (sanitizeBlock, sanitizeData, quoteData) ----
 	[
 		"apps/start/src/desk/lead/chatRows.ts",
+		"last.text",
+		"cutParts adds the ellipsis to the last of parts that answerParts already put through neutralizeRun; capGuarded chose the cut",
+	],
+	[
+		"apps/start/src/desk/lead/chatRows.ts",
 		/^(row|direction|receipt)\.id$/,
 		"list keys of the thread's items, never drawn",
 	],
@@ -269,11 +319,54 @@ const REVIEWED: [string, string | RegExp, string][] = [
 		"React keys of an answer's citations (the drawn label is citationLink's sanitised one)",
 	],
 
+	[
+		"packages/daemon/src/lead/spend.ts",
+		"id",
+		"isId composes `run:<id>` only to put an id through the node ref grammar; never drawn",
+	],
+
+	// ---- what a chat answer says (brain-runtime/chat-spans, chat-fallback) ----
+	[
+		"packages/daemon/src/brain-runtime/chat-spans.ts",
+		"c.id",
+		"a citation's id inside a `kind:id` ref that NODE_REF and parseNodeRef must accept; never drawn",
+	],
+	[
+		"packages/daemon/src/brain-runtime/chat-spans.ts",
+		"s.text",
+		"composeAnswer sets a DATA span between the host's own quotes; the span was cut from text with no quote mark in it (sanitizeData in chat-answer, or the host's records answer)",
+	],
+	[
+		"packages/daemon/src/brain-runtime/chat-fallback.ts",
+		/^idText\((r\.id|String\(d\.action \?\? d\.kind\))\)$/,
+		"idText is sanitizeData: an id or a host enum with no quote mark or hidden character",
+	],
+	[
+		"packages/daemon/src/brain-runtime/chat-fallback.ts",
+		/^quoted\((i\.title|b\.key)\)$/,
+		"quoted is quoteData between the host's own curly quotes, which the datum cannot hold",
+	],
+	[
+		"packages/daemon/src/brain-runtime/chat-fallback.ts",
+		/^(d\.id|c\.id)$/,
+		"a decision's integer id in a records line, and a citation key used only to drop duplicates",
+	],
+	[
+		"packages/daemon/src/brain-runtime/chat-fallback.ts",
+		/^(why|text)$/,
+		"the fallback's own host-written reason line joined to the records answer built above",
+	],
+
 	// ---- the plan screen (apps/start/src/desk/plan): every agent-written string goes through data.tsx (quoteData) ----
 	[
 		"apps/start/src/desk/plan/data.tsx",
 		"dataTitle(raw, max)",
 		"this IS the sanitizer call: `said` wraps dataTitle (quoteData) in quotation marks, and the data has none",
+	],
+	[
+		"apps/start/src/desk/plan/planView.ts",
+		/^title\[(0|title\.length - 1)\] \?\? ""$/,
+		"nodeLabel putting the host's own quotation marks round the lines wrapTitle cut from nodeName's sanitised title, which holds none",
 	],
 	[
 		"apps/start/src/desk/plan/planView.ts",
@@ -336,9 +429,100 @@ const REVIEWED: [string, string | RegExp, string][] = [
 		"layout coordinates (numbers) inside SVG path data and transforms",
 	],
 	[
+		"apps/start/src/desk/lead/aboutLabel.ts",
+		"said(title, TITLE_CHARS)",
+		"`said` is quoteData inside curly quotes: sanitised, guarded, capped and with no quote mark of its own, so a title cannot close its frame",
+	],
+	[
+		"apps/start/src/desk/plan/AskAbout.tsx",
+		"said(name)",
+		"`said` is quoteData inside curly quotes (see aboutLabel.ts); the quoted name is only in an aria-label",
+	],
+	[
+		"apps/start/src/desk/lead/aboutLabel.ts",
+		"parsed.id",
+		"after parseAboutRef the id of a decision is a safe integer; the only id this file draws, in 'decision 12'. Task, run and group ids are never drawn",
+	],
+	[
+		"apps/start/src/desk/lead/screenTurn.ts",
+		"c.id",
+		"a citation's id composed into a `kind:id` ref that parseAboutRef must accept before anything uses it; never drawn",
+	],
+	[
+		"apps/start/src/desk/lead/chatRows.ts",
+		/^(c\.id|turn\.id)$/,
+		"a citation's id composed into a `kind:id` ref compared with a span's ref and parsed by parseAboutRef, and a React key; never drawn",
+	],
+	[
+		"apps/start/src/desk/plan/pointing.ts",
+		"id",
+		"a plan node's host id composed into `task:<id>`, a ref that every consumer parses (parseAboutRef) before use; never drawn",
+	],
+	[
+		"apps/start/src/desk/plan/NowRow.tsx",
+		"run.taskId",
+		"a host task id composed into `task:<id>` for AskAbout, which parses it (parseAboutRef) and draws nothing for an invalid one; never drawn",
+	],
+	[
 		"apps/start/src/desk/plan/testing.ts",
 		"id",
 		"test builders: a node id inside a fixture's fold id and run id; never rendered by the app",
+	],
+
+	// ---- the task screen (apps/start/src/desk/screens/task): every agent-written string goes through data.tsx (quoteData) ----
+	[
+		"apps/start/src/desk/screens/task/taskView.ts",
+		'dataLabel(status, 40) || "another column"',
+		"statusPhrase: a custom column's name, through the shared sanitizer, set inside quotation marks; a known status is the host's word",
+	],
+	[
+		"apps/start/src/desk/screens/task/taskView.ts",
+		'dataLabel(task.id, 60) || "card"',
+		"the board's own card id, through the shared sanitizer, in the head's kicker",
+	],
+	[
+		"apps/start/src/desk/screens/task/TaskScreen.tsx",
+		/^dataLabel\((p\.title|e\.title|l), \d+\)( \|\| (p|e)\.id)?$/,
+		"each is the shared sanitizer's output, set inside real quotation marks: an aria-label ('Open “…”') or a label in the meta line",
+	],
+	[
+		"apps/start/src/desk/screens/task/TaskScreen.tsx",
+		"task.id",
+		"the card's own id inside a `task:<id>` node ref (a link address and the about-chip's grammar), never drawn as a sentence",
+	],
+
+	// ---- lead.task (packages/daemon/src/lead/task.ts) ----
+	[
+		"packages/daemon/src/lead/task.ts",
+		"cut.trimEnd()",
+		"u() only shortens text that every caller has already sanitised (sanitizeLabel, sanitizeData, quoteData, clip) so it fits the schema's UTF-16 caps",
+	],
+	[
+		"packages/daemon/src/lead/task.ts",
+		"rc.text",
+		"the text renderClaim itself returns: the strong word (only with a host backing) or its weakened form",
+	],
+	[
+		"packages/daemon/src/lead/task.ts",
+		/^(newestLive\.id|i\.verify\.runId|r\.id)$/,
+		"run ids from the run table inside a `run:<id>` ref, which fact() drops unless NODE_REF accepts it",
+	],
+
+	// ---- lead.spend (packages/daemon/src/lead/spend.ts, spend-source.ts) ----
+	[
+		"packages/daemon/src/lead/spend.ts",
+		/^(r|t|a|b)\.(taskId|accountKey)$/,
+		"Map keys joining a desk name and a card id (or a provider key) with a NUL to tell cards of two desks apart; never drawn: the labels that are drawn come out of quoteData/sanitizeData in buildSpend",
+	],
+	[
+		"packages/daemon/src/lead/spend-source.ts",
+		/^(spendLedger\.taskId|r\.source|kind|r\.accountKey|p\.src\.name|id)$/,
+		"a SQL column reference, or a Map key made from ledger fields and a desk name joined with a NUL: grouping keys inside the reader, never drawn; buildSpend sanitises every label it sends",
+	],
+	[
+		"apps/start/src/desk/screens/spend/SpendScreen.tsx",
+		/^(a\.key|t\.taskId|r\.runId)$/,
+		"React `key` attributes (a row's identity in its list): never drawn, never in a sentence; the label of each row goes through dataLabel/dataTitle into a quote frame",
 	],
 ];
 

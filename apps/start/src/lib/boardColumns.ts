@@ -1,7 +1,8 @@
 /**
  * BOARD column collapse state. Per device, per project, in localStorage (like
- * lib/seen.ts and the live resume cursor in lib/live.ts); the daemon does not
- * need it.
+ * the live resume cursor in lib/live.ts); the daemon does not need it. (The
+ * since-you-left marker used to live beside these; it is the server's now,
+ * see lib/seen.ts.)
  */
 
 const KEY_PREFIX = "mfw:v2:board:collapsed:";

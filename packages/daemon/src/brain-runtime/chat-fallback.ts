@@ -3,6 +3,7 @@ import { decisions } from "@mfw/db/schema";
 import { and, desc, eq, gte } from "drizzle-orm";
 import { classifyRunFailure } from "../failure-class.ts";
 import { countLanded } from "../headlines.ts";
+import { quoteData, sanitizeData } from "../lead/quote-data.ts";
 import { startOfLocalDay } from "../project-summary.ts";
 import type { RunRegistry, RunRow } from "../run-registry.ts";
 import type { ChatFallbackReason } from "./chat-thread.ts";
@@ -106,20 +107,23 @@ const LIVE = ["starting", "running", "ended", "finalizing"] as const;
 const LIST = 5;
 const DAY = 86_400_000;
 
-/** Agent-authored text, shown as a quote on one short line. */
+/**
+ * Text someone else wrote, as one datum: sanitised (so it holds no quote mark
+ * of any kind) and set between the host's own curly quotes. `chat-answer.ts`
+ * reads the pairs back and the screen draws each in a frame.
+ */
 function quoted(s: string): string {
-	const line = s
-		.replace(/\s+/gu, " ")
-		.replace(/[\p{Cc}\p{Cf}]/gu, "")
-		.trim();
-	return `"${line.length > 80 ? `${line.slice(0, 80)}…` : line}"`;
+	return `“${quoteData(s, 80, "host") || "(untitled)"}”`;
 }
+
+/** An id in a records line: no character of it can open a frame or hide. */
+const idText = (id: string) => sanitizeData(id, 80);
 
 const plural = (n: number, one: string, many = `${one}s`) =>
 	`${n} ${n === 1 ? one : many}`;
 
 function runLine(r: RunRow, tail: string): string {
-	return `- ${r.id}${r.taskId ? ` (${r.taskId})` : ""}: ${tail}`;
+	return `- ${idText(r.id)}${r.taskId ? ` (${idText(r.taskId)})` : ""}: ${tail}`;
 }
 
 function runCites(rows: readonly RunRow[]): ChatCitation[] {
@@ -239,7 +243,7 @@ async function today(s: FallbackSources): Promise<Body> {
 			`Today: ${plural(landed, "merge")} landed, ${plural(rows.length, "brain decision")}.`,
 			...shown.map(
 				(d) =>
-					`- decision ${d.id}: ${d.action ?? d.kind}${d.taskId ? ` on ${d.taskId}` : ""}`,
+					`- decision ${d.id}: ${idText(String(d.action ?? d.kind))}${d.taskId ? ` on ${idText(d.taskId)}` : ""}`,
 			),
 			...more(rows.length),
 		].join("\n"),
@@ -263,7 +267,9 @@ async function spend(s: FallbackSources): Promise<Body> {
 			`Reported spend in the last 24 hours: agents $${agent.usd.toFixed(2)}, brain $${brain.usd.toFixed(2)}. Runs that reported no cost are not in these totals.`,
 			...c.budgets
 				.slice(0, LIST)
-				.map((b) => `- budget ${b.key}: ${b.used} of ${b.limit} ${b.unit}`),
+				.map(
+					(b) => `- budget ${quoted(b.key)}: ${b.used} of ${b.limit} ${b.unit}`,
+				),
 			...(chat
 				? [
 						`Chat, all projects: ${plural(chat.turns, "turn")}, ${chat.tokens} tokens counted or reserved.`,
@@ -276,7 +282,7 @@ async function spend(s: FallbackSources): Promise<Body> {
 }
 
 const CANNOT =
-	"I can't answer that from the records. I can tell you what is running, what needs you, what failed recently, what was done today, and spend.";
+	"I can't answer that from the records. I can tell you what is running, what needs you, what failed recently, what happened today, and spend.";
 
 /** Answer from the records. A source that fails is reported, never guessed around. */
 export async function fallbackAnswer(

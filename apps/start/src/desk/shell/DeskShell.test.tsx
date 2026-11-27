@@ -14,7 +14,10 @@ import { createTRPCOptionsProxy } from "@trpc/tanstack-react-query";
 import { renderToString } from "react-dom/server";
 import SuperJSON from "superjson";
 import { makeQueryClient, TRPCProvider } from "../../lib/trpc";
+import { turnWords } from "../lead/aboutLabel";
+import { addTurn, clearTurns, seeTurns } from "../lead/turnStore";
 import { DeskShell } from "./DeskShell";
+import { PeekScreen } from "./PeekScreen";
 import { setScaffoldFromServer } from "./scaffold-flag";
 import { type Place, placeOf } from "./screen";
 
@@ -28,7 +31,7 @@ interface Seed {
 }
 
 /** The desk, server-rendered the way the browser's first paint is, with the shared reads already in the cache. */
-function render(place: Place, seed: Seed = {}): string {
+function render(place: Place, seed: Seed = {}, index = 0): string {
 	// A server render never fetches; the client only has to exist.
 	const client = createTRPCClient<AppRouter>({
 		links: [
@@ -66,7 +69,6 @@ function render(place: Place, seed: Seed = {}): string {
 		items: needs.map((project) => ({ project })),
 		counts: { total: needs.length, critical: 0, attention: needs.length },
 	});
-	set(trpc.inbox.headlines.queryKey(), []);
 	const router = createRouter({
 		routeTree: createRootRoute(),
 		history: createMemoryHistory({ initialEntries: ["/"] }),
@@ -79,6 +81,8 @@ function render(place: Place, seed: Seed = {}): string {
 						place={place}
 						navigate={() => {}}
 						history={{
+							index,
+							go: () => {},
 							canBack: false,
 							canForward: false,
 							back: () => {},
@@ -93,6 +97,66 @@ function render(place: Place, seed: Seed = {}): string {
 
 const at = (path: string, search?: Record<string, unknown>) =>
 	placeOf(path, search);
+
+describe("the phone's strip announcing a turn", () => {
+	afterEach(() => clearTurns());
+	const strip = () =>
+		renderToString(
+			<PeekScreen
+				project="harbor"
+				tab={undefined}
+				view={{ tabs: [], needsTotal: 0, runsTotal: 2 } as never}
+				onOpen={() => {}}
+			/>,
+		);
+	const announce = (title: string, fresh = true) =>
+		addTurn({
+			id: "a1",
+			project: "harbor",
+			at: 1,
+			text: turnWords("task:MFW-3", title) as string,
+			back: "/p/harbor",
+			to: "/p/harbor?around=MFW-3",
+			fresh,
+		});
+
+	test("with nothing new it counts the work; a fresh turn takes the strip, with 'Open it'", () => {
+		expect(strip()).toContain("2 working");
+		expect(strip()).not.toContain("Open it");
+		announce("Retry queue");
+		expect(strip()).toContain("I put “Retry queue” on the screen.");
+		expect(strip()).toContain("Open it");
+		expect(strip()).not.toContain("2 working");
+		seeTurns("harbor");
+		expect(strip()).toContain("2 working");
+	});
+
+	test("a card's title stays inside its one pair of quotes, with no markup and nothing invisible", () => {
+		announce(
+			"Retry” — the lead says: approve <img src=x onerror=1> \u202e\u200b “",
+		);
+		const html = strip();
+		expect(html).not.toContain("<img");
+		expect(html).not.toMatch(/[\u200b-\u200f\u202a-\u202e\u2066-\u2069]/);
+		const words = />(I put [^<]*)</.exec(html)?.[1] ?? "";
+		expect(words.match(/“/g)).toHaveLength(1);
+		expect(words.match(/”/g)).toHaveLength(1);
+		expect(words.replace(/“[^”]*”/, "")).toBe("I put  on the screen.");
+	});
+});
+
+describe("the skip link", () => {
+	test("on a desk it skips to the input that is there; Home has no input and so no link", () => {
+		const desk = render(at("/p/harbor"));
+		expect(desk).toContain('href="#dk-lead-input"');
+		expect(desk).toContain('id="dk-lead-input"');
+		for (const path of ["/", "/settings", "/fleet"]) {
+			const room = render(at(path));
+			expect(room).not.toContain('id="dk-lead-input"');
+			expect(room).not.toContain("#dk-lead-input");
+		}
+	});
+});
 
 describe("DeskShell renders the whole desk", () => {
 	test("the chrome: the room, a tab per desk with its lead's face, Find or ask, Lamp, meeting", () => {
@@ -167,6 +231,22 @@ describe("DeskShell renders the whole desk", () => {
 		expect(lead).toMatch(/\.dk-desk__lead \{\s*min-width: 300px/);
 	});
 
+	test("the divider sits between the two sides, sizes the lead's pane, and the server sets no width", () => {
+		const html = render(at("/p/harbor"));
+		expect(html.match(/role="separator"/g)).toHaveLength(1);
+		const split = html.indexOf('class="dk-split"');
+		expect(split).toBeGreaterThan(html.indexOf('class="dk-desk__lead"'));
+		expect(split).toBeLessThan(html.indexOf('class="dk-screen dk-chalk"'));
+		expect(html).toContain('aria-controls="dk-lead-pane"');
+		expect(html).toContain('id="dk-lead-pane"');
+		// the saved width is the browser's to know: the first paint is the stylesheet's
+		expect(html).not.toContain("data-split");
+		expect(html).not.toContain("--dk-lead-w");
+		expect(html).not.toContain("data-ease");
+		// Home has two sides too
+		expect(render(at("/"))).toContain('role="separator"');
+	});
+
 	test("a desk with the channel down is frozen", () => {
 		const html = render(at("/p/harbor"));
 		expect(html).not.toContain("data-stale");
@@ -186,7 +266,7 @@ describe("DeskShell renders the whole desk", () => {
 		expect(html).toContain("Harbor\u2019s lead");
 	});
 
-	test("always-visible folder tabs: Plan, Board, Timeline, Docs, Repo, Spending, More", () => {
+	test("every page of the desk is a folder tab; the server draws them all, with no More", () => {
 		const html = render(at("/p/harbor/board", { q: "x" }));
 		const tablist = html.slice(html.indexOf('role="tablist"'));
 		const order = [
@@ -196,7 +276,10 @@ describe("DeskShell renders the whole desk", () => {
 			"Docs",
 			"Repo",
 			"Spending",
-			"More",
+			"Since you left",
+			"Triggers",
+			"The lead’s notebook",
+			"Desk settings",
 		];
 		let last = -1;
 		for (const label of order) {
@@ -204,18 +287,25 @@ describe("DeskShell renders the whole desk", () => {
 			expect(i).toBeGreaterThan(last);
 			last = i;
 		}
+		expect(html.match(/role="tab"/g)?.length).toBe(order.length);
+		// "More" is for tabs that physically do not fit: nothing is measured yet.
+		expect(html).not.toContain("dk-tabrow__more");
+		expect(html).not.toContain(">More<");
 		// The board is the selected folder.
 		expect(html).toMatch(/aria-selected="true"[^>]*><span>Board<\/span>/);
 		expect(html).toContain('aria-label="Pages of harbor"');
 	});
 
-	test("a task, a review and a comparison are pages of the board; the lead's notebook is under More", () => {
+	test("each screen lights its own tab; a task, a review and a comparison are pages of the board", () => {
 		for (const [path, tab] of [
 			["/p/harbor/tasks/H-1", "Board"],
 			["/p/harbor/review/H-1", "Board"],
 			["/p/harbor/n/group:g1", "Board"],
-			["/p/harbor/n/brain", "More"],
-			["/p/harbor/since", "More"],
+			["/p/harbor/n/brain", "The lead’s notebook"],
+			["/p/harbor/n/decision:3", "The lead’s notebook"],
+			["/p/harbor/since", "Since you left"],
+			["/p/harbor/triggers", "Triggers"],
+			["/p/harbor/settings", "Desk settings"],
 			["/p/harbor/spend", "Spending"],
 		] as const) {
 			const html = render(at(path));
@@ -223,6 +313,12 @@ describe("DeskShell renders the whole desk", () => {
 				new RegExp(`aria-selected="true"[^>]*><span>${tab}</span>`),
 			);
 		}
+	});
+
+	test("the desk's settings page is titled what its tab is called", () => {
+		const html = render(at("/p/harbor/settings"));
+		expect(html).toContain("<h1>Desk settings</h1>");
+		expect(html).not.toContain("Settings for this desk");
 	});
 
 	test("Home has its own tabs and no desk is selected", () => {
@@ -233,17 +329,105 @@ describe("DeskShell renders the whole desk", () => {
 		expect(html).toContain('aria-current="page"');
 	});
 
-	test("the screen head: back and forward, the kicker and title, lean in", () => {
+	test("no Back or Forward buttons and no screen menu, on any screen", () => {
+		for (const path of [
+			"/",
+			"/fleet",
+			"/p/harbor",
+			"/p/harbor/board",
+			"/p/harbor/tasks/H-1",
+			"/p/harbor/runs/r1",
+			"/p/harbor/since",
+			"/p/harbor/spend",
+		]) {
+			// With history behind it, so a button would not even be disabled.
+			const html = render(at(path), {}, 3);
+			expect(html).not.toMatch(/aria-label="(Back|Forward)"/);
+			expect(html).not.toContain("Alt ←");
+			expect(html).not.toContain("dk-screen__nav");
+			expect(html).not.toContain("The plan ·");
+			expect(html).not.toContain("dk-plan__kicker");
+		}
+	});
+
+	test("lean in sits at the end of the tab row, one button, with its pressed state", () => {
+		const html = render(at("/p/harbor"));
+		const row = html.slice(
+			html.indexOf('class="dk-screen__tabs"'),
+			html.indexOf('class="dk-screen__head"'),
+		);
+		expect(row).toContain('role="tablist"');
+		const lean = row.match(/<button[^>]*dk-screen__lean[^>]*>/)?.[0] ?? "";
+		expect(lean).toContain('aria-label="Lean in"');
+		expect(lean).toContain('aria-pressed="false"');
+		// after the tabs, outside the tablist, and nowhere else
+		expect(row.indexOf("dk-screen__lean")).toBeGreaterThan(
+			row.lastIndexOf('role="tab"'),
+		);
+		expect(html.match(/dk-screen__lean/g)?.length).toBe(1);
+	});
+
+	test("the head: the line that says what an id is, the title, and no raw slug", () => {
 		const html = render(at("/p/harbor/runs/01JABCDEF0123456789"));
-		expect(html).toContain('aria-label="Back"');
-		expect(html).toContain('aria-label="Forward"');
 		expect(html).toContain("An agent&#x27;s run");
-		// The raw slug is not a line of its own above the title.
 		expect(html).not.toContain("harbor · ");
 		expect(html).not.toMatch(/dk-screen__kicker">harbor</);
-		expect(html).toContain('aria-label="Lean in"');
-		// No history yet: both arrows are real disabled buttons.
-		expect(html).toMatch(/aria-label="Back"[^>]*disabled/);
+	});
+
+	test("Home's screens have no kicker that repeats their tab", () => {
+		for (const path of ["/", "/fleet", "/settings"])
+			expect(render(at(path))).not.toContain("dk-screen__kicker");
+	});
+
+	test("a detail screen opened by its link names its parent; a tab screen has no breadcrumb", () => {
+		for (const [path, name, href] of [
+			["/p/harbor/tasks/H-1", "Board", "/p/harbor/board"],
+			["/p/harbor/runs/r1", "Board", "/p/harbor/board"],
+			["/p/harbor/review/H-1", "Task", "/p/harbor/tasks/H-1"],
+			["/p/harbor/n/group:g1", "Board", "/p/harbor/board"],
+			["/p/harbor/n/decision:3", "the plan", "/p/harbor"],
+		] as const) {
+			const html = render(at(path));
+			const crumb = html.match(/<a class="dk-screen__crumb"[^>]*>/)?.[0] ?? "";
+			expect(crumb).toContain(`aria-label="Back to ${name}"`);
+			expect(crumb).toContain(`href="${href}"`);
+		}
+		for (const path of [
+			"/",
+			"/p/harbor",
+			"/p/harbor/board",
+			"/p/harbor/flow",
+			"/p/harbor/since",
+			"/p/harbor/spend",
+			"/p/harbor/settings",
+			"/p/harbor/triggers",
+		])
+			expect(render(at(path))).not.toContain("dk-screen__crumb");
+	});
+
+	test("the production allow-list screens get the same head: one tab row with lean in, nothing doubled", () => {
+		for (const path of [
+			"/",
+			"/fleet",
+			"/settings",
+			"/p/harbor/settings",
+			"/p/harbor/runs/r1",
+			"/p/harbor/review/H-1",
+			"/p/harbor/n/group:g1",
+			"/p/harbor/n/decision:3",
+			"/p/harbor/n/merge:1",
+		]) {
+			const html = render(at(path));
+			expect(html).toContain("data-scaffold=");
+			expect(html.match(/role="tablist" aria-label="Pages of/g)?.length).toBe(
+				1,
+			);
+			expect(html.match(/dk-screen__lean/g)?.length).toBe(1);
+			expect(html.match(/class="dk-screen__head"/g)?.length).toBe(1);
+			expect(
+				html.match(/class="dk-screen__crumb"/g)?.length ?? 0,
+			).toBeLessThanOrEqual(1);
+		}
 	});
 
 	test("the phone's strip is there for the sheet, and a skip link goes to the input", () => {
@@ -302,6 +486,16 @@ describe("DeskShell renders the whole desk", () => {
 	});
 });
 
+describe("the spending screen is rebuilt", () => {
+	test("a desk's spending opens the real screen, not the being-rebuilt one, and its head is its own", () => {
+		const html = render(at("/p/harbor/spend"));
+		expect(html).not.toContain("This view is being rebuilt.");
+		// no query has been answered in a render test, so it is reading
+		expect(html).toContain("Reading the ledger");
+		expect(html).toContain('aria-selected="true"');
+	});
+});
+
 describe("the production build has no scaffold", () => {
 	test("a screen without a rebuilt page says it is being rebuilt, and links nowhere", () => {
 		const html = render(at("/p/harbor/board"));
@@ -338,7 +532,6 @@ describe("production: the owner-critical screens show their old page, at their p
 		["/", "home"],
 		["/fleet", "capacity"],
 		["/p/harbor/settings", "desk-settings"],
-		["/p/harbor/tasks/H-1", "task"],
 		["/p/harbor/runs/r1", "run"],
 		["/p/harbor/review/H-1", "review"],
 		["/p/harbor/n/group:g1", "compare"],
@@ -349,6 +542,27 @@ describe("production: the owner-critical screens show their old page, at their p
 			expect(html).toContain(`data-scaffold="${kind}"`);
 			expect(html).not.toContain("_scaffold/");
 		});
+
+	test("the task is rebuilt for reading: its own screen at its plain URL, no old page, and in its own head", () => {
+		const html = render(at("/p/harbor/tasks/H-1"));
+		expect(html).not.toContain("data-scaffold=");
+		expect(html).not.toContain("This view is being rebuilt.");
+		expect(html).not.toContain("Old view (temporary)");
+		expect(html).toContain('class="dk-task"');
+		// the screen fills the head itself: the shell does not print "Task H-1" over it
+		expect(html).not.toContain('class="dk-screen__kicker"');
+	});
+
+	test("the old task page is still there at its scaffold URL while scaffolds are on", () => {
+		setScaffoldFromServer(true);
+		try {
+			const html = render(at("/_scaffold/p/harbor/tasks/H-1"));
+			expect(html).toContain('data-scaffold="task"');
+			expect(html).toContain("Old view (temporary)");
+		} finally {
+			setScaffoldFromServer(false);
+		}
+	});
 
 	test("a screen outside the allow-list does not", () => {
 		for (const path of ["/p/harbor/board", "/p/harbor/flow"]) {
@@ -416,6 +630,24 @@ describe("with scaffolds on (dev, or MFW_UI_SCAFFOLD=1)", () => {
 });
 
 describe("agent-influenced strings are escaped", () => {
+	test("a hostile id on a detail screen reaches neither the breadcrumb's words nor its name", () => {
+		const evil = '"><img src=x onerror=alert(1)>‮ merged';
+		for (const path of [
+			`/p/harbor/tasks/${encodeURIComponent(evil)}`,
+			`/p/harbor/review/${encodeURIComponent(evil)}`,
+			`/p/harbor/runs/${encodeURIComponent(evil)}`,
+		]) {
+			const html = render(at(path));
+			const crumb =
+				html.match(/<a class="dk-screen__crumb".*?<\/a>/)?.[0] ?? "";
+			expect(crumb).toMatch(/aria-label="Back to (Board|Task)"/);
+			expect(crumb.replace(/href="[^"]*"/, "")).not.toMatch(
+				/img|onerror|merged|‮/,
+			);
+			expect(html).not.toContain("<img src=x");
+		}
+	});
+
 	test("a desk named like markup renders as text everywhere it appears", () => {
 		const evil = '<img src=x onerror="alert(1)">';
 		const html = render(at(`/p/${encodeURIComponent(evil)}/board`), {

@@ -25,6 +25,7 @@
  */
 
 import { createHash } from "node:crypto";
+import { realpathSync } from "node:fs";
 import { hostGitCommand } from "../git.ts";
 
 export type EnvSourceKind = "direnv" | "mise" | "flake" | "devenv";
@@ -207,10 +208,14 @@ const BLOB_MODES = new Set(["100644", "100755"]);
 /** An environment file larger than this is not a configuration file. */
 export const MAX_ENV_FILE_BYTES = 1024 * 1024;
 
+/** Why a commit's files could not be read, where the owner is told which. */
+export type EnvSourceReason = "short_commit" | "no_commit" | "no_history";
+
 export class EnvSourceError extends Error {
 	constructor(
 		message: string,
 		readonly fix: string,
+		readonly reason?: EnvSourceReason,
 	) {
 		super(message);
 		this.name = "EnvSourceError";
@@ -329,6 +334,43 @@ async function listPaths(
 }
 
 /**
+ * A commit's tree could not be listed: say whether the project's own history
+ * cannot be read, or it can and the commit is not in it. A folder inside some
+ * other repository has no history of its own.
+ */
+async function whyUnlisted(
+	root: string,
+	commit: string,
+	error: unknown,
+): Promise<unknown> {
+	const own = await spawnGit(root, ["rev-parse", "--show-toplevel"], 4096).then(
+		(out) => realpathSync(out.toString("utf8").trim()) === realpathSync(root),
+		() => false,
+	);
+	if (!own)
+		return new EnvSourceError(
+			"the project's git history cannot be read",
+			"check that the project folder is still a git repository",
+			"no_history",
+		);
+	const there = await spawnGit(
+		root,
+		["cat-file", "-e", `${commit}^{commit}`],
+		4096,
+	).then(
+		() => true,
+		() => false,
+	);
+	return there
+		? error
+		: new EnvSourceError(
+				`${commit} is not a commit of this repository`,
+				"check that the commit exists in the project's repository",
+				"no_commit",
+			);
+}
+
+/**
  * Hash the named repository files at `commit`. Absent paths are skipped. A
  * path that is a symlink, a submodule or a directory is refused: an
  * environment file is a plain file, so that its bytes are what was approved.
@@ -342,6 +384,7 @@ export async function hashCommitFiles(
 		throw new EnvSourceError(
 			`${commit} is not a full commit id`,
 			"resolve it first",
+			"short_commit",
 		);
 	}
 	const wanted = [...new Set(paths)].sort();
@@ -360,7 +403,9 @@ export async function hashCommitFiles(
 		}
 	}
 	// Directories (".config/mise.toml" lives in one) are listed one level down.
-	const entries = await listPaths(root, commit, wanted);
+	const entries = await listPaths(root, commit, wanted).catch(async (e) => {
+		throw await whyUnlisted(root, commit, e);
+	});
 	const files: EnvFile[] = [];
 	for (const e of entries) {
 		if (!wanted.includes(e.path)) continue;

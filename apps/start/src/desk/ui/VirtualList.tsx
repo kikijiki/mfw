@@ -12,14 +12,7 @@ import {
 } from "react";
 
 import { cn } from "~/lib/utils";
-import {
-	type Anchor,
-	anchorAt,
-	anchorTop,
-	atBottom,
-	FOLLOW_SLACK_PX,
-	followTarget,
-} from "./follow";
+import { atBottom, FollowPin } from "./follow";
 
 /**
  * Windowing list for multi-megabyte logs. Hand-rolled: rows have unknown
@@ -68,11 +61,8 @@ export function VirtualList<T>({
 	const [measureVersion, setMeasureVersion] = useState(0);
 	const [scrollTop, setScrollTop] = useState(0);
 	const [viewport, setViewport] = useState(600);
-	// Whether the view is at the end RIGHT NOW, set synchronously by every scroll event (not a frame later), so rows measured after the reader scrolled up can never snap them back.
-	const atEnd = useRef(true);
-	const anchor = useRef<Anchor | null>(null);
-	const keysRef = useRef<(string | number)[]>([]);
-	const offsetsRef = useRef<ArrayLike<number>>([0]);
+	// Every decision about where the view goes (`follow.ts`, tested without a browser). Told of a scroll synchronously, not a frame later.
+	const [follow] = useState(() => new FollowPin());
 
 	// Offsets[i] is the top of item i; offsets[n] is the total height.
 	// biome-ignore lint/correctness/useExhaustiveDependencies: heights live in a ref; measureVersion IS the signal that they changed
@@ -100,14 +90,10 @@ export function VirtualList<T>({
 		const read = () => {
 			frame = 0;
 			setScrollTop(el.scrollTop);
-			onPinnedChange?.(atEnd.current);
+			onPinnedChange?.(follow.following);
 		};
 		const onScroll = () => {
-			atEnd.current = atBottom(el);
-			// The line being read, kept current on every scroll so a later change above it can be undone.
-			anchor.current = atEnd.current
-				? null
-				: anchorAt(keysRef.current, offsetsRef.current, el.scrollTop);
+			follow.scrolled(el);
 			if (frame) return;
 			frame = requestAnimationFrame(read);
 		};
@@ -122,7 +108,7 @@ export function VirtualList<T>({
 			if (frame) cancelAnimationFrame(frame);
 			ro.disconnect();
 		};
-	}, [onPinnedChange]);
+	}, [onPinnedChange, follow]);
 
 	// --- visible range -------------------------------------------------------
 	const [start, end] = useMemo(() => {
@@ -157,28 +143,15 @@ export function VirtualList<T>({
 	useLayoutEffect(() => {
 		if (!pinned) return;
 		const el = scrollRef.current;
-		if (!el) return;
-		el.scrollTop = el.scrollHeight;
-		atEnd.current = true;
-	}, [pinned]);
+		if (el) follow.pin(el);
+	}, [pinned, follow]);
 
 	// biome-ignore lint/correctness/useExhaustiveDependencies: run whenever the content or its measured height changes
 	useLayoutEffect(() => {
 		const el = scrollRef.current;
 		if (!el) return;
 		const keys = items.map((item, i) => itemKey(item, i));
-		keysRef.current = keys;
-		offsetsRef.current = offsets;
-		const target = followTarget(pinned && atEnd.current, el);
-		if (target !== null) {
-			el.scrollTop = target;
-		} else if (anchor.current) {
-			const top = anchorTop(anchor.current, keys, offsets);
-			if (top !== null && Math.abs(el.scrollTop - top) > 1) el.scrollTop = top;
-		}
-		anchor.current = atEnd.current
-			? null
-			: anchorAt(keys, offsets, el.scrollTop);
+		follow.content(el, pinned, keys, offsets);
 	}, [pinned, items, total, offsets]);
 
 	useImperativeHandle(
@@ -189,30 +162,21 @@ export function VirtualList<T>({
 				if (!el) return;
 				const top =
 					offsets[Math.max(0, Math.min(index, items.length - 1))] ?? 0;
-				el.scrollTop =
-					align === "center" ? Math.max(0, top - el.clientHeight / 2) : top;
-				atEnd.current = atBottom(el);
-				anchor.current = atEnd.current
-					? null
-					: anchorAt(keysRef.current, offsetsRef.current, el.scrollTop);
+				follow.jumpTo(
+					el,
+					align === "center" ? Math.max(0, top - el.clientHeight / 2) : top,
+				);
 			},
 			scrollToBottom: () => {
 				const el = scrollRef.current;
-				if (!el) return;
-				// Said now, not when the scroll event arrives a frame later: a re-render in between must not put the old line back.
-				atEnd.current = true;
-				anchor.current = null;
-				el.scrollTop = el.scrollHeight;
+				if (el) follow.jumpToEnd(el);
 			},
 			isPinned: () => {
 				const el = scrollRef.current;
-				if (!el) return false;
-				return (
-					el.scrollHeight - el.scrollTop - el.clientHeight <= FOLLOW_SLACK_PX
-				);
+				return el ? atBottom(el) : false;
 			},
 		}),
-		[offsets, items.length],
+		[offsets, items.length, follow],
 	);
 
 	if (items.length === 0 && empty) {

@@ -90,6 +90,8 @@ function useScreenHistory() {
 			? undefined
 			: (window as { navigation?: { canGoForward?: boolean } }).navigation;
 	return {
+		index,
+		go: (delta: number) => router.history.go(delta),
 		canBack: index > 0,
 		// Chromium knows; elsewhere, "we have been further than here".
 		canForward: nav?.canGoForward ?? index < furthest.current,

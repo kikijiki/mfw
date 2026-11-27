@@ -52,18 +52,6 @@ export const PlusIcon = () => (
 	</Svg>
 );
 
-export const BackIcon = () => (
-	<Svg>
-		<path d="M19 12H6M11 6l-6 6 6 6" />
-	</Svg>
-);
-
-export const ForwardIcon = () => (
-	<Svg>
-		<path d="M5 12h13M13 6l6 6-6 6" />
-	</Svg>
-);
-
 /** Lean in: the screen takes the room; the arrow flips when you are leaning in. */
 export const LeanIcon = () => (
 	<Svg>
@@ -84,5 +72,8 @@ export const MicIcon = () => (
 	</Svg>
 );
 
-/** Send: the same arrow as Forward, drawn once more under its own name. */
-export const SendIcon = ForwardIcon;
+export const SendIcon = () => (
+	<Svg>
+		<path d="M5 12h13M13 6l6 6-6 6" />
+	</Svg>
+);

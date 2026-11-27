@@ -178,7 +178,9 @@ same check as `install.build`.
 | `bun run compile -- --out <dir>` | `mfw` and `mfw-board` alone (no server) |
 | `bun run build:install -- --prefix <dir> --runtime <bun>` | a full install |
 | `bun run smoke:compiled` | assembles a temporary install and runs the auth smoke and a caged agent launch against it |
-
+| `bun run smokes` | every smoke, in the order a full gate runs them. The browser ones need `bun run build` in `apps/start` first, and Chrome on `PATH` (`MFW_SMOKE_CHROME=1` makes a missing one a failure) |
+| `bun run smoke:one-stream` | headless Chrome: a tab with seven desks and a transcript holds one event connection |
+| `bun run smoke:navigation` | headless Chrome with the back/forward cache on: 20 full-page navigations, eight tabs, a hidden transcript, Back after sign-out, the veil on a returning tab (also on a slowed network), sign-out reaching other tabs, and a quiet console |
 Builds are reproducible in the ways that matter here: the stamped time is
 `SOURCE_DATE_EPOCH`, or the commit time when that is unset; no builder path is
 embedded; and `MFW_BUILD_GIT_SHA` names the commit for a build without the

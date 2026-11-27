@@ -29,10 +29,9 @@ describe("procedure list", () => {
 
 	test("Home is registered on the procedures it needs", () => {
 		// The needs list is inbox.list whole; escalation briefs are started and
-		// resolved on Home; "Since you left" is the digest.
+		// resolved on Home.
 		expect(ROUTES.index.queries).toContain("inbox.list");
 		expect(ROUTES.index.queries).toContain("sessions.open");
-		expect(ROUTES.index.queries).toContain("system.digest");
 	});
 
 	test("the Agents surfaces are gone: no route, no link helper", () => {

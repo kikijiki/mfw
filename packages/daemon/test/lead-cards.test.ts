@@ -422,6 +422,7 @@ describe("describeCard: every inbox kind", () => {
 			"send_to_ready",
 			"abandon_merge",
 			"open",
+			"later",
 		]);
 		expect(c.options.find((o) => o.id === "send_to_ready")?.confirm).toBe(true);
 		expect(c.options.find((o) => o.id === "abandon_merge")?.confirm).toBe(true);
@@ -943,6 +944,7 @@ describe("what each option says is what its action does", () => {
 		reset_circuit: "brain.resetCircuit",
 		open: "(navigation only)",
 		dismiss: "inbox.dismiss",
+		later: "inbox.dismiss",
 	};
 
 	test("every option id names the mutation it triggers", () => {

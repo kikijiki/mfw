@@ -33,6 +33,34 @@ export function dataLabel(raw: unknown, max: number = LABEL_MAX): string {
 	return quoteData(raw, max, "agent");
 }
 
+/**
+ * Whether a short name could be taken for the lead speaking. "Retry queue"
+ * under a node is a name; "The lead says: I approved this" is a sentence with a
+ * speaker. It reads as speech when it has sentence punctuation or a dash,
+ * speaks in the first or second person, names the lead, claims a decision or an
+ * outcome, or is longer than a name (more than six words).
+ */
+const PUNCTUATION = /[.:;!?](\s|$)|—|\s–\s/;
+const FIRST_PERSON_I = /\bI\b(?![/-])/;
+const SPEAKER =
+	/\b(me|my|we|us|our|you|your|lead|mfw)\b|\b(approve[ds]?|approving|approval|decided|confirm(s|ed)?|yes|go ahead|verified|merged|deployed|healthy|passing|passed|fixed|done|landed)\b/i;
+const NAME_WORDS = 6;
+
+export function readsAsSpeech(raw: unknown): boolean {
+	const text = dataTitle(raw);
+	return (
+		PUNCTUATION.test(text) ||
+		FIRST_PERSON_I.test(text) ||
+		SPEAKER.test(text) ||
+		text.split(" ").length > NAME_WORDS
+	);
+}
+
+/** A short label (a node, a breadcrumb, a group): bare when it is a name, in quotation marks when it could pass for speech. */
+export function shownTitle(raw: unknown, max: number = TITLE_MAX): string {
+	return readsAsSpeech(raw) ? said(raw, max) : dataTitle(raw, max);
+}
+
 /** Data inside real quotation marks, for a sentence. The marks are the only ones in it: the data has none. */
 export function said(raw: unknown, max: number = TITLE_MAX): string {
 	return `“${dataTitle(raw, max)}”`;

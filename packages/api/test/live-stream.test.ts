@@ -458,7 +458,7 @@ describe("backpressure and bounded buffers", () => {
 		for (let i = 0; i < 10_000 && last < TOTAL; i++) {
 			const frame = await stream.next(200, ac.signal);
 			if (!frame) break;
-			if (frame.kind !== "events") continue;
+			if (frame.kind !== "events" || frame.frame.kind === "signal") continue;
 			if (frame.frame.kind === "gap") {
 				gaps++;
 				for (let s = frame.frame.fromSeq + 1; s <= frame.frame.lastSeq; s++)

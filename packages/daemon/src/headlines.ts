@@ -4,6 +4,7 @@ import { and, eq, gte, sql } from "drizzle-orm";
 import type { ReviewDebt } from "./act-budget.ts";
 import type { ClaimClass } from "./claims.ts";
 import type { InboxItem } from "./inbox.ts";
+import { isWaiting } from "./lead/note-order.ts";
 import { startOfLocalDay } from "./project-summary.ts";
 
 /**
@@ -16,7 +17,7 @@ import { startOfLocalDay } from "./project-summary.ts";
  */
 
 /** Where a headline number leads. The client maps each to a route. */
-export type HeadlineLink = "landed" | "needs_you" | "main" | "budgets";
+type HeadlineLink = "landed" | "needs_you" | "main" | "budgets";
 
 export interface HeadlinePart {
 	/** Stable key, so a test and the UI can find a part. */
@@ -27,7 +28,7 @@ export interface HeadlinePart {
 	claimClass: ClaimClass;
 }
 
-export interface Headline {
+interface Headline {
 	project: string;
 	/** The sentence the parts were joined into. */
 	text: string;
@@ -50,7 +51,7 @@ export interface HeadlineAttention {
 export interface HeadlineInputs {
 	project: string;
 	landedToday: number;
-	inboxItems: readonly Pick<InboxItem, "kind" | "attention">[];
+	inboxItems: readonly Pick<InboxItem, "kind" | "attention" | "deferred">[];
 	/** The budgets in force, as `BudgetService.list()` returns them. */
 	budgets: readonly {
 		unit: "usd" | "tokens" | "slot_hours";
@@ -80,7 +81,9 @@ export function spendFractionOf(
 
 /** Pure: shape the collected facts into the sentence and its parts. */
 export function buildHeadline(input: HeadlineInputs): Headline {
-	const needsYou = input.inboxItems.filter((i) => i.attention === "act").length;
+	const needsYou = input.inboxItems.filter(
+		(i) => i.attention === "act" && isWaiting(i),
+	).length;
 	const mainRed = input.inboxItems.some((i) => i.kind === "main_red");
 	const spendFraction = spendFractionOf(input.budgets);
 
@@ -156,7 +159,11 @@ export function buildHeadline(input: HeadlineInputs): Headline {
 /** The slice of `ProjectServices` the collector reads (so a test can fake it). */
 export interface HeadlineSource {
 	name: string;
-	inbox: { list(): Promise<readonly Pick<InboxItem, "kind" | "attention">[]> };
+	inbox: {
+		list(): Promise<
+			readonly Pick<InboxItem, "kind" | "attention" | "deferred">[]
+		>;
+	};
 	budgets: { list(): Promise<HeadlineInputs["budgets"]> };
 	/** `merge.completed` events at or after `since`. */
 	landedSince(since: Date): Promise<number>;

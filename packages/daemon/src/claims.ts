@@ -33,6 +33,25 @@ export const STRONG_WORDS = [
 ] as const;
 export type StrongWord = (typeof STRONG_WORDS)[number];
 
+/**
+ * "done" in someone's free text claims what "fixed" claims, so the guard marks
+ * it the same way and the same records back it. It is not a strong word of the
+ * typed claims or of the host's labels, where it names a board status.
+ */
+const GUARD_ALIASES = { done: "fixed" } as const satisfies Record<
+	string,
+	StrongWord
+>;
+/** Every word the free-text guard looks for. */
+export const GUARDED_WORDS = [
+	...STRONG_WORDS,
+	...(Object.keys(GUARD_ALIASES) as (keyof typeof GUARD_ALIASES)[]),
+] as const;
+export type GuardedWord = (typeof GUARDED_WORDS)[number];
+
+const backedAs = (word: GuardedWord): StrongWord =>
+	word === "done" ? GUARD_ALIASES[word] : word;
+
 export type HostRecordKind = "verification" | "merge" | "deployment" | "health";
 
 /** The host records a word needs, all of them, for the same subject. */
@@ -398,7 +417,7 @@ export function foldText(text: string): { folded: string; map: number[] } {
 }
 
 const WORD_RE = new RegExp(
-	`(?<![\\p{L}\\p{N}_])(${STRONG_WORDS.join("|")})(?![\\p{L}\\p{N}_])`,
+	`(?<![\\p{L}\\p{N}_])(${GUARDED_WORDS.join("|")})(?![\\p{L}\\p{N}_])`,
 	"gu",
 );
 
@@ -416,7 +435,7 @@ const MARKS: Record<ClaimAuthor, string> = {
  */
 const RUN_JOIN = "\\s*(?:,\\s*(?:(?:and|or)\\s+)?|(?:and|or)\\s+)";
 const MARK_AHEAD = new RegExp(
-	`^(?:${RUN_JOIN}(?:${STRONG_WORDS.join("|")})(?![\\p{L}\\p{N}_]))*\\s*\\((?:brain's claim|agent says|claimed), no host record\\)`,
+	`^(?:${RUN_JOIN}(?:${GUARDED_WORDS.join("|")})(?![\\p{L}\\p{N}_]))*\\s*\\((?:brain's claim|agent says|claimed), no host record\\)`,
 	"u",
 );
 const ONLY_JOIN = new RegExp(`^${RUN_JOIN}$`, "u");
@@ -495,7 +514,7 @@ const ATTRIBUTION_ADVERBS = new Set(["reportedly", "allegedly", "supposedly"]);
 /** What follows a verb of saying when it really introduces someone's claim. */
 const ATTRIBUTED = new Set(["it", "it's", "that", "they", "they're", "to"]);
 const INFINITIVE = new Set(["be", "being", "been", "get"]);
-const STRONG: ReadonlySet<string> = new Set(STRONG_WORDS);
+const STRONG: ReadonlySet<string> = new Set(GUARDED_WORDS);
 const REPORTERS = new Set(["agent", "agents", "worker", "workers", "run"]);
 /** "fixed" as an ordinary adjective: "a fixed width". */
 const FIXED_NOUNS = new Set([
@@ -584,7 +603,7 @@ function isIdentifier(word: string, before: string, after: string): boolean {
 	const left = before.match(/([\p{L}\p{N}_-]+)\/$/u)?.[1];
 	const right = after.match(/^\/([\p{L}\p{N}_-]+)/u)?.[1];
 	const isStrong = (t: string | undefined) =>
-		(STRONG_WORDS as readonly (string | undefined)[]).includes(t);
+		(GUARDED_WORDS as readonly (string | undefined)[]).includes(t);
 	if (isStrong(left) || isStrong(right)) return false;
 	if (left !== undefined || before.endsWith("/")) return true;
 	if (before.endsWith(".") && !/^[.!?]?(\s|$)/.test(after)) return true;
@@ -623,7 +642,7 @@ export function subjectIdsIn(text: string): string[] {
 }
 
 export interface GuardFinding {
-	word: StrongWord;
+	word: GuardedWord;
 	/** Offset of the word in the original text. */
 	index: number;
 	outcome: "backed" | "annotated";
@@ -644,11 +663,12 @@ export interface GuardOptions {
 }
 
 function sentenceBacks(
-	word: StrongWord,
+	guarded: GuardedWord,
 	sentence: string,
 	evidence: HostEvidence,
 	subject: ClaimSubject | null | undefined,
 ): boolean {
+	const word = backedAs(guarded);
 	const ids = subjectIdsIn(sentence);
 	const lower = sentence.toLowerCase();
 	for (const target of evidence.deploymentTargets) {
@@ -688,7 +708,7 @@ export function guardText(
 			map[start + raw.length] ?? text.length,
 		);
 		for (const w of raw.matchAll(WORD_RE)) {
-			const word = w[1] as StrongWord;
+			const word = w[1] as GuardedWord;
 			const at = w.index;
 			const end = at + word.length;
 			const after = raw.slice(end);
@@ -752,7 +772,7 @@ export function stripClaimMarks(text: string): string {
 
 /** One short instruction for the brain's prompts. */
 export const CLAIM_INSTRUCTION =
-	'Say "verified", "deployed", "healthy", "passing", "merged" or "fixed" only when a host record shows it; otherwise write "agent says" or "unverified". Unbacked uses are marked.';
+	'Say "verified", "deployed", "healthy", "passing", "merged", "fixed" or "done" only when a host record shows it; otherwise write "agent says" or "unverified". Unbacked uses are marked.';
 
 /** A statement with no strong word of its own, tagged with its class. */
 export function statement(

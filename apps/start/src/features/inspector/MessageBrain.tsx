@@ -7,7 +7,6 @@ import { Label } from "~/components/ui/label";
 import { Textarea } from "~/components/ui/textarea";
 import { useToast } from "../../lib/toast";
 import { useTRPC } from "../../lib/trpc";
-import { letBrainDecideText } from "../brain/steering";
 
 /**
  * Write to the brain (U6-02): a durable note that wakes it. `about` is a node
@@ -16,7 +15,7 @@ import { letBrainDecideText } from "../brain/steering";
  * what to do with it: this is advice, not a command.
  */
 
-/** The mutation and its cache effects, shared by the box and the needs-queue button. */
+/** The mutation and its cache effects, used by the box. */
 export function useMessageBrain(project: string) {
 	const trpc = useTRPC();
 	const queryClient = useQueryClient();
@@ -123,39 +122,5 @@ export function MessageBrain({
 				) : null}
 			</div>
 		</form>
-	);
-}
-
-/** The needs-queue button for a `notify_human` item: hand the choice back (the brain decides, and the item leaves the queue). */
-export function LetBrainDecide({
-	project,
-	title,
-	taskId,
-	onDone,
-}: {
-	project: string;
-	title: string;
-	taskId?: string;
-	onDone?: () => void;
-}) {
-	const send = useMessageBrain(project);
-	return (
-		<Button
-			size="sm"
-			variant="outline"
-			disabled={send.isPending}
-			onClick={() =>
-				send.mutate(
-					{
-						project,
-						text: letBrainDecideText(title),
-						...(taskId ? { about: `task:${taskId}` } : {}),
-					},
-					{ onSuccess: () => onDone?.() },
-				)
-			}
-		>
-			{send.isPending ? "Sending…" : "Let the brain decide"}
-		</Button>
 	);
 }

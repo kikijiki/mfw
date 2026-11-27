@@ -24,30 +24,19 @@
 .dk-plan__goal {
 	padding: 2px 0 0;
 }
-.dk-plan__kicker {
-	display: inline-flex;
-	align-items: center;
-	gap: 4px;
-	margin: 0;
-	padding: 0;
-	border: 0;
-	background: none;
-	color: var(--surf-fg2);
-	font: inherit;
-	font-style: italic;
-	font-size: var(--fs-m);
-	cursor: pointer;
-}
-.dk-plan__kicker:hover,
-.dk-plan__kicker:focus-visible {
-	color: var(--surf-fg);
-}
 .dk-plan__title {
 	margin: 0;
 	font-weight: 400;
 	font-size: var(--fs-3xl);
 	line-height: 1.12;
 	overflow-wrap: anywhere;
+}
+/* Says the heading above is a card's words, not the host's. */
+.dk-plan__from {
+	margin: 0;
+	color: var(--surf-fg2);
+	font-style: italic;
+	font-size: var(--fs-m);
 }
 
 /* ---- the bar: lens, find, zoom ---- */
@@ -533,21 +522,43 @@
 	display: flex;
 	flex-wrap: wrap;
 	gap: 2px 18px;
-	/* two whole rows (a row is about 46px), then it scrolls by whole rows: never a row cut through */
-	max-height: 94px;
+	/* two whole rows and the gap, then it scrolls by whole rows: every row is one height, so none is cut through */
+	max-height: 98px;
 	overflow-y: auto;
 	scroll-snap-type: y mandatory;
 }
 .dk-path--tray .dk-path__item {
+	height: 48px;
+	max-width: 100%;
 	scroll-snap-align: start;
+}
+/* a short window: the tray gives its second row to the drawing, so the epics' last caption line is not cut; it still scrolls by whole rows */
+@media (max-height: 820px) {
+	.dk-path--tray {
+		max-height: 48px;
+	}
+}
+/* one line each in the tray (the peek and the row's own name say it whole) */
+.dk-path--tray .dk-path__text {
+	max-width: 360px;
+}
+.dk-path--tray .dk-path__text :is(b, small) {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
 }
 .dk-path--tray .dk-path__item + .dk-path__item::before {
 	display: none;
 }
 .dk-path--tray .dk-path__row {
 	min-height: 0;
-	padding-block: 3px;
+	height: 100%;
+	padding-block: 0;
 	width: auto;
+}
+/* the epics drawing is made to the pane's height: no room is kept under it for a fade */
+.dk-plan[data-lens="epics"] .dk-plan__canvas {
+	padding-bottom: 0;
 }
 
 /* ---- the now row ---- */
@@ -708,6 +719,20 @@
 	min-width: 150px;
 	text-align: right;
 }
+a.dk-now__spend {
+	display: block;
+	color: inherit;
+	text-decoration: none;
+	padding: 4px 6px;
+	margin: -4px -6px;
+	border-radius: 6px;
+}
+a.dk-now__spend:hover {
+	background: var(--surf-hover);
+}
+a.dk-now__spend:focus-visible {
+	outline: 2px solid var(--surf-focus);
+}
 .dk-now__amount {
 	margin: 0;
 	font-size: var(--fs-xl, 24px);
@@ -810,4 +835,14 @@
 	.dk-now__wave {
 		display: none;
 	}
+}
+
+/* a phrase in the lead's answer names this card (or the pointer is on it): both light up */
+.dk-pn[data-linked] .dk-pn__hit {
+	fill: color-mix(in srgb, var(--sun) 24%, transparent);
+	stroke: var(--surf-fg3);
+	stroke-width: 1;
+}
+.dk-askabout {
+	font-size: var(--fs-xs);
 }

@@ -25,7 +25,6 @@ import { and, asc, desc, eq, ne, sql } from "drizzle-orm";
 import { z } from "zod";
 import { guardWithRecords } from "../claims-evidence.ts";
 import { ENV_ALLOW_TOOL } from "../containment/dev-env-card.ts";
-import { EnvSourceError } from "../containment/dev-env-sources.ts";
 import { recordHumanAction } from "../human-actions.ts";
 import { finishHumanOverride, recordHumanOverride } from "../human-override.ts";
 import { PLAIN } from "../lead/plain-errors.ts";
@@ -75,6 +74,12 @@ import {
 	taskProvenance,
 } from "./provenance.ts";
 import type { BrainReadService, BrainWorld } from "./reads.ts";
+import {
+	markRefusal,
+	replaceRefusal,
+	resolveUpdate,
+	withoutStoredMarks,
+} from "./shortened.ts";
 
 /**
  * The action service behind the brain's act tools (design §2.3 to §2.5).
@@ -116,6 +121,36 @@ export const ACT_TOOLS = [
 	"sleep",
 ] as const;
 export type ActTool = (typeof ACT_TOOLS)[number];
+
+/** Tools whose arguments become a card's own words: none may carry a clip mark. */
+const WRITES_CARDS: ReadonlySet<string> = new Set([
+	"create_tasks",
+	"update_task",
+	"split_task",
+	"merge_tasks",
+	"set_status",
+]);
+
+/** An edit of a stored list: entries added, and entries removed or replaced by 0-based index. */
+const listEdit = <T extends z.ZodType>(item: T) =>
+	z
+		.object({
+			add: z.array(item).min(1).max(50).optional(),
+			remove: z
+				.array(z.number().int().nonnegative())
+				.min(1)
+				.max(100)
+				.optional(),
+			replace: z
+				.array(
+					z.object({ index: z.number().int().nonnegative(), item }).strict(),
+				)
+				.min(1)
+				.max(50)
+				.optional(),
+		})
+		.strict();
+const AcceptanceItem = z.record(z.string(), z.unknown());
 
 /** Tools whose effect is the brain's own memory: applied inline, no executor. */
 const APPLIED_INLINE: ReadonlySet<string> = new Set(["set_plan", "note"]);
@@ -221,6 +256,8 @@ export interface HeldResolution {
 	alreadyResolved?: boolean;
 	result?: Record<string, unknown>;
 	rejection?: Rejection;
+	/** The owner's no cleared the card, but the host could not write it down where it keeps such answers. */
+	unrecorded?: true;
 }
 
 // ---------------------------------------------------------------------------
@@ -258,6 +295,13 @@ const ARGS: Record<ActTool, z.ZodType<Record<string, unknown>>> = {
 					priority: Priority.optional(),
 					size: Size.optional(),
 					labels: z.array(z.string()).optional(),
+					body_append: z.string().min(1).max(20_000).optional(),
+					body_prepend: z.string().min(1).max(20_000).optional(),
+					acceptance_edit: listEdit(AcceptanceItem).optional(),
+					checks_edit: listEdit(z.record(z.string(), z.unknown())).optional(),
+					labels_edit: listEdit(z.string().min(1)).optional(),
+					owns_edit: listEdit(z.string().min(1)).optional(),
+					depends_on_edit: listEdit(z.string().min(1)).optional(),
 					provider: z.string().nullable().optional(),
 					model: z.string().nullable().optional(),
 				})
@@ -965,6 +1009,28 @@ export class BrainActionService {
 		approve: boolean;
 		reason?: string;
 	}): Promise<HeldResolution> {
+		// One answer at a time for a card: an approval saves what it approves BEFORE the card moves, so two answers side by side could save one and move the card by the other. The one that waits finds the card answered.
+		const before = this.answering.get(input.actionId) ?? Promise.resolve();
+		const mine = before
+			.catch(() => undefined)
+			.then(() => this.answerHeld(input));
+		this.answering.set(input.actionId, mine);
+		try {
+			return await mine;
+		} finally {
+			if (this.answering.get(input.actionId) === mine)
+				this.answering.delete(input.actionId);
+		}
+	}
+
+	/** The answers in flight, by card. */
+	private readonly answering = new Map<string, Promise<unknown>>();
+
+	private async answerHeld(input: {
+		actionId: string;
+		approve: boolean;
+		reason?: string;
+	}): Promise<HeldResolution> {
 		const row = await this.deps.executor.action(input.actionId);
 		if (!row) {
 			throw new HeldCardError("missing", PLAIN.cardGone);
@@ -987,6 +1053,7 @@ export class BrainActionService {
 			effects?: Record<string, unknown> | null;
 		};
 		if (!input.approve) {
+			// Declining approves nothing, so it always clears the card; the refusal is written down once the card is claimed.
 			next = {
 				status: "rejected",
 				rejection: { code: "owner_declined", message: reason },
@@ -996,7 +1063,7 @@ export class BrainActionService {
 			next = { status: "applied" };
 		} else if (row.tool === ENV_ALLOW_TOOL) {
 			// Recorded before the card moves, and only for the exact content shown.
-			const done = (await this.envDecisionOrExplain(row.args)) ?? {
+			const done = (await this.envApprovalOrExplain(row.args)) ?? {
 				ok: false as const,
 				message: "this daemon cannot record a dev environment approval",
 			};
@@ -1006,6 +1073,8 @@ export class BrainActionService {
 						status: "failed",
 						rejection: { code: "stale_on_approval", message: done.message },
 					};
+		} else if (!(ACT_TOOLS as readonly string[]).includes(row.tool)) {
+			throw new HeldCardError("invalid", PLAIN.cardUnknown);
 		} else {
 			const verdict = await this.validate(tool, row.args);
 			next = verdict.ok
@@ -1034,6 +1103,11 @@ export class BrainActionService {
 			const cur = await this.deps.executor.action(row.id);
 			return settled(cur ?? row);
 		}
+		// Only the answer that took the card saves a refusal. A crash between the two leaves the environment unapproved, as it was.
+		const unrecorded =
+			!input.approve &&
+			row.tool === ENV_ALLOW_TOOL &&
+			!(await this.recordEnvRefusal(row.args));
 		const subject = subjectOf(row.args);
 		await recordHumanAction(
 			this.deps,
@@ -1049,16 +1123,17 @@ export class BrainActionService {
 			this.now,
 		);
 		if (row.tool === HOST_MERGE_TOOL && !input.approve) {
-			await this.deps.executor.settleDeclinedHostMerge(row.id);
-		}
-		if (row.tool === ENV_ALLOW_TOOL && !input.approve) {
-			await this.deps.world.envDecision?.(row.args, false);
+			// The card has moved: a failure to hand the task back must not answer the owner's "no" with a fault.
+			await this.deps.executor.settleDeclinedHostMerge(row.id).catch((err) => {
+				this.deps.log.warn({ err }, "declined host merge not settled");
+			});
 		}
 		if (next.status !== "accepted") {
 			return {
 				actionId: row.id,
 				status: next.status,
 				...(next.rejection ? { rejection: next.rejection } : {}),
+				...(unrecorded ? { unrecorded: true as const } : {}),
 			};
 		}
 		if (tool === "spawn" || tool === "spawn_attempts") {
@@ -1082,14 +1157,47 @@ export class BrainActionService {
 				};
 	}
 
-	/** The env approval, with a refusal the owner can act on turned into a plain 400 instead of a crash. */
-	private async envDecisionOrExplain(args: Record<string, unknown>) {
+	/**
+	 * The owner's yes on an environment card. Whatever recording it throws
+	 * (a short commit id, a project folder that is gone, an unsupported setup, a
+	 * store that cannot be written) leaves as a typed refusal in the host's own
+	 * words: never a plain `Error`, which the API would answer with a 500. The
+	 * card stays held, to be declined or set aside.
+	 */
+	private async envApprovalOrExplain(args: Record<string, unknown>) {
 		try {
 			return await this.deps.world.envDecision?.(args, true);
 		} catch (error) {
-			if (error instanceof EnvSourceError)
+			this.deps.log.warn({ err: error }, "environment approval not recorded");
+			// By name: the bundled server can hold two copies of a module, and `instanceof` fails across them.
+			const e = error as {
+				name?: string;
+				code?: unknown;
+				reason?: unknown;
+			} | null;
+			// Each cause the source can name gets its own sentence; any other keeps the general one.
+			const why = e?.name === "EnvSourceError" ? e.reason : undefined;
+			if (why === "short_commit")
 				throw new HeldCardError("invalid", PLAIN.cardIncomplete);
-			throw error;
+			if (why === "no_commit")
+				throw new HeldCardError("missing", PLAIN.commitMissing);
+			if (why === "no_history")
+				throw new HeldCardError("stale", PLAIN.historyUnreadable);
+			if (e?.code === "ENOENT")
+				throw new HeldCardError("missing", PLAIN.envProjectGone);
+			throw new HeldCardError("stale", PLAIN.envNotRecorded);
+		}
+	}
+
+	/** The owner's no on an environment card, written down if it can be. Whether it was. */
+	private async recordEnvRefusal(
+		args: Record<string, unknown>,
+	): Promise<boolean> {
+		try {
+			return (await this.deps.world.envDecision?.(args, false))?.ok === true;
+		} catch (error) {
+			this.deps.log.warn({ err: error }, "environment refusal not recorded");
+			return false;
 		}
 	}
 
@@ -1409,6 +1517,17 @@ export class BrainActionService {
 		if (breaker.open) {
 			return { args: rawArgs, verdict: breakerRejection(breaker) };
 		}
+		// Before the shape: a copied mark is why the value is often too long, and the better thing to say.
+		const edited =
+			tool === "update_task" && typeof rawArgs.id === "string"
+				? await this.task(rawArgs.id)
+				: null;
+		const marked = WRITES_CARDS.has(tool)
+			? markRefusal(edited ? withoutStoredMarks(rawArgs, edited) : rawArgs)
+			: null;
+		if (marked) {
+			return { args: rawArgs, verdict: { ok: false, rejection: marked } };
+		}
 		const parsed = ARGS[tool].safeParse(rawArgs);
 		if (!parsed.success) {
 			return {
@@ -1434,7 +1553,8 @@ export class BrainActionService {
 			};
 		}
 		const guarded = turnRunId ? await this.guard(turnRunId, tool, args) : null;
-		const verdict = guarded ?? (await this.validate(tool, args));
+		const verdict =
+			guarded ?? (await this.validate(tool, args, turnRunId ?? undefined));
 		return {
 			args,
 			verdict,
@@ -1677,18 +1797,20 @@ export class BrainActionService {
 	private async validate(
 		tool: ActTool,
 		a: Record<string, unknown>,
+		/** The turn making the call, for what it was shown; absent for the owner's yes on a card. */
+		turnRunId?: string,
 	): Promise<Verdict> {
 		switch (tool) {
 			case "create_tasks":
 				return this.vCreate(a.tasks as z.infer<typeof NewTask>[]);
 			case "update_task":
-				return this.vUpdate(a);
+				return this.vUpdate(a, turnRunId);
 			case "reparent":
 				return this.vReparent(a);
 			case "split_task":
 				return this.vSplit(a);
 			case "merge_tasks":
-				return this.vMerge(a);
+				return this.vMerge(a, turnRunId);
 			case "set_status":
 				return this.vSetStatus(a);
 			case "answer_question":
@@ -2056,7 +2178,10 @@ export class BrainActionService {
 		});
 	}
 
-	private async vUpdate(a: Record<string, unknown>): Promise<Verdict> {
+	private async vUpdate(
+		a: Record<string, unknown>,
+		turnRunId?: string,
+	): Promise<Verdict> {
 		const t = await this.task(String(a.id));
 		if (!t) return this.missingTask(String(a.id));
 		if (t.contentRev !== a.baseRev) {
@@ -2070,7 +2195,14 @@ export class BrainActionService {
 			);
 		}
 		const patch = a.patch as Record<string, unknown>;
-		const owns = patch.owns as string[] | undefined;
+		// What the call would store, worked out from what is stored now.
+		const resolved = resolveUpdate(
+			t,
+			patch,
+			turnRunId ? this.deps.reads.seenBy(turnRunId, t.id) : undefined,
+		);
+		if (!resolved.ok) return { ok: false, rejection: resolved.refusal };
+		const owns = resolved.edit.owns;
 		if (owns) {
 			const bad = this.ownsProblem(owns);
 			if (bad) return bad;
@@ -2088,8 +2220,8 @@ export class BrainActionService {
 				}
 			}
 		}
-		if (patch.verification) {
-			const v = VerificationPlanSchema.safeParse(patch.verification);
+		if (resolved.edit.verification) {
+			const v = VerificationPlanSchema.safeParse(resolved.edit.verification);
 			if (!v.success) {
 				return reject(
 					"invalid_verification",
@@ -2097,7 +2229,17 @@ export class BrainActionService {
 				);
 			}
 		}
-		for (const item of (patch.acceptance as Record<string, unknown>[]) ?? []) {
+		const criteriaEdit = patch.acceptance_edit as
+			| {
+					add?: Record<string, unknown>[];
+					replace?: { item: Record<string, unknown> }[];
+			  }
+			| undefined;
+		for (const item of [
+			...((patch.acceptance as Record<string, unknown>[]) ?? []),
+			...(criteriaEdit?.add ?? []),
+			...(criteriaEdit?.replace ?? []).map((r) => r.item),
+		]) {
 			if (typeof item.text !== "string" || item.text.trim() === "") {
 				return reject(
 					"invalid_acceptance",
@@ -2105,7 +2247,7 @@ export class BrainActionService {
 				);
 			}
 		}
-		const deps = patch.depends_on as string[] | undefined;
+		const deps = resolved.edit.dependsOn;
 		if (deps) {
 			const all = await this.deps.tasks.list();
 			const ids = new Set(all.map((x) => x.id));
@@ -2311,7 +2453,10 @@ export class BrainActionService {
 		});
 	}
 
-	private async vMerge(a: Record<string, unknown>): Promise<Verdict> {
+	private async vMerge(
+		a: Record<string, unknown>,
+		turnRunId?: string,
+	): Promise<Verdict> {
 		const ids = a.ids as string[];
 		if (new Set(ids).size !== ids.length) {
 			return reject("duplicate_ids", "ids names the same task twice");
@@ -2350,10 +2495,40 @@ export class BrainActionService {
 		}
 		const into = a.into as {
 			title: string;
+			body?: string;
 			owns?: string[];
 			verification?: Record<string, unknown>;
 			acceptance?: Record<string, unknown>[];
 		};
+		// A field given here stands in for the sources' own: not where one of them was shown shortened.
+		for (const field of [
+			"body",
+			"owns",
+			"verification",
+			"acceptance",
+		] as const) {
+			if (into[field] === undefined) continue;
+			for (const t of all.filter((x) => ids.includes(x.id))) {
+				const refusal = replaceRefusal(
+					t,
+					turnRunId ? this.deps.reads.seenBy(turnRunId, t.id) : undefined,
+					field,
+					t.id,
+				);
+				if (refusal) {
+					return {
+						ok: false,
+						rejection: {
+							...refusal,
+							fix: {
+								kind: "ui",
+								text: `Leave into.${field} out. The merged task then takes the stored body and owns whole; what is not carried over stays on the archived originals.`,
+							},
+						},
+					};
+				}
+			}
+		}
 		if (into.verification) {
 			const v = VerificationPlanSchema.safeParse(into.verification);
 			if (!v.success) {

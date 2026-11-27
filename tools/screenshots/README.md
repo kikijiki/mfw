@@ -43,18 +43,55 @@ viewport, so nothing is cut off or repeated. A page that fits is one file; a
 taller one is `name-theme-WxH-p1.png`, `-p2.png`, and so on, top to bottom, each
 listed in `index.json`. Firefox keeps the 4000 px cap and says so in the log.
 
-## The offline section
+## The whole tool as one check (CI)
 
-`lead-offline` loses the daemon and shows the desk saying so. The app calls
-itself offline after 30 s without contact; the capture does not wait 30 s of real
-time. The section's page clock is steered (`window.__shotsAdvance(ms)`), moved
-past the app's threshold right after the daemon stops, and then the DOM is
-waited on for the banner for at most 10 s. When the banner does not come, the
-section is skipped with what the banner said instead; it never blocks the batch,
-and an exception in any one section is reported as a problem while the others go
-on. The daemon is gone afterwards, so the section is last, only one size and one
-theme of it can be taken per run, and the sections after it (none by default) are
-reported as skipped.
+```sh
+cd apps/start && MFW_BASE_PATH=/ bun run build && cd ../..
+bun run screenshots:ci --chrome "$CHROME"             # listed order
+bun run screenshots:ci --chrome "$CHROME" --shuffle 7 # any order; 7 names it
+```
+
+It runs five lists in headless Chrome against the built app, light at 1440x900
+(phone sections keep 390x844), each on a seed of its own: the app's (`app`), the
+desk's in three parts (`desk-plan`: the plan screen; `desk-screens`: the task,
+since and spending screens; `desk-peeks`: the peek sweeps; all are
+`MFW_SHOTS_DESK=1` with `MFW_SHOTS_DESK_PART`), and the conversation's (`chat`, `MFW_SHOTS_CHAT=1`). It
+fails on any problem (a failed check, a console error, a failed request) and on
+any skipped section. `--suite NAME` runs one list, each of which fits in under
+eight minutes on the machine it was measured on. It needs `tmux` and Chrome on the PATH. It does not set
+`MFW_SHOTS_SPEND_BULK` (the 100,000-row spend timing) or `MFW_SHOTS_MOTION`.
+
+The `plan-peek-clamp*` sections open every card's peek on the nine-card,
+ten-agent and 1,300-card desks, on a desktop at five window sizes and on two
+phones (390x844 and 360x640), with the card near the top, middle and bottom of
+what scrolls it. `MFW_SHOTS_PEEK_FULL=1` sweeps all 25 pairs of widths 1280 to
+1920 and heights 657 to 800, and takes each phone through every view: the
+opening one, each fold opened (its first page), the epics, and every epic
+drilled into. The full phone run took 44 minutes on the machine it was measured
+on, so it is not part of `screenshots:ci`.
+
+## Every section is independent
+
+One invocation seeds once and keeps a copy of the daemon's home and the
+repositories as seeded. Every capture gets a new browser (new profile, so no
+storage or history from another). After any capture that did something (any
+section with an `action`: asked the lead, answered a note, moved a card, stopped
+the daemon) the seeded copy is put back and the server restarted before the next
+one. So a section behaves the same alone, in the listed order, in a shuffled
+order (`--shuffle N`, the order is printed) and in a second theme or size. A new
+section needs nothing for this, provided it changes the world only through its
+`action` and keeps its state in the daemon's home or the repositories.
+
+## The offline sections
+
+`lead-offline`, `note-offline` and `chat-offline` lose the daemon and show the
+desk saying so. The app calls itself offline after 30 s without contact; the
+capture does not wait 30 s of real time. The section's page clock is steered
+(`window.__shotsAdvance(ms)`, so it must be marked `steeredClock`), moved past
+the app's threshold right after the daemon stops, and then the DOM is waited on
+for the banner for at most 10 s. When the banner does not come, the section is
+skipped with what the banner said instead; it never blocks the batch, and an
+exception in any one section is reported as a problem while the others go on.
 
 ## Contact sheets against the prototype
 

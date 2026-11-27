@@ -1,5 +1,6 @@
 import { runAsTokenActor } from "@mfw/daemon/auth/actor";
 import type { Principal } from "@mfw/daemon/auth/service";
+import { PLAIN } from "@mfw/daemon/lead/plain-errors";
 import type { Orchestrator, ProjectServices } from "@mfw/daemon/services";
 import { initTRPC, TRPCError } from "@trpc/server";
 import superjson from "superjson";
@@ -299,7 +300,7 @@ export const projectProcedure = publicProcedure
 		} catch (e) {
 			throw new TRPCError({
 				code: "NOT_FOUND",
-				message: `unknown project '${input.project}'`,
+				message: PLAIN.projectUnknown,
 				cause: e as Error,
 			});
 		}

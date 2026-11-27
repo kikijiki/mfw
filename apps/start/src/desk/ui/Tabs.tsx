@@ -2,8 +2,10 @@ import {
 	type KeyboardEvent,
 	type MouseEvent,
 	type ReactNode,
+	type Ref,
 	useRef,
 } from "react";
+import { tabKeyTarget } from "../shell/tabFit";
 import { cx } from "./cx";
 
 export interface TabItem {
@@ -20,9 +22,10 @@ const panelId = (base: string, id: string) => `${base}-panel-${id}`;
 
 /**
  * Folder tabs: the screen is a file, and its pages stick up along the top
- * edge (prototype `.wtabs`). Every page is ONE click away: there is no
- * overflow menu and no "more". When the pages do not fit, the row scrolls
- * sideways and the selected tab is kept in view; it never collapses.
+ * edge (prototype `.wtabs`). This row has no overflow control of its own: when
+ * its tabs do not fit it scrolls sideways. The screen's row (`ScreenTabRow`)
+ * hands it only the tabs that fit and puts "More" after it; `onMore` lets the
+ * arrow keys pass through that button.
  *
  * Keyboard (the WAI-ARIA tabs pattern): Left/Right move between tabs (and
  * wrap), Home/End jump to the ends, and a roving tabindex keeps the row one
@@ -39,6 +42,9 @@ export function Tabs({
 	label,
 	idBase,
 	className,
+	listRef,
+	onScroll,
+	onMore,
 }: {
 	tabs: readonly TabItem[];
 	value: string;
@@ -47,31 +53,26 @@ export function Tabs({
 	label: string;
 	idBase: string;
 	className?: string;
+	/** The scrolling row itself. */
+	listRef?: Ref<HTMLDivElement>;
+	onScroll?: () => void;
+	/** There is a "More" button after the row: an arrow past either end focuses it. */
+	onMore?: () => void;
 }) {
 	const refs = useRef<Record<string, HTMLElement | null>>({});
 	const selected = tabs.some((t) => t.id === value) ? value : tabs[0]?.id;
 
-	const move = (to: number) => {
-		const next = tabs[(to + tabs.length) % tabs.length];
+	const onKeyDown = (e: KeyboardEvent, index: number) => {
+		// Alt+Left and Alt+Right are the screen's history, not the row's.
+		if (e.altKey || e.ctrlKey || e.metaKey) return;
+		const to = tabKeyTarget(e.key, index, tabs.length, onMore !== undefined);
+		if (to === null) return;
+		e.preventDefault();
+		if (to === "more") return onMore?.();
+		const next = tabs[to];
 		if (!next) return;
 		onValueChange(next.id);
 		refs.current[next.id]?.focus();
-	};
-	const onKeyDown = (e: KeyboardEvent, index: number) => {
-		switch (e.key) {
-			case "ArrowRight":
-				e.preventDefault();
-				return move(index + 1);
-			case "ArrowLeft":
-				e.preventDefault();
-				return move(index - 1);
-			case "Home":
-				e.preventDefault();
-				return move(0);
-			case "End":
-				e.preventDefault();
-				return move(tabs.length - 1);
-		}
 	};
 	const onClick = (e: MouseEvent, id: string, link: boolean) => {
 		// A modified click on a link is the browser's: new tab, new window.
@@ -87,6 +88,8 @@ export function Tabs({
 			aria-label={label}
 			aria-orientation="horizontal"
 			className={cx("dk-tabs", className)}
+			ref={listRef}
+			onScroll={onScroll}
 		>
 			{tabs.map((t, i) => {
 				const on = t.id === selected;

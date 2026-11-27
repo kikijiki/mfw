@@ -72,6 +72,7 @@ function view(
 			holdToApprove={false}
 			navigate={() => {}}
 			press={noop}
+			bringBack={noop}
 			onReceipt={() => {}}
 			onPromote={() => {}}
 			sheetOpen={false}
@@ -198,6 +199,63 @@ describe("DeskNote: many notes folded", () => {
 		expect(groupNotes(all, "harbor").map((g) => g.project)).toEqual([
 			"harbor",
 			"orders",
+		]);
+	});
+
+	test("a note that asks for an answer can be set aside, and the sheet says it was", () => {
+		expect(view([spend()])).toMatch(
+			/<button[^>]*data-variant="link"[^>]*>Not now<\/button>/,
+		);
+		const aside = spend({ deferred: true, attention: "know" });
+		// Off the desk, still among the notes.
+		expect(view([aside])).not.toContain("<article");
+		// Even when it is the only one, the desk keeps a way to it.
+		expect(view([aside])).toMatch(
+			/<button[^>]*class="dk-lead__held"[^>]*>You set one note aside\. Show it<\/button>/,
+		);
+		expect(
+			view([aside, spend({ deferred: true, attention: "know" })]),
+		).toContain("You set 2 notes aside. Show them");
+		expect(view([spend()])).not.toContain("aside");
+		const sheet = view([aside], { sheetOpen: true });
+		// Nothing waits: the heading and the line under it say so.
+		expect(sheet).toContain("Nothing is waiting");
+		expect(sheet).not.toMatch(/notes? (is|are) waiting/);
+		expect(sheet).not.toContain("needs a decision from you, on every desk");
+		expect(sheet).toContain("Nothing needs a decision from you right now.");
+		expect(sheet).toMatch(/<h3[^>]*>Set aside<\/h3>/);
+		expect(sheet).toContain(
+			"Nothing was approved or declined. Bring one back to count it with your other notes again, where you can answer it.",
+		);
+		expect(sheet).toMatch(
+			/aria-label="Bring back: [^"]+"[^>]*>Bring back<\/button>/,
+		);
+		expect(sheet).not.toMatch(/>Open<\/(button|a)>/);
+		expect(sheet).not.toContain(">to read<");
+	});
+
+	test("a set-aside note is counted nowhere, and sits in its own section after the waiting ones", () => {
+		const items = [
+			spend({ ts: 5 }),
+			note("review", { ts: 3, taskId: "H-1", title: "review ready: A" }),
+			spend({ ts: 1, deferred: true, attention: "know" }),
+			spend({ ts: 2, deferred: true, attention: "know", project: "orders" }),
+		];
+		const desk = view(items);
+		expect(desk).toContain("One more can wait.");
+		const sheet = view(items, { sheetOpen: true });
+		expect(sheet).toContain("2 notes are waiting");
+		expect(sheet).toContain("needs a decision from you, on every desk");
+		const [waiting = "", setAside = ""] = sheet.split(">Set aside</h3>");
+		expect((waiting.match(/class="dk-nsheet__row"/g) ?? []).length).toBe(2);
+		expect((setAside.match(/class="dk-nsheet__row"/g) ?? []).length).toBe(2);
+		// A desk with nothing but what was set aside gets no heading among the waiting.
+		expect(waiting).not.toContain(">Orders<");
+		expect(setAside).toContain("Orders");
+		const picked = pickNote(items, "harbor");
+		expect([picked.reading, picked.aside.length]).toEqual([[], 1]);
+		expect(groupNotes(items, "harbor").map((g) => g.all.length)).toEqual([
+			2, 0,
 		]);
 	});
 

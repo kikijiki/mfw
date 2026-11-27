@@ -3,7 +3,7 @@ import type { StoredEvent } from "@mfw/db/eventlog";
 /** HISTORY digest ("what happened while I was away"): folds the audit stream into a few sentences and drops routine churn. */
 
 /** Machine chatter, never worth a digest line. */
-const NOISE = new Set([
+export const NOISE: ReadonlySet<string> = new Set([
 	"run.finalize_step",
 	"task.claimed",
 	"task.claim_released",
@@ -14,7 +14,7 @@ const NOISE = new Set([
 	"run.usage_sampled",
 ]);
 
-export interface DigestEntry {
+interface DigestEntry {
 	kind:
 		| "done"
 		| "merged"
@@ -35,7 +35,7 @@ export interface DigestEntry {
  * (non-routine) events fell in each equal bucket. A bucket's index maps back
  * to a time with `from + i * bucketMs`.
  */
-export interface DigestHistogram {
+interface DigestHistogram {
 	/** Window start (the first counted event), epoch ms. */
 	from: number;
 	/** Window end: the last event, or `now` when given. */
@@ -80,6 +80,59 @@ const TASK_SCOPED = new Set<DigestEntry["kind"]>([
 	"created",
 ]);
 
+/**
+ * What one audit event means for a digest, or null when it is routine (or not
+ * worth a line). The single rule set: the digest folds with it, and the desk's
+ * "since you left" screen (`lead/since.ts`) tells its moments with it.
+ */
+export function classifyEvent(e: {
+	type: string;
+	taskId?: string | null | undefined;
+	payload: unknown;
+}): { kind: DigestEntry["kind"]; taskId?: string; detail?: string } | null {
+	if (NOISE.has(e.type)) return null;
+	const taskId = e.taskId ?? undefined;
+	const payload = (e.payload ?? {}) as {
+		to?: string;
+		reason?: string;
+		note?: string;
+	};
+	switch (e.type) {
+		case "task.created":
+			return { kind: "created", ...(taskId ? { taskId } : {}) };
+		case "merge.completed":
+			return { kind: "merged", ...(taskId ? { taskId } : {}) };
+		case "main.red":
+			return { kind: "main_red", detail: "merges are paused" };
+		case "rate_limit.hit":
+			return { kind: "rate_limited", detail: "dispatch was held" };
+		case "clarify.raised":
+			return { kind: "clarify" };
+		case "task.status_changed": {
+			const base = taskId ? { taskId } : {};
+			if (payload.to === "done") return { kind: "done", ...base };
+			if (payload.to === "blocked")
+				return {
+					kind: "blocked",
+					...base,
+					...(payload.reason ? { detail: payload.reason } : {}),
+				};
+			if (payload.to === "review") return { kind: "review", ...base };
+			return null;
+		}
+		case "run.state_changed":
+			return payload.to === "failed" || payload.to === "finalize_error"
+				? {
+						// No task: the digest counts failed runs, not tasks (a caller that wants the task reads the event's own).
+						kind: "failed",
+						...(payload.note ? { detail: payload.note } : {}),
+					}
+				: null;
+		default:
+			return null;
+	}
+}
+
 export function buildDigest(
 	project: string,
 	sinceSeq: number,
@@ -99,38 +152,8 @@ export function buildDigest(
 	};
 
 	for (const e of events) {
-		if (NOISE.has(e.type)) continue;
-		switch (e.type) {
-			case "task.created":
-				add("created", e.taskId);
-				break;
-			case "merge.completed":
-				add("merged", e.taskId);
-				break;
-			case "main.red":
-				add("main_red", undefined, "merges are paused");
-				break;
-			case "rate_limit.hit":
-				add("rate_limited", undefined, "dispatch was held");
-				break;
-			case "clarify.raised":
-				add("clarify");
-				break;
-			case "task.status_changed": {
-				const to = (e.payload as { to?: string }).to;
-				const reason = (e.payload as { reason?: string }).reason;
-				if (to === "done") add("done", e.taskId);
-				else if (to === "blocked") add("blocked", e.taskId, reason);
-				else if (to === "review") add("review", e.taskId);
-				break;
-			}
-			case "run.state_changed": {
-				const to = (e.payload as { to?: string }).to;
-				if (to === "failed" || to === "finalize_error")
-					add("failed", undefined, (e.payload as { note?: string }).note);
-				break;
-			}
-		}
+		const c = classifyEvent(e);
+		if (c) add(c.kind, c.taskId, c.detail);
 	}
 
 	const entries = reconcile([...buckets.values()], currentStatus).sort(

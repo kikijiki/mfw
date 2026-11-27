@@ -2,11 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { STRONG_WORDS } from "@mfw/daemon/claims";
 import { layoutRoute } from "./layoutRoute";
 import {
-	ActivityLedger,
 	agentActivityWord,
 	agentStateOf,
-	BUCKET_MS,
-	BUCKETS,
 	countNodes,
 	countsLine,
 	FOLD_PAGE,
@@ -243,29 +240,6 @@ describe("the agents at work", () => {
 		expect(groupSummary(g)).toBe(
 			"3 in “Architecture”, 1 in “Other cards”, 1 in “Performance”",
 		);
-	});
-});
-
-describe("the activity ledger is only real events", () => {
-	test("a run with no events is a flat line", () => {
-		const l = new ActivityLedger();
-		const c = l.counts("r1", NOW);
-		expect(c).toHaveLength(BUCKETS);
-		expect(c.every((x) => x === 0)).toBe(true);
-	});
-
-	test("events land in their own bucket and age out", () => {
-		const l = new ActivityLedger();
-		l.record("r1", NOW);
-		l.record("r1", NOW + 1000);
-		l.record("r2", NOW);
-		expect(l.counts("r1", NOW).at(-1)).toBe(2);
-		expect(l.total("r1", NOW)).toBe(2);
-		expect(l.total("r2", NOW)).toBe(1);
-		// one bucket later it has moved left
-		expect(l.counts("r1", NOW + BUCKET_MS).at(-2)).toBe(2);
-		// twelve minutes on it is gone
-		expect(l.total("r1", NOW + BUCKETS * BUCKET_MS)).toBe(0);
 	});
 });
 

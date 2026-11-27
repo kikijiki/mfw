@@ -8,6 +8,9 @@
  * figure the Home queue shows by construction.
  */
 
+import { isWaiting } from "@mfw/daemon/lead/note-order";
+import { sanitizeData } from "@mfw/daemon/lead/quote-data";
+
 /** What the lead's face shows. The shape of the face, never its colour alone, carries it. */
 export type FaceState =
 	| "resting"
@@ -34,6 +37,8 @@ export interface StripRun {
 
 export interface StripNeed {
 	project: string;
+	/** The owner chose "Not now": the note is among the notes, and waits for nobody. */
+	deferred?: boolean;
 }
 
 export interface DeskTab {
@@ -109,8 +114,9 @@ export function deskStripView(input: {
 	inbox: readonly StripNeed[] | undefined;
 	brains: readonly StripBrain[] | undefined;
 }): DeskStripView {
+	const waiting = (input.inbox ?? []).filter(isWaiting);
 	const needs = new Map<string, number>();
-	for (const item of input.inbox ?? [])
+	for (const item of waiting)
 		needs.set(item.project, (needs.get(item.project) ?? 0) + 1);
 	const runs = new Map<string, number>();
 	for (const run of input.runs ?? [])
@@ -131,7 +137,7 @@ export function deskStripView(input: {
 	});
 	return {
 		tabs,
-		needsTotal: (input.inbox ?? []).length,
+		needsTotal: waiting.length,
 		runsTotal: (input.runs ?? []).length,
 	};
 }
@@ -166,8 +172,12 @@ export function splitStrip(
 	};
 }
 
-/** The tab title: `(3) Harbor · mfw`, the number being the notes waiting. */
-export function tabTitle(needsTotal: number, project: string | null): string {
+/**
+ * The tab title: `(3) Harbor · mfw`, the number being the notes waiting. A
+ * browser tab can hold no frame, so the name is plain text, sanitised.
+ */
+export function tabTitle(needsTotal: number, raw: string | null): string {
+	const project = raw === null ? null : sanitizeData(raw, 80) || null;
 	const name = project ? `${project} · mfw` : "mfw";
 	return needsTotal > 0 ? `(${needsTotal}) ${name}` : name;
 }

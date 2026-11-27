@@ -91,7 +91,7 @@ const WORDS = [
 	"eleven",
 	"twelve",
 ];
-const numberWord = (n: number): string => WORDS[n] ?? String(n);
+export const numberWord = (n: number): string => WORDS[n] ?? String(n);
 const cap = (s: string): string => s.charAt(0).toUpperCase() + s.slice(1);
 
 /** Titles are data: one line, no control characters, bounded. */
@@ -157,7 +157,7 @@ export function toneOf(
 	return "quiet";
 }
 
-class Builder {
+export class Builder {
 	constructor(private readonly evidence: HostEvidence) {}
 
 	/** A span whose text is guarded; the guard can only weaken its class. */

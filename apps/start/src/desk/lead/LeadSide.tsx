@@ -6,6 +6,7 @@ import {
 } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { useLive } from "../../lib/live";
+import { useSeenCursor } from "../../lib/seen";
 import { useToast } from "../../lib/toast";
 import { useTRPC } from "../../lib/trpc";
 import { Face } from "../motion";
@@ -27,6 +28,7 @@ import { deskError } from "./deskError";
 import { deskName } from "./deskName";
 import { useDeskDispatch, useRoomDispatch } from "./dispatch";
 import { FaceMenu } from "./FaceMenu";
+import { glanceInput } from "./glanceInput";
 import { greeting } from "./greeting";
 import { leftWhen } from "./leftWhen";
 import { Narration } from "./Narration";
@@ -85,11 +87,13 @@ export function LeadSide({
 	const hour = useLocalHour();
 	const light = usePhoneLight(layout.phone);
 	const glance = useQuery({
-		...trpc.lead.glance.queryOptions({ project }),
+		...trpc.lead.glance.queryOptions(glanceInput(project)),
 		// The live channel invalidates it on every batch of records; this only covers a quiet, healthy desk.
 		refetchInterval: 5 * 60_000,
 	});
 	const dispatch = useDeskDispatch(project);
+	// The seen cursor lives on the server: this keeps it read, brings an old per-device marker across once, and re-reads the glance when another device marks.
+	useSeenCursor(project);
 
 	const afterBrainChange = () => {
 		void queryClient.invalidateQueries(
@@ -291,6 +295,19 @@ export function LeadSide({
 					project={project}
 					navigate={navigate}
 					scroller={thread}
+					onOpenTurn={
+						layout.phone
+							? (to) => {
+									navigate(to);
+									layout.setSheetOpen(true);
+								}
+							: undefined
+					}
+					onPutBack={(back) => {
+						// The owner is reading the conversation: putting the screen back must not cover it. No "from": at `back` already there is no move to be quiet about.
+						layout.quiet.expect(back, "");
+						navigate(back);
+					}}
 					cannotGive={
 						off
 							? "No lead is configured here, so I can\u2019t take that on."
@@ -344,7 +361,9 @@ export function HomeSide({
 	const light = usePhoneLight(useDeskLayout().phone);
 	const names = view.tabs.map((t) => t.project);
 	const glances = useQueries({
-		queries: names.map((project) => trpc.lead.glance.queryOptions({ project })),
+		queries: names.map((project) =>
+			trpc.lead.glance.queryOptions(glanceInput(project)),
+		),
 	});
 	const desks: RoomDesk[] = view.tabs.map((t, i) => {
 		const g = glances[i]?.data;

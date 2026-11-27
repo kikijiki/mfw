@@ -529,6 +529,33 @@ export function layoutRoute(
 	};
 }
 
+/**
+ * The layout with the most rows per column (up to `options.maxRows`) whose
+ * drawing is inside `pane`, so no row hangs half below it and no column
+ * beside it: a deep column goes on beside itself instead. Fewer rows do not
+ * always mean a shorter drawing (a passing link takes room in each column it
+ * crosses), so when none is inside, it gives the shortest of those that are
+ * not too wide (the pane scrolls down, never across), else the shortest.
+ */
+export function layoutToFit(
+	nodes: readonly LayoutNode[],
+	edges: readonly LayoutEdge[],
+	options: LayoutOptions & { maxRows: number },
+	pane: { width: number; height: number },
+): RouteLayout {
+	const tried: RouteLayout[] = [];
+	for (let rows = Math.max(1, Math.floor(options.maxRows)); rows >= 1; rows--) {
+		const layout = layoutRoute(nodes, edges, { ...options, maxRows: rows });
+		if (layout.height <= pane.height && layout.width <= pane.width)
+			return layout;
+		tried.push(layout);
+	}
+	const narrow = tried.filter((l) => l.width <= pane.width);
+	return (narrow.length > 0 ? narrow : tried).reduce((a, b) =>
+		b.height < a.height ? b : a,
+	);
+}
+
 /** Corners only: drop a point that repeats the last, or lies on a straight run. */
 function dedupe(pts: Pt[]): Pt[] {
 	const out: Pt[] = [];

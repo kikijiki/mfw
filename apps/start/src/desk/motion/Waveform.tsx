@@ -11,6 +11,10 @@ export interface WaveformProps {
 	/** Pixels per bar (the gap is the same). */
 	bar?: number;
 	className?: string;
+	/** The live channel is down: the bars are as of the last word. They dim and never move. */
+	frozen?: boolean;
+	/** Only the clock moved (no new event): the bars slide into place without the tick animation. */
+	still?: boolean;
 }
 
 /**
@@ -25,6 +29,8 @@ export function Waveform({
 	height = 20,
 	bar = 2,
 	className,
+	frozen = false,
+	still = false,
 }: WaveformProps) {
 	const levels = waveLevels(counts);
 	const summary = waveSummary(counts, unit);
@@ -34,6 +40,8 @@ export function Waveform({
 		<svg
 			className={cx("dk-wave", className)}
 			data-quiet={quiet ? "" : undefined}
+			data-frozen={frozen ? "" : undefined}
+			data-still={still ? "" : undefined}
 			width={Math.max(levels.length, 1) * w}
 			height={height}
 			viewBox={`0 0 ${Math.max(levels.length, 1) * w} ${height}`}
@@ -50,10 +58,14 @@ export function Waveform({
 						data-last={i === levels.length - 1 && l > 0 ? "" : undefined}
 						data-level={l === 0 ? "0" : undefined}
 						x={i * w}
-						y={height - h}
+						y={0}
 						width={bar}
-						height={h}
+						height={height}
 						rx={bar / 2}
+						// The bar is drawn full height and scaled from its foot: the tick is a
+						// transform (no layout), where animating `y` and `height` re-lays the SVG
+						// out on every frame of every strip.
+						style={{ transform: `scaleY(${+(h / height).toFixed(4)})` }}
 					/>
 				);
 			})}

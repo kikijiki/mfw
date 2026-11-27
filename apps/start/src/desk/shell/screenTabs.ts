@@ -1,7 +1,7 @@
 /**
  * The folder tabs along the top of the lead's screen, and the words that name
- * a screen. Pure. The tabs are always visible and every page is one click
- * away; "More" holds the rest of the desk's pages in one short menu.
+ * a screen. Pure. Every page of the desk is a tab, one click away; which of
+ * them fit the pane is `tabFit.ts`'s business.
  */
 
 import type { Screen, ScreenKind } from "./screen";
@@ -9,12 +9,13 @@ import type { Screen, ScreenKind } from "./screen";
 export interface DeskTabSpec {
 	id: string;
 	label: string;
-	/** Where the tab goes. `more` has none: it opens a menu. */
-	screen: Screen | null;
+	/** Where the tab goes. */
+	screen: Screen;
 	/** The `g` chord, as the keyboard help prints it. */
 	key?: string;
 }
 
+/** In the order of the row; the last ones are the first into "More". */
 export const DESK_TABS: readonly DeskTabSpec[] = [
 	{ id: "plan", label: "Plan", screen: { kind: "plan" }, key: "g p" },
 	{
@@ -42,33 +43,16 @@ export const DESK_TABS: readonly DeskTabSpec[] = [
 		key: "g r",
 	},
 	{ id: "spend", label: "Spending", screen: { kind: "spend" } },
-	{ id: "more", label: "More", screen: null },
-];
-
-/** What More lists: the desk's other pages. */
-export const MORE_PAGES: readonly (DeskTabSpec & { hint: string })[] = [
+	{ id: "since", label: "Since you left", screen: { kind: "since" } },
+	{ id: "triggers", label: "Triggers", screen: { kind: "triggers" } },
 	{
 		id: "notebook",
-		label: "The lead's notebook",
-		hint: "Its plan, decisions and turns",
+		label: "The lead’s notebook",
 		screen: { kind: "notebook" },
 	},
 	{
-		id: "since",
-		label: "Since you left",
-		hint: "What happened while you were away",
-		screen: { kind: "since" },
-	},
-	{
-		id: "triggers",
-		label: "Triggers",
-		hint: "What wakes the desk up",
-		screen: { kind: "triggers" },
-	},
-	{
 		id: "desk-settings",
-		label: "Settings for this desk",
-		hint: "Lead, board, environments",
+		label: "Desk settings",
 		screen: { kind: "desk-settings" },
 	},
 ];
@@ -88,7 +72,7 @@ export const HOME_TABS: readonly DeskTabSpec[] = [
 	},
 ];
 
-/** The tab that holds this screen. A task, a review or a comparison is a page of the board; a run belongs to the plan's agents. */
+/** The tab that holds this screen. A task, a review or a comparison is a page of the board; a run belongs to the plan's agents; a decision or another node of the lead's is a page of its notebook. */
 export function tabOf(kind: ScreenKind): string {
 	switch (kind) {
 		case "plan":
@@ -107,19 +91,22 @@ export function tabOf(kind: ScreenKind): string {
 			return "repo";
 		case "spend":
 			return "spend";
+		case "since":
+			return "since";
+		case "triggers":
+			return "triggers";
+		case "notebook":
+		case "decision":
+		case "node":
+			return "notebook";
+		case "desk-settings":
+			return "desk-settings";
 		case "home":
 			return "home";
 		case "capacity":
 			return "capacity";
 		case "settings":
 			return "settings";
-		case "decision":
-		case "notebook":
-		case "node":
-		case "since":
-		case "triggers":
-		case "desk-settings":
-			return "more";
 		case "not-found":
 			return "";
 	}
@@ -132,27 +119,28 @@ export function isHomeKind(kind: ScreenKind): boolean {
 const short = (id: string) =>
 	id.length > 12 ? `${id.slice(0, 4)}…${id.slice(-6)}` : id;
 
-/** The screen head's two lines: what kind of page, and what it is about. */
-export function screenWords(
-	screen: Screen,
-	_project: string | null,
-): { kicker: string; title: string } {
+/**
+ * The screen head's words: what the page is about, and, only where the title
+ * alone would not say (an id, a number), a line above it that does. Empty for a
+ * screen that fills its own head (`ScreenHeadSlot`).
+ */
+export function screenWords(screen: Screen): { kicker: string; title: string } {
 	switch (screen.kind) {
 		case "home":
-			return { kicker: "Home", title: "Every desk" };
+			return { kicker: "", title: "Every desk" };
 		case "capacity":
-			return { kicker: "Home", title: "Capacity" };
+			return { kicker: "", title: "Capacity" };
 		case "settings":
-			return { kicker: "Home", title: "Settings" };
+			return { kicker: "", title: "Settings" };
 		case "plan":
-			// The plan fills its own head (kicker with the lens menu, then the goal): see `ScreenHeadSlot`.
+		case "task":
+		case "spend":
+		case "since":
 			return { kicker: "", title: "" };
 		case "board":
 			return { kicker: "", title: "The board" };
 		case "timeline":
 			return { kicker: "", title: "Timeline" };
-		case "task":
-			return { kicker: "Task", title: screen.id };
 		case "run":
 			return { kicker: "An agent's run", title: short(screen.id) };
 		case "review":
@@ -172,13 +160,9 @@ export function screenWords(
 		case "triggers":
 			return { kicker: "", title: "Triggers" };
 		case "desk-settings":
-			return { kicker: "", title: "Settings for this desk" };
-		case "spend":
-			return { kicker: "", title: "Spending" };
-		case "since":
-			return { kicker: "", title: "Since you left" };
+			return { kicker: "", title: "Desk settings" };
 		case "not-found":
-			return { kicker: "mfw", title: "Nothing here" };
+			return { kicker: "", title: "Nothing here" };
 	}
 }
 

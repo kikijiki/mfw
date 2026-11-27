@@ -35,6 +35,19 @@ function writeRequestKey(key: string | null): void {
 	}
 }
 
+/**
+ * Whether a `storage` event says another tab of this browser signed out: only
+ * signing out removes the request key (or clearing the site's storage, after
+ * which this browser cannot use the session either).
+ */
+export function removesRequestKey(event: {
+	key: string | null;
+	newValue: string | null;
+}): boolean {
+	if (event.key === null) return true;
+	return event.key === STORAGE_KEY && event.newValue === null;
+}
+
 const keyHeaders = (): Record<string, string> => {
 	const key = readRequestKey();
 	return key ? { [REQUEST_KEY_HEADER]: key } : {};
@@ -52,10 +65,13 @@ export class AuthRequestError extends Error {
 	}
 }
 
-export async function fetchAuthState(): Promise<{ state: AuthState }> {
+export async function fetchAuthState(
+	signal?: AbortSignal,
+): Promise<{ state: AuthState }> {
 	const res = await fetch(authUrl("state"), {
 		credentials: "same-origin",
 		headers: keyHeaders(),
+		signal,
 	});
 	if (!res.ok) throw new Error(`auth state failed (${res.status})`);
 	return res.json();

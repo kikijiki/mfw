@@ -32,27 +32,6 @@ export const CLAIM_CHIP: Record<
 	},
 };
 
-/** One chip per weaker class, naming the parts it covers. Host parts need none. */
-export function ClaimChips({
-	parts,
-}: {
-	parts: readonly { key: string; text: string; claimClass: ClaimClass }[];
-}) {
-	const weak = (["agent-reported", "inference"] as const).flatMap((c) => {
-		const of = parts.filter((p) => p.claimClass === c);
-		return of.length ? [{ c, of }] : [];
-	});
-	return (
-		<>
-			{weak.map(({ c, of }) => (
-				<Chip key={c} tone={CLAIM_CHIP[c].tone} title={CLAIM_CHIP[c].title}>
-					{`${CLAIM_CHIP[c].label}: ${of.map((p) => p.key.replace("_", " ")).join(", ")}`}
-				</Chip>
-			))}
-		</>
-	);
-}
-
 type EgressTotals = NonNullable<RunProvenanceView["egress"]>;
 
 export function formatEgressBytes(bytes: number): string {

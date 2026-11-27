@@ -10,7 +10,7 @@
  */
 
 import { type ChildProcess, spawn } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { BrowserOptions, Issue } from "./browser.ts";
@@ -29,6 +29,10 @@ const KEYS: Record<string, { key: string; code: string; vk: number }> = {
 	Tab: { key: "Tab", code: "Tab", vk: 9 },
 	ArrowDown: { key: "ArrowDown", code: "ArrowDown", vk: 40 },
 	ArrowUp: { key: "ArrowUp", code: "ArrowUp", vk: 38 },
+	ArrowLeft: { key: "ArrowLeft", code: "ArrowLeft", vk: 37 },
+	ArrowRight: { key: "ArrowRight", code: "ArrowRight", vk: 39 },
+	Home: { key: "Home", code: "Home", vk: 36 },
+	End: { key: "End", code: "End", vk: 35 },
 };
 const MODS: Record<string, number> = { Alt: 1, Control: 2, Meta: 4, Shift: 8 };
 
@@ -52,12 +56,12 @@ export class ChromeBrowser {
 
 	async launch(opts: BrowserOptions): Promise<void> {
 		this.profile = mkdtempSync(join(tmpdir(), "mfw-screenshots-cr-"));
-		const port = 9800 + Math.floor(Math.random() * 400);
 		this.proc = spawn(
 			opts.binary,
 			[
 				"--headless=new",
-				`--remote-debugging-port=${port}`,
+				// A free port, told by Chrome in its profile: a run starts a browser per section, and a guessed port could be another run's browser.
+				"--remote-debugging-port=0",
 				`--user-data-dir=${this.profile}`,
 				"--no-sandbox",
 				"--disable-gpu",
@@ -76,7 +80,7 @@ export class ChromeBrowser {
 			},
 		);
 		this.proc.on("error", () => {});
-		const wsUrl = await this.pageSocket(port);
+		const wsUrl = await this.pageSocket();
 		this.ws = new WebSocket(wsUrl);
 		await new Promise<void>((ok, fail) => {
 			this.ws.onopen = () => ok();
@@ -98,9 +102,14 @@ export class ChromeBrowser {
 		await this.probeConsole();
 	}
 
-	private async pageSocket(port: number): Promise<string> {
+	private async pageSocket(): Promise<string> {
 		for (let i = 0; i < 120; i++) {
 			try {
+				const port = Number(
+					readFileSync(join(this.profile, "DevToolsActivePort"), "utf8").split(
+						"\n",
+					)[0],
+				);
 				const res = await fetch(`http://127.0.0.1:${port}/json/list`);
 				const list = (await res.json()) as Array<{
 					type: string;
@@ -262,6 +271,28 @@ export class ChromeBrowser {
 		});
 	}
 
+	/** A phone as far as the page can tell: a touch screen with a coarse pointer, at this size. Navigate after it. */
+	async touchDevice(w: number, h: number, dpr: number): Promise<void> {
+		this.dpr = dpr;
+		await this.send("Emulation.setDeviceMetricsOverride", {
+			width: w,
+			height: h,
+			deviceScaleFactor: dpr,
+			mobile: true,
+		});
+		await this.send("Emulation.setTouchEmulationEnabled", {
+			enabled: true,
+			maxTouchPoints: 5,
+		});
+	}
+
+	/** Page scripts on or off, from the next load: off shows what the server's HTML paints. */
+	async setScripts(enabled: boolean): Promise<void> {
+		await this.send("Emulation.setScriptExecutionDisabled", {
+			value: !enabled,
+		});
+	}
+
 	async setPreload(source: string): Promise<void> {
 		if (this.preloadId) {
 			await this.send("Page.removeScriptToEvaluateOnNewDocument", {
@@ -349,7 +380,13 @@ export class ChromeBrowser {
 			code: info.code,
 			windowsVirtualKeyCode: info.vk,
 		};
-		const text = !named && mods === 0 ? main : undefined;
+		// Enter also types its character, or a focused button is never clicked by it.
+		const text =
+			main === "Enter" && mods === 0
+				? "\r"
+				: !named && mods === 0
+					? main
+					: undefined;
 		await this.send("Input.dispatchKeyEvent", {
 			type: text ? "keyDown" : "rawKeyDown",
 			...base,
@@ -385,19 +422,33 @@ export class ChromeBrowser {
 		if (submit) await enter(false);
 	}
 
-	/** A real mouse event through the browser's input pipeline (not a dispatched DOM event). */
+	/** A real mouse event through the browser's input pipeline (not a dispatched DOM event). `held`: a move with the left button down (a drag); `clicks`: 2 for the second press of a double-click. */
 	async mouse(
 		type: "mousePressed" | "mouseReleased" | "mouseMoved",
 		x: number,
 		y: number,
+		{ held = false, clicks = 1 }: { held?: boolean; clicks?: number } = {},
 	): Promise<void> {
+		const idle = type === "mouseMoved" && !held;
 		await this.send("Input.dispatchMouseEvent", {
 			type,
 			x,
 			y,
-			button: type === "mouseMoved" ? "none" : "left",
-			buttons: type === "mousePressed" ? 1 : 0,
-			clickCount: type === "mouseMoved" ? 0 : 1,
+			button: idle ? "none" : "left",
+			buttons: type === "mousePressed" || held ? 1 : 0,
+			clickCount: type === "mouseMoved" ? 0 : clicks,
+		});
+	}
+
+	/** What the page is told about reduced motion, from now on. */
+	async motion(allowed: boolean): Promise<void> {
+		await this.send("Emulation.setEmulatedMedia", {
+			features: [
+				{
+					name: "prefers-reduced-motion",
+					value: allowed ? "no-preference" : "reduce",
+				},
+			],
 		});
 	}
 

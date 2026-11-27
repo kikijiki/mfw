@@ -428,7 +428,9 @@ describe("the waveform is honest", () => {
 		expect(o).toContain("data-quiet");
 		expect(o).toContain("No activity in the last hour");
 		expect(o).not.toContain("data-last");
-		expect(o.match(/height="1"/g)?.length).toBe(4);
+		// every bar is the baseline: a level of zero, drawn one unit tall
+		expect(o.match(/data-level="0"/g)?.length).toBe(4);
+		expect(o.match(/transform:scaleY\(0\.05/g)?.length).toBe(4);
 	});
 	test("levels are a pure function of the counts: same in, same out; nothing invented", () => {
 		const c = [0, 2, 8, 0, 4];

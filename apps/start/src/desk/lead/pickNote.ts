@@ -1,5 +1,9 @@
 import type { InboxItem } from "@mfw/daemon/inbox";
-import { compareNotes } from "@mfw/daemon/lead/note-order";
+import {
+	compareNotes,
+	isSetAside,
+	isWaiting,
+} from "@mfw/daemon/lead/note-order";
 
 /**
  * Which note is on the desk (LEAD-PLAN 3.5). Pure and deterministic: the same
@@ -24,6 +28,8 @@ export interface PickedNotes {
 	heldBack: InboxItem[];
 	/** Items to read, nothing to answer. */
 	reading: InboxItem[];
+	/** Notes the owner set aside: in none of the folds above, and counted nowhere. */
+	aside: InboxItem[];
 }
 
 const byRelease = (a: InboxItem, b: InboxItem) =>
@@ -34,7 +40,8 @@ export function pickNote(
 	items: readonly InboxItem[],
 	project?: string,
 ): PickedNotes {
-	const mine = project ? items.filter((i) => i.project === project) : items;
+	const listed = project ? items.filter((i) => i.project === project) : items;
+	const mine = listed.filter(isWaiting);
 	const act = mine.filter((i) => i.attention === "act");
 	const open = act.filter((i) => !i.heldBack).sort(compareNotes);
 	return {
@@ -42,13 +49,14 @@ export function pickNote(
 		folded: open.slice(1),
 		heldBack: act.filter((i) => i.heldBack).sort(byRelease),
 		reading: mine.filter((i) => i.attention === "know").sort(compareNotes),
+		aside: listed.filter(isSetAside).sort(compareNotes),
 	};
 }
 
 export interface NoteGroup {
 	project: string;
 	picked: PickedNotes;
-	/** Every note of the desk in the order to read them: the note, the others, held back, then to read. */
+	/** Every waiting note of the desk in the order to read them: the note, the others, held back, then to read. The set-aside ones are `picked.aside`. */
 	all: InboxItem[];
 }
 
@@ -74,7 +82,7 @@ export function groupNotes(
 			];
 			return { project, picked, all };
 		})
-		.filter((g) => g.all.length > 0);
+		.filter((g) => g.all.length > 0 || g.picked.aside.length > 0);
 }
 
 /** "One more can wait." / "3 more can wait." */
@@ -89,6 +97,13 @@ export function heldBackLine(n: number): string {
 		: `I held back ${n} smaller things. Show them`;
 }
 
+/** "You set one note aside. Show it" / "You set 2 notes aside. Show them" */
+export function asideLine(n: number): string {
+	return n === 1
+		? "You set one note aside. Show it"
+		: `You set ${n} notes aside. Show them`;
+}
+
 /**
  * Put one note in front: the owner opened it from the Notes sheet. The note
  * that was prominent goes first among the others. An id that is no longer
@@ -97,9 +112,12 @@ export function heldBackLine(n: number): string {
  */
 export function promote(picked: PickedNotes, id: string | null): PickedNotes {
 	if (id === null || picked.note?.id === id) return picked;
-	const wanted = [...picked.folded, ...picked.heldBack, ...picked.reading].find(
-		(i) => i.id === id,
-	);
+	const wanted = [
+		...picked.folded,
+		...picked.heldBack,
+		...picked.reading,
+		...picked.aside,
+	].find((i) => i.id === id);
 	if (!wanted) return picked;
 	const rest = (list: InboxItem[]) => list.filter((i) => i.id !== id);
 	return {
@@ -107,5 +125,6 @@ export function promote(picked: PickedNotes, id: string | null): PickedNotes {
 		folded: [...(picked.note ? [picked.note] : []), ...rest(picked.folded)],
 		heldBack: rest(picked.heldBack),
 		reading: rest(picked.reading),
+		aside: rest(picked.aside),
 	};
 }

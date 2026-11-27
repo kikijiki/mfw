@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { ProjectDbHandle } from "@mfw/db/client";
 import {
 	brainActions,
@@ -21,10 +22,12 @@ import { describeEnvCard, ENV_ALLOW_TOOL } from "./containment/dev-env-card.ts";
 import { EGRESS_BREACH_KEY_PREFIX } from "./egress-ledger.ts";
 import {
 	type CardFacts,
+	DEFERRABLE_KINDS,
 	type DecisionCard,
 	describeCard,
 	type HeldCall,
 } from "./lead/cards.ts";
+import { isWaiting } from "./lead/note-order.ts";
 import { ESCALATE_AFTER_SWEEPS } from "./maintenance.ts";
 import {
 	DEPENDENCY_CHANGES_KEY,
@@ -86,7 +89,7 @@ export type InboxSeverity = "critical" | "attention" | "info";
  *   know = worth reading, nothing to do.
  *   ambient = mfw is handling it; shown so it is not hidden, never counted.
  */
-export type AttentionClass = "act" | "know" | "ambient";
+type AttentionClass = "act" | "know" | "ambient";
 
 export const ATTENTION_CLASSES: readonly AttentionClass[] = [
 	"act",
@@ -123,6 +126,8 @@ export interface InboxItem {
 	/** `approval_pending`: the pending tool approval the answer resolves. */
 	requestId?: string;
 	ts: number;
+	/** The owner chose "Not now" (`DEFERRABLE_KINDS`): still listed and answerable, off the desk, `know` until it changes. */
+	deferred?: boolean;
 	/** Over the machine's `act` budget (`act-budget.ts`): listed and answerable, shown folded. */
 	heldBack?: boolean;
 	/** Release position among held items; 0 comes back first. */
@@ -218,11 +223,18 @@ const SEVERITY: Record<InboxKind, InboxSeverity> = {
 	brain_breaker: "critical",
 };
 
-/** Only an answer clears these: a reserved decision is never hidden. */
-const UNDISMISSABLE: ReadonlySet<InboxKind> = new Set([
-	"brain_decision",
-	"brain_breaker",
-]);
+/** Only an answer clears this: a dismissal changes nothing about it. */
+const UNDISMISSABLE: ReadonlySet<InboxKind> = new Set(["brain_breaker"]);
+
+/**
+ * The row a "Not now" leaves. It names the note AND what the note was asking,
+ * so the next request under the same note id is not born set aside. A tool
+ * approval and a held call are told apart by their request alone.
+ */
+function deferKey(item: InboxItem): string {
+	const asked = item.requestId ?? `${item.ts}\n${item.detail}`;
+	return `later:${item.id}:${createHash("sha256").update(asked).digest("hex").slice(0, 16)}`;
+}
 
 /** How long an un-dismissed `notify_human` stays in the queue. */
 const BRAIN_NOTICE_DAYS = 7;
@@ -302,23 +314,51 @@ export class InboxService {
 				(d) => d.itemId,
 			),
 		);
-		const items = (await this.collect()).filter(
-			(i) => !dismissed.has(i.id) || UNDISMISSABLE.has(i.kind),
-		);
+		const items = (await this.collect()).flatMap((i): InboxItem[] => {
+			// A note that can be set aside is never hidden by a dismissal, only moved to the ones to read.
+			if (DEFERRABLE_KINDS.has(i.kind))
+				return dismissed.has(deferKey(i))
+					? [{ ...i, deferred: true, attention: "know" }]
+					: [i];
+			return !dismissed.has(i.id) || UNDISMISSABLE.has(i.kind) ? [i] : [];
+		});
 		items.sort((a, b) => RANK[a.severity] - RANK[b.severity] || b.ts - a.ts);
 		return items;
 	}
 
+	/** "Got it" on a note to read, or "Not now" on one that asks for an answer. */
 	async dismiss(itemId: string): Promise<void> {
+		const item = (await this.collect()).find((i) => i.id === itemId);
 		await this.deps.handle.db
 			.insert(inboxDismissals)
-			.values({ itemId, dismissedAt: new Date() })
+			.values({
+				itemId:
+					item && DEFERRABLE_KINDS.has(item.kind) ? deferKey(item) : itemId,
+				dismissedAt: new Date(),
+			})
 			.onConflictDoNothing();
+	}
+
+	/**
+	 * The owner brought a set-aside note back: it waits for them again, in its
+	 * own class and in every count. Only a "Not now" is undone, and only the one
+	 * for what the note asks now. False: there was none to undo.
+	 */
+	async bringBack(itemId: string): Promise<boolean> {
+		const item = (await this.collect()).find((i) => i.id === itemId);
+		if (!item || !DEFERRABLE_KINDS.has(item.kind)) return false;
+		const removed = await this.deps.handle.db
+			.delete(inboxDismissals)
+			.where(eq(inboxDismissals.itemId, deferKey(item)))
+			.returning({ itemId: inboxDismissals.itemId });
+		return removed.length > 0;
 	}
 
 	/** Drop dismissals for items that cleared, so a recurrence surfaces again. */
 	async prune(): Promise<number> {
-		const live = new Set((await this.collect()).map((i) => i.id));
+		const live = new Set(
+			(await this.collect()).flatMap((i) => [i.id, deferKey(i)]),
+		);
 		const rows = await this.deps.handle.db.select().from(inboxDismissals);
 		let pruned = 0;
 		for (const row of rows) {
@@ -1246,12 +1286,14 @@ export function mergeInboxes(lists: InboxItem[][]): {
 } {
 	const items = lists.flat();
 	items.sort((a, b) => RANK[a.severity] - RANK[b.severity] || b.ts - a.ts);
+	// Set-aside notes are listed and counted nowhere.
+	const waiting = items.filter(isWaiting);
 	return {
 		items,
 		counts: {
-			total: items.length,
-			critical: items.filter((i) => i.severity === "critical").length,
-			attention: items.filter((i) => i.severity === "attention").length,
+			total: waiting.length,
+			critical: waiting.filter((i) => i.severity === "critical").length,
+			attention: waiting.filter((i) => i.severity === "attention").length,
 		},
 	};
 }

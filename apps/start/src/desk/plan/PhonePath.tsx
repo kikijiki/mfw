@@ -1,6 +1,6 @@
 import type { DeskPlan, PlanNode } from "@mfw/daemon/lead/types";
 import { cx } from "../ui/cx";
-import { type FoldOpen, nodeName, nodeSentence, nodeSub } from "./planView";
+import { drawnName, type FoldOpen, nodeSentence, nodeSub } from "./planView";
 import { NodeMark } from "./RouteSvg";
 
 /**
@@ -50,7 +50,12 @@ export function PhonePath({
 		>
 			{nodes.map((n) =>
 				visible ? (
-					<li key={n.id} className="dk-path__item" data-state={n.state}>
+					<li
+						key={n.id}
+						className="dk-path__item"
+						data-state={n.state}
+						data-kind={n.kind}
+					>
 						<button
 							type="button"
 							className="dk-path__row"
@@ -69,7 +74,7 @@ export function PhonePath({
 								<NodeMark node={n} />
 							</svg>
 							<span className="dk-path__text" aria-hidden="true">
-								<b>{nodeName(n, open(n))}</b>
+								<b>{drawnName(n, open(n))}</b>
 								<small>
 									{n.kind === "card" ? `${n.id} · ` : ""}
 									{nodeSub(n, now, open(n))}

@@ -114,8 +114,3 @@ export function decisionRuns(
 	add(d.subjectRunId);
 	return [...ids];
 }
-
-/** The note a person sends from a notify_human item to hand the choice back. */
-export function letBrainDecideText(title: string): string {
-	return `I will not answer this myself: "${title}". Decide it yourself with what you know, and tell me only if it is destructive or outward-facing.`;
-}

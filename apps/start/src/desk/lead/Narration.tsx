@@ -21,7 +21,7 @@ import { narrationPieces, type Piece } from "./narrationPieces";
  * underline. The client never writes the words; `text` is a React text node,
  * so markup in a title is shown as markup.
  */
-function PieceView({ piece }: { piece: Piece }) {
+export function PieceView({ piece }: { piece: Piece }) {
 	switch (piece.kind) {
 		case "text":
 			return <>{piece.text}</>;

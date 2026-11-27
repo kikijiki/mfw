@@ -110,6 +110,19 @@ describe("the strip", () => {
 	});
 });
 
+describe("a note that was set aside", () => {
+	test("is not counted as waiting for you: no ring, no pile, no number", () => {
+		const view = deskStripView({
+			projects: [{ name: "harbor" }],
+			brains: [brain("harbor", "idle")],
+			runs: [],
+			inbox: [{ project: "harbor", deferred: true }],
+		});
+		expect(view.needsTotal).toBe(0);
+		expect(view.tabs[0]).toMatchObject({ needs: 0, face: "resting" });
+	});
+});
+
 describe("many desks", () => {
 	const tab = (project: string, face: DeskTab["face"]): DeskTab => ({
 		project,

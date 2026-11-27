@@ -35,9 +35,38 @@ export async function appendEvent(
 	return { ...parsed, seq: row.seq, ts: now };
 }
 
+/**
+ * A fact about the project that is not an audit event: it has no seq and is not
+ * stored. Today only the owner's seen cursor moving, so another device can
+ * re-read it at once. Delivered to live streams of an owner session only.
+ */
+export type ProjectSignal = {
+	name: "owner.seen";
+	seq: number;
+	at: number | null;
+};
+type SignalListener = (s: ProjectSignal) => void;
+
 /** Post-commit fan-out to the UI SSE subscription and lifetime on_event triggers. */
 export class EventBus {
 	private listeners = new Set<Listener>();
+	private signalListeners = new Set<SignalListener>();
+
+	subscribeSignals(fn: SignalListener): () => void {
+		this.signalListeners.add(fn);
+		return () => this.signalListeners.delete(fn);
+	}
+
+	/** Tell every live stream of this project, best effort, now. Nothing is stored. */
+	signal(s: ProjectSignal): void {
+		for (const fn of this.signalListeners) {
+			try {
+				fn(s);
+			} catch {
+				// best-effort, like `publish`
+			}
+		}
+	}
 
 	subscribe(fn: Listener): () => void {
 		this.listeners.add(fn);

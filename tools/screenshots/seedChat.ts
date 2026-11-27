@@ -78,6 +78,49 @@ const ALL_CHAT_SECTIONS: readonly Section[] = [
 		...phone,
 		action: "chatQuestion",
 	}),
+	// pointing (P1.7): the real-browser checks, and the photographs of what they leave on the page
+	sec(
+		"pointing-flow",
+		"Ask about 'Retry queue' from its peek: the chip, the label on the owner's line, the answer's phrase link, the circle on the card, hover linking",
+		"beacon",
+		{
+			action: "pointingFlow",
+			waitFor: ".dk-plan__canvas svg",
+			realClock: true,
+		},
+	),
+	sec(
+		"pointing-turn",
+		"The screen follows the talk: held within 10 s of the owner's own move, held while typing, then 'I put it on the screen' with the way back",
+		"beacon",
+		{
+			action: "pointingTurn",
+			waitFor: ".dk-plan__canvas svg",
+			realClock: true,
+		},
+	),
+	sec(
+		"pointing-phone",
+		"A phone: the answer with its phrase link and the 'about' label",
+		"beacon",
+		{ ...phone, action: "pointingPhone", realClock: true },
+	),
+	sec(
+		"pointing-quick-move",
+		"On the real clock: the owner's move within 2 s of a turn counts as theirs",
+		"beacon",
+		{
+			action: "pointingQuickMove",
+			waitFor: ".dk-plan__canvas svg",
+			realClock: true,
+		},
+	),
+	sec(
+		"pointing-turn-phone",
+		"A phone with touch: a turn leaves the sheet down and says so with 'Open it'; no focus under the sheet",
+		"beacon",
+		{ ...phone, action: "pointingTurnPhone", realClock: true },
+	),
 	sec(
 		"chat-thinking",
 		"Asked, not answered yet: the lead's face and the honest dots",

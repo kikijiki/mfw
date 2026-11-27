@@ -4,6 +4,7 @@ import {
 	mkdtempSync,
 	realpathSync,
 	rmSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -161,7 +162,7 @@ describe("deciding the card through the brain's held actions", () => {
 				tool: ENV_ALLOW_TOOL,
 				args: {
 					project: "unit",
-					commit: "c",
+					commit: "c".repeat(40),
 					source: "direnv",
 					files: [],
 					configHash: "h",
@@ -258,6 +259,7 @@ describe("answers the host cannot take are plain refusals, not crashes", () => {
 				throw new EnvSourceError(
 					"5e1d0c4a9b3f1c27 is not a full commit id",
 					"resolve it first",
+					"short_commit",
 				);
 			},
 		});
@@ -306,5 +308,325 @@ describe("answers the host cannot take are plain refusals, not crashes", () => {
 			.from(brainActions)
 			.where(eq(brainActions.id, "merge-gone"));
 		expect(after?.status).toBe("held");
+	});
+
+	// Every plain Error that could leave `resolveHeld` for a card on the desk.
+	const goodCommit = "d".repeat(40);
+	const envArgs = (commit: string) => ({
+		project: "p",
+		commit,
+		source: "mise",
+		files: [],
+		configHash: "h",
+	});
+	/** Resolve one card; the error it threw, and the card's status afterwards. */
+	const refused = async (
+		u: Awaited<ReturnType<typeof brainUnit>>,
+		id: string,
+		approve: boolean,
+	) => {
+		const { HeldCardError } = await import("../src/brain-runtime/actions.ts");
+		const { PLAIN_SENTENCES } = await import("../src/lead/plain-errors.ts");
+		const error = await u.runtime.actions
+			.resolveHeld({ actionId: id, approve })
+			.then(
+				() => null,
+				(e) => e,
+			);
+		expect(error).toBeInstanceOf(HeldCardError);
+		expect(PLAIN_SENTENCES.has(error.message)).toBe(true);
+		const [after] = await u.handle.db
+			.select()
+			.from(brainActions)
+			.where(eq(brainActions.id, id));
+		return { code: error.code as string, status: after?.status };
+	};
+
+	test("approving an incomplete environment card through the real applyEnvCard is `invalid`, and it stays held", async () => {
+		const u = await brainUnit({
+			envDecision: (args, ok) =>
+				applyEnvCard({ mfwHome, root, config }, args, ok),
+		});
+		await u.handle.db
+			.insert(brainActions)
+			.values(row("env-inc", ENV_ALLOW_TOOL, envArgs("5e1d0c4a9b3f1c27")));
+		expect(await refused(u, "env-inc", true)).toEqual({
+			code: "invalid",
+			status: "held",
+		});
+	});
+
+	test("a project folder that is gone is `missing` on approve", async () => {
+		const u = await brainUnit({
+			envDecision: (args, ok) =>
+				applyEnvCard(
+					{ mfwHome, root: join(base, "no-such-project"), config },
+					args,
+					ok,
+				),
+		});
+		await u.handle.db
+			.insert(brainActions)
+			.values(row("env-noroot", ENV_ALLOW_TOOL, envArgs(goodCommit)));
+		expect(await refused(u, "env-noroot", true)).toEqual({
+			code: "missing",
+			status: "held",
+		});
+	});
+
+	test("any other failure while recording an environment approval is a typed conflict", async () => {
+		const u = await brainUnit({
+			envDecision: async () => {
+				throw new Error("EACCES: the approvals store cannot be written");
+			},
+		});
+		await u.handle.db
+			.insert(brainActions)
+			.values(row("env-eacces", ENV_ALLOW_TOOL, envArgs(goodCommit)));
+		expect((await refused(u, "env-eacces", true)).code).toBe("stale");
+	});
+
+	// Each cause gets its own sentence, through the real applyEnvCard on a real repository.
+	describe("a refused approval says what is actually wrong", () => {
+		const approve = async (
+			over: Record<string, unknown>,
+			at: string = root,
+		): Promise<{ code: string; message: string }> => {
+			const u = await brainUnit({
+				envDecision: (args, ok) =>
+					applyEnvCard({ mfwHome, root: at, config }, args, ok),
+			});
+			await u.handle.db
+				.insert(brainActions)
+				.values(
+					row("env-why", ENV_ALLOW_TOOL, { ...envArgs(goodCommit), ...over }),
+				);
+			const e = await u.runtime.actions
+				.resolveHeld({ actionId: "env-why", approve: true })
+				.then(
+					() => null,
+					(x) => x as { code: string; message: string },
+				);
+			if (!e) throw new Error("not refused");
+			expect((await u.runtime.actions.heldActions()).map((h) => h.id)).toEqual([
+				"env-why",
+			]);
+			return { code: e.code, message: e.message };
+		};
+
+		test("a full commit that does not exist here", async () => {
+			expect(await approve({ commit: "f".repeat(40) })).toEqual({
+				code: "missing",
+				message: "That commit doesn’t exist here.",
+			});
+		});
+
+		for (const commit of ["5e1d0c4a9b3f1c27", undefined])
+			test(`a short or missing commit (${commit ?? "none"}) is the incomplete one`, async () => {
+				expect((await approve({ commit })).message).toContain(
+					"incomplete commit",
+				);
+			});
+
+		for (const [name, make] of [
+			["no .git at all", (dir: string) => mkdirSync(dir, { recursive: true })],
+			[
+				"a .git that is not a repository",
+				(dir: string) => mkdirSync(join(dir, ".git"), { recursive: true }),
+			],
+		] as const)
+			test(`a project folder with ${name}`, async () => {
+				const dir = join(base, `bare-${name.replace(/\W+/g, "-")}`);
+				make(dir);
+				expect(await approve({}, dir)).toEqual({
+					code: "stale",
+					message: "I can’t read this project’s history right now.",
+				});
+			});
+
+		test("a folder that is only part of another repository has no history of its own", async () => {
+			const dir = join(root, "nested");
+			mkdirSync(dir, { recursive: true });
+			expect((await approve({}, dir)).message).toBe(
+				"I can’t read this project’s history right now.",
+			);
+		});
+
+		test("an environment file the host will not hash is neither", async () => {
+			const other = join(base, "linked");
+			mkdirSync(other, { recursive: true });
+			await git(["init", "-q", "-b", "main", "."], other);
+			symlinkSync("/etc/hostname", join(other, ".envrc"));
+			await git(["add", "-A"], other);
+			await git(
+				["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "l"],
+				other,
+			);
+			const commit = (await git(["rev-parse", "HEAD"], other)).stdout.trim();
+			expect((await approve({ commit }, other)).message).toStartWith(
+				"I couldn’t record that answer for the environment",
+			);
+		});
+	});
+
+	// Declining approves nothing, so it always clears the card, recorded or not.
+	const declines: [string, () => Parameters<typeof brainUnit>[0], string][] = [
+		[
+			"an incomplete commit",
+			() => ({
+				envDecision: (args, ok) =>
+					applyEnvCard({ mfwHome, root, config }, args, ok),
+			}),
+			"5e1d0c4a9b3f1c27",
+		],
+		[
+			"a project folder that is gone",
+			() => ({
+				envDecision: (args, ok) =>
+					applyEnvCard(
+						{ mfwHome, root: join(base, "no-such-project"), config },
+						args,
+						ok,
+					),
+			}),
+			"d".repeat(40),
+		],
+		[
+			"a store that cannot be written",
+			() => ({
+				envDecision: async () => {
+					throw new Error("EACCES: the approvals store cannot be written");
+				},
+			}),
+			"d".repeat(40),
+		],
+		[
+			"a record that says it failed",
+			() => ({
+				envDecision: async () => ({ ok: false as const, message: "no" }),
+			}),
+			"d".repeat(40),
+		],
+		["a daemon that cannot record at all", () => ({}), "d".repeat(40)],
+	];
+	for (const [name, options, commit] of declines)
+		test(`declining clears the card despite ${name}, and says it was not written down`, async () => {
+			const u = await brainUnit(options());
+			await u.handle.db
+				.insert(brainActions)
+				.values(row("env-no", ENV_ALLOW_TOOL, envArgs(commit)));
+			const out = await u.runtime.actions.resolveHeld({
+				actionId: "env-no",
+				approve: false,
+			});
+			expect(out.status).toBe("rejected");
+			expect(out.unrecorded).toBe(true);
+			expect(out.rejection?.code).toBe("owner_declined");
+			expect(await u.runtime.actions.heldActions()).toEqual([]);
+		});
+
+	// The saved answer and the card are one answer: two at once may not each leave half.
+	for (const first of [true, false])
+		for (const delays of [
+			{ yes: 40, no: 1 },
+			{ yes: 1, no: 40 },
+		])
+			test(`approving and declining at once (${first ? "yes" : "no"} sent first, a yes taking ${delays.yes} ms to save) leaves the saved answer and the card agreeing`, async () => {
+				const saved: boolean[] = [];
+				const u = await brainUnit({
+					envDecision: async (_args, approved) => {
+						await Bun.sleep(approved ? delays.yes : delays.no);
+						saved.push(approved);
+						return { ok: true };
+					},
+				});
+				await u.handle.db
+					.insert(brainActions)
+					.values(row("env-race", ENV_ALLOW_TOOL, envArgs(goodCommit)));
+				const answer = (approve: boolean) =>
+					u.runtime.actions.resolveHeld({ actionId: "env-race", approve });
+				const outs = await Promise.all([answer(first), answer(!first)]);
+				const [after] = await u.handle.db
+					.select()
+					.from(brainActions)
+					.where(eq(brainActions.id, "env-race"));
+				// One answer was taken: it is the only one saved, and it is the card's.
+				expect(outs.filter((o) => o.alreadyResolved)).toHaveLength(1);
+				expect(saved).toEqual([first]);
+				expect(after?.status).toBe(first ? "applied" : "rejected");
+				expect(outs.map((o) => o.status)).toEqual([
+					after?.status as never,
+					after?.status as never,
+				]);
+			});
+
+	test("one card's slow answer does not hold up another's", async () => {
+		const order: string[] = [];
+		const u = await brainUnit({
+			envDecision: async (args) => {
+				await Bun.sleep(args.project === "slow" ? 60 : 1);
+				order.push(String(args.project));
+				return { ok: true };
+			},
+		});
+		for (const project of ["slow", "quick"])
+			await u.handle.db.insert(brainActions).values(
+				row(`env-${project}`, ENV_ALLOW_TOOL, {
+					...envArgs(goodCommit),
+					project,
+				}),
+			);
+		await Promise.all(
+			["slow", "quick"].map((p) =>
+				u.runtime.actions.resolveHeld({
+					actionId: `env-${p}`,
+					approve: false,
+				}),
+			),
+		);
+		expect(order).toEqual(["quick", "slow"]);
+	});
+
+	test("a refusal that was recorded says nothing about writing", async () => {
+		const u = await brainUnit({ envDecision: async () => ({ ok: true }) });
+		await u.handle.db
+			.insert(brainActions)
+			.values(row("env-yes", ENV_ALLOW_TOOL, envArgs(goodCommit)));
+		const out = await u.runtime.actions.resolveHeld({
+			actionId: "env-yes",
+			approve: false,
+		});
+		expect(out.status).toBe("rejected");
+		expect(out.unrecorded).toBeUndefined();
+	});
+
+	test("declining a merge card that has lost its job clears it", async () => {
+		const { HOST_MERGE_TOOL } = await import("../src/merge-gate.ts");
+		const u = await brainUnit({});
+		await u.handle.db.insert(brainActions).values(
+			row("merge-lost", HOST_MERGE_TOOL, {
+				runId: "r",
+				branch: "b",
+				target: "main",
+				paths: [".envrc"],
+			}),
+		);
+		const out = await u.runtime.actions.resolveHeld({
+			actionId: "merge-lost",
+			approve: false,
+		});
+		expect(out.status).toBe("rejected");
+		expect(await u.runtime.actions.heldActions()).toEqual([]);
+	});
+
+	test("a stored card for a tool the host does not know is `invalid`, and it stays held", async () => {
+		const u = await brainUnit({});
+		await u.handle.db
+			.insert(brainActions)
+			.values(row("odd", "launch_rockets", {}));
+		expect(await refused(u, "odd", true)).toEqual({
+			code: "invalid",
+			status: "held",
+		});
 	});
 });

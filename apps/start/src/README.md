@@ -29,7 +29,7 @@ backing procedures, allowed search params) and owns every link target via
 | `lib/flowPatch.ts` | pure patches `applyEvent` applies to the Flow caches: `insertRun`, `patchRunState`, `patchRunActivity`, `patchTaskStatus` over `flow.tree`/`flow.live` nodes (rollups included), and `applySpanChange`/`spanChangesFor` for the `flow.spans` live edge |
 | `lib/nodeRef.ts` | the node ref grammar (`task:MFW-41`, `run:…`, `sub:<run>/<call>`, `decision:512`, `brain`...): `parseNodeRef`, `formatNodeRef`, `nodeRef.*` builders |
 | `lib/nav.ts` | `useGo()`, `useMediaQuery()`, `useWideViewport()` |
-| `lib/seen.ts` | the since-marker Home's "Since you left" reads (per device, per project; advanced only by Mark caught up) |
+| `lib/seen.ts` | `useSeenCursor(project)`: the owner's seen cursor, ONE per project on the server (`lead.seen` / `lead.markSeen`), moved only by "I'm caught up" on the since screen; the one-time import of the old per-device localStorage marker |
 | `lib/format.ts` | `formatCost/formatTokens/formatDuration/formatRelative/formatAbsolute`, plus `humanizeToken` and `summarizePayload` for raw event rows |
 | `lib/markdown.tsx` | the markdown renderer (react-markdown + remark-gfm) |
 | `lib/utils.ts` | `cn()` |
@@ -44,7 +44,7 @@ backing procedures, allowed search params) and owns every link target via
 | `components/StatusPill.tsx` | task status + run state as icon **and** color |
 | `components/Empty.tsx` | empty states, incl. `reason="filtered"` and `tone="success"` |
 | `components/ErrorState.tsx` | panel errors, `DaemonUnreachableBanner`, `ReconnectingOverlay`, `StaleWhenOffline` |
-| `components/Loading.tsx` | `Skeleton`, `LoadingRows`, `LoadingCards`, `Pending` |
+| `components/Loading.tsx` | `Skeleton`, `LoadingRows`, `Pending` |
 | `components/ConfirmDialog.tsx` | typed-string confirmation for destructive actions |
 | `components/RelativeTime.tsx` | `RelativeTime`, `Elapsed`, `useNow()` |
 | `components/Cost.tsx` | `Cost`, `Tokens`, `Duration`, `Mono` (tabular numerals) |
@@ -61,9 +61,7 @@ backing procedures, allowed search params) and owns every link target via
 | `features/agents/RerouteDialog.tsx` + `RunMoves.tsx` + `routePick.ts` | Reroute (and Add attempt) pick a harness, model, effort and host from `settings.providers.catalogue` and `hosts.list` (`routePick.ts`: the choices, and which fields a form actually changes); `RunMoves` is the Pause / Resume / Reroute… button group in `RunConsole` and the run page header |
 | `features/agents/RunConsole.tsx` | an agent wherever the work is: live tail (approvals answerable), the run's open question (`clarify/AnswerBox`), steer, stop, transcript link |
 | `features/presence/` | `PresenceBar` (32px strip on every screen, mounted by `AppShell`: per-project live dots from `runs.active`, a needs-you count and popover from `inbox.list`, `n` jumps to the oldest) over `presence.ts` (pure view model, `COLLAPSE_AFTER`) |
-| `features/home/` | `HomePage` (`/`): `NeedsQueue` (`inbox.list` whole, answerable in place; `needs.ts` holds the rules, `useNeedActions` the dismiss and merge mutations), `LiveSection` (`runs.active` grouped project → task, `live.ts`), `SinceYouLeft` (`system.digest` against `lib/seen.ts`) |
 | `features/projects/` | the add-project flow: `AddProjectDialog` (repository -> board), `BoardStep` (where the board lives, live `system.inspectBoardFolder` result, `TemplateCards`, summary), `FolderPicker` / `DirectoryBrowser`; `addProject.ts` holds the pure rules (`describeInspection`, `buildAddInput`, `summarize`, `suggestFolders`) |
-| `features/home/` | `HomePage` (`/`): `NeedsQueue` (`inbox.list` whole, answerable in place; `needs.ts` holds the rules, `useNeedActions` the dismiss and merge mutations), `LiveSection` (`flow.live` per project with live runs, flattened by `flowModel` into the same `flow/NodeRow` rows the Flow lens draws; `live.ts`), `SinceYouLeft` (`system.digest` against `lib/seen.ts`) |
 | `features/agents/attention.ts` | "needs you": an open question, a live run's activity (question, approval, stalled; a guessed question never counts), an escalation brief, an inbox item naming the run; the attention sort (most urgent reason first) |
 | `features/agents/activity.ts` + `ActivityChip.tsx` | how `runs.activity` reads (label, tone, explanation from the detail); the chip and the defensive scope meter (renders only when a `scopeSample` exists) |
 | `features/clarify/AnswerBox.tsx` | an open question answered where it is shown: a task run's single question inline ("Answer and resume"), anything else via `ClarifyDialog` |
@@ -89,7 +87,7 @@ backing procedures, allowed search params) and owns every link target via
 Tests live next to what they cover: `routes.test.ts` (link shape, and every
 procedure the route table names exists on `AppRouter`),
 `features/agents/*.test.ts(x)` (one action path, optimistic stop, attention
-sort, activity presentation), `features/home/home.test.ts`,
+sort, activity presentation),
 `features/presence/presence.test.ts`,
 `features/board/boardAgents.test.ts`, `features/settings/providers.test.ts`,
 `features/shell/layout.test.ts` and `features/dispatch/dispatch.test.ts`. Hook
@@ -104,7 +102,7 @@ nothing.
 | Route | Feature |
 |---|---|
 | *(every route)* | `presence/PresenceBar` (live dots, needs-you count and popover) |
-| `/` | `home/HomePage`: needs queue (`clarify/AnswerBox`, `agents/RunConsole` for approvals, `sessions/SessionCard` escalations), live runs, since you left (`history/ProjectEventFeed` behind a disclosure) |
+| `/` | Home, the room: the desk strip and, until R2.1 rebuilds it, the open escalations (`sessions/SessionCard`); the needs are on each desk and in the pile, "Since you left" is each desk's `desk/since` screen |
 | `/settings` | `settings/SettingsPage`: projects, providers, appearance |
 | `/fleet` | `fleet/FleetPage` (`fleet.summary`: hosts, harness accounts, RunPod, OpenRouter, budgets, plus a Subscriptions panel from `usage.subscriptions`; every occupant chip opens `?node=run:<id>` in its project's Flow) + the Models outcomes table (`stats.outcomes`). Replaces the Models, Resources, RunPod and OpenRouter pages |
 | `/fleet/resources`, `/fleet/runpod`, `/fleet/openrouter` | `resources/ResourcesPage`, `runpod/RunPodGlobalPage`, `openrouter/OpenRouterGlobalPage`: the per-resource detail views. |
@@ -128,6 +126,8 @@ nothing.
 | `/p/$project/settings` | `settings/ProjectSettingsPage` → `ProjectConfig` + `board/SeedRuns` + `ResourcesPanel` + `board/WipeBoard` |
 
 `/p/$project` is **the desk** (`desk/shell/DeskShell`): on the left the lead's side (`desk/lead/LeadSide`: the face and what it is doing, the one line from `lead.glance`, the one note, the conversation and the one input), on the right the plan. The conversation (`desk/lead/Conversation`, `Talk`) is one input: every send is `brain.chatAsk`, a sentence that asks for something is heard as a request and offered back with the owner's own words in a quote frame, and only the offer's "Take it on" button (`brain.chatGiveDirection`) gives direction; direction progress appears as asides, and the receipts of answered notes appear in the same thread. Pure rules: `chatRows`, `citationLink`, `answerBadges`, `directions`, `quickReplies`, `talkRules`; every failure is a host sentence from `deskError`. The page that was `/fleet` is labelled **Capacity** everywhere (the route path is unchanged). There are no Now, Inbox, History, Agents or review-list routes: Home is the queue.
+
+The head of the right-hand screen (`desk/shell/ScreenFrame`) is one tab row, then the title. The folder tabs (`screenTabs`) are the one way to switch screens, with lean in (`\`) at the right end of the row. `ScreenTabRow` measures the row and puts only the tabs that do not fit into "More" (`tabFit`; the selected tab is never in it); on a phone the row scrolls instead. There are no Back and Forward buttons (the browser's and Alt+Left/Right do that). A detail screen (task, run, review, comparison, decision, other node, or a card docked on the board or timeline) has a breadcrumb above its title (`crumb`): it names the screen the owner came from and goes back there, or names the natural parent when nothing on this desk is behind; Escape does the same when nothing is open and focus is not in a text field.
 
 Note: `/settings` covers projects, providers and appearance (no server
 section), and **per-project configuration is a route, not a tab of
@@ -342,6 +342,50 @@ throttled or closed mid-stream leaves followers silently stale.
   revoked credential is refused (401/403 on the stream or on `live.subscribe`)
   and the hub goes to `signed-out` and stays there: `useLive().signedOut` is
   true, the status is `offline`, and the desk banner says so.
+- **Lifecycle** (`lib/live-lifecycle.ts` drives it). The hub can be *paused*:
+  it then holds no stream, no timer and no call in flight (`live.subscribe` is
+  sent unbatched so it can be aborted alone), and its topics keep their
+  cursors. Reasons stack, and it dials again when none is left:
+  - `pagehide`, persisted or not (`pageshow` clears it). A page kept in the
+    back/forward cache otherwise keeps one of the six connections, and a few
+    full-page navigations made every request wait tens of seconds.
+  - `freeze` (`resume` clears it).
+  - hidden for 20 s (`HIDDEN_GRACE_MS`), transcripts included; at once for a
+    page that *loads* hidden, and as soon as a visible tab dials and says
+    `claim` on the `mfw:live` BroadcastChannel (eight tabs opened quickly would
+    otherwise fill the six connections within the grace). A page that is left
+    closes that channel: Chrome evicts a cached page a message reaches.
+    `HubOptions.keepLiveWhenHidden` is the unused hook for a later voice mode
+    or "keep live in background" preference. While a tab is paused, nothing in
+    it updates, the title's needs-you count included.
+
+  `paused` is not an outage: no banner changes, and the outage clock starts at
+  the return (`hub.outageSince`). On return a **new** stream (new id, the
+  credential checked as for any other) resumes from the cursors, and once it
+  has the topics `onResumed` refetches the cached queries, except the
+  transcript snapshot, which catches up from its offset. That refetch is how
+  the title's needs-you count catches up: the count in a paused tab's title is
+  the one it had when it paused, and it refreshes within a second of the return
+  on a normal connection. There is deliberately no background poll for it: it
+  would be one more request holding a connection.
+- **The veil** (`lib/restore-guard.ts`). A page that was away shows what it
+  last showed, and cannot have heard that its session ended. So a page entering
+  the back/forward cache, or whose stream is paused for any reason, is covered
+  *as it goes* (`html[data-away]`, plain paper and one line), which puts the
+  veil in the first frame of its return. Back in view it asks `/api/auth/state`
+  once: `authenticated` lifts the veil; anything else wipes the page's text and
+  the query cache and goes to sign-in without lifting it; no answer leaves it
+  on, and after 3 s it says mfw cannot be reached, with **Try again**, retrying
+  from 1 s to 30 s. A tab hidden for less than the grace is never veiled.
+  Signing out in one tab removes the request key, and the `storage` event makes
+  every other tab of that browser, hidden ones too, wipe and leave at once.
+  A paused tab whose session is ended from *another* browser hears nothing
+  until it is shown: it stays veiled, with the old page still in its memory.
+  Chrome reports no bfcache blocker for any page of the app, and the HTML is
+  not `no-store`; keep it that way (`bun run smoke:navigation` checks all of
+  this in a real browser).
+- The client's logger does not print the `live.subscribe` the hub aborts itself
+  (`HUB_LET_GO`); every other failure is printed.
 - Frames: `hello` (the stream id), `ping` (**a 5s heartbeat**, only when idle;
   `Bun.serve` defaults to `idleTimeout: 10` and kills a response that has
   written nothing for ten seconds), `events` / `usage` / `output` (tagged with
@@ -375,9 +419,9 @@ while visible: the dock renders a `RunConsole` for its single expanded
 row and picks its desktop or phone variant in JS (a CSS-hidden copy would
 stream too); a live Story run block opens its stream only when expanded; NOW renders no
 tail. Dock rows themselves read only `runs.active` and `clarify.open`, which
-only while visible: Home's needs queue renders a `RunConsole` only for a row
+only while visible: a note's run console renders only for a row
 the person expanded (never a CSS-hidden copy, which would stream too);
-`TaskRunPanel` closes its stream when collapsed. The presence bar and Home's
+`TaskRunPanel` closes its stream when collapsed. The desk strip and the room's
 live section read only `runs.active`, `inbox.list` and `clarify.open`, which
 the event channel already keeps fresh, so six or sixty live runs cost the
 same requests. **Not built:** a multiplexed tail feed with one server-side
@@ -426,7 +470,8 @@ and otherwise invalidate the narrowest filter that can have changed.
 and bumping a Home unseen dot (ui.md §2.4). The raw event feed is per-project
 and fetched on demand, and the sidebar has no unseen dot. The per-project
 applied seq is in `useLiveChannel().seqByProject`; the *seen* marker is a
-separate, user-advanced value (`lib/seen.ts`) that Home's "Since you left" owns.
+separate, user-advanced value, kept on the server (`lib/seen.ts`,
+`useSeenCursor`), that each desk's since screen moves.
 
 ---
 
@@ -538,9 +583,7 @@ and machine settings are built. What ui.md describes and this does **not** have:
 - **Route loaders**: no route file defines one; every screen fetches
   in-component and renders a skeleton on cold cache.
 
-Already built, so do not re-plan: the **raw event feed** (under Since you left)
-(`history/ProjectEventFeed.tsx`, paging `events.list` by `beforeSeq`, mounted
-on demand per project) and **clarify answering from the INBOX**
+Already built, so do not re-plan: **clarify answering from the INBOX**
 (`clarify/ClarifyDialog.tsx` over `clarify.get/answer/dismiss`, with an
 optional re-plan).
 

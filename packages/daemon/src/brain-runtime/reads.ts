@@ -23,8 +23,17 @@ import type { ProviderHold } from "../routing.ts";
 import type { RunRegistry, RunRow } from "../run-registry.ts";
 import type { TaskService, TaskWithRefs } from "../task-service.ts";
 import type { UsageSubscription } from "../usage-monitor.ts";
+import { AS_WRITTEN, CLIP, type Clips, FOR_CHAT } from "./clip.ts";
 import type { Provenance } from "./decision-rights.ts";
 import { taskProvenance } from "./provenance.ts";
+import {
+	type CardView,
+	recordSeen,
+	type SeenCard,
+	SHORTENED_NOTE,
+	type Shortened,
+	shortenedFields,
+} from "./shortened.ts";
 
 /**
  * The brain's read tools (design §2.2): no audit row, rate-limited. They are
@@ -213,34 +222,40 @@ export const READ_TOOLS = [
 ] as const;
 export type ReadTool = (typeof READ_TOOLS)[number];
 
-const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n)}…` : s);
-
-function taskSummary(t: TaskWithRefs) {
+function taskSummary(t: TaskWithRefs, c: Clips) {
 	return {
 		id: t.id,
-		title: t.title,
-		status: t.status,
+		title: c.title(t.title),
+		status: c.text(t.status, CLIP.label) as typeof t.status,
 		parent: t.parentId,
-		depends_on: t.dependsOn,
-		owns: t.owns,
+		depends_on: c.list(t.dependsOn),
+		owns: c.list(t.owns),
 		size: t.size,
 		type: t.type,
 		priority: t.priority,
-		labels: t.labels,
+		labels: c.list(t.labels, CLIP.label),
 		rev: t.contentRev,
 		claimedByRunId: t.claimedByRunId,
 	};
 }
 
-function runSummary(r: RunRow) {
+/** The part of a card a summary shows. */
+const summaryView = (t: TaskWithRefs): CardView => ({
+	title: t.title,
+	labels: t.labels,
+	owns: t.owns,
+	dependsOn: t.dependsOn,
+});
+
+function runSummary(r: RunRow, c: Clips) {
 	return {
 		id: r.id,
 		kind: r.kind,
 		taskId: r.taskId,
-		label: r.label,
+		label: c.title(r.label),
 		parentRunId: r.parentRunId,
-		harness: r.harness ?? r.providerId,
-		model: r.model,
+		harness: c.deep(r.harness ?? r.providerId, CLIP.label),
+		model: c.text(r.model, CLIP.label),
 		effort: r.reasoningEffort,
 		target: r.executionTarget,
 		state: r.state,
@@ -257,6 +272,8 @@ function runSummary(r: RunRow) {
 export class BrainReadService {
 	private readonly now: () => number;
 	private readonly reads = new Map<string, number>();
+	/** What each turn was shown of each card, for the writes it makes from it. */
+	private readonly seen = new Map<string, Map<string, SeenCard>>();
 	private readonly refs = new Map<
 		string,
 		{ events: Set<number>; runs: Set<string>; tasks: Map<string, number> }
@@ -277,9 +294,40 @@ export class BrainReadService {
 		};
 	}
 
+	/** What this turn's reads showed of a card, and what they shortened (`shortened.ts`). */
+	seenBy(turnRunId: string, taskId: string): SeenCard | undefined {
+		return this.seen.get(turnRunId)?.get(taskId);
+	}
+
+	/**
+	 * What a read of a card that acts says it shortened, recorded for the turn.
+	 * The chat model writes nothing, so its reads say and record nothing.
+	 */
+	private shortenedNote(
+		view: CardView,
+		taskId: string,
+		turnRunId: string | undefined,
+		c: Clips,
+	): { shortened?: Shortened[]; shortenedNote?: string } {
+		if (c !== AS_WRITTEN) return {};
+		const shortened = shortenedFields(view);
+		if (turnRunId) {
+			let cards = this.seen.get(turnRunId);
+			if (!cards) {
+				cards = new Map();
+				this.seen.set(turnRunId, cards);
+			}
+			const card: SeenCard = cards.get(taskId) ?? new Map();
+			cards.set(taskId, card);
+			recordSeen(card, view, shortened);
+		}
+		return shortened.length ? { shortened, shortenedNote: SHORTENED_NOTE } : {};
+	}
+
 	/** Free a finished turn's bookkeeping. */
 	forget(turnRunId: string): void {
 		this.reads.delete(turnRunId);
+		this.seen.delete(turnRunId);
 		this.refs.delete(turnRunId);
 	}
 
@@ -296,8 +344,13 @@ export class BrainReadService {
 	async read(
 		tool: string,
 		args: unknown,
-		opts: { turnRunId?: string } = {},
+		opts: {
+			turnRunId?: string;
+			/** The chat model's read (`chat-tools.ts`): see `FOR_CHAT`. Every other read gives the text as written. */
+			forChat?: boolean;
+		} = {},
 	): Promise<unknown> {
+		const c = opts.forChat ? FOR_CHAT : AS_WRITTEN;
 		if (!(READ_TOOLS as readonly string[]).includes(tool)) {
 			throw new BrainReadError("unknown_tool", `unknown read tool '${tool}'`);
 		}
@@ -346,7 +399,13 @@ export class BrainReadService {
 					)
 					.slice(0, a.limit ?? 200);
 				for (const t of rows) refs?.tasks.set(t.id, t.contentRev);
-				return { tasks: rows.map(taskSummary), total: all.length };
+				return {
+					tasks: rows.map((t) => ({
+						...taskSummary(t, c),
+						...this.shortenedNote(summaryView(t), t.id, opts.turnRunId, c),
+					})),
+					total: all.length,
+				};
 			}
 			case "task": {
 				const { id } = parse(IdArgs);
@@ -355,12 +414,26 @@ export class BrainReadService {
 				refs?.tasks.set(t.id, t.contentRev);
 				const spec = await this.deps.tasks.getSpec(id).catch(() => null);
 				const runs = await this.deps.registry.list({ taskId: id });
+				const specText = spec ? JSON.stringify(spec) : null;
 				return {
-					...taskSummary(t),
-					body: clip(t.body, 20_000),
-					spec: spec ? clip(JSON.stringify(spec), 20_000) : null,
-					acceptance: t.criteria,
-					verification: t.verification,
+					...taskSummary(t, c),
+					...this.shortenedNote(
+						{
+							...summaryView(t),
+							body: t.body,
+							spec: specText,
+							criteria: t.criteria,
+							verification: t.verification,
+						},
+						t.id,
+						opts.turnRunId,
+						c,
+					),
+					body: c.text(t.body, CLIP.body),
+					spec: specText === null ? null : c.text(specText, CLIP.body),
+					// A check's command and a criterion are written back whole, so they get the body's cap.
+					acceptance: c.deep(t.criteria, CLIP.body),
+					verification: c.deep(t.verification, CLIP.body),
 					claim: {
 						claimedByRunId: t.claimedByRunId,
 						leaseExpiresAt: t.leaseExpiresAt?.getTime() ?? null,
@@ -371,12 +444,14 @@ export class BrainReadService {
 						resumes: t.resumeCount,
 						reviewRound: t.reviewRound,
 					},
-					runs: runs.slice(-20).map(runSummary),
+					runs: runs.slice(-20).map((r) => runSummary(r, c)),
 				};
 			}
 			case "frontier": {
 				const { limit } = parse(FrontierArgs);
-				return { tasks: await this.frontier(limit ?? 20, refs) };
+				return {
+					tasks: await this.frontier(limit ?? 20, refs, c, opts.turnRunId),
+				};
 			}
 			case "runs": {
 				const a = parse(RunsArgs);
@@ -390,22 +465,22 @@ export class BrainReadService {
 					.slice(-(a.limit ?? 50))
 					.reverse();
 				for (const r of out) refs?.runs.add(r.id);
-				return { runs: out.map(runSummary) };
+				return { runs: out.map((r) => runSummary(r, c)) };
 			}
 			case "run_report": {
 				const { runId } = parse(RunArgs);
 				refs?.runs.add(runId);
-				return this.runReport(runId);
+				return this.runReport(runId, c);
 			}
 			case "run_log": {
 				const a = parse(RunLogArgs);
 				refs?.runs.add(a.runId);
-				return this.runLog(a.runId, a.tail ?? 40, a.grep);
+				return this.runLog(a.runId, a.tail ?? 40, a.grep, c);
 			}
 			case "diff": {
 				const a = parse(DiffArgs);
 				refs?.runs.add(a.runId);
-				return this.diff(a.runId, a.path, a.maxBytes ?? 20_000);
+				return this.diff(a.runId, a.path, a.maxBytes ?? 20_000, c);
 			}
 			case "capacity":
 				return this.capacity();
@@ -428,7 +503,7 @@ export class BrainReadService {
 			case "decisions": {
 				const a = parse(DecisionsArgs);
 				return {
-					decisions: await this.decisionRows(a.filter ?? {}, a.limit ?? 30),
+					decisions: await this.decisionRows(a.filter ?? {}, a.limit ?? 30, c),
 				};
 			}
 		}
@@ -465,6 +540,8 @@ export class BrainReadService {
 	async frontier(
 		limit: number,
 		refs?: ReturnType<BrainReadService["track"]>,
+		c: Clips = AS_WRITTEN,
+		turnRunId?: string,
 	): Promise<
 		(ReturnType<typeof taskSummary> & {
 			unblocks: number;
@@ -485,15 +562,18 @@ export class BrainReadService {
 		for (const { t, n } of ranked) {
 			refs?.tasks.set(t.id, t.contentRev);
 			out.push({
-				...taskSummary(t),
+				...taskSummary(t, c),
+				...this.shortenedNote(summaryView(t), t.id, turnRunId, c),
 				unblocks: n,
-				held: (await this.deps.world.routeHeld?.(t).catch(() => null)) ?? null,
+				held: c.deep(
+					(await this.deps.world.routeHeld?.(t).catch(() => null)) ?? null,
+				),
 			});
 		}
 		return out;
 	}
 
-	private async runReport(runId: string) {
+	private async runReport(runId: string, c: Clips) {
 		const run = await this.deps.registry.get(runId);
 		if (!run) throw new BrainReadError("not_found", `unknown run ${runId}`);
 		const steps = await this.deps.registry.steps(runId);
@@ -509,20 +589,20 @@ export class BrainReadService {
 				["diff", "--stat", run.baseSha, "HEAD"],
 				run.workspacePath,
 			).catch(() => null);
-			diffStat = r && r.exitCode === 0 ? clip(r.stdout, 4000) : null;
+			diffStat = r && r.exitCode === 0 ? c.text(r.stdout, 4000) : null;
 		}
 		return {
-			run: runSummary(run),
-			verify: stepOf("verify") ?? null,
-			scope: stepOf("scope_check") ?? run.scopeSample ?? null,
-			report: clip(JSON.stringify(stepOf("ingest_report") ?? null), 6000),
-			critic: stepOf("critic") ?? null,
+			run: runSummary(run, c),
+			verify: c.deep(stepOf("verify") ?? null),
+			scope: c.deep(stepOf("scope_check") ?? run.scopeSample ?? null),
+			report: c.text(JSON.stringify(stepOf("ingest_report") ?? null), 6000),
+			critic: c.deep(stepOf("critic") ?? null),
 			verdicts: verdicts.map((v) => ({
 				mode: v.mode,
 				verdict: v.verdict,
 				round: v.round,
 				reviewer: `${v.reviewerHarness ?? "?"}:${v.reviewerModel ?? "?"}`,
-				findings: v.findings,
+				findings: c.deep(v.findings),
 				independent: v.independent,
 			})),
 			steps: steps.map((s) => ({ step: s.step, status: s.status })),
@@ -532,7 +612,12 @@ export class BrainReadService {
 		};
 	}
 
-	private async runLog(runId: string, tail: number, grep?: string) {
+	private async runLog(
+		runId: string,
+		tail: number,
+		grep: string | undefined,
+		c: Clips,
+	) {
 		const run = await this.deps.registry.get(runId);
 		if (!run) throw new BrainReadError("not_found", `unknown run ${runId}`);
 		const { chunk } = await this.deps.registry.readOutput(
@@ -551,7 +636,7 @@ export class BrainReadService {
 							: typeof o.message === "string"
 								? o.message
 								: JSON.stringify(o.input ?? o);
-				return { seq: o.seq, type: e.type, text: clip(String(text), 600) };
+				return { seq: o.seq, type: e.type, text: c.text(String(text), 600) };
 			});
 		if (grep) {
 			const re = new RegExp(grep.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
@@ -564,6 +649,7 @@ export class BrainReadService {
 		runId: string,
 		path: string | undefined,
 		maxBytes: number,
+		c: Clips,
 	) {
 		const run = await this.deps.registry.get(runId);
 		if (!run) throw new BrainReadError("not_found", `unknown run ${runId}`);
@@ -584,7 +670,7 @@ export class BrainReadService {
 			runId,
 			bytes: r.stdout.length,
 			truncated: r.stdout.length > maxBytes,
-			diff: clip(r.stdout, maxBytes),
+			diff: c.text(r.stdout, maxBytes),
 		};
 	}
 
@@ -626,13 +712,14 @@ export class BrainReadService {
 	private async decisionRows(
 		f: { taskId?: string; kind?: string; since?: number },
 		limit: number,
+		c: Clips,
 	) {
 		const conds = [
 			or(eq(decisions.role, "brain"), eq(decisions.kind, "rollover")),
 			f.taskId ? eq(decisions.taskId, f.taskId) : undefined,
 			f.kind ? eq(decisions.kind, f.kind as never) : undefined,
 			f.since ? gte(decisions.ts, new Date(f.since)) : undefined,
-		].filter((c) => c !== undefined);
+		].filter((x) => x !== undefined);
 		const rows = await this.deps.handle.db
 			.select()
 			.from(decisions)
@@ -645,10 +732,10 @@ export class BrainReadService {
 			kind: d.kind,
 			action: d.action,
 			taskId: d.taskId,
-			reason: d.reason,
+			reason: d.reason === null ? null : c.text(d.reason, CLIP.reason),
 			confidence: d.confidence,
 			status: d.output?.status ?? d.status,
-			outcome: d.outcome,
+			outcome: c.deep(d.outcome),
 			overriddenBy: d.overriddenBy,
 		}));
 	}

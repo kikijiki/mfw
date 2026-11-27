@@ -1,0 +1,157 @@
+/*
+ * The since screen (LEAD-PLAN P1.8; prototype `style.css` ".moments"). It lives
+ * on the chalk screen, so colour comes from the surface roles. A moment is a
+ * time in italics, a tick on a thin vertical line, and a sentence whose claim
+ * marks come from the server's classes (`ClaimSpan`).
+ */
+
+.dk-since {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	max-width: 720px;
+}
+
+/* The head, in the screen's head slot under the tabs. */
+.dk-since__head {
+	padding: 2px 0 0;
+}
+.dk-since__kicker {
+	margin: 0;
+	color: var(--surf-fg2);
+	font-style: italic;
+	font-size: var(--fs-m);
+}
+.dk-since__title {
+	margin: 0;
+	font-weight: 400;
+	font-size: var(--fs-3xl);
+	line-height: 1.12;
+	overflow-wrap: anywhere;
+}
+
+/* One line above the story: what the host counted. */
+.dk-since__lede {
+	margin: 4px 0 0;
+	color: var(--surf-fg2);
+	font-size: var(--fs-m);
+	line-height: 1.4;
+}
+
+.dk-since__moments {
+	list-style: none;
+	margin: 8px 0 14px;
+	padding: 0;
+	position: relative;
+}
+/* The thin line runs beside the moments only, not through the marker or a day word. */
+.dk-since__moment::before {
+	content: "";
+	position: absolute;
+	left: 61px;
+	top: 0;
+	bottom: 0;
+	width: 1.5px;
+	background: var(--surf-fg3);
+}
+.dk-since__moment {
+	position: relative;
+	display: grid;
+	grid-template-columns: 48px 28px 1fr;
+	align-items: baseline;
+	padding: 7px 0;
+	font-size: 18px;
+	line-height: 1.36;
+}
+.dk-since__moment time {
+	color: var(--surf-fg2);
+	font-size: 14.5px;
+	font-style: italic;
+}
+.dk-since__tick {
+	width: 9px;
+	height: 9px;
+	border-radius: 50%;
+	background: var(--surf-fg);
+	justify-self: center;
+	margin-left: -1px;
+	align-self: center;
+	position: relative;
+}
+.dk-since__line {
+	margin: 0;
+	min-width: 0;
+	overflow-wrap: anywhere;
+}
+.dk-since__line .dk-narr__label {
+	font-style: normal;
+	color: inherit;
+}
+
+/* A new day: a small italic word in the time column. */
+.dk-since__day {
+	margin: 10px 0 0;
+	color: var(--surf-fg2);
+	font-size: var(--fs-s);
+	font-style: italic;
+	position: relative;
+	background: var(--surf-bg, transparent);
+}
+.dk-since__day:first-child {
+	margin-top: 0;
+}
+
+/* Where the story starts: a thin warm rule, as in the conversation. */
+.dk-since__left {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	margin: 0 0 4px;
+	color: var(--warm-b);
+	font-size: var(--fs-xs);
+	font-style: italic;
+}
+.dk-since__left::before,
+.dk-since__left::after {
+	content: "";
+	height: 1px;
+	background: color-mix(in srgb, var(--warm-b) 55%, transparent);
+	flex: 1;
+}
+.dk-since__left::before {
+	flex: 0 0 18px;
+}
+
+/* What was left out, and the one way to read it. */
+.dk-since__earlier {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: baseline;
+	gap: 4px 12px;
+	margin: 0 0 6px;
+	padding-left: 76px;
+	color: var(--surf-fg2);
+	font-size: var(--fs-s);
+	font-style: italic;
+}
+.dk-since__retry {
+	color: var(--warm-b);
+}
+
+.dk-since__actions {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 8px;
+}
+.dk-since__status {
+	color: var(--surf-fg2);
+	font-size: var(--fs-s);
+	font-style: italic;
+}
+
+@media (max-width: 820px) {
+	.dk-since__moment {
+		font-size: 17px;
+	}
+}

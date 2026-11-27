@@ -12,13 +12,11 @@ import {
 	canOverride,
 	decisionRuns,
 	humanRowOf,
-	letBrainDecideText,
 	outcomeSummary,
 	wakeLabel,
 } from "../brain/steering";
-import { inlineKind } from "../home/NeedsQueue";
 import { DecisionRow } from "./DecisionRow";
-import { LetBrainDecide, MessageBrain } from "./MessageBrain";
+import { MessageBrain } from "./MessageBrain";
 import {
 	OverrideBody,
 	type OverridePreview,
@@ -241,19 +239,6 @@ describe("message the brain", () => {
 	test("a turn woken by a human reads as woken by you", () => {
 		expect(wakeLabel("human")).toBe("woken by you");
 		expect(wakeLabel("settled")).toBe("settled");
-	});
-
-	test("a notify_human item in the needs queue offers Let the brain decide", () => {
-		expect(inlineKind("brain_notice")).toBe("brain");
-		expect(inlineKind("brain_stuck")).toBe("open");
-		const html = render(
-			wrap(
-				harness(),
-				<LetBrainDecide project="alpha" title="Pick a database" taskId="T-1" />,
-			),
-		);
-		expect(html).toContain("Let the brain decide");
-		expect(letBrainDecideText("Pick a database")).toContain("Pick a database");
 	});
 
 	test("what a decision acted on is listed once", () => {

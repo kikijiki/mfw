@@ -38,8 +38,9 @@ export type ScaffoldSurface = (typeof SCAFFOLD_SURFACES)[number];
  * The screens whose old page is shown in the lead's screen EVEN IN A
  * PRODUCTION BUILD, at their plain URL (no `/_scaffold`, no flag). These are
  * the places an owner-critical action lives that has no rebuilt home yet:
- * credentials, tokens, passkeys and sessions (settings); needs, environment
- * approvals and questions (home); budgets, holds, hosts and RunPod spend
+ * credentials, tokens, passkeys and sessions (settings); the open escalations
+ * an agent raised (home: the rest of the old Home is deleted, R2.1 builds the
+ * room); budgets, holds, hosts and RunPod spend
  * controls (capacity); a desk's environments and config (desk-settings);
  * approving or rejecting work (review, task, compare, decision, node); and
  * stopping or steering an agent (run).
@@ -52,12 +53,23 @@ export const PRODUCTION_SCAFFOLDS = [
 	"home",
 	"capacity",
 	"desk-settings",
-	"task",
 	"run",
 	"review",
 	"compare",
 	"decision",
 	"node",
+] as const satisfies readonly ScaffoldSurface[];
+
+/**
+ * Screens that are rebuilt for READING but whose old page is still the only
+ * place to edit or act (the task: edit, move, start until S3.3). They have a
+ * scaffold, reachable at `/_scaffold/...` while scaffolds are on, but a desk
+ * link to them opens the rebuilt screen. `noLegacy.test.ts` holds this list
+ * exactly; the slice that rebuilds the editing deletes the entry together with
+ * the scaffold.
+ */
+export const READ_REBUILT = [
+	"task",
 ] as const satisfies readonly ScaffoldSurface[];
 
 export function inProduction(kind: ScreenKind): boolean {
@@ -66,4 +78,11 @@ export function inProduction(kind: ScreenKind): boolean {
 
 export function hasScaffold(kind: ScreenKind): kind is ScaffoldSurface {
 	return (SCAFFOLD_SURFACES as readonly string[]).includes(kind);
+}
+
+/** Whether a desk link to this screen opens its old page (a scaffold build only): it has one, and it is not already rebuilt for reading. */
+export function linksToScaffold(kind: ScreenKind): boolean {
+	return (
+		hasScaffold(kind) && !(READ_REBUILT as readonly string[]).includes(kind)
+	);
 }

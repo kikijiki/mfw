@@ -22,6 +22,8 @@ export const spanSchema = z.object({
 	/** Null for a label (a task title) or plain connecting words. */
 	claim: claimClassSchema.nullable(),
 	ref: z.string().regex(NODE_REF).max(120).optional(),
+	/** Words someone else wrote (a title repeated in a chat answer): drawn in a frame, never as the lead's. */
+	data: z.literal(true).optional(),
 });
 export type Span = z.infer<typeof spanSchema>;
 
@@ -105,9 +107,14 @@ export const spendSchema = z.object({
 	budget: z
 		.object({
 			limitUsd: z.number(),
+			/** Everything counted against the cap: hostUsd + reportedUsd. Running agents are added by the screen. */
 			usedUsd: z.number(),
+			hostUsd: z.number().optional(),
+			reportedUsd: z.number().optional(),
 			fraction: z.number(),
 			window: z.string(),
+			/** When the count began (ms): the screen says "since ...", from this. */
+			windowStart: z.number().optional(),
 		})
 		.nullable(),
 	claim: z.literal("agent-reported"),
@@ -280,3 +287,268 @@ export const deskPlanSchema = z.object({
 	truncated: z.boolean(),
 });
 export type DeskPlan = z.infer<typeof deskPlanSchema>;
+
+// ---------------------------------------------------------------------------
+// since you left (`lead.since`, `lead.seen`, `lead.markSeen`, LEAD-PLAN 3.9)
+// ---------------------------------------------------------------------------
+
+/** What a moment is about: the digest's kinds, plus what the lead itself did. */
+export const MOMENT_KINDS = [
+	"done",
+	"merged",
+	"blocked",
+	"review",
+	"failed",
+	"created",
+	"clarify",
+	"main_red",
+	"rate_limited",
+	"brain_action",
+] as const;
+export const momentKindSchema = z.enum(MOMENT_KINDS);
+export type MomentKind = z.infer<typeof momentKindSchema>;
+
+/** The most moments one `lead.since` page carries. */
+export const SINCE_LIMIT_DEFAULT = 30;
+export const SINCE_LIMIT_MAX = 60;
+
+/**
+ * One line of the story: events of one kind within one hour, folded. The
+ * sentence is the host's (`spans`: classes chosen by the template, task titles
+ * only as label spans, never parsed).
+ */
+export const momentSchema = z.object({
+	/** The seq of the moment's first event: its identity, and what `before` pages by. */
+	seq: z.number().int().nonnegative(),
+	/** When the first and the last of its events were recorded (ms). */
+	at: z.number(),
+	until: z.number(),
+	/** The start (ms) of the hour it falls in, in the zone the caller passed (`tzOffsetMin`). */
+	hour: z.number(),
+	kind: momentKindSchema,
+	/** How many tasks, runs or actions it folds. */
+	count: z.number().int().positive(),
+	spans: z.array(spanSchema).min(1).max(24),
+});
+export type Moment = z.infer<typeof momentSchema>;
+
+export const sinceSchema = z.object({
+	asOf: z.number(),
+	/** The owner's cursor this story runs from; 0 with none (then the last seven days). */
+	sinceSeq: z.number().int().nonnegative(),
+	latestSeq: z.number().int().nonnegative(),
+	/** When the cursor was written: when the owner last looked. Null with no cursor. */
+	cursorAt: z.number().nullable(),
+	/** False when there is no cursor, so the story is "this week" and not "since you left". */
+	anchored: z.boolean(),
+	summary: narrationSchema,
+	/** Oldest first. */
+	moments: z.array(momentSchema).max(SINCE_LIMIT_MAX),
+	/** Moments older than this page, left out. */
+	notShown: z.number().int().nonnegative(),
+	/** Pass back as `before` for the next older page; null at the start of the story. */
+	nextBefore: z.number().int().nonnegative().nullable(),
+	/** The read itself was cut (a flood of events): there is more before the first moment than `notShown` counts. */
+	capped: z.boolean(),
+});
+export type Since = z.infer<typeof sinceSchema>;
+
+export const seenSchema = z.object({
+	seq: z.number().int().nonnegative(),
+	/** When it was written (ms); null with no cursor. */
+	at: z.number().nullable(),
+	latestSeq: z.number().int().nonnegative(),
+});
+export type Seen = z.infer<typeof seenSchema>;
+
+const markSchema = z.object({
+	project: z.string(),
+	seq: z.number().int().nonnegative(),
+	at: z.number().nullable(),
+	/** False when the cursor was already at or past it and stayed where it was. */
+	moved: z.boolean(),
+});
+export const markSeenResultSchema = z.object({
+	/** The cursor now. For `all`, the largest of the projects'. */
+	seq: z.number().int().nonnegative(),
+	at: z.number().nullable(),
+	moved: z.boolean(),
+	/** One entry per project marked (one for a single project). */
+	projects: z.array(markSchema),
+});
+export type MarkSeenResult = z.infer<typeof markSeenResultSchema>;
+
+// ---------------------------------------------------------------------------
+// the task (`lead.task`, LEAD-PLAN 3.3)
+// ---------------------------------------------------------------------------
+
+export const TASK_HISTORY_DEFAULT = 20;
+export const TASK_HISTORY_MAX = 300;
+export const TASK_RUNS_DEFAULT = 10;
+export const TASK_RUNS_MAX = 100;
+export const TASK_EDGES_MAX = 40;
+export const TASK_STEPS_MAX = 6;
+/** The longest body served, in code points. A longer one is cut and says so. */
+export const TASK_BODY_MAX = 60_000;
+
+/**
+ * One fact. `claim` is chosen by the server's template and is the only source
+ * of the class the screen draws: `host-observed` (seen), `agent-reported`
+ * (told) or `inference` (my read). `text` is the host's own words; `quote`
+ * is data that came from an agent, a card or the lead, and is only ever drawn
+ * inside quotation marks.
+ */
+export const taskFactSchema = z.object({
+	claim: claimClassSchema,
+	text: z.string().max(240),
+	quote: z.string().max(400).nullable(),
+	ref: z.string().regex(NODE_REF).max(120).optional(),
+});
+export type TaskFact = z.infer<typeof taskFactSchema>;
+
+/** A card at the other end of a dependency: its title is a label (data). */
+export const taskEdgeSchema = z.object({
+	id: z.string().max(100),
+	title: z.string().max(400),
+	/** Null when no card of that id is on the board. */
+	state: deskNodeStateSchema.nullable(),
+});
+export type TaskEdge = z.infer<typeof taskEdgeSchema>;
+
+export const taskCheckSchema = z.object({
+	kind: z.enum(["run", "files", "diff"]),
+	/** The command or the file list, as data. Empty for a diff check. */
+	detail: z.string().max(400),
+	/** What the host's own verifier recorded for the newest run; `not_run` when it has not run. */
+	result: z.enum(["passed", "failed", "not_run"]),
+	/** The tail of a failed check's output, as data. */
+	output: z.string().max(400).nullable(),
+});
+
+export const taskRunSchema = z.object({
+	runId: z.string().max(100),
+	label: z.string().max(200),
+	model: z.string().max(100),
+	state: z.string().max(40),
+	activity: z.string().max(40).nullable(),
+	startedAt: z.number(),
+	finishedAt: z.number().nullable(),
+	/** From the usage the agent reported (the spend ledger); null when none was. */
+	costUsd: z.number().nonnegative().nullable(),
+	live: z.boolean(),
+});
+
+export const taskStepSchema = z.object({
+	at: z.number().nullable(),
+	/** The tool's name, as data. */
+	name: z.string().max(60),
+	/** One line of what it was given, as data. */
+	detail: z.string().max(160),
+	/** The matching result in the transcript; null while there is none. */
+	ok: z.boolean().nullable(),
+});
+
+export const taskHistorySchema = z.object({
+	seq: z.number().int(),
+	at: z.number(),
+	kind: z.enum(["created", "moved"]),
+	/** Board statuses (the card's own words), null for a creation. */
+	from: z.string().max(40).nullable(),
+	to: z.string().max(40).nullable(),
+	/** Who moved it: only `owner`, `lead`, `host` or `other`; never a raw name. */
+	by: z.enum(["owner", "lead", "host", "other"]),
+	/** The reason given, as data. */
+	reason: z.string().max(240).nullable(),
+});
+
+const countOnly = z.number().int().nonnegative();
+
+export const deskTaskSchema = z.object({
+	asOf: z.number(),
+	task: z.object({
+		id: z.string().max(100),
+		/** A title is data: a label, drawn as text, never in the lead's voice. */
+		title: z.string().max(400),
+		status: z.string().max(40),
+		type: z.enum(["implementation", "spike", "epic", "maintenance"]),
+		priority: z.enum(["critical", "high", "medium", "low"]),
+		size: z.enum(["xs", "s", "m", "l", "xl"]).nullable(),
+		state: deskNodeStateSchema,
+		/** The card's parent chain, outermost first (the card itself is not repeated). */
+		place: z.array(
+			z.object({ id: z.string().max(100), title: z.string().max(400) }),
+		),
+		labels: z.array(z.string().max(40)).max(10),
+		/** The agent at work on it now, from the newest live run. */
+		owner: z
+			.object({
+				runId: z.string().max(100),
+				label: z.string().max(200),
+				model: z.string().max(100),
+				activity: z.string().max(40).nullable(),
+			})
+			.nullable(),
+		/** How many cards sit directly under it (an epic or group). */
+		children: countOnly,
+	}),
+	/** The one plain line, in the host's words. */
+	line: spanSchema.nullable(),
+	facts: z.array(taskFactSchema).max(24),
+	/** The lead's standing intent for the card, when it has one: an inference. */
+	intent: taskFactSchema.nullable(),
+	/** The card's own checklist: ticked by whoever ticked it, never checked by the host. */
+	criteria: z.object({
+		total: countOnly,
+		met: countOnly,
+		items: z
+			.array(z.object({ text: z.string().max(400), checked: z.boolean() }))
+			.max(40),
+	}),
+	/** The definition of done: the host's checks and what its verifier recorded. */
+	checks: z.object({
+		verifier: z.string().max(40).nullable(),
+		items: z.array(taskCheckSchema).max(20),
+		/** The run the results belong to. */
+		runId: z.string().max(100).nullable(),
+	}),
+	/** Cards it comes after (`after`) and cards that come after it (`before`). */
+	deps: z.object({
+		after: z.array(taskEdgeSchema).max(TASK_EDGES_MAX),
+		afterTotal: countOnly,
+		before: z.array(taskEdgeSchema).max(TASK_EDGES_MAX),
+		beforeTotal: countOnly,
+	}),
+	runs: z.object({
+		rows: z.array(taskRunSchema).max(TASK_RUNS_MAX),
+		total: countOnly,
+		failed: countOnly,
+	}),
+	/** The last tool calls of the newest live run, from its transcript: the agent's own account. */
+	steps: z.object({
+		runId: z.string().max(100).nullable(),
+		rows: z.array(taskStepSchema).max(TASK_STEPS_MAX),
+	}),
+	history: z.object({
+		rows: z.array(taskHistorySchema).max(TASK_HISTORY_MAX),
+		total: countOnly,
+	}),
+	/** Whether a body or a spec exists, so the screen can offer to open it. */
+	hasBody: z.boolean(),
+});
+export type DeskTask = z.infer<typeof deskTaskSchema>;
+
+/** The card's body and spec, served on their own so a long one never rides with the facts. */
+export const taskBodySchema = z.object({
+	sections: z
+		.array(
+			z.object({
+				kind: z.enum(["body", "spec"]),
+				text: z.string().max(TASK_BODY_MAX * 2 + 8),
+				/** Length of the original, in code points. */
+				chars: countOnly,
+				truncated: z.boolean(),
+			}),
+		)
+		.max(2),
+});
+export type TaskBody = z.infer<typeof taskBodySchema>;

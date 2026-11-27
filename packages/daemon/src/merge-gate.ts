@@ -300,7 +300,11 @@ export async function applyHostMergeDecision(
 	reason: string,
 ): Promise<void> {
 	const hold = (row.effects as { hostMerge?: HostMergeHold } | null)?.hostMerge;
-	if (!hold) throw new HostMergeGoneError(row.id);
+	if (!hold) {
+		// With no job to find, there is nothing to approve; a "no" still clears the card.
+		if (!approved) return;
+		throw new HostMergeGoneError(row.id);
+	}
 	const now = new Date();
 	if (approved) {
 		await recordHostMergeApproval(tx, hold.runId, hold.fingerprint, row.id);

@@ -59,6 +59,13 @@ export const inboxRouter = createTRPCRouter({
 			return { ok: true };
 		}),
 
+	/** The owner takes back a "Not now": the note waits again. */
+	bringBack: projectProcedure
+		.input(z.object({ itemId: z.string() }))
+		.mutation(async ({ ctx, input }) => ({
+			restored: await ctx.svc.inbox.bringBack(input.itemId),
+		})),
+
 	prune: projectProcedure.mutation(async ({ ctx }) => ({
 		pruned: await ctx.svc.inbox.prune(),
 	})),

@@ -34,12 +34,14 @@ export type ProcedurePath =
 	| "brain.intents"
 	| "brain.states"
 	| "brain.decisions"
-	| "inbox.headlines"
 	| "brain.session"
 	| "brain.chatThread"
 	| "brain.directions"
 	| "lead.glance"
 	| "lead.plan"
+	| "lead.spend"
+	| "lead.since"
+	| "lead.seen"
 	| "node.get"
 	| "flow.tree"
 	| "flow.at"
@@ -50,7 +52,6 @@ export type ProcedurePath =
 	| "board.schema"
 	| "system.projects"
 	| "system.projectDirectory"
-	| "system.digest"
 	| "system.scheduler.status"
 	| "stats.outcomes"
 	| "fleet.summary"
@@ -226,17 +227,14 @@ export const ROUTES = {
 			"runs.active",
 			"clarify.open",
 			"sessions.open",
-			"system.digest",
 			"system.projects",
 			"flow.live",
 		],
 		notes:
-			"Home: the needs-you queue (inbox.list whole, so the count is the shell " +
-			"badge; questions answered inline via clarify.open, approvals via a " +
-			"run console, escalations via sessions.open), the live runs as the " +
-			"same tree rows the Flow lens draws (flow.live per project with " +
-			'live runs), and "Since you left" (system.digest ' +
-			"against the lib/seen.ts marker, advanced only by Mark caught up).",
+			"Home: the room (every desk). Until it is rebuilt it shows the open " +
+			"escalations (sessions.open); the needs are on each desk and in the " +
+			'pile of notes, and "Since you left" is each desk\'s since screen ' +
+			"(lead.since, against the server's seen cursor, lead.seen).",
 	},
 	fleet: {
 		path: "/fleet",
@@ -438,20 +436,20 @@ export const ROUTES = {
 		file: "routes/p.$project.spend.tsx",
 		component: "desk/shell/DeskShell",
 		screen: "spend",
-		queries: [],
+		queries: ["lead.spend"],
 		notes:
-			"Spending, a page of the desk. A screen the desk is still building: " +
-			"it shows the being-rebuilt screen until its page lands.",
+			"Spending, a page of the desk: bars per local day, the cap, where it " +
+			"went and a labelled projection, all from lead.spend (owner-only).",
 	},
 	since: {
 		path: "/p/$project/since",
 		file: "routes/p.$project.since.tsx",
 		component: "desk/shell/DeskShell",
 		screen: "since",
-		queries: [],
+		queries: ["lead.since", "lead.seen", "lead.glance"],
 		notes:
-			"Since you left, a page of the desk. A screen the desk is still " +
-			"building: it shows the being-rebuilt screen until its page lands.",
+			"Since you left, a page of the desk: the moments after the server's seen " +
+			"cursor (lead.since, lead.seen); I'm caught up moves it (lead.markSeen).",
 	},
 	task: {
 		path: "/p/$project/tasks/$taskId",
@@ -570,7 +568,7 @@ export const APP_ROOT = "";
 
 /** Link targets: plain in-app paths. `withBase` adds the mount prefix for `<a href>`; `useGo()` (lib/nav) does client-side navigation. */
 export const href = {
-	/** The landing screen: Home (features/home). */
+	/** The landing screen: Home, the room. */
 	home: () => `${APP_ROOT}/`,
 	/** Fleet: hosts, harness accounts, providers, budgets (features/fleet). */
 	fleet: () => `${APP_ROOT}/fleet`,

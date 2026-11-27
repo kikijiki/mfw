@@ -254,14 +254,85 @@
 	min-height: 0;
 	display: grid;
 	grid-template-columns: minmax(380px, 41%) 1fr;
-	gap: 34px;
+	--dk-gap: 34px;
+	gap: var(--dk-gap);
 	padding: 8px 28px 24px;
 	position: relative;
-	transition: grid-template-columns var(--t-move) var(--ease-settle);
+}
+/* The width the shell worked out: the owner's, or the default held to what fits (split.ts). */
+.dk-desk[data-split="set"][data-lean="false"] .dk-desk__main {
+	grid-template-columns: var(--dk-lead-w) 1fr;
 }
 .dk-desk[data-lean="true"] .dk-desk__main {
 	grid-template-columns: 300px 1fr;
-	gap: 22px;
+	--dk-gap: 22px;
+}
+/* Only leaning in or out and a reset ease; never a drag, a window resize or the first paint. */
+.dk-desk[data-ease]:not([data-resizing]) .dk-desk__main {
+	transition: grid-template-columns 120ms ease;
+}
+@media (prefers-reduced-motion: reduce) {
+	:root:not([data-motion="full"]) .dk-desk[data-ease] .dk-desk__main {
+		transition: none;
+	}
+}
+:root[data-motion="reduce"] .dk-desk[data-ease] .dk-desk__main {
+	transition: none;
+}
+
+/* ---- the divider: in the gap, taking no room of its own ---- */
+
+.dk-split {
+	position: absolute;
+	/* Both lines named: with only the first, an absolute child's area runs to the row's far edge. Top and bottom are the row's own padding. */
+	grid-column: 1 / 2;
+	top: 8px;
+	bottom: 24px;
+	right: calc(var(--dk-gap) / -2 - 6px);
+	width: 12px;
+	z-index: 1;
+	cursor: col-resize;
+	touch-action: none;
+	outline: none;
+}
+/* A quiet 1px line; a 3px bar under the pointer, with the focus, and while dragged. */
+.dk-split::before {
+	content: "";
+	position: absolute;
+	top: 6px;
+	bottom: 6px;
+	left: calc(50% - 0.5px);
+	width: 1px;
+	border-radius: 2px;
+	background: var(--line);
+}
+.dk-split:hover::before,
+.dk-split:focus-visible:not([data-pointer])::before,
+.dk-split[data-dragging]::before {
+	left: calc(50% - 1.5px);
+	width: 3px;
+	background: var(--ink3);
+}
+.dk-split:focus-visible:not([data-pointer])::before {
+	background: var(--surf-focus);
+}
+.dk-split[aria-disabled="true"] {
+	pointer-events: none;
+}
+.dk-split[aria-disabled="true"]::before {
+	content: none;
+}
+.dk-desk[data-resizing] {
+	cursor: col-resize;
+	user-select: none;
+}
+@media (forced-colors: active) {
+	.dk-split::before {
+		background: CanvasText;
+	}
+	.dk-split:focus-visible:not([data-pointer])::before {
+		background: Highlight;
+	}
 }
 .dk-desk__lead {
 	display: flex;
@@ -292,32 +363,143 @@
 .dk-screen__close {
 	display: none;
 }
+/* The tab row: the pages (and More, when they do not fit), then lean in, which keeps its place. */
 .dk-screen__tabs {
-	position: relative;
+	display: flex;
+	align-items: flex-end;
+	gap: 6px;
+	padding: 5px 10px 0 12px;
+	background: color-mix(in srgb, var(--board) 72%, #000);
 	flex: none;
 }
-.dk-screen__more-anchor {
+.dk-tabrow {
+	display: flex;
+	align-items: flex-end;
+	gap: 3px;
+	flex: 1;
+	min-width: 0;
+	position: relative;
+	overflow: hidden;
+}
+/* Not measured yet: on a desktop width, paint no row rather than one that may not fit. It keeps its room. */
+@media (min-width: 821px) {
+	.dk-tabrow[data-measured="false"] {
+		visibility: hidden;
+	}
+}
+.dk-tabrow .dk-tabs {
+	flex: 0 1 auto;
+	min-width: 0;
+	padding: 3px 0 0;
+	background: none;
+	overflow-y: hidden;
+}
+.dk-tabrow .dk-tabs [role="tab"] {
+	flex: none;
+	padding-left: 11px;
+	padding-right: 11px;
+}
+.dk-tabrow .dk-tabs [role="tab"]:focus-visible,
+.dk-tabrow__more:focus-visible {
+	outline: 2px solid var(--warm-b);
+	outline-offset: -3px;
+}
+/* More: the prototype's quiet italic entry after the last tab that fits. */
+.dk-tabrow__more {
+	display: inline-flex;
+	align-items: center;
+	gap: 3px;
+	flex: none;
+	padding: 7px 11px 8px;
+	border: 1px solid transparent;
+	border-bottom: 0;
+	background: none;
+	color: var(--chalk3);
+	font: inherit;
+	font-style: italic;
+	font-size: var(--fs-m);
+	white-space: nowrap;
+	cursor: pointer;
+}
+.dk-tabrow__more:hover,
+.dk-tabrow__more[data-state="open"] {
+	color: var(--chalk);
+}
+/* The hidden copy the widths are read from: each tab's own box, never drawn, never read out. */
+.dk-tabrow__measure {
 	position: absolute;
-	right: 24px;
-	bottom: 0;
-	width: 1px;
-	height: 1px;
+	top: 0;
+	left: 0;
+	display: flex;
+	width: max-content;
+	visibility: hidden;
+	pointer-events: none;
+}
+.dk-tabrow__size {
+	padding: 0 11px;
+	border: 1px solid transparent;
+	font-size: var(--fs-m);
+	white-space: nowrap;
+}
+.dk-tabrow__size.dk-tabrow__more {
+	font-style: italic;
+}
+/* More tabs beyond an edge of the phone's scrolling row: it fades there. */
+.dk-tabrow .dk-tabs[data-fade-end="true"] {
+	mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+}
+.dk-tabrow .dk-tabs[data-fade-start="true"] {
+	mask-image: linear-gradient(to left, #000 calc(100% - 28px), transparent);
+}
+.dk-tabrow .dk-tabs[data-fade-start="true"][data-fade-end="true"] {
+	mask-image: linear-gradient(
+		to right,
+		transparent,
+		#000 28px,
+		#000 calc(100% - 28px),
+		transparent
+	);
+}
+.dk-screen__lean {
+	align-self: center;
+	margin-bottom: 3px;
+	color: var(--chalk2);
 }
 .dk-screen__head {
 	display: flex;
 	align-items: flex-start;
 	gap: 10px;
-	padding: 14px 22px 6px 14px;
+	padding: 14px 22px 6px;
 	flex: none;
-}
-.dk-screen__nav {
-	display: flex;
-	gap: 2px;
-	margin-top: 2px;
 }
 .dk-screen__title {
 	flex: 1;
 	min-width: 0;
+	/* One title line is held for a title that arrives with its data, so the page under it does not jump. */
+	min-height: calc(var(--fs-3xl) * 1.15 + 2px);
+}
+/* The way back on a detail screen: an italic "← Board" above the title. */
+.dk-screen__crumb {
+	display: inline-block;
+	margin: 0 0 2px -4px;
+	padding: 2px 8px 2px 4px;
+	border-radius: 6px;
+	color: var(--chalk2);
+	font-style: italic;
+	font-size: 16px;
+	text-decoration: none;
+}
+.dk-screen__crumb:hover {
+	background: var(--board2);
+	color: var(--chalk);
+}
+/* The arrow's trailing space survives where the crumb is a flex box (the phone). */
+.dk-screen__crumb > span {
+	white-space: pre;
+}
+.dk-screen__crumb:focus-visible {
+	outline: 2px solid var(--warm-b);
+	outline-offset: 0;
 }
 .dk-screen__kicker {
 	margin: 0;
@@ -458,6 +640,10 @@
 	.dk-desk[data-lean="true"] .dk-desk__main {
 		display: block;
 	}
+	/* No divider on a phone: the screen is a sheet. */
+	.dk-split {
+		display: none;
+	}
 	.dk-desk__lead {
 		height: 100%;
 		padding: 0 16px 12px;
@@ -517,28 +703,79 @@
 		cursor: pointer;
 	}
 	.dk-screen__head {
-		padding: 10px 8px 4px 8px;
+		padding: 10px 8px 4px 14px;
 		align-items: center;
 	}
 	.dk-screen__title h1 {
 		font-size: var(--fs-2xl);
 	}
-	.dk-screen__lean {
+	.dk-screen__crumb {
+		display: inline-flex;
+		align-items: center;
+		min-height: 44px;
+	}
+	.dk-screen__tabs {
+		padding-right: 0;
+		padding-left: 0;
+	}
+	.dk-tabrow .dk-tabs {
+		flex: 1 1 auto;
+		padding-left: 10px;
+		padding-right: 10px;
+	}
+	.dk-screen .dk-screen__lean {
 		display: none;
 	}
 	.dk-screen__body {
 		padding: 4px 14px 18px;
 	}
-	.dk-tabs [role="tab"] {
+	.dk-tabrow .dk-tabs [role="tab"] {
 		min-height: 44px;
 	}
 }
 
 @media (prefers-reduced-motion: reduce) {
-	.dk-desk__main,
 	.dk-screen,
 	.dk-desktab,
 	.dk-find {
 		transition: none;
 	}
+}
+
+/* The veil (lib/restore-guard.ts): a page that was away (in the back/forward
+   cache, or its live stream paused) and is not yet shown to be signed in. Plain
+   paper and one line, not a blur. `visibility`, not `display`: layout and scroll
+   positions survive. On every descendant, so nothing that sets its own
+   visibility (or sits in the top layer) shows through. */
+html[data-away] body *:not([data-away-note], [data-away-note] *),
+html[data-away] ::backdrop {
+	/* biome-ignore lint/complexity/noImportantStyles: nothing may set itself visible while the page is hidden */
+	visibility: hidden !important;
+}
+.dk-away {
+	position: fixed;
+	inset: 0;
+	z-index: 2147483647;
+	/* an open modal layer turns pointer events off on the body */
+	pointer-events: auto;
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	justify-content: center;
+	gap: 12px;
+	padding: 16px;
+	text-align: center;
+	background: var(--paper);
+	color: var(--ink);
+	font-size: var(--fs-s);
+}
+.dk-away button {
+	min-height: 44px;
+	padding: 0 16px;
+	border: 1px solid currentColor;
+	border-radius: var(--r-s);
+	background: transparent;
+	color: inherit;
+	font: inherit;
+	cursor: pointer;
 }

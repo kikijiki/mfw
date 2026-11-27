@@ -6,6 +6,8 @@ import {
 	useRef,
 	useState,
 } from "react";
+import type { BeatEngine } from "../beats/engine";
+import { useNodeBeat, useNodeLand } from "../beats/useDeskBeats";
 import { Halo, harnessLetter, LandRing, Ripple, Sketch } from "../motion";
 import { dataLabel } from "./data";
 import type { RouteLayout } from "./layoutRoute";
@@ -18,6 +20,7 @@ import {
 	routeOrder,
 	STATE_LOOK,
 } from "./planView";
+import { taskRefOf, usePointing } from "./pointing";
 
 /** More links than this and the ones not pointed at are drawn barely there: a hatch of them says nothing. */
 export const DENSE_LINKS = 12;
@@ -37,9 +40,8 @@ export interface RouteSvgProps {
 	selected: string | null;
 	/** The owner pointed at a node: raise `n` to draw the circle. */
 	point: { id: string; n: number } | null;
-	/** Real-event counters per node id (`useBeat`). */
-	beats: Readonly<Record<string, number>>;
-	lands: Readonly<Record<string, number>>;
+	/** Where ripples and landings come from: one real event each (`useDeskBeats`). Each node reads its own counter, so a beat repaints one node, not the plan. */
+	engine: BeatEngine;
 	onPick: (node: PlanNode, el: Element) => void;
 	onEscape: () => void;
 	onAsk?: (node: PlanNode) => void;
@@ -71,7 +73,12 @@ export function RouteSvg(props: RouteSvgProps) {
 	// A card's own links are drawn strong while it is pointed at, focused or open; the rest stay faint.
 	const [hover, setHover] = useState<string | null>(null);
 	const [focused, setFocused] = useState<string | null>(null);
-	const hot = hover ?? focused ?? props.selected;
+	// A phrase in an answer that names a card lights it up here, and a card pointed at lights its phrases.
+	const pointing = usePointing();
+	const linked = (id: string, kind: string) =>
+		kind === "card" && pointing.hovered === taskRefOf(id);
+	const linkedId = plan.nodes.find((n) => linked(n.id, n.kind))?.id ?? null;
+	const hot = hover ?? focused ?? linkedId ?? props.selected;
 	// A label never prints outside its column, whatever the title is.
 	const clip = `dk-pn-clip-${useId().replace(/[^a-z0-9]/gi, "")}`;
 	const byId = new Map(plan.nodes.map((n) => [n.id, n]));
@@ -172,6 +179,7 @@ export function RouteSvg(props: RouteSvgProps) {
 							data-shape={look.shape}
 							data-cycle={p.cycle ? "" : undefined}
 							data-selected={props.selected === n.id ? "" : undefined}
+							data-linked={linked(n.id, n.kind) ? "" : undefined}
 							role="button"
 							tabIndex={tabTarget === n.id ? 0 : -1}
 							aria-label={nodeSentence(n, plan, now, open)}
@@ -180,10 +188,20 @@ export function RouteSvg(props: RouteSvgProps) {
 							onFocus={() => {
 								setFocused(n.id);
 								props.onCursor(n.id);
+								if (n.kind === "card") pointing.hover(taskRefOf(n.id));
 							}}
-							onBlur={() => setFocused((f) => (f === n.id ? null : f))}
-							onMouseEnter={() => setHover(n.id)}
-							onMouseLeave={() => setHover((h) => (h === n.id ? null : h))}
+							onBlur={() => {
+								setFocused((f) => (f === n.id ? null : f));
+								if (n.kind === "card") pointing.hover(null);
+							}}
+							onMouseEnter={() => {
+								setHover(n.id);
+								if (n.kind === "card") pointing.hover(taskRefOf(n.id));
+							}}
+							onMouseLeave={() => {
+								setHover((h) => (h === n.id ? null : h));
+								if (n.kind === "card") pointing.hover(null);
+							}}
 							onClick={(e) => props.onPick(n, e.currentTarget)}
 						>
 							<rect
@@ -196,9 +214,9 @@ export function RouteSvg(props: RouteSvgProps) {
 							<NodeMark node={n} />
 							{n.state === "held" ? <Halo r={radiusOf(n) + 4} /> : null}
 							{n.state === "live" ? (
-								<Ripple beat={props.beats[n.id] ?? 0} r={radiusOf(n)} />
+								<NodeRipple engine={props.engine} id={n.id} r={radiusOf(n)} />
 							) : null}
-							<LandRing play={props.lands[n.id] ?? 0} r={radiusOf(n) + 2} />
+							<NodeLand engine={props.engine} id={n.id} r={radiusOf(n) + 2} />
 							<Sketch
 								play={props.point?.id === n.id ? props.point.n : 0}
 								radius={46}
@@ -248,6 +266,15 @@ function Label({
 			))}
 		</g>
 	);
+}
+
+/** One node's ripple: re-renders only when THIS card's counter rises. */
+function NodeRipple(p: { engine: BeatEngine; id: string; r: number }) {
+	return <Ripple beat={useNodeBeat(p.engine, p.id)} r={p.r} />;
+}
+
+function NodeLand(p: { engine: BeatEngine; id: string; r: number }) {
+	return <LandRing play={useNodeLand(p.engine, p.id)} r={p.r} />;
 }
 
 /** The mark: a distinct shape per state, so colour is never the only signal. */

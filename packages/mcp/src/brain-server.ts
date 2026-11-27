@@ -150,7 +150,7 @@ export const BRAIN_TOOLS: ToolDef[] = [
 		kind: "act",
 		name: "update_task",
 		description:
-			"Edit a task under its rev. Pass baseRev as you read it; a stale rev is rejected.",
+			"Edit a task under its rev. Pass baseRev as you read it; a stale rev is rejected. patch: title, body, depends_on, owns, labels, acceptance, verification, priority, size, provider, model replace the field. A field a read showed shortened (its `shortened` list) cannot be replaced: use body_append / body_prepend, or acceptance_edit, checks_edit, labels_edit, owns_edit, depends_on_edit = {add?: [entry], remove?: [index], replace?: [{index, item}]}, applied to the stored list by 0-based index, only to entries shown whole. An edit cannot grow a list past 50 entries (owns, depends_on) or 100 (labels, acceptance, checks). A title has no partial edit. It cannot change a card's spec. Never copy a clip mark ('… [clipped]', '… N more').",
 		inputSchema: act(
 			{
 				id: str,

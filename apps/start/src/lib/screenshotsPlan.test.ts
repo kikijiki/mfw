@@ -5,6 +5,7 @@ import { sheetHtml } from "../../../../tools/screenshots/contactSheet.ts";
 import {
 	buildManifest,
 	DEFAULT_OUT,
+	deskPartOf,
 	fileName,
 	fullPageBands,
 	MAX_BAND_DEVICE_PX,
@@ -16,6 +17,7 @@ import {
 	SECTIONS,
 	type SeedPlan,
 	selectSections,
+	shuffled,
 	sizesFor,
 	TEMPLATE_STATUSES,
 	UsageError,
@@ -24,6 +26,7 @@ import {
 	yesterdayAt,
 } from "../../../../tools/screenshots/plan.ts";
 import { SEED_PLAN } from "../../../../tools/screenshots/seedPlan.ts";
+import { stateDiff } from "../../../../tools/screenshots/stateDiff.ts";
 import { checkTabStops } from "../../../../tools/screenshots/tabStops.ts";
 
 describe("screenshots: CLI", () => {
@@ -306,11 +309,64 @@ describe("screenshots: whole-page capture", () => {
 });
 
 describe("screenshots: the offline section is deterministic", () => {
-	test("it moves a steered clock instead of waiting, and runs last because it stops the daemon", () => {
-		const off = SECTIONS.find((s) => s.name === "lead-offline");
-		expect(off?.steeredClock).toBe(true);
-		expect(off?.realClock).toBeUndefined();
-		expect(SECTIONS[SECTIONS.length - 1]?.name).toBe("lead-offline");
+	test("every section whose action moves the page clock has a steered clock, in all three lists", async () => {
+		// Loaded by a path the app's typecheck does not follow: these two reach into the database package, which the app does not depend on.
+		const tool = (file: string) =>
+			import(`../../../../tools/screenshots/${file}.ts`) as Promise<
+				Record<string, typeof SECTIONS>
+			>;
+		const desk = (await tool("seedDesk")).DESK_SECTIONS ?? [];
+		const chat = (await tool("seedChat")).CHAT_SECTIONS ?? [];
+		const movers = [...SECTIONS, ...desk, ...chat].filter(
+			(s) => s.action === "offline" || s.action === "chatOffline",
+		);
+		expect(movers.map((s) => s.name).sort()).toEqual([
+			"chat-offline",
+			"lead-offline",
+			"note-offline",
+		]);
+		for (const s of movers) {
+			expect(s.steeredClock).toBe(true);
+			expect(s.realClock).toBeUndefined();
+		}
+	});
+	test("the desk's sections are three lists in the whole-tool check, each section in exactly one", async () => {
+		const tool = (file: string) =>
+			import(`../../../../tools/screenshots/${file}.ts`) as Promise<
+				Record<string, unknown>
+			>;
+		const desk = await tool("seedDesk");
+		const all = desk.DESK_SECTIONS as typeof SECTIONS;
+		const plan = all.filter((s) => deskPartOf(s.name) === "plan");
+		const screens = all.filter((s) => deskPartOf(s.name) === "screens");
+		const peeks = all.filter((s) => deskPartOf(s.name) === "peeks");
+		expect(plan.length + screens.length + peeks.length).toBe(all.length);
+		// the long sweeps on their own: with them in either half, that half took ten minutes
+		expect(peeks.map((s) => s.name)).toEqual(
+			all.map((s) => s.name).filter((n) => n.startsWith("plan-peek-clamp")),
+		);
+		expect(peeks.length).toBe(6);
+		expect(plan.length).toBeGreaterThan(15);
+		expect(screens.length).toBeGreaterThan(15);
+		const ci = await Bun.file(
+			`${import.meta.dir}/../../../../tools/screenshots-ci.ts`,
+		).text();
+		for (const name of ["plan", "screens", "peeks"])
+			expect(ci).toContain(
+				`"desk-${name}": { MFW_SHOTS_DESK: "1", MFW_SHOTS_DESK_PART: "${name}" }`,
+			);
+		expect(ci).not.toMatch(/\bdesk: \{/);
+	});
+	test("--shuffle: the same seed gives the same order, with every section once", () => {
+		const names = SECTIONS.map((s) => s.name);
+		const a = shuffled(names, 7);
+		expect(shuffled(names, 7)).toEqual(a);
+		expect(a).not.toEqual(names);
+		expect(shuffled(names, 8)).not.toEqual(a);
+		expect([...a].sort()).toEqual([...names].sort());
+		expect(parseArgs([]).shuffle).toBeNull();
+		expect(parseArgs(["--shuffle", "7"]).shuffle).toBe(7);
+		expect(() => parseArgs(["--shuffle", "soon"])).toThrow();
 	});
 	test("the steered clock runs and jumps on request", () => {
 		const win: Record<string, unknown> = {};
@@ -321,6 +377,25 @@ describe("screenshots: the offline section is deterministic", () => {
 		expect(D.now() - before).toBeGreaterThanOrEqual(31_000);
 		expect(D.now() - before).toBeLessThan(33_000);
 		expect(new D(0).getTime()).toBe(0);
+	});
+});
+
+describe("screenshots: 'the daemon's state did not change'", () => {
+	const inbox = (age: number, items: string[]) => ({
+		inbox: { items, budget: { debt: { oldestAgeMs: age, count: 2 } } },
+	});
+	test("an age read off the wall clock is not a change; everything else is, by path", () => {
+		expect(stateDiff(inbox(1000, ["a"]), inbox(1202, ["a"]))).toEqual([]);
+		expect(stateDiff(inbox(1000, ["a"]), inbox(1202, ["a", "b"]))).toEqual([
+			'$.inbox.items.1: undefined -> "b"',
+		]);
+		// an age that appears or goes is a change
+		expect(
+			stateDiff({ oldestAgeMs: 5, x: 1 }, { oldestAgeMs: null, x: 1 }),
+		).toHaveLength(1);
+		expect(
+			stateDiff({ a: { count: 2, ageMs: 1 } }, { a: { count: 3, ageMs: 1 } }),
+		).toEqual(["$.a.count: 2 -> 3"]);
 	});
 });
 

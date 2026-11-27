@@ -1,8 +1,10 @@
 import type { AppRouter } from "@mfw/api";
+import { PLAIN_SENTENCES } from "@mfw/daemon/lead/plain-errors";
 import { MutationCache, QueryClient } from "@tanstack/react-query";
 import {
 	createTRPCClient,
 	httpBatchLink,
+	httpLink,
 	httpSubscriptionLink,
 	loggerLink,
 	splitLink,
@@ -17,6 +19,7 @@ import SuperJSON from "superjson";
 
 import { authedFetch } from "./auth-client";
 import { makeFetchEventSource } from "./fetch-event-source";
+import { HUB_LET_GO } from "./live-hub";
 import { reportStreamUnauthorized } from "./stream-auth";
 import { humanizeError, toastBus } from "./toast";
 
@@ -47,13 +50,46 @@ const streamFetch: typeof fetch = Object.assign(
 	{ preconnect: fetch.preconnect },
 );
 
+/** The refusals a screen shows in place, by transport code. */
+const REFUSAL_CODES: ReadonlySet<string> = new Set([
+	"BAD_REQUEST",
+	"NOT_FOUND",
+	"CONFLICT",
+]);
+
+/**
+ * Whether the logger prints this to the console: every failure, except a typed
+ * refusal in one of the host's own sentences, which is an answer to the owner
+ * and not a fault, and the topic call the live hub aborted itself. That last one
+ * takes both: the call's signal carries the hub's own reason, and what failed is
+ * the abort.
+ */
+export function logsResult(op: {
+	direction: "up" | "down";
+	result?: unknown;
+	signal?: AbortSignal | null;
+}): boolean {
+	if (op.direction !== "down" || !(op.result instanceof Error)) return false;
+	if (
+		op.signal?.reason === HUB_LET_GO &&
+		(op.result.cause as { name?: unknown } | undefined)?.name === "AbortError"
+	)
+		return false;
+	const code = (op.result as { data?: { code?: unknown } }).data?.code;
+	return !(
+		typeof code === "string" &&
+		REFUSAL_CODES.has(code) &&
+		PLAIN_SENTENCES.has(op.result.message)
+	);
+}
+
 /** Subscriptions are SSE and cannot use the batch link, so `splitLink` routes by operation type. */
 export function makeTRPCClient() {
 	const url = trpcEndpoint();
 	return createTRPCClient<AppRouter>({
 		links: [
 			loggerLink({
-				enabled: (op) => op.direction === "down" && op.result instanceof Error,
+				enabled: (op) => logsResult(op),
 			}),
 			splitLink({
 				condition: (op) => op.type === "subscription",
@@ -63,10 +99,21 @@ export function makeTRPCClient() {
 					// Native EventSource cannot send the request key header.
 					EventSource: makeFetchEventSource(streamFetch),
 				}),
-				false: httpBatchLink({
-					transformer: SuperJSON,
-					url,
-					fetch: authedFetch,
+				// The live hub aborts its topic call when it closes the stream; a
+				// batched request is only aborted once every call in it is, so
+				// that one call goes alone.
+				false: splitLink({
+					condition: (op) => op.path === "live.subscribe",
+					true: httpLink({
+						transformer: SuperJSON,
+						url,
+						fetch: authedFetch,
+					}),
+					false: httpBatchLink({
+						transformer: SuperJSON,
+						url,
+						fetch: authedFetch,
+					}),
 				}),
 			}),
 		],

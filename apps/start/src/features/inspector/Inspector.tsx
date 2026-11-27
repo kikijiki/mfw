@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { ArrowLeft, ExternalLink, X } from "lucide-react";
+import { ExternalLink, X } from "lucide-react";
 import { type ReactNode, useState } from "react";
 
 import { Button } from "~/components/ui/button";
@@ -107,7 +107,6 @@ export function InspectorFrame({
 	tab,
 	onTab,
 	actions,
-	leading,
 	scrub,
 	children,
 }: {
@@ -116,8 +115,6 @@ export function InspectorFrame({
 	tab: string | null;
 	onTab?: (tab: string) => void;
 	actions?: ReactNode;
-	/** Before the kind label: the page presentation's way back. */
-	leading?: ReactNode;
 	/** Set while the view is scrubbed to a past instant: a banner, and the body is read-only. */
 	scrub?: { at: number; now: number; onLive: () => void } | null;
 	children: ReactNode;
@@ -139,7 +136,6 @@ export function InspectorFrame({
 				)}
 				style={{ borderColor: "var(--mfw-border)" }}
 			>
-				{leading}
 				<span
 					className="uppercase"
 					style={{
@@ -258,7 +254,8 @@ export function Inspector({
 	presentation: InspectorPresentation;
 	tab?: string;
 	onTab?: (tab: string) => void;
-	onClose: () => void;
+	/** Close the dock or the sheet. A page has no way back of its own: the desk's breadcrumb is that. */
+	onClose?: () => void;
 	/** Select another node in the lens beside the inspector (breadcrumb, sibling switcher). Absent, those links open the node as a page. */
 	onSelectNode?: (ref: string) => void;
 	/** The `t` search value. A past instant makes the inspector read-only with a banner; absent or future is live. */
@@ -266,7 +263,9 @@ export function Inspector({
 	/** Clear `t` (the banner's "Back to live"). */
 	onLive?: () => void;
 }) {
-	useKeyBindings(inspectorBindings({ presentation, onClose }));
+	useKeyBindings(
+		inspectorBindings({ presentation, onClose: onClose ?? (() => {}) }),
+	);
 	const now = Date.now();
 	const scrubAt = scrubbedAt(at, now);
 	const scrub =
@@ -322,18 +321,6 @@ export function Inspector({
 			tab={resolveTab(parsed.kind, requested)}
 			onTab={onTab ?? setLocalTab}
 			actions={actions}
-			leading={
-				presentation === "page" ? (
-					<Button
-						variant="ghost"
-						size="icon-sm"
-						onClick={onClose}
-						aria-label="Back"
-					>
-						<ArrowLeft aria-hidden />
-					</Button>
-				) : null
-			}
 			scrub={scrub}
 		>
 			<InspectorBody

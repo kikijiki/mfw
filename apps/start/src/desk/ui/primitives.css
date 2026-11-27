@@ -59,6 +59,12 @@
 	box-shadow: var(--shadow);
 }
 
+/* a card's title as a screen's heading: the dashed rule of an agent's quotation says these are not the host's words (`ui/CardTitle`) */
+[data-data="card-title"] {
+	border-left: 2px dashed color-mix(in srgb, var(--surf-fg) 38%, transparent);
+	padding-left: 12px;
+}
+
 /* ---------- buttons ---------- */
 .dk-btn {
 	display: inline-flex;
@@ -816,6 +822,11 @@ textarea.dk-input {
 .dk-peek {
 	z-index: var(--z-peek);
 	width: 290px;
+	/* no taller than the room on the side it was placed on: the words scroll, the actions stay. The box itself scrolls only if not even those fit */
+	display: flex;
+	flex-direction: column;
+	max-height: var(--radix-popover-content-available-height, calc(100vh - 24px));
+	overflow-y: auto;
 	background: var(--paper);
 	color: var(--ink);
 	padding: 14px 16px;
@@ -825,8 +836,15 @@ textarea.dk-input {
 	--surf-fg2: var(--ink2);
 	--surf-fg3: var(--ink3);
 }
+.dk-peek__scroll {
+	flex: 0 1 auto;
+	min-height: 0;
+	overflow-y: auto;
+	overscroll-behavior: contain;
+}
 .dk-peek__status {
 	display: block;
+	flex-shrink: 0;
 	margin-bottom: 5px;
 	font-style: italic;
 	color: var(--ink2);
@@ -845,6 +863,7 @@ textarea.dk-input {
 }
 .dk-peek__actions {
 	display: flex;
+	flex-shrink: 0;
 	flex-wrap: wrap;
 	gap: 6px;
 }

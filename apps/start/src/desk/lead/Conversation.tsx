@@ -18,9 +18,15 @@ import { atBottom } from "../ui/follow";
 import { Receipt } from "../ui/Note";
 import { Tip } from "../ui/Tip";
 import { VirtualList, type VirtualListHandle } from "../ui/VirtualList";
+import { AnswerText } from "./AnswerText";
+import {
+	aboutWords,
+	NO_TITLES,
+	type TitleSource,
+	titleOfRef,
+} from "./aboutLabel";
 import { type AnswerBadge, answerBadges } from "./answerBadges";
 import {
-	answerSpans,
 	CHAT_CHARS,
 	type ChatAnswerView,
 	type ChatRow,
@@ -35,8 +41,8 @@ import {
 import { citationLink } from "./citationLink";
 import { talkError } from "./deskError";
 import { type DirectionState, directionBadge } from "./directions";
-import { Narration } from "./Narration";
 import { useReceipts } from "./receiptStore";
+import { useTurns } from "./turnStore";
 import {
 	foldOffer,
 	useChatThread,
@@ -45,6 +51,7 @@ import {
 	useGiveOffer,
 	useRefreshChat,
 } from "./useChat";
+import { useTitles } from "./useTitles";
 
 /**
  * The thread under the lead's line: the owner's own words, the lead's answers,
@@ -174,6 +181,12 @@ export interface ConversationViewProps {
 	onFold: (answerId: string, fold: boolean) => void;
 	onSeeNote: () => void;
 	navigate: (to: string) => void;
+	/** The phone only: the screen is behind the conversation, so a turn's line offers to open it. */
+	onOpenTurn?: ((to: string) => void) | undefined;
+	/** "Put it back"; without it, a plain navigation. */
+	onPutBack?: ((back: string) => void) | undefined;
+	/** Titles the page already has, to name what a question was about; none means the kind is named. */
+	titles?: TitleSource;
 	/** Draw through the shared virtual list (a long thread). */
 	virtual?: boolean;
 	/** The long thread's list: its own scroll area, which follows only while the owner is at its end. */
@@ -187,17 +200,24 @@ export interface ConversationViewProps {
 function Turn({ row, props }: { row: ChatRow; props: ConversationViewProps }) {
 	const { answer } = row;
 	const label = answer ? intentLabel(answer.intent) : null;
+	// "about “Retry queue”": the host's words around a quoted title read from the cache.
+	const about = row.about
+		? aboutWords(row.about, titleOfRef(row.about, props.titles ?? NO_TITLES))
+		: null;
+	const said = [label, about].filter((x): x is string => x !== null);
 	return (
 		<>
 			<div className="dk-you">
 				<p className="dk-you__text">
 					{sanitizeBlock(row.question, CHAT_CHARS)}
 				</p>
-				{label ? <p className="dk-you__label">{label}</p> : null}
+				{said.length > 0 ? (
+					<p className="dk-you__label">{said.join(" · ")}</p>
+				) : null}
 			</div>
 			{answer ? (
 				<div className="dk-say" data-source={answer.source}>
-					<Narration className="dk-reply" spans={answerSpans(answer)} />
+					<AnswerText answer={answer} />
 					<div className="dk-say__meta">
 						{answerBadges(answer).map((b) => (
 							<Badge key={b.label} badge={b} />
@@ -285,6 +305,30 @@ function ItemView({
 				</div>
 			);
 		}
+		case "turned":
+			return (
+				<div className="dk-aside dk-aside--turn" data-turned="">
+					<span>{item.turn.text}</span>{" "}
+					{props.onOpenTurn ? (
+						<>
+							<Button
+								variant="link"
+								size="sm"
+								onClick={() => props.onOpenTurn?.(item.turn.to)}
+							>
+								Open it
+							</Button>{" "}
+						</>
+					) : null}
+					<Button
+						variant="link"
+						size="sm"
+						onClick={() => (props.onPutBack ?? props.navigate)(item.turn.back)}
+					>
+						Put it back
+					</Button>
+				</div>
+			);
 		case "receipt":
 			return (
 				<div className="dk-aside" data-tone={item.receipt.tone}>
@@ -372,9 +416,13 @@ export function Conversation({
 	navigate,
 	scroller,
 	cannotGive,
+	onOpenTurn,
+	onPutBack,
 }: {
 	project: string;
 	navigate: (to: string) => void;
+	onOpenTurn?: ConversationViewProps["onOpenTurn"];
+	onPutBack?: ConversationViewProps["onPutBack"];
 	/** The lead side's scrolling element, for "stay at the bottom unless the owner scrolled up". */
 	scroller?: React.RefObject<HTMLElement | null>;
 	/** Why the offer cannot be taken right now, if so (the desk is offline, or has no lead). */
@@ -384,6 +432,8 @@ export function Conversation({
 	const thread = useChatThread(project);
 	const directions = useDirections(project);
 	const receipts = useReceipts(project);
+	const turns = useTurns(project);
+	const titles = useTitles(project);
 	const folded = useFoldedOffers(project);
 	const give = useGiveOffer(project);
 	const [shown, setShown] = useState(PAGE);
@@ -394,8 +444,8 @@ export function Conversation({
 
 	const rows = useMemo(() => chatRows(thread.data?.entries), [thread.data]);
 	const all = useMemo(
-		() => threadItems(rows, directions.data, receipts),
-		[rows, directions.data, receipts],
+		() => threadItems(rows, directions.data, receipts, turns),
+		[rows, directions.data, receipts, turns],
 	);
 	const { visible, earlier } = lastItems(all, shown);
 
@@ -514,6 +564,9 @@ export function Conversation({
 			onFold={(id, fold) => foldOffer(project, id, fold)}
 			onSeeNote={seeNote}
 			navigate={navigate}
+			onOpenTurn={onOpenTurn}
+			onPutBack={onPutBack}
+			titles={titles}
 			virtual={virtual}
 			listRef={listRef}
 			onListEnd={setListEnd}

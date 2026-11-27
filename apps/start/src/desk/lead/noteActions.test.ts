@@ -233,6 +233,23 @@ describe("receiptFor: never says more than the host did", () => {
 			"declined",
 		);
 	});
+	test("a decline the host could not write down says so, in those words", () => {
+		expect(
+			receiptFor(
+				{ id: "decline", done: "You declined. Runs here stay refused." },
+				{ status: "rejected", unrecorded: true },
+			),
+		).toEqual({
+			text: "Declined. I couldn’t write it down. Runs here stay refused until you allow an environment from the terminal (mfw env allow).",
+			tone: "declined",
+		});
+	});
+	test("Not now is neither a yes nor a no", () => {
+		expect(receiptFor({ id: "later", done: "Set aside." })).toEqual({
+			text: "Set aside.",
+			tone: "already",
+		});
+	});
 	test("there is no undo in a receipt", () => {
 		expect(
 			Object.keys(makeReceipt(item("review"), "x", "done", 1)).sort(),

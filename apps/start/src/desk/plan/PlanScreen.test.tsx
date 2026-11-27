@@ -8,6 +8,10 @@ import { renderToString } from "react-dom/server";
 import SuperJSON from "superjson";
 import { type LiveChannel, LiveContext } from "../../lib/live";
 import { makeQueryClient, TRPCProvider } from "../../lib/trpc";
+import { glanceInput } from "../lead/glanceInput";
+import { NavToken } from "../lead/screenTurn";
+import { sinceWords } from "../screens/spend/spendView";
+import { testSplit } from "../shell/testing";
 import { type DeskLayout, DeskLayoutProvider } from "../shell/useDeskLayout";
 import {
 	NOW_VIEW,
@@ -15,7 +19,7 @@ import {
 	type PlanViewState,
 	planInput,
 } from "./PlanScreen";
-import { PointingContext } from "./pointing";
+import { NO_POINTING, PointingContext } from "./pointing";
 import {
 	epic,
 	foldOf,
@@ -34,6 +38,8 @@ const layout = (phone: boolean): DeskLayout => ({
 	phone,
 	sheetOpen: false,
 	setSheetOpen: () => {},
+	quiet: new NavToken(),
+	split: testSplit(),
 });
 
 const live: LiveChannel = {
@@ -142,7 +148,7 @@ function render(seed: Seed): string {
 		(seed.runs ?? []) as never,
 	);
 	queryClient.setQueryData(
-		trpc.lead.glance.queryKey({ project: "harbor" }),
+		trpc.lead.glance.queryKey(glanceInput("harbor")),
 		seed.glance ?? glance(),
 	);
 	// React separates adjacent text nodes with comments; they are not content.
@@ -151,7 +157,9 @@ function render(seed: Seed): string {
 			<TRPCProvider trpcClient={client} queryClient={queryClient}>
 				<LiveContext.Provider value={live}>
 					<DeskLayoutProvider value={layout(seed.phone ?? false)}>
-						<PointingContext.Provider value={seed.ask ? { ask: seed.ask } : {}}>
+						<PointingContext.Provider
+							value={seed.ask ? { ...NO_POINTING, ask: seed.ask } : NO_POINTING}
+						>
 							<PlanScreen
 								project="harbor"
 								navigate={() => {}}
@@ -192,6 +200,20 @@ describe("PlanScreen: what matters now", () => {
 		// the spend slot and the now row
 		expect(html).toContain("Agents at work now");
 		expect(html).toContain("so far today, as the agents report it");
+	});
+
+	test("a heading that is a card's words says so under it, with no menu; the project's name does not", () => {
+		const label = '<p class="dk-plan__from">card title</p>';
+		const fromCard = render({ plan: nineCards() });
+		expect(fromCard).toContain(label);
+		expect(fromCard).toContain('data-data="card-title"');
+		const own = render({ plan: plan([pnode("H-1", "wait")]) });
+		expect(own).not.toContain(label);
+		expect(own).not.toContain('data-data="card-title"');
+		for (const html of [fromCard, own]) {
+			expect(html).not.toContain("The plan ·");
+			expect(html).not.toContain("dk-plan__kicker");
+		}
 	});
 
 	test("every state has its own mark and its words, never colour alone", () => {
@@ -525,7 +547,7 @@ describe("PlanScreen: the agents at work", () => {
 		});
 		expect(html).toContain("Task H-3");
 		expect(html).toContain("Task H-7");
-		expect(html).toContain("No activity since you opened the plan");
+		expect(html).toContain("No activity in the last 12 minutes");
 		expect(html).not.toContain("Show who");
 	});
 
@@ -560,12 +582,14 @@ describe("PlanScreen: the agents at work", () => {
 				usedUsd: 0,
 				fraction: 0,
 				window: "day",
+				// the UTC day's own midnight
+				windowStart: Math.floor(NOW / 86_400_000) * 86_400_000,
 			}),
 		});
 		// the ledger books a run's cost when it ends: $0.00 booked, $1.00 running; the headline is the $1.00 spent so far
 		expect(html).toContain("$1.00");
 		expect(html).toContain("$5.00");
-		expect(html).toContain("so far this day");
+		expect(html).toContain("so far today");
 		expect(html).toContain("$0.00");
 		expect(html).toContain("booked");
 		expect(html).toContain("from agents still running");
@@ -585,13 +609,35 @@ describe("PlanScreen: the agents at work", () => {
 				usedUsd: 31,
 				fraction: 0.775,
 				window: "week",
+				windowStart: NOW - 3 * 86_400_000,
 			}),
 		});
 		expect(html).toContain("$31.00");
 		expect(html).toContain("$40.00");
-		expect(html).toContain("so far this week, as the agents report it");
+		expect(html).toContain(
+			`${sinceWords(NOW - 3 * 86_400_000, NOW)}, as the agents report it`,
+		);
+		expect(html).not.toContain("this week");
 		expect(html).toContain('role="meter"');
 		expect(html).toContain('aria-valuenow="78"');
+	});
+
+	test("a seven-day budget says since when, never 'this week' or 'per 7d'", () => {
+		const html = render({
+			plan: nineCards(),
+			glance: glance({
+				limitUsd: 40,
+				usedUsd: 36,
+				fraction: 0.9,
+				window: "7d",
+				windowStart: NOW - 2 * 86_400_000,
+			}),
+		});
+		expect(html).toContain(
+			`${sinceWords(NOW - 2 * 86_400_000, NOW)}, as the agents report it`,
+		);
+		expect(html).not.toContain("this week");
+		expect(html).not.toContain("per 7d");
 	});
 });
 

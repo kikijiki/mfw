@@ -350,6 +350,9 @@ export class Browser {
 			Escape: "",
 			Enter: "",
 			Tab: "",
+			Alt: "\uE00A",
+			ArrowLeft: "\uE012",
+			ArrowRight: "\uE014",
 		};
 		const v = (k: string) => code[k] ?? k;
 		const down = chord.map((k) => ({ type: "keyDown", value: v(k) }));

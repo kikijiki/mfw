@@ -50,6 +50,27 @@ export function charsLeft(text: string, limit: number): number | null {
 	return left <= Math.floor(limit / 10) ? left : null;
 }
 
+/** A second tap on the same chip within this is the same question. */
+const CHIP_WINDOW_MS = 2_000;
+
+/**
+ * The submit keys of the quick replies. A chip has no draft to hold a key
+ * for it, so the key is the chip's words for a short window from the first
+ * tap: a double click is one question, and asking again a moment later is a
+ * new one. One of these per composer, so no two share keys.
+ */
+export class ChipKeys {
+	private readonly last = new Map<string, { key: string; at: number }>();
+
+	keyFor(text: string, now: number): string {
+		const held = this.last.get(text);
+		if (held && now - held.at < CHIP_WINDOW_MS) return held.key;
+		const key = newKey();
+		this.last.set(text, { key, at: now });
+		return key;
+	}
+}
+
 /**
  * A fresh submit key: it makes a double click or a retry after a lost response
  * the same question. `randomUUID` exists only in a secure context, and the

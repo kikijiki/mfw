@@ -1301,7 +1301,7 @@ export class TaskService {
 	 */
 	async editByBrain(
 		id: string,
-		patch: EditTaskPatch,
+		change: EditTaskPatch | ((cur: TaskWithRefs) => EditTaskPatch),
 		opts: { baseRev: number; actionId: string },
 		hooks: { beforeOwnsRecheck?: () => Promise<void> | void } = {},
 	): Promise<TaskWithRefs> {
@@ -1311,6 +1311,8 @@ export class TaskService {
 		if (!cur) throw new Error(`unknown task ${id}`);
 		// Replay after a crash: this action's edit is already on the file.
 		if (cur.file.frontmatter.edited_by === by) return toRow(cur);
+		// After the replay check: an edit made from the stored card is not made from its own result.
+		const patch = typeof change === "function" ? change(toRow(cur)) : change;
 		const write = () =>
 			this.edit(id, patch, {
 				baseRev: opts.baseRev,

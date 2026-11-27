@@ -27,6 +27,7 @@ import {
 	useNoteActions,
 } from "./noteActions";
 import {
+	asideLine,
 	foldedLine,
 	groupNotes,
 	heldBackLine,
@@ -233,7 +234,7 @@ export function NoteCard({
 			{others.map((o) => (
 				<Button
 					key={o.id}
-					variant={o.id === "dismiss" ? "link" : "default"}
+					variant={o.id === "dismiss" || o.id === "later" ? "link" : "default"}
 					pending={busy}
 					disabled={offline}
 					onClick={() => ask(o)}
@@ -309,6 +310,9 @@ export interface DeskNoteViewProps {
 	onReceipt: (r: NoteReceipt) => void;
 	/** A note chosen from the sheet comes to the front. */
 	onPromote: (id: string) => void;
+	/** The note on the desk was set aside: it must not stay in front because it was chosen from the sheet. */
+	onSetAside?: () => void;
+	bringBack: NoteActions["bringBack"];
 	sheetOpen: boolean;
 	onSheetOpen: (open: boolean) => void;
 	/** Test seams. */
@@ -334,6 +338,20 @@ export function DeskNoteView(props: DeskNoteViewProps) {
 		onReceipt,
 	} = props;
 	const { note, folded, heldBack } = picked;
+	const aside = picked.aside.length;
+	const [notBack, setNotBack] = useState<string | null>(null);
+
+	// The daemon records it first; only then is the note shown as waiting.
+	const onBringBack = async (item: InboxItem) => {
+		setNotBack(null);
+		const result = await props.bringBack(item);
+		if (result?.kind === "error") return setNotBack(result.message);
+		if (result?.kind !== "receipt") return;
+		onReceipt(makeReceipt(item, result.text, result.tone, Date.now()));
+		props.onSheetOpen(false);
+		if (item.project === project) props.onPromote(item.id);
+		else navigate(linkTo({ kind: "plan" }, item.project));
+	};
 
 	const onPress: NoteCardProps["onPress"] = async (item, option, input) => {
 		const result = await press(item, option, input);
@@ -343,6 +361,7 @@ export function DeskNoteView(props: DeskNoteViewProps) {
 			return null;
 		}
 		if (result.kind === "error") return result.message;
+		if (option.id === "later") props.onSetAside?.();
 		onReceipt(makeReceipt(item, result.text, result.tone, Date.now()));
 		return null;
 	};
@@ -380,6 +399,16 @@ export function DeskNoteView(props: DeskNoteViewProps) {
 					{foldedLine(folded.length)}
 				</button>
 			) : null}
+			{/* A note set aside may be the only one: this line is then the way back to it. */}
+			{aside > 0 ? (
+				<button
+					type="button"
+					className="dk-lead__held"
+					onClick={() => props.onSheetOpen(true)}
+				>
+					{asideLine(aside)}
+				</button>
+			) : null}
 			<NotesSheet
 				open={props.sheetOpen}
 				onOpenChange={props.onSheetOpen}
@@ -391,6 +420,9 @@ export function DeskNoteView(props: DeskNoteViewProps) {
 					props.onPromote(id);
 					props.onSheetOpen(false);
 				}}
+				onBringBack={(item) => void onBringBack(item)}
+				failure={notBack}
+				canBringBack={canAnswer.ok}
 				{...(props.sheetPortal === false ? { portal: false } : {})}
 			/>
 		</>
@@ -456,6 +488,8 @@ export function DeskNote({
 				press={actions.press}
 				onReceipt={addReceipt}
 				onPromote={setPinned}
+				onSetAside={() => setPinned(null)}
+				bringBack={actions.bringBack}
 				sheetOpen={sheetOpen}
 				onSheetOpen={setSheetOpen}
 			/>

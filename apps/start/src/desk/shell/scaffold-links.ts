@@ -1,4 +1,4 @@
-import { hasScaffold } from "./scaffold/surfaces";
+import { linksToScaffold } from "./scaffold/surfaces";
 import { scaffoldEnabled } from "./scaffold-flag";
 import { hrefOf, placeOf, SCAFFOLD_PREFIX, type Screen } from "./screen";
 
@@ -16,12 +16,14 @@ export function scaffoldPath(path: string): string {
 		q < 0 ? path : path.slice(0, q),
 		q < 0 ? "" : path.slice(q),
 	);
-	return hasScaffold(place.screen.kind) ? `${SCAFFOLD_PREFIX}${path}` : path;
+	return linksToScaffold(place.screen.kind)
+		? `${SCAFFOLD_PREFIX}${path}`
+		: path;
 }
 
 /** The URL a desk's own link to `screen` uses: the scaffold's, while the screen has no rebuilt page. */
 export function linkTo(screen: Screen, project: string | null): string {
 	return hrefOf(screen, project, {
-		scaffold: scaffoldEnabled() && hasScaffold(screen.kind),
+		scaffold: scaffoldEnabled() && linksToScaffold(screen.kind),
 	});
 }

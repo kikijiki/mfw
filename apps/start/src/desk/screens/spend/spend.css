@@ -1,0 +1,217 @@
+/*
+ * The spending screen (LEAD-PLAN P1.10; prototype `viewSpend`, ".chartwrap").
+ * It lives on the chalk screen, so colours are the surface roles only. The
+ * bars are cream on the chalk (the prototype's); what agents still at work
+ * say is a dashed outline on top of today's bar, never filled, because it is
+ * not booked. Nothing here moves.
+ */
+
+.dk-spend {
+	display: flex;
+	flex-direction: column;
+	gap: 14px;
+	min-width: 0;
+}
+
+/* ---- the head (filled into the screen's own head slot) ---- */
+.dk-spend__head {
+	min-width: 0;
+}
+.dk-spend__kicker {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	margin: 0;
+	padding: 0;
+	border: 0;
+	background: none;
+	color: var(--surf-fg2);
+	font: inherit;
+	font-style: italic;
+	font-size: 16px;
+	cursor: pointer;
+}
+.dk-spend__kicker:hover {
+	color: var(--surf-fg);
+}
+.dk-spend__kicker:focus-visible {
+	outline: 2px solid var(--surf-focus);
+	outline-offset: 2px;
+	border-radius: var(--r-s);
+}
+.dk-spend__title {
+	margin: 0;
+	font-weight: 400;
+	font-size: var(--fs-3xl);
+	line-height: 1.15;
+	overflow-wrap: anywhere;
+}
+.dk-spend__title small {
+	font-size: 0.55em;
+	color: var(--surf-fg2);
+	font-style: italic;
+}
+
+/* ---- the lead's line ---- */
+.dk-spend__line {
+	margin: 0;
+	font-size: var(--fs-xl);
+	line-height: 1.35;
+	color: var(--surf-fg);
+}
+
+/* ---- the bars ---- */
+.dk-spend__chart {
+	margin: 4px 0 0;
+	min-width: 0;
+}
+.dk-spend__chart svg {
+	display: block;
+	width: 100%;
+	height: auto;
+	max-height: 300px;
+	overflow: visible;
+}
+.dk-spend__axis {
+	stroke: var(--surf-line);
+	stroke-width: 1;
+}
+.dk-spend__pace {
+	stroke: var(--surf-fg3);
+	stroke-width: 1;
+	stroke-dasharray: 5 5;
+}
+.dk-spend__bar {
+	fill: var(--surf-fg);
+	opacity: 0.92;
+}
+.dk-spend__bar:hover {
+	opacity: 1;
+}
+.dk-spend__run {
+	fill: none;
+	stroke: var(--surf-fg);
+	stroke-width: 1.5;
+	stroke-dasharray: 4 3;
+}
+.dk-spend__day {
+	fill: var(--surf-fg2);
+	font-size: 14.5px;
+	font-family: inherit;
+}
+.dk-spend__val {
+	fill: var(--surf-fg);
+	font-size: 14.5px;
+	font-family: inherit;
+}
+.dk-spend__cap {
+	margin: 6px 0 0;
+	color: var(--surf-fg2);
+	font-size: var(--fs-s);
+	font-style: italic;
+}
+
+/* ---- the figures ---- */
+.dk-spend__figures {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+}
+.dk-spend__figures p {
+	margin: 0;
+	font-size: var(--fs-m);
+	line-height: 1.45;
+	overflow-wrap: anywhere;
+}
+.dk-spend__note,
+.dk-spend__why {
+	color: var(--surf-fg2);
+	font-style: italic;
+}
+
+/* ---- where it went ---- */
+.dk-spend__lists {
+	display: flex;
+	flex-direction: column;
+	gap: 16px;
+}
+.dk-spend__lists h3 {
+	margin: 0 0 4px;
+	font-weight: 400;
+	font-style: italic;
+	font-size: var(--fs-m);
+	color: var(--surf-fg2);
+}
+.dk-spend__lists ol {
+	list-style: none;
+	margin: 0;
+	padding: 0;
+	display: flex;
+	flex-direction: column;
+}
+.dk-spend__lists li {
+	display: grid;
+	grid-template-columns: minmax(0, 1fr) auto;
+	align-items: baseline;
+	gap: 4px 14px;
+	padding: 7px 0;
+	border-top: 1px solid var(--surf-line);
+}
+.dk-spend__lists li:first-child {
+	border-top: 0;
+}
+.dk-spend__what {
+	min-width: 0;
+	overflow-wrap: anywhere;
+	font-size: var(--fs-m);
+}
+.dk-spend__what a {
+	color: inherit;
+}
+.dk-spend__what small {
+	color: var(--surf-fg2);
+	font-size: var(--fs-s);
+}
+.dk-spend__others .dk-spend__what {
+	color: var(--surf-fg2);
+	font-style: italic;
+}
+.dk-spend__amt {
+	display: flex;
+	flex-direction: column;
+	align-items: flex-end;
+	font-size: var(--fs-m);
+	text-align: right;
+}
+.dk-spend__plus {
+	color: var(--surf-fg2);
+	font-size: var(--fs-xs);
+	font-style: italic;
+}
+.dk-spend__share {
+	display: block;
+	width: 96px;
+	height: 3px;
+	margin-top: 3px;
+	border-radius: 2px;
+	background: linear-gradient(
+		to right,
+		var(--surf-fg) var(--share, 0%),
+		var(--surf-line) var(--share, 0%)
+	);
+}
+.dk-spend__more {
+	margin: 4px 0 0;
+}
+
+@media (max-width: 820px) {
+	.dk-spend__title {
+		font-size: var(--fs-2xl);
+	}
+	.dk-spend__line {
+		font-size: var(--fs-l);
+	}
+	.dk-spend__share {
+		width: 72px;
+	}
+}

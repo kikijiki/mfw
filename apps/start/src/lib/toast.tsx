@@ -241,6 +241,7 @@ function ToastViewport({
 		// Top on phone (tab bar is at the bottom), bottom-right on desktop.
 		<output
 			aria-live="polite"
+			data-toasts=""
 			className="pointer-events-none fixed inset-x-2 top-2 z-100 flex flex-col gap-2 sm:inset-x-auto sm:top-auto sm:right-4 sm:bottom-4 sm:w-90"
 		>
 			{toasts.map((t) => {
