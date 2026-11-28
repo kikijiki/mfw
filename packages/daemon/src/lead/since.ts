@@ -1,11 +1,14 @@
 import type { ProjectDb } from "@mfw/db/client";
 import { engineKv, events } from "@mfw/db/schema";
 import { and, desc, eq, gt, gte, inArray, or, sql } from "drizzle-orm";
+import type { GuardedWord } from "../claims.ts";
 import { HostEvidence } from "../claims.ts";
 import { loadHostEvidence } from "../claims-evidence.ts";
 import { classifyEvent } from "../history.ts";
 import { OWNER_SEEN_KEY, readOwnerSeen } from "./glance.ts";
 import { Builder, numberWord } from "./narration.ts";
+import { PLAIN } from "./plain-errors.ts";
+import { sanitizeData } from "./quote-data.ts";
 import {
 	type Moment,
 	type MomentKind,
@@ -71,6 +74,8 @@ const BRAIN_SENTENCE: Record<string, string> = {
 /** The slice of a project's services the story reads, so a test can supply it. */
 export interface SinceSource {
 	name: string;
+	/** The branch the project's work lands on, for the sentences that name it. */
+	integrationBranch: string;
 	handle: { db: ProjectDb };
 	tasks: { titles(ids: Iterable<string>): Map<string, string> };
 	events: { latestSeq(): Promise<number> };
@@ -104,6 +109,10 @@ export interface Group {
 	hour: number;
 	count: number;
 	taskIds: string[];
+	/** The host sentence every event of the group carries, else null. */
+	detail: string | null;
+	/** The branch a landing's merge record names; null for any other kind. */
+	target: string | null;
 }
 
 /** The start (ms) of the hour `ts` falls in, in a zone `offsetMin` minutes east of UTC. */
@@ -128,6 +137,8 @@ export function foldMoments(
 		let kind: MomentKind;
 		let tool: string | null = null;
 		let taskId = e.taskId ?? undefined;
+		let detail: string | null = null;
+		let target: string | null = null;
 		if (e.type === "brain.action") {
 			const p = (e.payload ?? {}) as { tool?: unknown; status?: unknown };
 			if (p.status !== "applied" || typeof p.tool !== "string") continue;
@@ -138,11 +149,17 @@ export function foldMoments(
 			const c = classifyEvent(e);
 			if (!c) continue;
 			kind = c.kind;
+			if (kind === "landing_cancelled") detail = c.detail ?? null;
+			if (kind === "merged") {
+				const named = (e.payload as { target?: unknown } | null)?.target;
+				target = typeof named === "string" ? named : null;
+			}
 			// A failed run is told with its task when it has one; the digest's rule does not name it.
 			if (kind !== "failed") taskId = c.taskId;
 		}
 		const hour = hourOf(e.ts, offsetMin);
-		const key = `${hour}|${kind}|${tool ?? ""}`;
+		// Landings on different branches are told apart: one line names one branch.
+		const key = `${hour}|${kind}|${tool ?? ""}|${target ?? ""}`;
 		let g = groups.get(key);
 		if (!g) {
 			g = {
@@ -155,9 +172,12 @@ export function foldMoments(
 				hour,
 				count: 0,
 				taskIds: [],
+				detail,
+				target,
 			};
 			groups.set(key, g);
 		}
+		if (g.detail !== detail) g.detail = null;
 		g.until = Math.max(g.until, e.ts);
 		g.at = Math.min(g.at, e.ts);
 		counted.set(key, (counted.get(key) ?? 0) + 1);
@@ -176,6 +196,17 @@ export function foldMoments(
 		g.count = byTask ? g.taskIds.length : events;
 	}
 	return [...groups.values()].sort((a, b) => a.seq - b.seq);
+}
+
+/** A branch name longer than this is cut in a sentence. */
+const BRANCH_LABEL_MAX = 60;
+
+/** The branch as data in quotation marks, or no name at all. */
+function branchSpans(b: Builder, branch: unknown, first = false): Span[] {
+	const name = sanitizeData(branch, BRANCH_LABEL_MAX);
+	return name
+		? [b.plain("“"), b.label(name), b.plain("”")]
+		: [b.plain(first ? "The target branch" : "the target branch")];
 }
 
 const capFirst = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
@@ -207,31 +238,68 @@ function nameSpans(
 /** One moment's sentence. Every word outside a label span is a template's. */
 export function momentSpans(
 	b: Builder,
-	g: Pick<Group, "kind" | "tool" | "count" | "taskIds">,
+	g: Pick<Group, "kind" | "tool" | "count" | "taskIds"> &
+		Partial<Pick<Group, "detail" | "target">>,
 	titles: ReadonlyMap<string, string>,
+	/** The project's own landing branch. */
+	branch: string | null = null,
 ): Span[] {
 	const { kind, count: n, taskIds: ids } = g;
 	const one = ids.length === 1 ? ids[0] : undefined;
-	/** "“T” <rest>." for one task; "Three tasks <rest>: “A”, “B” and “C”." for several. */
-	const taskLine = (rest: string, plural: string): Span[] =>
+	/**
+	 * "“T” <rest>." for one task; "Three tasks <rest>: “A”, “B” and “C”." for
+	 * several. `word` is the reserved word of `rest`, which the records behind
+	 * this kind of moment establish.
+	 */
+	const taskLine = (
+		rest: string,
+		plural: string,
+		...word: GuardedWord[]
+	): Span[] =>
 		n === 1 && one !== undefined
 			? [
 					...b.quoted(titles.get(one) ?? "", `task:${one}`, true),
-					b.host(` ${rest}`),
+					b.recorded(` ${rest}`, ...word),
 					b.plain("."),
 				]
 			: [
-					b.host(`${capFirst(numberWord(n))} ${tasksWord(n)} ${plural}`),
+					b.recorded(
+						`${capFirst(numberWord(n))} ${tasksWord(n)} ${plural}`,
+						...word,
+					),
 					...(ids.length > 0
 						? [b.plain(": "), ...nameSpans(b, ids, titles)]
 						: []),
 					b.plain("."),
 				];
 	switch (kind) {
-		case "merged":
-			return taskLine("landed on main", "landed on main");
+		case "merged": {
+			const on = branchSpans(b, g.target);
+			return n === 1 && one !== undefined
+				? [
+						...b.quoted(titles.get(one) ?? "", `task:${one}`, true),
+						b.recorded(" landed on ", "landed"),
+						...on,
+						b.plain("."),
+					]
+				: [
+						b.recorded(
+							`${capFirst(numberWord(n))} ${tasksWord(n)} landed on `,
+							"landed",
+						),
+						...on,
+						...(ids.length > 0
+							? [b.plain(": "), ...nameSpans(b, ids, titles)]
+							: []),
+						b.plain("."),
+					];
+		}
 		case "done":
-			return taskLine("was marked finished", "were marked finished");
+			return taskLine(
+				"was marked finished",
+				"were marked finished",
+				"finished",
+			);
 		case "review":
 			return taskLine("went to review", "went to review");
 		case "blocked":
@@ -276,8 +344,32 @@ export function momentSpans(
 				),
 				b.plain("."),
 			];
+		case "landing_cancelled":
+			return n === 1 && one !== undefined
+				? [
+						b.host((g.detail ?? PLAIN.cancelledUnknown).replace(/\.$/, "")),
+						b.plain(": "),
+						...b.quoted(titles.get(one) ?? "", `task:${one}`, false),
+						b.plain("."),
+					]
+				: [
+						b.host(`${capFirst(numberWord(n))} landings were cancelled`),
+						...(ids.length > 0
+							? [b.plain(": "), ...nameSpans(b, ids, titles)]
+							: []),
+						b.plain("."),
+					];
+		case "moved_while_landing":
+			return taskLine(
+				"was moved while its work was landing, so it is closed",
+				"were moved while their work was landing, so they are closed",
+			);
 		case "main_red":
-			return [b.host("Main went red"), b.plain(", so merges were on hold.")];
+			return [
+				...branchSpans(b, branch, true),
+				b.host(" went red"),
+				b.plain(", so merges were on hold."),
+			];
 		case "rate_limited":
 			return [
 				b.host(
@@ -307,6 +399,8 @@ export function momentSpans(
 /** Most pressing first, for the summary. */
 const SUMMARY_ORDER: readonly MomentKind[] = [
 	"main_red",
+	"landing_cancelled",
+	"moved_while_landing",
 	"failed",
 	"blocked",
 	"review",
@@ -319,7 +413,8 @@ const SUMMARY_ORDER: readonly MomentKind[] = [
 ];
 
 const SUMMARY_CLAUSE: Record<MomentKind, (n: number) => string> = {
-	main_red: () => "main went red",
+	// The branch is named in front of it, as data.
+	main_red: () => " went red",
 	failed: (n) => `${numberWord(n)} ${n === 1 ? "run" : "runs"} failed`,
 	blocked: (n) => `${numberWord(n)} got blocked`,
 	review: (n) => `${numberWord(n)} went to review`,
@@ -329,7 +424,17 @@ const SUMMARY_CLAUSE: Record<MomentKind, (n: number) => string> = {
 	clarify: (n) =>
 		`${numberWord(n)} ${n === 1 ? "question" : "questions"} raised`,
 	rate_limited: () => "dispatch was held",
+	landing_cancelled: (n) =>
+		`${numberWord(n)} ${n === 1 ? "landing" : "landings"} cancelled`,
+	moved_while_landing: (n) =>
+		`${numberWord(n)} ${tasksWord(n)} moved while landing`,
 	brain_action: (n) => `I acted ${numberWord(n)} ${n === 1 ? "time" : "times"}`,
+};
+
+/** The reserved word a summary clause says, from the records of that kind. */
+const SUMMARY_WORD: Partial<Record<MomentKind, GuardedWord>> = {
+	merged: "landed",
+	done: "finished",
 };
 
 /** The one line above the story: counts of what the host recorded, or the empty line. */
@@ -337,6 +442,7 @@ export function summarize(
 	b: Builder,
 	groups: readonly Pick<Group, "kind" | "count">[],
 	anchored: boolean,
+	branch: string | null = null,
 ): Narration {
 	if (groups.length === 0)
 		return {
@@ -364,7 +470,11 @@ export function summarize(
 						: ", ",
 				),
 			);
-		spans.push(b.host(SUMMARY_CLAUSE[k](total.get(k) ?? 1)));
+		const word = SUMMARY_WORD[k];
+		if (k === "main_red") spans.push(...branchSpans(b, branch));
+		spans.push(
+			b.recorded(SUMMARY_CLAUSE[k](total.get(k) ?? 1), ...(word ? [word] : [])),
+		);
 	});
 	if (kinds.length > shown.length) spans.push(b.plain(", and more"));
 	spans.push(b.plain("."));
@@ -405,6 +515,8 @@ export async function collectSince(
 					inArray(events.type, [
 						"task.created",
 						"merge.completed",
+						"merge.cancelled",
+						"merge.moved_while_landing",
 						"main.red",
 						"rate_limit.hit",
 						"clarify.raised",
@@ -455,7 +567,7 @@ export async function collectSince(
 		hour: g.hour,
 		kind: g.kind,
 		count: g.count,
-		spans: momentSpans(b, g, titles),
+		spans: momentSpans(b, g, titles, src.integrationBranch),
 	}));
 	return sinceSchema.parse({
 		asOf: input.now,
@@ -464,7 +576,7 @@ export async function collectSince(
 		cursorAt: seen.at,
 		anchored,
 		// The summary counts the whole story, not only this page.
-		summary: summarize(b, groups, anchored),
+		summary: summarize(b, groups, anchored, src.integrationBranch),
 		moments,
 		notShown,
 		nextBefore: notShown > 0 ? (page[0]?.seq ?? null) : null,

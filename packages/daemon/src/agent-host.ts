@@ -91,6 +91,7 @@ import {
 	SandboxUnavailableError,
 	safeHostPath,
 } from "./sandbox.ts";
+import { type LaunchPermit, redeemLaunchPermit } from "./spend-gate.ts";
 
 /**
  * AgentHost v2: tmux mechanics only, no domain logic. Rows/state live in
@@ -236,6 +237,8 @@ export type RunExit =
 	| { kind: "killed"; reason: string };
 
 export interface LaunchSpec {
+	/** The chokepoint's leave to start this run (`spend-gate.ts`), used up here. */
+	permit: LaunchPermit;
 	runId: string;
 	runDir: string;
 	cwd: string; // the run's workspace
@@ -402,6 +405,8 @@ export class AgentHost {
 
 	/** Launch the driver in a fresh detached tmux session. The run dir (and meta.json) must already exist (RunRegistry.create). */
 	async launch(spec: LaunchSpec): Promise<void> {
+		// First, before anything is written: every local run's process starts here.
+		redeemLaunchPermit(spec.permit, spec.runId);
 		const made: { roleClone?: string } = {};
 		try {
 			await this.launchRun(spec, made);
@@ -1058,6 +1063,8 @@ export class AgentHost {
 		control:
 			| { type: "steer"; message: string }
 			| { type: "interrupt" }
+			| { type: "hold" }
+			| { type: "release" }
 			| {
 					type: "approval";
 					requestId: string;

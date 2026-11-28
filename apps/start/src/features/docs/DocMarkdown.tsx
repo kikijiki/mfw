@@ -6,6 +6,7 @@ import { AppLink } from "../../components/AppLink";
 import { AuthImage } from "../../components/AuthImage";
 import { downloadOnClick } from "../../lib/auth-client";
 import { isAdrId, md, remarkTaskIds, TASK_HREF } from "../../lib/markdown";
+import { shown } from "../../lib/shownData";
 import { href } from "../../routes";
 import { DiagramPre, textOf } from "./DiagramPre";
 import {
@@ -176,7 +177,7 @@ export function DocMarkdown({
 				),
 			}}
 		>
-			{text}
+			{shown(text)}
 		</ReactMarkdown>
 	);
 }

@@ -226,6 +226,10 @@ export const REFUSAL_FIXES: Record<RefusalCode, FixFor> = {
 		kind: "setting",
 		text: `Raise the budget for ${waitingFor[0] ?? "the resource"} in Settings → Budgets, or wait for its window to reset; tasks that do not use it keep running.`,
 	}),
+	task_paused: ui(
+		(ids) =>
+			`Nothing to change: you paused ${ids}. Resume it when you want it started.`,
+	),
 	route_invalid: ui(
 		(ids) =>
 			`Edit task ${ids}: set its provider to claude-cli, codex-cli or an endpoint defined in Settings → Routing (or clear it), and give an endpoint without a default model a model.`,

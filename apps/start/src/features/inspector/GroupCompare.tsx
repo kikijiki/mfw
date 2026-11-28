@@ -12,8 +12,10 @@ import { Empty } from "../../components/Empty";
 import { ErrorState } from "../../components/ErrorState";
 import { Glyph } from "../../components/icons";
 import { LoadingRows } from "../../components/Loading";
+import { OverBudgetConfirm } from "../../components/OverBudgetConfirm";
 import { Chip } from "../../components/Page";
 import { formatCost, formatDuration } from "../../lib/format";
+import { shown } from "../../lib/shownData";
 import { useTRPC } from "../../lib/trpc";
 import { href } from "../../routes";
 import { AddAttemptDialog } from "../agents/RerouteDialog";
@@ -245,7 +247,7 @@ export function GroupCompareView({
 									<ul className="m-0 flex list-none flex-col p-0">
 										{a.checks.map((c) => (
 											<TipLi
-												key={c.name}
+												key={shown(c.name)}
 												tip={c.detail}
 												style={{
 													color: c.ok ? "var(--mfw-ok)" : "var(--mfw-critical)",
@@ -256,7 +258,7 @@ export function GroupCompareView({
 													label={c.ok ? "passed" : "failed"}
 													className="mr-1 inline size-3 align-[-2px]"
 												/>
-												{c.name}
+												{shown(c.name)}
 											</TipLi>
 										))}
 									</ul>
@@ -396,6 +398,7 @@ export function GroupCompareView({
 				error={actions.addAttempt.error}
 				onSubmit={(pick) => actions.addAttempt.send(pick)}
 			/>
+			<OverBudgetConfirm start={actions.addAttempt.asking} />
 			<StopAllDialog
 				actions={actions.stopAll}
 				title={`Stop all ${live.length} live attempt${live.length === 1 ? "" : "s"}?`}
@@ -576,10 +579,10 @@ function AttemptChanges({
 							<details key={file.path}>
 								<TipSummary
 									className="mfw-num truncate"
-									tip={file.path}
+									tip={shown(file.path)}
 									clipped
 								>
-									{file.path}
+									{shown(file.path)}
 								</TipSummary>
 								<DiffView
 									file={file}

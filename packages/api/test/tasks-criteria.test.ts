@@ -39,7 +39,7 @@ describe("tasks.criteria", () => {
 			[
 				"MFW-1",
 				{ op: "set", selector: "c2", checked: true },
-				{ baseRev: 4, source: "api" },
+				{ baseRev: 4, by: "owner", source: "api" },
 			],
 		]);
 	});

@@ -9,6 +9,7 @@
  * The one stand-in is the systemd scope, as in the conformance tests, so this
  * says nothing about a real scope. No real agent CLI can run: PATH holds only
  * the fake and single-tool store directories. Fixtures live in `.live-sandbox`.
+ * It then runs real merges through the same server (`merge-lifecycle-check.ts`).
  */
 import {
 	chmodSync,
@@ -37,6 +38,7 @@ import {
 	sha256Hex,
 } from "../packages/daemon/src/containment/host-script.ts";
 import { installBuild } from "./install-build.ts";
+import { mergeLifecycleChecks } from "./merge-lifecycle-check.ts";
 
 export const ROOT = resolve(import.meta.dir, "..");
 export const ENTRY =
@@ -394,6 +396,21 @@ await import(${JSON.stringify(BRIDGE)});
 				);
 			return body.result.data.json as T;
 		};
+		const query = async <T>(procedure: string, json: unknown): Promise<T> => {
+			const input = encodeURIComponent(JSON.stringify({ json }));
+			const r = await fetch(`${origin}/api/trpc/${procedure}?input=${input}`, {
+				headers: { cookie, "x-mfw-key": requestKey },
+			});
+			const body = (await r.json()) as {
+				result?: { data?: { json?: T } };
+				error?: unknown;
+			};
+			if (!r.ok || body.result?.data?.json === undefined)
+				fail(
+					`${procedure} failed: ${JSON.stringify(body.error).slice(0, 900)}`,
+				);
+			return body.result.data.json as T;
+		};
 		const task = await mutate<{ id: string }>("tasks.create", {
 			project: "smoke",
 			title: "smoke task",
@@ -440,6 +457,15 @@ await import(${JSON.stringify(BRIDGE)});
 				],
 			);
 		}
+		checks.push(
+			...(await mergeLifecycleChecks({
+				mutate,
+				query,
+				project: "smoke",
+				root: project,
+				scratch: base,
+			})),
+		);
 		for (const [name, passed] of checks)
 			console.log(`${passed ? "ok  " : "FAIL"} ${name}`);
 		ok = checks.every(([, passed]) => passed);

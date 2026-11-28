@@ -5,6 +5,7 @@ import {
 	useQueryClient,
 } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
+import { afterLeadHold, ownerHolds } from "../../lib/holds";
 import { useLive } from "../../lib/live";
 import { useSeenCursor } from "../../lib/seen";
 import { useToast } from "../../lib/toast";
@@ -110,14 +111,12 @@ export function LeadSide({
 	const setPaused = useMutation(
 		trpc.brain.setPaused.mutationOptions({
 			...said,
-			onSuccess: (_view, vars) => {
+			onSuccess: (view, vars) => {
 				setProblem(null);
 				afterBrainChange();
 				toast({
 					tone: "info",
-					title: vars.paused
-						? "Paused. I won't make new decisions until you say so."
-						: "Back on it.",
+					title: afterLeadHold(vars.paused, view.holds),
 				});
 			},
 		}),
@@ -150,6 +149,7 @@ export function LeadSide({
 		directionsOpen: g?.presence.directionsOpen ?? 0,
 		breakerOpen: g?.presence.breakerOpen ?? false,
 		stuckItem: g?.presence.stuckItem ?? false,
+		spendPause: g?.presence.spendPause ?? false,
 		live: live.status,
 	});
 	// Until the glance arrives the face is the strip's (the same records, fewer of them), never "no lead".
@@ -180,7 +180,8 @@ export function LeadSide({
 				<FaceMenu
 					kind="desk"
 					name={name}
-					paused={brain ? brain.state === "paused" : null}
+					// "Carry on" lifts the owner's own pause, so it is offered only for that one.
+					paused={brain ? ownerHolds(brain.holds) : null}
 					canHold={g !== undefined && brain?.enabled === true}
 					onHold={(paused) => setPaused.mutate({ project, paused })}
 					onSince={go({ kind: "since" })}

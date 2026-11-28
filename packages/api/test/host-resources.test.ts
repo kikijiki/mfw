@@ -314,7 +314,6 @@ describe("process-global host resources API", () => {
 		await f.api.hostResources.createDefinition({
 			...slot,
 			id: "unrelated",
-			actor: "local-operator",
 		});
 		await expect(
 			f.api.hostResources.applyDetected({
@@ -368,14 +367,12 @@ describe("process-global host resources API", () => {
 		await f.api.hostResources.createDefinition({
 			...definitionInput,
 			observationKind: "amd-gpu",
-			actor: "local-operator",
 		});
 		await f.api.hostResources.createBinding({
 			id: "operator-chosen-binding-id",
 			resourceId: binding.resourceId,
 			stableKey: binding.stableKey,
 			enabled: true,
-			actor: "local-operator",
 		});
 
 		const conflicted = await f.api.hostResources.detect();
@@ -527,7 +524,7 @@ describe("process-global host resources API", () => {
 
 	test("keeps project semaphore procedures unable to mutate host definitions or leases", async () => {
 		const f = await fixture();
-		await f.api.hostResources.createDefinition({ ...slot, actor: "operator" });
+		await f.api.hostResources.createDefinition(slot);
 		const waiter = await putHostWaiter(f.hostResources, {
 			requestKey: "detached/host-lease",
 			projectId: "detached-project",
@@ -560,14 +557,12 @@ describe("process-global host resources API", () => {
 		const f = await fixture();
 		const definition = await f.api.hostResources.createDefinition({
 			...slot,
-			actor: "ops@example",
 		});
 		await f.api.hostResources.createBinding({
 			id: "gpu-a",
 			resourceId: "gpu",
 			stableKey: "0000:65:00.0/GPU-stable",
 			enabled: true,
-			actor: "ops@example",
 		});
 		const waiter = await putHostWaiter(f.hostResources, {
 			requestKey: "detached-project/run-1",
@@ -608,14 +603,12 @@ describe("process-global host resources API", () => {
 		await f.api.hostResources.createDefinition({
 			...slot,
 			observationKind: "nvidia-gpu",
-			actor: "ops",
 		});
 		await f.api.hostResources.createBinding({
 			id: "gpu-a",
 			resourceId: "gpu",
 			stableKey: "GPU-stable",
 			enabled: true,
-			actor: "ops",
 		});
 		await f.hostResources.observations.recordHealth({
 			kind: "nvidia-gpu",
@@ -692,16 +685,15 @@ describe("process-global host resources API", () => {
 
 	test("rejects repeated and stale definition and binding mutations without duplicate writes", async () => {
 		const f = await fixture();
-		await f.api.hostResources.createDefinition({ ...slot, actor: "alice" });
+		await f.api.hostResources.createDefinition(slot);
 		await expect(
-			f.api.hostResources.createDefinition({ ...slot, actor: "alice" }),
+			f.api.hostResources.createDefinition(slot),
 		).rejects.toMatchObject({ code: "CONFLICT" });
 
 		const updated = await f.api.hostResources.updateDefinition({
 			...slot,
 			capacity: 2n,
 			expectedVersion: 1n,
-			actor: "alice",
 		});
 		expect(updated.version).toBe(2n);
 		await expect(
@@ -709,7 +701,6 @@ describe("process-global host resources API", () => {
 				...slot,
 				capacity: 3n,
 				expectedVersion: 1n,
-				actor: "alice",
 			}),
 		).rejects.toMatchObject({ code: "CONFLICT" });
 		expect(f.hostResources.readModel().definitions[0]?.capacity).toBe(2n);
@@ -719,7 +710,6 @@ describe("process-global host resources API", () => {
 			resourceId: "gpu",
 			stableKey: "stable-a",
 			enabled: true,
-			actor: "alice",
 		});
 		await f.api.hostResources.updateBinding({
 			id: "gpu-a",
@@ -727,7 +717,6 @@ describe("process-global host resources API", () => {
 			stableKey: "stable-b",
 			enabled: true,
 			expectedVersion: 1n,
-			actor: "alice",
 		});
 		await expect(
 			f.api.hostResources.updateBinding({
@@ -736,20 +725,18 @@ describe("process-global host resources API", () => {
 				stableKey: "stale",
 				enabled: true,
 				expectedVersion: 1n,
-				actor: "alice",
 			}),
 		).rejects.toMatchObject({ code: "CONFLICT" });
 	});
 
 	test("protects live binding identity and prevents duplicate enabled GPU device bindings", async () => {
 		const f = await fixture();
-		await f.api.hostResources.createDefinition({ ...slot, actor: "alice" });
+		await f.api.hostResources.createDefinition(slot);
 		await f.api.hostResources.createBinding({
 			id: "gpu-a",
 			resourceId: "gpu",
 			stableKey: "stable-a",
 			enabled: true,
-			actor: "alice",
 		});
 		const waiter = await putHostWaiter(f.hostResources, {
 			requestKey: "bound/run",
@@ -765,7 +752,6 @@ describe("process-global host resources API", () => {
 				stableKey: "changed-under-lease",
 				enabled: true,
 				expectedVersion: 1n,
-				actor: "alice",
 			}),
 		).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
 
@@ -774,7 +760,6 @@ describe("process-global host resources API", () => {
 				...slot,
 				id,
 				observationKind: "nvidia-gpu",
-				actor: "alice",
 			});
 		}
 		await f.api.hostResources.createBinding({
@@ -782,7 +767,6 @@ describe("process-global host resources API", () => {
 			resourceId: "observed-a",
 			stableKey: "same-physical-device",
 			enabled: true,
-			actor: "alice",
 		});
 		await expect(
 			f.api.hostResources.createBinding({
@@ -790,20 +774,19 @@ describe("process-global host resources API", () => {
 				resourceId: "observed-b",
 				stableKey: "same-physical-device",
 				enabled: true,
-				actor: "alice",
 			}),
 		).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
 	});
 
 	test("requires drain before disable and refuses disable while promises remain", async () => {
 		const f = await fixture();
-		await f.api.hostResources.createDefinition({ ...slot, actor: "alice" });
+		await f.api.hostResources.createDefinition(slot);
 		await expect(
 			f.api.hostResources.setEnabled({
 				resourceId: "gpu",
 				expectedVersion: 1n,
 				enabled: false,
-				actor: "alice",
+
 				reason: "maintenance",
 			}),
 		).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
@@ -811,7 +794,6 @@ describe("process-global host resources API", () => {
 			resourceId: "gpu",
 			expectedVersion: 1n,
 			draining: true,
-			actor: "alice",
 		});
 		expect(drained.version).toBe(2n);
 
@@ -826,7 +808,6 @@ describe("process-global host resources API", () => {
 			resourceId: "gpu",
 			expectedVersion: 2n,
 			draining: false,
-			actor: "alice",
 		});
 		const grant = await tryHostGrant(f.hostResources, waiter.id);
 		if ("kind" in grant) throw new Error(`unexpected hold: ${grant.status}`);
@@ -834,14 +815,13 @@ describe("process-global host resources API", () => {
 			resourceId: "gpu",
 			expectedVersion: 3n,
 			draining: true,
-			actor: "alice",
 		});
 		await expect(
 			f.api.hostResources.setEnabled({
 				resourceId: "gpu",
 				expectedVersion: 4n,
 				enabled: false,
-				actor: "alice",
+
 				reason: "maintenance",
 			}),
 		).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
@@ -858,7 +838,6 @@ describe("process-global host resources API", () => {
 		};
 		await f.api.hostResources.createDefinition({
 			...quantity,
-			actor: "alice",
 		});
 		const waiter = await putHostWaiter(f.hostResources, {
 			requestKey: "project/cpu-heavy",
@@ -873,7 +852,6 @@ describe("process-global host resources API", () => {
 				...quantity,
 				capacity: 2n,
 				expectedVersion: 1n,
-				actor: "alice",
 			}),
 		).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
 		await expect(
@@ -882,7 +860,6 @@ describe("process-global host resources API", () => {
 				id: "cpu",
 				capacity: 4n,
 				expectedVersion: 1n,
-				actor: "alice",
 			}),
 		).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
 		expect(f.hostResources.readModel().definitions[0]).toMatchObject({
@@ -894,7 +871,7 @@ describe("process-global host resources API", () => {
 
 	test("guarded force requires confirmation, current fence, fresh conclusive liveness, actor and reason", async () => {
 		const f = await fixture();
-		await f.api.hostResources.createDefinition({ ...slot, actor: "alice" });
+		await f.api.hostResources.createDefinition(slot);
 		const waiter = await putHostWaiter(f.hostResources, {
 			requestKey: "project/run",
 			projectId: "project",
@@ -921,7 +898,7 @@ describe("process-global host resources API", () => {
 			force({
 				leaseId: grant.id,
 				expectedFence: grant.fence,
-				actor: "alice",
+
 				reason: "operator verified owner state",
 			}),
 		).rejects.toMatchObject({ code: "BAD_REQUEST" });
@@ -929,7 +906,8 @@ describe("process-global host resources API", () => {
 			force({
 				leaseId: grant.id,
 				expectedFence: grant.fence,
-				actor: " ",
+				// A caller cannot say who it is.
+				actor: "somebody else",
 				reason: "operator verified owner state",
 				confirmed: true,
 			}),
@@ -938,7 +916,7 @@ describe("process-global host resources API", () => {
 			force({
 				leaseId: grant.id,
 				expectedFence: grant.fence,
-				actor: "alice",
+
 				reason: " ",
 				confirmed: true,
 			}),
@@ -947,7 +925,7 @@ describe("process-global host resources API", () => {
 			f.api.hostResources.forceRelease({
 				leaseId: grant.id,
 				expectedFence: grant.fence + 1n,
-				actor: "alice",
+
 				reason: "operator verified owner state",
 				confirmed: true,
 			}),
@@ -964,7 +942,7 @@ describe("process-global host resources API", () => {
 			f.api.hostResources.forceRelease({
 				leaseId: grant.id,
 				expectedFence: grant.fence,
-				actor: "alice",
+
 				reason: "operator verified owner state",
 				confirmed: true,
 			}),
@@ -979,7 +957,7 @@ describe("process-global host resources API", () => {
 			f.api.hostResources.forceRelease({
 				leaseId: grant.id,
 				expectedFence: grant.fence,
-				actor: "alice",
+
 				reason: "operator verified owner state",
 				confirmed: true,
 			}),
@@ -995,7 +973,7 @@ describe("process-global host resources API", () => {
 			await f.api.hostResources.forceRelease({
 				leaseId: grant.id,
 				expectedFence: grant.fence,
-				actor: "alice",
+
 				reason: "operator verified owner state",
 				confirmed: true,
 			}),
@@ -1004,7 +982,7 @@ describe("process-global host resources API", () => {
 			await f.api.hostResources.forceRelease({
 				leaseId: grant.id,
 				expectedFence: grant.fence,
-				actor: "alice",
+
 				reason: "operator verified owner state",
 				confirmed: true,
 			}),
@@ -1015,7 +993,8 @@ describe("process-global host resources API", () => {
 			(entry) => entry.action === "lease.force_released",
 		);
 		expect(audit).toMatchObject({
-			actor: "alice",
+			// The signed-in caller, never a name the request brought.
+			actor: "local-operator",
 			leaseId: grant.id,
 			fence: grant.fence,
 		});
@@ -1045,13 +1024,12 @@ describe("process-global host resources API", () => {
 
 	test("pages typed audit forward without skipping older entries", async () => {
 		const f = await fixture();
-		await f.api.hostResources.createDefinition({ ...slot, actor: "alice" });
+		await f.api.hostResources.createDefinition(slot);
 		await f.api.hostResources.createBinding({
 			id: "gpu-a",
 			resourceId: "gpu",
 			stableKey: "stable-a",
 			enabled: true,
-			actor: "alice",
 		});
 		const everything = await f.api.hostResources.audit({ limit: 1_000 });
 		const paged: typeof everything = [];

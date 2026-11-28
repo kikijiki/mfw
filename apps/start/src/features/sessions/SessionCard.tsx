@@ -9,9 +9,11 @@ import { Textarea } from "~/components/ui/textarea";
 import { AppLink } from "../../components/AppLink";
 import { Mono } from "../../components/Cost";
 import { ErrorState } from "../../components/ErrorState";
+import { OverBudgetConfirm } from "../../components/OverBudgetConfirm";
 import { Chip, Panel } from "../../components/Page";
 import { RelativeTime } from "../../components/RelativeTime";
 import { md } from "../../lib/markdown";
+import { shown } from "../../lib/shownData";
 import { useToast } from "../../lib/toast";
 import type { RouterOutputs } from "../../lib/trpc";
 import { useTRPC } from "../../lib/trpc";
@@ -29,7 +31,7 @@ type OpenSession = RouterOutputs["sessions"]["open"][number];
 export type Resolution = "fixed" | "retried" | "dismissed";
 
 export const SOURCE_LABEL: Record<OpenSession["source"], string> = {
-	main_red: "main is red",
+	main_red: "checks are red",
 	merge_parked: "merge parked",
 	blocked: "task blocked",
 };
@@ -90,7 +92,7 @@ export function SessionCard({ session }: { session: OpenSession }) {
 
 	const start = useMutation(
 		trpc.sessions.start.mutationOptions({
-			meta: { label: "Start session" },
+			meta: { label: "Start session", asksOverBudget: true },
 			onSuccess: () =>
 				toast({
 					tone: "success",
@@ -181,7 +183,7 @@ export function SessionCard({ session }: { session: OpenSession }) {
 						}}
 					>
 						<ReactMarkdown remarkPlugins={[remarkGfm]} components={md}>
-							{session.context}
+							{shown(session.context)}
 						</ReactMarkdown>
 					</div>
 				) : null}
@@ -264,6 +266,7 @@ export function SessionCard({ session }: { session: OpenSession }) {
 					</form>
 				) : null}
 			</div>
+			<OverBudgetConfirm start={start} />
 		</Panel>
 	);
 }

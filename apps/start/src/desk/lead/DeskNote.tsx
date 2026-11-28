@@ -61,6 +61,81 @@ export function QuoteBlock({ quote }: { quote: CardQuote }) {
 	);
 }
 
+/** What the field of a raise asks for, in the budget's unit. */
+const RAISE_LABEL: Record<NonNullable<CardOption["amount"]>["unit"], string> = {
+	usd: "How much to add, in dollars",
+	tokens: "How many tokens to add",
+	slot_hours: "How many slot-hours to add",
+};
+
+/** What the field holds, when it is an amount above zero. */
+function typedAmount(typed: string): number | null {
+	const n = Number(typed.trim() || "x");
+	return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+function amountWords(
+	n: number,
+	unit: NonNullable<CardOption["amount"]>["unit"],
+): string {
+	const v = Math.round(n * 1e6) / 1e6;
+	return unit === "usd"
+		? `$${Number.isInteger(v) ? v : v.toFixed(2)}`
+		: unit === "tokens"
+			? `${v} tokens`
+			: `${v} slot-hours`;
+}
+
+/** "Raise the limit by $25"; the bare label while the field holds no amount. */
+function raiseLabel(
+	label: string,
+	unit: NonNullable<CardOption["amount"]>["unit"],
+	typed: string,
+): string {
+	const n = typedAmount(typed);
+	return n === null ? label : `${label} by ${amountWords(n, unit)}`;
+}
+
+/**
+ * What a budget's raise does to the numbers, for the amount the field holds. It
+ * mirrors the daemon's rule: the amount is added to the limit in force, and the
+ * owner's setting moves only when the new limit passes it.
+ */
+function raisePreview(
+	amount: NonNullable<CardOption["amount"]>,
+	typed: string,
+): string | null {
+	const n = typedAmount(typed);
+	const { cap, setting, other, unit } = amount;
+	if (n === null || cap === undefined || setting === undefined) return null;
+	const sum = Math.round((cap + n) * 1e6) / 1e6;
+	const after = unit === "tokens" ? Math.ceil(sum) : sum;
+	const words = (v: number) => amountWords(v, unit);
+	const mine =
+		after > setting
+			? `Your setting goes up from ${words(setting)} to ${words(after)}.`
+			: `Your setting stays ${words(setting)}.`;
+	const bound =
+		other != null && other < after
+			? ` Your other limit of ${words(other)} still applies, so the limit in force would be ${words(other)}.`
+			: "";
+	return `Raising by ${words(n)} makes it ${words(after)}. ${mine}${bound}`;
+}
+
+function Facts({ facts }: { facts: DecisionCard["facts"] }) {
+	if (facts.length === 0) return null;
+	return (
+		<dl className="dk-facts">
+			{facts.map((f) => (
+				<div key={f.label}>
+					<dt>{f.label}</dt>
+					<dd data-data={f.data ? "" : undefined}>{f.value}</dd>
+				</div>
+			))}
+		</dl>
+	);
+}
+
 /** The options of a card that are answers (the rest are links and "got it"). */
 const isOpen = (o: CardOption) => o.id === "open";
 
@@ -74,7 +149,7 @@ interface NoteCardProps {
 	onPress: (
 		item: InboxItem,
 		option: CardOption,
-		input?: { text?: string },
+		input?: { text?: string; amount?: number },
 	) => Promise<string | null>;
 	defaultExpanded?: boolean;
 }
@@ -96,14 +171,25 @@ export function NoteCard({
 }: NoteCardProps) {
 	const [expanded, setExpanded] = useState(defaultExpanded);
 	const [text, setText] = useState("");
+	// What a raise adds: the host's suggestion until the owner writes another.
+	const raise = card.options.find((o) => o.amount !== undefined);
+	const [typed, setTyped] = useState<string | null>(null);
+	const amountText = typed ?? String(raise?.amount?.suggested ?? "");
 	const [error, setError] = useState<string | null>(null);
 	const [confirming, setConfirming] = useState<CardOption | null>(null);
 	const helpId = useId();
 	const offline = !canAnswer.ok;
 
-	const press = async (option: CardOption, input?: { text?: string }) => {
+	const press = async (
+		option: CardOption,
+		input?: { text?: string; amount?: number },
+	) => {
 		setError(null);
-		const failure = await onPress(item, option, input);
+		const failure = await onPress(
+			item,
+			option,
+			option.amount ? { amount: Number(amountText.trim() || "x") } : input,
+		);
 		if (failure) setError(failure);
 		else if (option.id === "answer") setText("");
 	};
@@ -119,24 +205,54 @@ export function NoteCard({
 	)
 		.map((send) => ({ send, show: quoteData(send, 60, "agent") }))
 		.filter((o) => o.show !== "");
-	const primary = decisions.find((o) => o.primary);
-	const others = decisions.filter((o) => o !== primary);
+	const found = decisions.find((o) => o.primary);
+	// The raise's button says the amount it will add, as the field holds it.
+	const primary = found?.amount
+		? {
+				...found,
+				label: raiseLabel(found.label, found.amount.unit, amountText),
+			}
+		: found;
+	const others = decisions.filter((o) => o !== found);
 
+	const preview = raise?.amount ? raisePreview(raise.amount, amountText) : null;
+	// A note that asks about an amount leads with what the answer turns on: the
+	// figures, what the raise does and its field come before the long reason, so
+	// all three are in the first view above the buttons, on a phone too.
+	const amountFirst = raise?.amount !== undefined;
 	const details = (
 		<>
+			<Facts facts={card.facts.filter((f) => f.first)} />
+			{raise?.amount ? (
+				<form
+					className="dk-answer"
+					onSubmit={(e) => {
+						// Enter in the field raises nothing: spending takes the button.
+						e.preventDefault();
+					}}
+				>
+					{/* Above its field: the note's sticky buttons cover what comes after. Always in the page, so a screen reader hears it change. */}
+					{raise.amount.cap !== undefined ? (
+						<p className="dk-raise" aria-live="polite">
+							{preview}
+						</p>
+					) : null}
+					<Input
+						label={RAISE_LABEL[raise.amount.unit]}
+						value={amountText}
+						onChange={(e) => setTyped(e.target.value)}
+						disabled={offline || busy}
+						inputMode="decimal"
+						autoComplete="off"
+					/>
+				</form>
+			) : null}
+			{amountFirst ? <p className="dk-note__body">{card.why}</p> : null}
 			{card.quotes.map((q) => (
 				<QuoteBlock key={`${q.label}:${q.text}`} quote={q} />
 			))}
-			{card.facts.length > 0 ? (
-				<dl className="dk-facts">
-					{card.facts.map((f) => (
-						<div key={f.label}>
-							<dt>{f.label}</dt>
-							<dd data-data={f.data ? "" : undefined}>{f.value}</dd>
-						</div>
-					))}
-				</dl>
-			) : null}
+			<Facts facts={card.facts.filter((f) => !f.first)} />
+
 			{card.leadReason ? (
 				<p className="dk-leadreason">
 					<span>The lead&rsquo;s reason (unverified): </span>
@@ -274,8 +390,9 @@ export function NoteCard({
 				from={<span>{card.from}</span>}
 				details={details}
 				actions={actions}
+				{...(amountFirst ? { className: "dk-note--amount" } : {})}
 			>
-				{card.why}
+				{amountFirst ? null : card.why}
 			</Note>
 			<Confirm
 				open={confirming !== null}

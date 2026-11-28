@@ -26,11 +26,13 @@ import {
 	barWidth,
 	CHART,
 	chartOf,
+	holdWords,
 	PERIODS,
 	type Period,
 	paceDays,
 	SPEND_EVENTS,
 	share,
+	sharedFigureLine,
 	spendInput,
 	spentSoFar,
 	stateLine,
@@ -225,8 +227,7 @@ function Head({
 			: `${here?.kicker}, every desk`;
 	const title = b ? (
 		<>
-			<Cost usd={spentSoFar(data, b)} /> <small>of</small>{" "}
-			<Cost usd={b.limitUsd} />
+			<Cost usd={spentSoFar(b)} /> <small>of</small> <Cost usd={b.limitUsd} />
 		</>
 	) : stateOf(data) === "empty" ? (
 		"No budget set"
@@ -466,7 +467,7 @@ function Counted({
 }) {
 	const host = budget.hostUsd;
 	const told = budget.reportedUsd;
-	const running = data.running.usd;
+	const running = budget.runningUsd;
 	const parts = [
 		host >= 0.005 ? (
 			<>
@@ -493,9 +494,11 @@ function Counted({
 			</>
 		) : null,
 	].filter((p) => p !== null);
+	const paused = pausedLine(data);
+	const shared = sharedFigureLine(data);
 	return (
 		<p className="dk-spend__counted">
-			Counted against the cap: <Cost usd={spentSoFar(data, budget)} />
+			Counted against the cap: <Cost usd={spentSoFar(budget)} />
 			{parts.length > 0 ? ": " : "."}
 			{parts.map((p, i) => (
 				// biome-ignore lint/suspicious/noArrayIndexKey: at most three fixed parts
@@ -505,11 +508,35 @@ function Counted({
 				</span>
 			))}
 			{parts.length > 0 ? "." : null}
+			{shared ? ` ${shared}` : null}
 			{told >= 0.005 || running >= 0.005
 				? " The agents’ figures are their own reports, not something I measured."
 				: null}
+			{budget.beyondUsd >= 0.005 ? (
+				<>
+					{" "}
+					<Cost usd={budget.beyondUsd} /> more was reported beyond runs’ shares:
+					it counts against each run’s own cap, not this one. Total reported
+					including beyond-share: <Cost usd={budget.reportedTotalUsd} />, which
+					can pass the cap.
+				</>
+			) : null}
+			{paused ? (
+				<>
+					{" "}
+					<strong className="dk-spend__paused">{paused}</strong>
+				</>
+			) : null}
 		</p>
 	);
+}
+
+/** The screen's line while spending pauses wait: what is held, and where to answer. */
+function pausedLine(data: SpendData): string | null {
+	const held = holdWords(data.holds);
+	if (held)
+		return `${held.line.charAt(0).toUpperCase()}${held.line.slice(1)}. A note on the desk asks what to do.`;
+	return data.pauses > 0 ? "A note on the desk is about a spending cap." : null;
 }
 
 // ---------------------------------------------------------------------------

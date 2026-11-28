@@ -416,5 +416,6 @@ describe("the plan under a seeded fuzz", () => {
 				hostileString(rng),
 				`round ${i}`,
 			);
-	});
+		// About 5 s of rendering when the machine is idle: bun's default limit.
+	}, 20_000);
 });

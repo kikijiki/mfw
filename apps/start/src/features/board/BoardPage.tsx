@@ -434,7 +434,7 @@ export function BoardPage({
 					title: `${result.moved.length} task${result.moved.length === 1 ? "" : "s"} moved`,
 					description:
 						result.skipped.length > 0
-							? `${result.skipped.length} stayed in ${vars.from.replace("_", " ")} because they changed, are still running or have unmerged work.`
+							? `${result.skipped.length} stayed in ${vars.from.replace("_", " ")} because they changed, are still running or landing, or have unmerged work.`
 							: `Moved to ${vars.to.replace("_", " ")}.`,
 				});
 			},

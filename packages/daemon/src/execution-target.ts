@@ -1,6 +1,7 @@
 import type { RunReasoningEffort } from "@mfw/db/schema";
 import type { SecretEnvironment } from "./execution-environment.ts";
 import type { BwrapIsolation } from "./sandbox.ts";
+import type { LaunchPermit } from "./spend-gate.ts";
 
 /**
  * Execution placement is independent from admission. Resolving this value is
@@ -321,6 +322,8 @@ export interface ExecutionDriverSpec {
 }
 
 export interface LaunchExecutionRequest {
+	/** The chokepoint's leave to start this run, redeemed by the target's sink. */
+	permit: LaunchPermit;
 	owner: ExecutionOwnership;
 	runDir: string;
 	projectRoot: string;
@@ -341,6 +344,9 @@ export type ExecutionObservation =
 
 export type ExecutionControl =
 	| { type: "interrupt" }
+	/** Start no further turn (`release` lets the run go on). Nothing is stopped. */
+	| { type: "hold" }
+	| { type: "release" }
 	| { type: "kill"; reason: string }
 	| { type: "steer"; message: string; interruptCapable: boolean }
 	| {

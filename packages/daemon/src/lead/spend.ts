@@ -1,5 +1,6 @@
 import { parseNodeRef } from "@mfw/core/node-ref";
 import { z } from "zod";
+import type { BudgetWaits } from "../budgets.ts";
 import { knownProviderName } from "./provider-names.ts";
 import { quoteData, sanitizeData } from "./quote-data.ts";
 
@@ -138,12 +139,20 @@ export const budgetLineSchema = z.object({
 	scope: z.enum(["project", "machine"]),
 	window: z.string().max(40),
 	limitUsd: z.number(),
-	/** What counts against the cap so far: hostUsd + reportedUsd (still-running money is not in it). */
+	/** What counts against the cap so far, the figure enforcement acts on: hostUsd + reportedUsd + runningUsd. */
 	usedUsd: z.number(),
 	/** Of usedUsd, the part the host measured itself (seen). */
 	hostUsd: z.number(),
-	/** Of usedUsd, what the agents' tools reported for runs that ended (told). */
+	/** Of usedUsd, what the agents' tools reported and the ledger booked (told). */
 	reportedUsd: z.number(),
+	/** Of usedUsd, what runs still going report (told). */
+	runningUsd: z.number(),
+	/** Reported past runs' shares: shown, not counted against this cap. */
+	beyondUsd: z.number(),
+	/** Everything the tools reported here, counted or past the shares: it can pass the cap. */
+	reportedTotalUsd: z.number(),
+	/** Crossings of this budget waiting for the owner. */
+	pauses: z.number().int().nonnegative(),
 	/** usedUsd over the limit: the total, never the host part alone. */
 	fraction: z.number(),
 	windowStart: z.number(),
@@ -160,6 +169,17 @@ const rollupItem = z.object({
 	usd,
 	hostUsd: usd,
 });
+
+/** What open spending pauses hold, over every budget, for the meters' words. */
+export const spendHoldsSchema = z.object({
+	/** A budget's own limit: runs wait on it, or nothing runs and it holds new work. */
+	limit: z.enum(["paused", "held"]).nullable(),
+	/** Runs still going that wait at their own cap. */
+	running: z.number().int().nonnegative(),
+	/** Finished runs that used their share and hold what comes after them. */
+	finished: z.number().int().nonnegative(),
+});
+export type SpendHolds = z.infer<typeof spendHoldsSchema>;
 
 export const spendViewSchema = z.object({
 	scope: z.enum(["project", "room"]),
@@ -198,6 +218,10 @@ export const spendViewSchema = z.object({
 	budget: budgetLineSchema.nullable(),
 	/** Every dollar budget in scope, fullest first. */
 	budgets: z.array(budgetLineSchema).max(40),
+	/** Spending pauses waiting for the owner, over every budget in scope. */
+	pauses: z.number().int().nonnegative(),
+	/** What those pauses hold. */
+	holds: spendHoldsSchema.optional(),
 	byAgent: z.object({
 		items: z.array(rollupItem).max(SPEND_TOP_DEFAULT),
 		othersCount: z.number().int().nonnegative(),
@@ -301,6 +325,9 @@ export interface SpendFacts {
 	titles: ReadonlyMap<string, string>;
 	running: readonly RunningRun[];
 	budgets: readonly BudgetIn[];
+	/** Spending pauses waiting for the owner, over every budget (any unit). */
+	pauses: number;
+	holds?: SpendHolds;
 	top?: number;
 	/** Per desk booked totals for the room view; null for one desk. */
 	projects: readonly { project: string; usd: number }[] | null;
@@ -314,29 +341,54 @@ const r6 = (n: number) => Math.round(n * 1e6) / 1e6;
 const finite = (n: number) => (Number.isFinite(n) && n > 0 ? n : 0);
 
 /**
- * What counts against a dollar budget, as the owner reads it: the part the
- * host measured (`used`: the host basis the enforcement counts) plus what the
- * agents' tools reported for runs that ended in the window (`reported`), which
- * is in the ledger too and is most of it on a real daemon. The cap's fraction
- * uses the TOTAL, so the meter never understates what has been spent. Still
- * running runs are added by the screen, as told.
+ * What counts against a dollar budget, split the way the owner reads it. `used`
+ * is the figure `BudgetService.list` computes and enforcement compares
+ * (`spend-count.ts`); the parts only name where it came from: what the host
+ * measured, what the agents' tools reported for runs that booked it, and what
+ * runs still going report. Nothing is added here, so a meter cannot show a
+ * figure enforcement does not act on.
  */
-export function countedUsd(b: {
+export interface CountedBudget {
 	used: number;
 	limit: number;
-	reported?: { value: number } | undefined;
-}): {
+	measured?: number | undefined;
+	running?: number | undefined;
+	beyond?: number | undefined;
+	reportedTotal?: number | undefined;
+	pauses?: number | undefined;
+	waits?: BudgetWaits | undefined;
+}
+
+export function holdsOf(budgets: readonly CountedBudget[]): SpendHolds {
+	const out: SpendHolds = { limit: null, running: 0, finished: 0 };
+	for (const b of budgets) {
+		if (!b.waits) continue;
+		if (b.waits.limit === "paused") out.limit = "paused";
+		else if (b.waits.limit === "held") out.limit ??= "held";
+		out.running += b.waits.running;
+		out.finished += b.waits.finished;
+	}
+	return out;
+}
+
+export function countedUsd(b: CountedBudget): {
 	hostUsd: number;
 	reportedUsd: number;
+	runningUsd: number;
+	beyondUsd: number;
+	reportedTotalUsd: number;
 	totalUsd: number;
 	fraction: number;
 } {
-	const hostUsd = r6(finite(b.used));
-	const reportedUsd = r6(finite(b.reported?.value ?? 0));
-	const totalUsd = r6(hostUsd + reportedUsd);
+	const totalUsd = r6(finite(b.used));
+	const hostUsd = r6(Math.min(totalUsd, finite(b.measured ?? 0)));
+	const runningUsd = r6(Math.min(totalUsd - hostUsd, finite(b.running ?? 0)));
 	return {
 		hostUsd,
-		reportedUsd,
+		reportedUsd: r6(finite(totalUsd - hostUsd - runningUsd)),
+		runningUsd,
+		beyondUsd: r6(finite(b.beyond ?? 0)),
+		reportedTotalUsd: r6(finite(b.reportedTotal ?? 0)),
 		totalUsd,
 		fraction: b.limit > 0 ? totalUsd / b.limit : 0,
 	};
@@ -347,28 +399,18 @@ export function countedUsd(b: {
  * is the one the plan's meter shows; `lead.glance` and `lead.spend` both take
  * it from here, so the two cannot differ.
  */
-export function countedUsdBudgets<
-	T extends {
-		unit: string;
-		used: number;
-		limit: number;
-		reported?: { value: number } | undefined;
-	},
->(budgets: readonly T[]) {
+function countedUsdBudgets<T extends CountedBudget & { unit: string }>(
+	budgets: readonly T[],
+) {
 	return budgets
 		.filter((b) => b.unit === "usd")
 		.map((b) => ({ ...b, ...countedUsd(b) }))
 		.sort((a, b) => b.fraction - a.fraction);
 }
 
-export function fullestUsdBudget<
-	T extends {
-		unit: string;
-		used: number;
-		limit: number;
-		reported?: { value: number } | undefined;
-	},
->(budgets: readonly T[]) {
+export function fullestUsdBudget<T extends CountedBudget & { unit: string }>(
+	budgets: readonly T[],
+) {
 	return countedUsdBudgets(budgets)[0];
 }
 
@@ -531,7 +573,7 @@ export function buildSpend(f: SpendFacts): SpendView {
 				kind: "to_reset",
 				horizonDays: Math.round(left * 10) / 10,
 				// What is counted so far (as the plan's meter counts it) plus the pace for the rest of the window.
-				projectedUsd: r6(budget.usedUsd + runningUsd + perDay * left),
+				projectedUsd: r6(budget.usedUsd + perDay * left),
 				resetsAt: budget.resetsAt,
 				daysOfData: withRows.length,
 			};
@@ -570,6 +612,8 @@ export function buildSpend(f: SpendFacts): SpendView {
 		},
 		budget,
 		budgets: usdBudgets,
+		pauses: f.pauses,
+		...(f.holds ? { holds: f.holds } : {}),
 		byAgent: {
 			items: agentTop.map((a) => ({
 				key: quoteData(a.accountKey, SPEND_LABEL_MAX, "agent"),

@@ -106,7 +106,45 @@ describe("the strip", () => {
 			runs: undefined,
 			inbox: undefined,
 		});
-		expect(empty).toEqual({ tabs: [], needsTotal: 0, runsTotal: 0 });
+		expect(empty).toEqual({
+			tabs: [],
+			needsTotal: 0,
+			pausesTotal: 0,
+			runsTotal: 0,
+		});
+	});
+});
+
+describe("a spending pause rings the notes", () => {
+	const view = (attention: "act" | "know", paused: boolean) =>
+		deskStripView({
+			projects: [{ name: "a" }],
+			runs: [],
+			inbox: [{ project: "a", kind: "budget", attention }],
+			brains: paused
+				? [
+						{
+							project: "a",
+							enabled: true,
+							state: "paused",
+							failures: 0,
+							error: null,
+						},
+					]
+				: [],
+		});
+
+	test("the desk waits on you even when the pause put its lead on hold", () => {
+		expect(view("act", true).tabs[0]).toMatchObject({
+			face: "waiting",
+			label: "Waiting at a spending limit",
+		});
+		expect(view("act", false).pausesTotal).toBe(1);
+	});
+
+	test("a note only to read rings nothing", () => {
+		expect(view("know", true).tabs[0]?.face).toBe("paused");
+		expect(view("know", false).pausesTotal).toBe(0);
 	});
 });
 

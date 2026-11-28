@@ -30,6 +30,7 @@ const facts = (over: Partial<SpendFacts>): SpendFacts => ({
 	titles: new Map(),
 	running: [],
 	budgets: [],
+	pauses: 0,
 	projects: null,
 	...over,
 });

@@ -476,7 +476,31 @@ direnv allow           # enters the dev shell (bun, node, sqlite, git, tmux, bwr
 bun install
 bun run lint           # private-material check, biome, typecheck
 bun run test           # all test suites
+bun run check:header   # the desk's header and tab row in real Chrome (build first, below)
 bun run dev            # the app with hot reload
+```
+
+### The gate
+
+`bun run lint` and `bun run test`, then `bun run build` and the smokes
+(`smoke:auth`, `smoke:agent`, `smoke:serve-check`, `smoke:compiled`,
+`smoke:one-stream`, `smoke:navigation`; `bun run smokes` runs all six). A change to the desk's screens also runs the real-browser
+checks, which `bun run test` does not: `check:header` (and
+`tools/long-word-check.ts` for how long titles wrap, `tools/desk-motion-check.ts`
+for motion). Both of the first two read a build made for the root path:
+`MFW_BASE_PATH=/ bun run build`, with Chrome on PATH or `--chrome PATH`.
+
+`bun run check:header` runs every header check in one go, which can take longer
+than a tool or CI step allows. A gate runs these six instead, each under eight
+minutes; they are the same checks, and each prints what it is doing as it goes:
+
+```sh
+bun run check:header:layout        # the row at each width, and the first paint
+bun run check:header:resize-plan   # one page resized again and again: the plan
+bun run check:header:resize-last   # the same on the last tab
+bun run check:header:input         # keys and menu, and the phone
+bun run check:header:old-pages     # the pages production still shows old
+bun run check:header:pictures      # the pictures, and the breadcrumb
 ```
 
 ### What the gate needs on PATH

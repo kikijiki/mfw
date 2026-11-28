@@ -2,7 +2,7 @@ import { ErrorState } from "~/components/ErrorState";
 import { LoadingRows } from "~/components/Loading";
 import { Chip } from "~/components/Page";
 import { Button } from "~/components/ui/button";
-
+import { shown } from "../../lib/shownData";
 import {
 	type AddState,
 	type BoardTemplateInfo,
@@ -186,7 +186,7 @@ export function BoardStep({
 												status.role ? `Dispatches as ${status.role}` : undefined
 											}
 										>
-											{status.name} {status.count}
+											{shown(status.name)} {status.count}
 											{status.role && status.role !== status.name
 												? ` → ${status.role}`
 												: ""}

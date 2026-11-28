@@ -11,8 +11,11 @@ import {
 import { and, desc, eq } from "drizzle-orm";
 import { git } from "./git.ts";
 import { affectedPaths, parseDiffPaths } from "./git-diff-paths.ts";
+import { type CancelCause, causeOfSentence } from "./merge-approval.ts";
+import type { CheckPlanView } from "./run-checks.ts";
 import type { RunRegistry } from "./run-registry.ts";
 import type { TaskService } from "./task-service.ts";
+import { TaskGoneError } from "./tasks/index.ts";
 
 /**
  * Review v2: everything a human needs to judge agent work, in ONE
@@ -25,19 +28,9 @@ import type { TaskService } from "./task-service.ts";
  * away entirely and re-ran the agent with no new information.
  */
 
-/** States a merge job passes through before it lands or parks: the window
- *  during which the task's decision has already been made (MFW-50). */
-const ACTIVE_MERGE_STATES = [
-	"queued",
-	"merging",
-	"rebasing",
-	"reverifying",
-] as const;
-type ActiveMergeState = (typeof ACTIVE_MERGE_STATES)[number];
-
-function isActiveMergeState(state: MergeJobState): state is ActiveMergeState {
-	return (ACTIVE_MERGE_STATES as readonly string[]).includes(state);
-}
+/** The job states the review screen speaks of. An `abandoned` job has
+ *  handed the task back for a new decision, so it is not one. */
+type ReviewMergeState = Exclude<MergeJobState, "abandoned">;
 
 export interface ReviewFile {
 	path: string;
@@ -91,14 +84,26 @@ export interface ReviewBundle {
 		usage: Record<string, number> | null;
 	} | null;
 	truncated: boolean;
-	/** Set while this run's branch is already queued or mid-merge: the review
-	 *  screen must not offer approve/reject again while this is non-null
-	 *  (MFW-50). `paused` is true only for `queued`: an in-flight state is
-	 *  already past the point where the red-main breaker matters. */
+	/**
+	 * The checks that will run if this is approved now, and what changed since
+	 * the run was verified. Approving names `hash`. Null when there is no run or
+	 * its task cannot be read.
+	 */
+	checkPlan: CheckPlanView | null;
+	/** The branch this work lands on: the job's, else the run's recorded one.
+	 *  Data, to be shown through the sanitizer. Null when neither says. */
+	target: string | null;
+	/** This run's merge job. It decides what the screen offers (MFW-50): while
+	 *  one waits, approval is made and a rejection cancels it; once the work is
+	 *  landing or has landed, neither. `paused` is true only for `queued`: an
+	 *  in-flight state is already past the point where the red-main breaker
+	 *  matters. `cancelCause` says why a `cancelled` one was, as a code. */
 	mergeJob: {
-		state: ActiveMergeState;
+		state: ReviewMergeState;
 		paused: boolean;
-		error: string | null;
+		cancelCause: CancelCause | null;
+		/** The branch it lands on, as recorded: data, to be quoted. */
+		target: string;
 	} | null;
 }
 
@@ -108,6 +113,8 @@ export type ReviewCause =
 	| "human_required"
 	/** The finish-time scope check found files outside the task's `owns`. */
 	| "scope_outside"
+	/** The checks changed after the run was verified. */
+	| "checks_changed"
 	| "review_rounds_exhausted"
 	| "reviewer_not_independent"
 	| "reviewer_modified_checkout";
@@ -152,10 +159,18 @@ export class ReviewService {
 			/** Review `fix` rounds auto-repaired before a human decides. */
 			maxReviewRounds?: number;
 			mergeQueue?: {
-				byRun(
-					runId: string,
-				): Promise<{ state: MergeJobState; error: string | null } | null>;
+				byRun(runId: string): Promise<{
+					state: MergeJobState;
+					error: string | null;
+					targetBranch: string;
+				} | null>;
 				paused(): Promise<boolean>;
+				checkPlan?(
+					runId: string,
+					taskId: string,
+				): Promise<CheckPlanView | null>;
+				/** Landed and recorded, with its task still being closed. */
+				closing?(runId: string): Promise<boolean>;
 			};
 		},
 	) {}
@@ -186,6 +201,8 @@ export class ReviewService {
 			reviewCause: null,
 			run: null,
 			truncated: false,
+			checkPlan: null,
+			target: null,
 			mergeJob: null,
 		};
 		if (!run?.branch || !run.baseSha) return empty;
@@ -225,6 +242,9 @@ export class ReviewService {
 				usage: run.usage,
 			},
 			truncated: files.truncated,
+			checkPlan:
+				(await this.deps.mergeQueue?.checkPlan?.(run.id, taskId)) ?? null,
+			target: mergeJob?.target ?? run.integrationBranch ?? null,
 			mergeJob,
 		};
 	}
@@ -258,6 +278,7 @@ export class ReviewService {
 					? "critic_flagged"
 					: "critic_unavailable";
 			}
+			if (reason.includes("checks gate")) return "checks_changed";
 			// Before "review gate": the scope note says "scope gate → review".
 			if (reason.includes("scope gate")) return "scope_outside";
 			if (reason.includes("review gate")) return "human_required";
@@ -268,14 +289,21 @@ export class ReviewService {
 
 	private async mergeJobFor(runId: string): Promise<ReviewBundle["mergeJob"]> {
 		const job = await this.deps.mergeQueue?.byRun(runId);
-		if (!job || !isActiveMergeState(job.state)) return null;
+		if (!job || job.state === "abandoned") return null;
+		// "Landed" waits for the task to be closed, so the screen's answer and the
+		// task's status change together.
+		const closing =
+			job.state === "merged" &&
+			((await this.deps.mergeQueue?.closing?.(runId)) ?? false);
 		return {
-			state: job.state,
+			state: closing ? "merging" : job.state,
 			paused:
 				job.state === "queued"
 					? ((await this.deps.mergeQueue?.paused()) ?? false)
 					: false,
-			error: job.error,
+			cancelCause:
+				job.state === "cancelled" ? causeOfSentence(job.error) : null,
+			target: job.targetBranch,
 		};
 	}
 
@@ -511,8 +539,19 @@ export class ReviewService {
 	 * The next run's prompt carries the brief (`buildPrompts`).
 	 */
 	async reject(taskId: string, reason: string) {
+		// Refused while the work is landing; no landing starts until the task
+		// has moved and its job is cancelled.
+		return this.deps.tasks.withdrawing(taskId, () =>
+			this.rejectHeld(taskId, reason),
+		);
+	}
+
+	private async rejectHeld(taskId: string, reason: string) {
 		const task = await this.deps.tasks.get(taskId);
-		if (!task) throw new Error(`unknown task ${taskId}`);
+		if (!task) throw new TaskGoneError(taskId);
+		// Before the status check: a landed task is `done`, and the answer the
+		// owner needs is that rejecting cannot take the work off the branch.
+		await this.deps.tasks.mergeGuard?.assertNotLanded(taskId);
 		if (task.status !== "review")
 			throw new Error(
 				`task ${taskId} is not awaiting review (status: ${task.status})`,
@@ -523,7 +562,9 @@ export class ReviewService {
 		);
 		// The next attempt is a fresh chain with a fresh review budget.
 		await this.deps.tasks.clearReviewRound(taskId);
-		return this.deps.tasks.move(taskId, "ready", "human", reason);
+		return this.deps.tasks.move(taskId, "ready", "human", reason, {
+			withdrawal: "rejected",
+		});
 	}
 
 	/**

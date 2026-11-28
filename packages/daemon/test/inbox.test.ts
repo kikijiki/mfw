@@ -573,10 +573,7 @@ describe("inbox: failed draft expansion", () => {
 	test("a draft whose retries are exhausted surfaces at attention", async () => {
 		const f = await fixture();
 		const draft = await f.tasks.captureQuick("do the thing");
-		await f.tasks.recordDraftExpandFailure(draft.id, 1, {
-			verifier: "deterministic",
-			checks: [{ diff_against_base: true }],
-		});
+		await f.tasks.recordDraftExpandFailure(draft.id, 1);
 
 		const inbox = new InboxService({
 			handle: f.handle,
@@ -961,7 +958,10 @@ describe("inbox: the brain needs a person", () => {
 			ref: "brain",
 			id: "brain_stuck:S1",
 		});
-		expect(stuck?.detail).toContain("no conversation found");
+		// The error is not mfw's own words.
+		expect(stuck?.detail).toContain(
+			"3 failed turns in a row: “no conversation found”.",
+		);
 		await f.cleanup();
 	});
 
@@ -1019,7 +1019,8 @@ describe("inbox: the brain needs a person", () => {
 		expect(items.map((i) => i.id)).toEqual(["brain_notice:a1"]);
 		expect(items[0]).toMatchObject({
 			severity: "attention",
-			title: "brain: Need an API key",
+			title:
+				"brain: From the lead; I have not checked this against my records: Need an API key",
 			ref: "brain",
 		});
 		await inbox.dismiss("brain_notice:a1");

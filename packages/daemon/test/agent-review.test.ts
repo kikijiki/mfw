@@ -21,6 +21,7 @@ import {
 	clearRunWorkspace,
 	configureRunWorkspace,
 } from "../src/run-workspace/factory.ts";
+import { noSpendingLimit } from "./support/no-spending-limit.ts";
 
 const BRANCH = "mfw/task/T-1/x";
 const LEGACY = "Deliver the task goal described above (implicit criterion).";
@@ -210,6 +211,8 @@ describe("BrainService: agent review mode", () => {
 			providerId: "claude-cli",
 			reasoningEffort: "medium",
 			enabled: true,
+			spending: noSpendingLimit(),
+			accountKey: "claude-cli",
 			projectRoot: r.root,
 			diffs: {
 				collect: async () => ({

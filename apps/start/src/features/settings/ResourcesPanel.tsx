@@ -12,6 +12,7 @@ import { ErrorState } from "../../components/ErrorState";
 import { LoadingRows } from "../../components/Loading";
 import { Chip, Panel } from "../../components/Page";
 import { RelativeTime } from "../../components/RelativeTime";
+import { shown } from "../../lib/shownData";
 import { useToast } from "../../lib/toast";
 import type { RouterOutputs } from "../../lib/trpc";
 import { useTRPC } from "../../lib/trpc";
@@ -178,7 +179,7 @@ export function ProjectSemaphoresPanel({ project }: { project: string }) {
 								<Mono value={resource.id} />
 								{resource.name !== resource.id ? (
 									<span style={{ color: "var(--mfw-fg-muted)" }}>
-										{resource.name}
+										{shown(resource.name)}
 									</span>
 								) : null}
 								<Chip>{resource.type}</Chip>

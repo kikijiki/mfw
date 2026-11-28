@@ -39,7 +39,12 @@ export interface StripNeed {
 	project: string;
 	/** The owner chose "Not now": the note is among the notes, and waits for nobody. */
 	deferred?: boolean;
+	kind?: string;
+	attention?: string;
 }
+
+/** A spending pause that holds work: it rings the notes. */
+const isPause = (n: StripNeed) => n.kind === "budget" && n.attention === "act";
 
 export interface DeskTab {
 	project: string;
@@ -56,6 +61,8 @@ export interface DeskStripView {
 	tabs: DeskTab[];
 	/** Every open inbox item, all desks: the number on the pile. */
 	needsTotal: number;
+	/** Of those, spending pauses that hold work. */
+	pausesTotal: number;
 	runsTotal: number;
 }
 
@@ -126,18 +133,27 @@ export function deskStripView(input: {
 	const tabs = (input.projects ?? []).map((p): DeskTab => {
 		const n = needs.get(p.name) ?? 0;
 		const r = runs.get(p.name) ?? 0;
-		const face = faceOf({ brain: brains.get(p.name), needs: n, runs: r });
+		let face = faceOf({ brain: brains.get(p.name), needs: n, runs: r });
+		// The pause may be what put the lead on hold: the desk still waits on you.
+		const pause =
+			face !== "off" &&
+			face !== "stuck" &&
+			waiting.some((w) => w.project === p.name && isPause(w));
+		if (pause) face = "waiting";
 		return {
 			project: p.name,
 			face,
 			needs: n,
 			runs: r,
-			label: faceLabel(face, { needs: n, runs: r }),
+			label: pause
+				? "Waiting at a spending limit"
+				: faceLabel(face, { needs: n, runs: r }),
 		};
 	});
 	return {
 		tabs,
 		needsTotal: waiting.length,
+		pausesTotal: waiting.filter(isPause).length,
 		runsTotal: (input.runs ?? []).length,
 	};
 }

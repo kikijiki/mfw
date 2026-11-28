@@ -5,7 +5,7 @@ import type { BeatEngine } from "../beats/engine";
 import { runKey } from "../beats/series";
 import { useSeries } from "../beats/useDeskBeats";
 import { AgentMark, Waveform } from "../motion";
-import { sinceWords, soFarWords } from "../screens/spend/spendView";
+import { holdWords, sinceWords, soFarWords } from "../screens/spend/spendView";
 import { DeskLink } from "../shell/DeskLink";
 import { linkTo } from "../shell/scaffold-links";
 import { cx } from "../ui/cx";
@@ -238,6 +238,20 @@ function runningUsd(runs: readonly RunLite[]): number {
 	return sum;
 }
 
+/**
+ * Said while a spending pause waits for the owner. It sits on the amount's own
+ * line: another line under the meter makes the now row taller, and the plan
+ * above it is then cut.
+ */
+function Paused({ mark }: { mark: "paused" | "held" }) {
+	return (
+		<small className="dk-now__paused">
+			{`, ${mark}`}
+			<span className="dk-sr"> at a spending cap: a note asks what to do</span>
+		</small>
+	);
+}
+
 /** The spend meter slot: today's spend, and the fullest dollar budget when there is one. */
 function Spend({
 	spend,
@@ -256,7 +270,10 @@ function Spend({
 	const b = spend.budget;
 	// The headline is everything spent so far: what the ledger has booked and what running agents say they have spent so far.
 	const so = (booked: number) => booked + running;
-	const pct = b ? Math.max(0, Math.min(1, so(b.usedUsd) / b.limitUsd)) : 0;
+	// A cap's figure is the one the daemon enforces: it already holds what
+	// running agents report (each only up to its share), so nothing is added.
+	const pct = b ? Math.max(0, Math.min(1, b.usedUsd / b.limitUsd)) : 0;
+	const held = holdWords(spend.holds);
 	return (
 		// The meter opens the spending screen: the same figures, as bars.
 		<DeskLink
@@ -267,8 +284,8 @@ function Spend({
 			{b ? (
 				<>
 					<p className="dk-now__amount">
-						<Cost usd={so(b.usedUsd)} /> <small>of</small>{" "}
-						<Cost usd={b.limitUsd} />
+						<Cost usd={b.usedUsd} /> <small>of</small> <Cost usd={b.limitUsd} />
+						{held ? <Paused mark={held.mark} /> : null}
 					</p>
 					{/* biome-ignore lint/a11y/useSemanticElements: a <meter> cannot be drawn in the desk's own style */}
 					<div
@@ -283,17 +300,34 @@ function Spend({
 						<span style={{ width: `${pct * 100}%` }} />
 					</div>
 					<p className="dk-now__cap">
-						{`${soFarWords(sinceWords(b.windowStart, now))}, as the agents report it`}
+						{`${soFarWords(sinceWords(b.windowStart, now))}, ${b.scope === "machine" ? "all desks, agents’ figures" : "as the agents report it"}`}
 					</p>
-					<Booked booked={b.usedUsd} running={running} />
+					{/* One line under the cap either way: the screen the meter opens has both. */}
+					{held ? (
+						<p className="dk-now__cap">{held.line}</p>
+					) : (b.beyondUsd ?? 0) >= 0.005 ? (
+						<p className="dk-now__cap">
+							<Cost usd={b.beyondUsd ?? 0} /> more reported beyond runs’ shares
+						</p>
+					) : (
+						<Booked
+							booked={Math.max(0, b.usedUsd - (b.runningUsd ?? 0))}
+							running={b.runningUsd ?? 0}
+						/>
+					)}
 				</>
 			) : (
 				<>
 					<p className="dk-now__amount">
 						<Cost usd={so(spend.todayUsd)} />
+						{held ? <Paused mark={held.mark} /> : null}
 					</p>
 					<p className="dk-now__cap">so far today, as the agents report it</p>
-					<Booked booked={spend.todayUsd} running={running} />
+					{held ? (
+						<p className="dk-now__cap">{held.line}</p>
+					) : (
+						<Booked booked={spend.todayUsd} running={running} />
+					)}
 				</>
 			)}
 		</DeskLink>

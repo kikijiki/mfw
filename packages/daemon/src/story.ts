@@ -544,7 +544,7 @@ export async function taskStory(
 			case "task.created":
 				push(
 					e.ts,
-					{ kind: "created", at: e.ts, by: str(p.source) ?? "human" },
+					{ kind: "created", at: e.ts, by: str(p.source) ?? "unattributed" },
 					`ev:${e.seq}`,
 				);
 				break;

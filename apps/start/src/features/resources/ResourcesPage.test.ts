@@ -89,7 +89,8 @@ describe("the process-global Resources route", () => {
 	test("requires typed confirmation, reason, and current fence for force", () => {
 		expect(source).toContain("confirmText={force?.id}");
 		expect(source).not.toContain('aria-label="Audit actor"');
-		expect(source).toContain('const AUDIT_ACTOR = "local-operator"');
+		// Who forced it is the server's to say, from the signed-in session.
+		expect(source).not.toContain("actor:");
 		expect(source).toContain('aria-label="Force release reason"');
 		expect(source).toContain("confirmDisabled={!forceReason.trim()}");
 		expect(source).toContain("expectedFence: force.fence");

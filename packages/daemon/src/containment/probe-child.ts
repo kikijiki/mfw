@@ -26,6 +26,10 @@
  *   without the filter, and the rest are marked (see `probeSyscallPlan`).
  * - libc `syscall()` reads six arguments. All six are passed, because a
  *   register left unset holds garbage.
+ * - The stub pages are written with libc `memcpy`. A Buffer made over a page
+ *   this code mapped (`bun:ffi`'s buffer view) is freed by Bun's allocator when
+ *   it is collected: a segmentation fault, whenever a collection came before the
+ *   exit, which a large sandbox made likely.
  */
 
 export const PROBE_READY = "MFW-PROBE-READY";
@@ -449,7 +453,7 @@ export async function probeChildMain(): Promise<void> {
 	// ---- real syscalls, last: an unfiltered one may leave a descriptor behind
 	// A raw `syscall` instruction: the kernel's -errno comes back in the return
 	// value. Reading libc's errno takes a second FFI call, and the runtime can
-	// overwrite it in between. libc is used only to map the stub's page.
+	// overwrite it in between. libc is used only to map and fill the stubs' pages.
 	const SYSCALL_STUB = [
 		0x48, 0x89, 0xf8, 0x48, 0x89, 0xf7, 0x48, 0x89, 0xd6, 0x48, 0x89, 0xca,
 		0x4d, 0x89, 0xc2, 0x4d, 0x89, 0xc8, 0x4c, 0x8b, 0x4c, 0x24, 0x08, 0x0f,
@@ -471,10 +475,18 @@ export async function probeChildMain(): Promise<void> {
 			args: [ffi.FFIType.ptr, ffi.FFIType.u64, ffi.FFIType.i32],
 			returns: ffi.FFIType.i32,
 		},
+		memcpy: {
+			args: [ffi.FFIType.ptr, ffi.FFIType.ptr, ffi.FFIType.u64],
+			returns: ffi.FFIType.ptr,
+		},
 	});
 	const stubPage = libcMem.symbols.mmap(null, 4096, 3, 0x22, -1, 0);
 	if (!stubPage || Number(stubPage) === -1) throw new Error("no stub page");
-	ffi.toBuffer(stubPage, 0, SYSCALL_STUB.length).set(SYSCALL_STUB);
+	const fill = (page: never, bytes: readonly number[]) => {
+		const from = Uint8Array.from(bytes);
+		libcMem.symbols.memcpy(page, ffi.ptr(from), from.length);
+	};
+	fill(stubPage as never, SYSCALL_STUB);
 	if (libcMem.symbols.mprotect(stubPage, 4096, 5) !== 0) {
 		throw new Error("cannot make the syscall stub executable");
 	}
@@ -560,7 +572,7 @@ export async function probeChildMain(): Promise<void> {
 	let usernsErrno = -1;
 	const page = raw(9, 0, 4096, 3, 0x22, -1, 0).rc;
 	if (page > 0) {
-		ffi.toBuffer(page as never, 0, STUB.length).set(STUB);
+		fill(page as never, STUB);
 		if (raw(10, page, 4096, 5).rc === 0) {
 			const cloneStub = ffi.CFunction({
 				ptr: page as never,

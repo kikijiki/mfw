@@ -1,18 +1,31 @@
 import { createHash } from "node:crypto";
 import type { ProjectDbHandle } from "@mfw/db/client";
-import { REPORTED_SPEND_SOURCES } from "@mfw/db/provenance";
-import { spendLedger } from "@mfw/db/schema";
+import { SPEND_SOURCE_PROVENANCE } from "@mfw/db/provenance";
+import { runs, spendLedger } from "@mfw/db/schema";
+import { isTerminalRunState } from "@mfw/db/spans";
+import { MAX_SPEND_TOKENS, spendAmount } from "@mfw/db/spend";
 import {
 	and,
 	eq,
 	gte,
 	inArray,
+	isNotNull,
+	isNull,
 	like,
 	lt,
-	notInArray,
+	or,
 	type SQL,
 } from "drizzle-orm";
 import type { Dimension } from "../../../plugin-api/src/resource.ts";
+import { isBrainTurnRun } from "../brain-runtime/turn-run.ts";
+import {
+	type CountedSpend,
+	type CountedUnit,
+	countUnit,
+	sumUnits,
+	total,
+	type UnitSpend,
+} from "../spend-count.ts";
 import type { ResourceStore } from "./store.ts";
 
 const DIMENSION = "spend";
@@ -20,18 +33,17 @@ const DIMENSION = "spend";
 const TOKENS_PER_UNIT = 1_000;
 const UNIT_SECONDS = { m: 60, h: 3_600, d: 86_400 } as const;
 /**
- * The largest amount the ledger stores exactly. A larger host figure saturates
+ * The largest amount the ledger stores exactly. A larger figure saturates
  * here, so it exhausts the budget instead of failing the evaluation that
  * would have enforced it.
  */
 const MAX_AMOUNT = Math.floor(Number.MAX_SAFE_INTEGER / 1_000_000);
 
 function storable(amount: number): number {
-	return Math.max(0, Math.min(amount, MAX_AMOUNT));
+	return Number.isFinite(amount)
+		? Math.max(0, Math.min(amount, MAX_AMOUNT))
+		: 0;
 }
-
-/** `host` is what enforcement reads; `reported` is what agents claim. */
-export type SpendBasis = "host" | "reported";
 
 export interface BudgetWindowRef {
 	id: string;
@@ -41,6 +53,15 @@ export interface BudgetWindowRef {
 	window: string;
 	unit: "usd" | "tokens" | "slot_hours";
 	limit: number;
+}
+
+/** A unit as counted, and which of the ledgers it was read from. */
+export interface LedgerUnit extends CountedUnit {
+	ledger: number;
+}
+
+export interface BudgetMeasure extends CountedSpend {
+	units: LedgerUnit[];
 }
 
 type WindowSpec = Extract<Dimension, { kind: "window" }>["window"];
@@ -61,29 +82,202 @@ function windowSpec(window: string): WindowSpec {
 
 function amountOf(
 	unit: BudgetWindowRef["unit"],
+	source: string | null,
 	row: {
 		usd: number | null;
 		tokensIn: number | null;
 		tokensOut: number | null;
 	},
 ): number {
-	if (unit === "usd") return row.usd ?? 0;
+	if (unit === "usd") return spendAmount(row.usd) ?? 0;
+	const count = (n: number | null) => spendAmount(n, MAX_SPEND_TOKENS) ?? 0;
 	if (unit === "tokens") {
-		return ((row.tokensIn ?? 0) + (row.tokensOut ?? 0)) / TOKENS_PER_UNIT;
+		// A slot-time row keeps slot-seconds in `tokens_in`: not tokens.
+		if (source === "host_slot_time") return 0;
+		return count(row.tokensIn) + count(row.tokensOut);
 	}
 	// Slot-time rows carry slot-seconds in `tokens_in`.
-	return (row.tokensIn ?? 0) / 3_600;
+	return count(row.tokensIn) / 3_600;
 }
 
 /**
- * Budget usage as core windows. Each budget is a pool whose window holds a
- * settled charge per spend row, so a machine-wide total is one read and
- * survives a project being detached. Spend is recorded after the fact: no run
- * has a pre-run estimate to reserve against.
+ * The RunPod account is one per machine: the host's charges carry one key, and
+ * every `runpod:...` budget counts them.
+ */
+export const RUNPOD_ACCOUNT_KEY = "runpod:account";
+
+/** Whether a spend account key is one this budget counts. */
+export function accountMatches(budgetKey: string, accountKey: string): boolean {
+	if (accountKey === RUNPOD_ACCOUNT_KEY && budgetKey.startsWith("runpod:"))
+		return true;
+	return budgetKey.endsWith("*")
+		? accountKey.startsWith(budgetKey.slice(0, -1))
+		: accountKey === budgetKey;
+}
+
+function accountFilter(budget: BudgetWindowRef): SQL | undefined {
+	if (budget.kind === "brain") return eq(spendLedger.kind, "brain");
+	const own = budget.key.endsWith("*")
+		? like(spendLedger.accountKey, `${budget.key.slice(0, -1)}%`)
+		: eq(spendLedger.accountKey, budget.key);
+	return budget.key.startsWith("runpod:")
+		? or(own, eq(spendLedger.accountKey, RUNPOD_ACCOUNT_KEY))
+		: own;
+}
+
+/** The key a run's reported spend is booked under (`RunRegistry.transition`). */
+export function accountOfRun(run: {
+	routing: Record<string, unknown> | null;
+	providerId: string | null;
+}): string {
+	return typeof run.routing?.holdKey === "string"
+		? run.routing.holdKey
+		: (run.providerId ?? "unknown");
+}
+
+/**
+ * One ledger's spend for a budget in a window, attributed to units: the booked
+ * rows grouped by run, and what runs report that is not booked yet. A run's
+ * so-far figure counts while it is live, and stays a floor under what it booked.
+ */
+async function readUnits(
+	handle: ProjectDbHandle,
+	budget: BudgetWindowRef,
+	bounds: { start: number; end: number },
+	now: number,
+): Promise<UnitSpend[]> {
+	const rows = await handle.db
+		.select({
+			id: spendLedger.id,
+			ts: spendLedger.ts,
+			runId: spendLedger.runId,
+			taskId: spendLedger.taskId,
+			source: spendLedger.source,
+			usd: spendLedger.usd,
+			tokensIn: spendLedger.tokensIn,
+			tokensOut: spendLedger.tokensOut,
+		})
+		.from(spendLedger)
+		.where(
+			and(
+				gte(spendLedger.ts, new Date(bounds.start)),
+				lt(spendLedger.ts, new Date(bounds.end)),
+				accountFilter(budget),
+				budget.unit === "slot_hours"
+					? eq(spendLedger.source, "host_slot_time")
+					: undefined,
+			),
+		);
+	const units = new Map<string, UnitSpend>();
+	const unitOf = (
+		unit: string,
+		runId: string | null,
+		taskId: string | null,
+		at: number,
+	): UnitSpend => {
+		let u = units.get(unit);
+		if (!u) {
+			u = { unit, runId, taskId, measured: 0, booked: 0, live: 0, at };
+			units.set(unit, u);
+		}
+		u.taskId ??= taskId;
+		u.at = Math.max(u.at, at);
+		return u;
+	};
+	for (const r of rows) {
+		const u = unitOf(
+			r.runId ?? `row:${r.id}`,
+			r.runId,
+			r.taskId,
+			r.ts.getTime(),
+		);
+		const amount = amountOf(budget.unit, r.source, r);
+		// A source this build does not know is read as reported, the weaker claim.
+		if (SPEND_SOURCE_PROVENANCE[r.source] === "host-observed")
+			u.measured = total([u.measured, amount]);
+		else u.booked = total([u.booked, amount]);
+	}
+	if (budget.unit === "slot_hours") return [...units.values()];
+
+	const live = await handle.db
+		.select({
+			id: runs.id,
+			kind: runs.kind,
+			label: runs.label,
+			state: runs.state,
+			taskId: runs.taskId,
+			routing: runs.routing,
+			providerId: runs.providerId,
+			usageLive: runs.usageLive,
+			startedAt: runs.startedAt,
+			finishedAt: runs.finishedAt,
+		})
+		.from(runs)
+		.where(
+			and(
+				isNotNull(runs.usageLive),
+				or(
+					isNull(runs.finishedAt),
+					gte(runs.finishedAt, new Date(bounds.start)),
+				),
+			),
+		);
+	const candidates = live.filter((run) => {
+		// A resumed lead turn reports its whole conversation's running total:
+		// only the turn's own part is counted, when it is booked.
+		if (isBrainTurnRun(run)) return false;
+		if (
+			budget.kind === "brain"
+				? run.kind !== "brain"
+				: !accountMatches(budget.key, accountOfRun(run))
+		)
+			return false;
+		if (units.has(run.id)) return true;
+		const ended = run.finishedAt?.getTime() ?? null;
+		// A live run's figure belongs to the window now is in; an ended run's to
+		// the one it ended in.
+		return isTerminalRunState(run.state)
+			? ended !== null && ended >= bounds.start && ended < bounds.end
+			: now >= bounds.start && now < bounds.end;
+	});
+	// A run booked in another window is counted there, not again here.
+	const elsewhere = new Set<string>();
+	const unbooked = candidates.filter((c) => !units.has(c.id)).map((c) => c.id);
+	for (let i = 0; i < unbooked.length; i += 400) {
+		const found = await handle.db
+			.select({ runId: spendLedger.runId })
+			.from(spendLedger)
+			.where(
+				and(
+					inArray(spendLedger.runId, unbooked.slice(i, i + 400)),
+					inArray(spendLedger.source, ["run_usage", "brain_usage"]),
+				),
+			);
+		for (const f of found) if (f.runId) elsewhere.add(f.runId);
+	}
+	for (const run of candidates) {
+		if (elsewhere.has(run.id)) continue;
+		const u = run.usageLive ?? {};
+		const amount = amountOf(budget.unit, null, {
+			usd: u.costUsd ?? null,
+			tokensIn: u.inputTokens ?? null,
+			tokensOut: u.outputTokens ?? null,
+		});
+		if (amount <= 0 && !units.has(run.id)) continue;
+		const at = run.finishedAt?.getTime() ?? Math.min(now, bounds.end - 1);
+		unitOf(run.id, run.id, run.taskId, at).live = amount;
+	}
+	return [...units.values()];
+}
+
+/**
+ * Budget usage as core windows. Each budget is a pool whose window holds one
+ * settled charge per unit, at what that unit counts, so a machine-wide total is
+ * one read and survives a project being detached.
  */
 export class BudgetWindows {
 	private readonly defined = new Map<string, string>();
-	/** Per budget and ledger, the rows last copied, to skip an unchanged pass. */
+	/** Per budget and ledger, the charges last copied, to skip an unchanged pass. */
 	private readonly copied = new Map<string, string>();
 
 	constructor(private readonly store: ResourceStore) {}
@@ -91,7 +285,8 @@ export class BudgetWindows {
 	private poolIdOf(budget: BudgetWindowRef, project: string): string {
 		const owner = budget.scope === "machine" ? "machine" : `project:${project}`;
 		const hash = createHash("sha256")
-			.update(`${owner}\0${budget.id}\0${budget.unit}\0${budget.window}`)
+			// "units": one charge per run. The pools of one charge per row are left behind.
+			.update(`units\0${owner}\0${budget.id}\0${budget.unit}\0${budget.window}`)
 			.digest("hex")
 			.slice(0, 24);
 		return `budget.b${hash}`;
@@ -124,113 +319,68 @@ export class BudgetWindows {
 		this.defined.set(poolId, signature);
 	}
 
-	private rowsOf(
-		budget: BudgetWindowRef,
-		bounds: { start: number; end: number },
-		basis: SpendBasis,
-	): SQL | undefined {
-		return and(
-			gte(spendLedger.ts, new Date(bounds.start)),
-			lt(spendLedger.ts, new Date(bounds.end)),
-			budget.kind === "brain"
-				? eq(spendLedger.kind, "brain")
-				: budget.key.endsWith("*")
-					? like(spendLedger.accountKey, `${budget.key.slice(0, -1)}%`)
-					: eq(spendLedger.accountKey, budget.key),
-			budget.unit === "slot_hours"
-				? eq(spendLedger.source, "host_slot_time")
-				: undefined,
-			basis === "host"
-				? notInArray(spendLedger.source, [...REPORTED_SPEND_SOURCES])
-				: inArray(spendLedger.source, [...REPORTED_SPEND_SOURCES]),
-		);
-	}
-
 	/**
-	 * What runs say about themselves, for display. It is sandbox-reported, so
-	 * it is read from the project ledgers and never enters the core's windows.
+	 * What this budget has used in the window, in the budget's own unit: each
+	 * unit's reported spend clipped to its ceiling, the host's own figure never
+	 * lowered. A detached project's last counted charges stay in the total (as
+	 * reported ones: the weaker claim).
 	 */
-	private async reportedTotal(
-		budget: BudgetWindowRef,
-		bounds: { start: number; end: number },
-		handles: readonly ProjectDbHandle[],
-	): Promise<number> {
-		let total = 0;
-		for (const handle of handles) {
-			const rows = await handle.db
-				.select({
-					usd: spendLedger.usd,
-					tokensIn: spendLedger.tokensIn,
-					tokensOut: spendLedger.tokensOut,
-				})
-				.from(spendLedger)
-				.where(this.rowsOf(budget, bounds, "reported"));
-			for (const row of rows) total += amountOf(budget.unit, row);
-		}
-		return budget.unit === "tokens" ? total * TOKENS_PER_UNIT : total;
-	}
-
-	private async copyRows(
-		poolId: string,
-		budget: BudgetWindowRef,
-		bounds: { start: number; end: number },
-		handle: ProjectDbHandle,
-		ledgerIndex: number,
-		project: string,
-	): Promise<void> {
-		const rows = await handle.db
-			.select({
-				id: spendLedger.id,
-				ts: spendLedger.ts,
-				usd: spendLedger.usd,
-				tokensIn: spendLedger.tokensIn,
-				tokensOut: spendLedger.tokensOut,
-			})
-			.from(spendLedger)
-			.where(this.rowsOf(budget, bounds, "host"));
-		const charges = rows.map((row) => ({
-			entryKey: `spend:${poolId}:${row.id}`,
-			amount: storable(amountOf(budget.unit, row)),
-			atMs: row.ts.getTime(),
-		}));
-		const memo = `${poolId}\0${ledgerIndex}\0${bounds.start}`;
-		const signature = createHash("sha256")
-			.update(JSON.stringify(charges))
-			.digest("hex");
-		if (this.copied.get(memo) === signature) return;
-		await this.store.syncCharges({
-			poolId,
-			dimension: DIMENSION,
-			projectId: budget.scope === "machine" ? "machine" : project,
-			charges,
-		});
-		this.copied.set(memo, signature);
-	}
-
-	/** What this budget has used in the window, in the budget's own unit. */
 	async measure(
 		budget: BudgetWindowRef,
 		bounds: { start: number; end: number },
 		handles: readonly ProjectDbHandle[],
 		project: string,
-		basis: SpendBasis = "host",
-	): Promise<number> {
-		if (basis === "reported") {
-			return this.reportedTotal(budget, bounds, handles);
-		}
+		opts: {
+			/** One unit's ceiling on this budget; `ledger` indexes `handles`. */
+			ceilingOf: (unit: UnitSpend, ledger: number) => number;
+			now: number;
+		},
+	): Promise<BudgetMeasure> {
 		const poolId = this.poolIdOf(budget, project);
 		await this.ensurePool(poolId, budget);
-		for (const [index, handle] of handles.entries()) {
-			await this.copyRows(poolId, budget, bounds, handle, index, project);
+		const scale = budget.unit === "tokens" ? TOKENS_PER_UNIT : 1;
+		const units: LedgerUnit[] = [];
+		for (const [ledger, handle] of handles.entries()) {
+			const read = await readUnits(handle, budget, bounds, opts.now);
+			const counted = read.map((u) => ({
+				...countUnit(u, opts.ceilingOf(u, ledger)),
+				ledger,
+			}));
+			units.push(...counted);
+			const charges = counted.map((u) => ({
+				entryKey: `spend:${poolId}:${bounds.start}:${u.unit}`,
+				amount: storable(u.counted / scale),
+				atMs: Math.min(Math.max(u.at, bounds.start), bounds.end - 1),
+			}));
+			const memo = `${poolId}\0${ledger}\0${bounds.start}`;
+			const signature = createHash("sha256")
+				.update(JSON.stringify(charges))
+				.digest("hex");
+			if (this.copied.get(memo) === signature) continue;
+			await this.store.syncCharges({
+				poolId,
+				dimension: DIMENSION,
+				projectId: budget.scope === "machine" ? "machine" : project,
+				charges,
+			});
+			this.copied.set(memo, signature);
 		}
-		const total = await this.store.windowTotal(
-			poolId,
-			DIMENSION,
-			bounds.start,
-			bounds.end,
-		);
-		return budget.unit === "tokens"
-			? Math.round(total * TOKENS_PER_UNIT)
-			: total;
+		const attached = sumUnits(units);
+		const stored =
+			(await this.store.windowTotal(
+				poolId,
+				DIMENSION,
+				bounds.start,
+				bounds.end,
+			)) * scale;
+		const detached = stored - attached.used;
+		const gone = detached > 1e-3 ? detached : 0;
+		return {
+			...attached,
+			used: total([attached.used, gone]),
+			// A detached desk's charges read as reported, the weaker claim.
+			reportedTotal: total([attached.reportedTotal, gone]),
+			units,
+		};
 	}
 }

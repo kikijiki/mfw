@@ -50,7 +50,9 @@ async function fixture() {
 			startPlan: async () => ({ runId: "RUN3" }),
 		},
 		supervisor: { wake() {} },
-		clarify: { answer: async () => ({ ok: true }) },
+		clarify: {
+			answer: async () => ({ continuation: { status: "not_requested" } }),
+		},
 	} as unknown as ProjectServices;
 	const caller = createCaller({
 		orchestrator: {

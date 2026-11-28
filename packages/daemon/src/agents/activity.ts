@@ -5,6 +5,7 @@ import type {
 	RunActivityDetail,
 	StallCause,
 } from "@mfw/core/activity";
+import { spendAmount } from "@mfw/db/spend";
 import type { AgentEvent } from "./events.ts";
 
 /**
@@ -72,7 +73,11 @@ export interface ActivityFold {
 	lastEventAt: string | null;
 	/** The harness session id from the newest `session` event (`runs.native_session_id`). */
 	nativeSessionId: string | null;
-	/** The newest `usage` event's totals (the last one wins, as at finalize). */
+	/** Since when the driver has waited at a turn boundary under a hold; null when it is not. */
+	heldSince: string | null;
+	/** How long it has waited under holds that ended: no watchdog counts it. */
+	heldMs: number;
+	/** The newest `usage` event's totals (as at finalize: the last one wins, the cost only rises). */
 	usage: { tokensIn: number; tokensOut: number; costUsd?: number } | null;
 }
 
@@ -91,6 +96,8 @@ export function emptyFold(): ActivityFold {
 		lastEventAt: null,
 		nativeSessionId: null,
 		usage: null,
+		heldSince: null,
+		heldMs: 0,
 	};
 }
 
@@ -300,12 +307,24 @@ export function foldActivity(
 				fold.usage = {
 					tokensIn: e.inputTokens ?? fold.usage?.tokensIn ?? 0,
 					tokensOut: e.outputTokens ?? fold.usage?.tokensOut ?? 0,
-					...(e.costUsd !== undefined
-						? { costUsd: e.costUsd }
-						: fold.usage?.costUsd !== undefined
-							? { costUsd: fold.usage.costUsd }
-							: {}),
+					...(e.costUsd !== undefined || fold.usage?.costUsd !== undefined
+						? {
+								// A running total: it never goes down.
+								costUsd: Math.max(
+									fold.usage?.costUsd ?? 0,
+									spendAmount(e.costUsd) ?? 0,
+								),
+							}
+						: {}),
 				};
+				break;
+			case "hold":
+				if (e.waiting) fold.heldSince ??= e.ts;
+				else if (fold.heldSince !== null) {
+					const ms = Date.parse(e.ts) - Date.parse(fold.heldSince);
+					if (Number.isFinite(ms) && ms > 0) fold.heldMs += ms;
+					fold.heldSince = null;
+				}
 				break;
 			case "done":
 				fold.done = true;

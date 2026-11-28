@@ -36,6 +36,7 @@ import { LoadingRows } from "../../components/Loading";
 import { Chip, Page, PageHeader, Scroller } from "../../components/Page";
 import { RelativeTime } from "../../components/RelativeTime";
 import { humanizeToken, summarizePayload } from "../../lib/format";
+import { shown } from "../../lib/shownData";
 import { useToast } from "../../lib/toast";
 import type { RouterOutputs } from "../../lib/trpc";
 import { useTRPC } from "../../lib/trpc";
@@ -507,7 +508,7 @@ export function TriggerArmReview({
 							<ul className="font-mono text-xs">
 								{pin.files.map((file) => (
 									<li key={file.path}>
-										{file.role} {file.path} {file.sha256.slice(0, 12)}
+										{file.role} {shown(file.path)} {file.sha256.slice(0, 12)}
 									</li>
 								))}
 								{pin.external.map((file) => (

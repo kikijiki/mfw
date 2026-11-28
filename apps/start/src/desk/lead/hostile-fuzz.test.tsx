@@ -163,12 +163,54 @@ describe(`hostile fuzz, ${ROUNDS} seeded rounds`, () => {
 					limitBytes: 1e8,
 				},
 				{
-					kind: "budget",
-					scope: "resource",
-					used: 1,
-					limit: 2,
-					unit: "usd",
-					resetsAt: 1,
+					kind: "spend_pause",
+					taskTitle: h(),
+					pause: {
+						id: h(),
+						budgetId: h(),
+						key: h(),
+						kind: (["agent", "resource", "brain"] as const)[
+							round % 3
+						] as "agent",
+						scope: "project",
+						unit: "usd",
+						window: h(),
+						windowStart: 1,
+						resetsAt: 1,
+						target: round % 2 ? "run" : "shared",
+						runId: h(),
+						taskId: h(),
+						cap: 2,
+						at: 1,
+						status: "open",
+						figures: {
+							used: 1,
+							measured: 0,
+							told: 1,
+							beyond: round % 4,
+							budgetUsed: 1,
+							budgetLimit: 2,
+							reportedTotal: 1 + (round % 4),
+							budgetBeyond: round % 4,
+						},
+						limits: {
+							setting: 2 + (round % 3),
+							lowered: round % 3 > 0,
+							other: round % 5 ? null : 9,
+						},
+						...(round % 2
+							? {
+									share: {
+										rule: (
+											["default", "runShare", "runLimit", "whole"] as const
+										)[round % 4] as "default",
+										fraction: 0.5,
+										granted: round % 3,
+									},
+								}
+							: {}),
+						runIds: round % 3 ? [h()] : [],
+					},
 				},
 				{ kind: "followups", count: round % 5 },
 				{ kind: "clarify", unanswered: round % 4 },
@@ -264,7 +306,9 @@ describe(`hostile fuzz, ${ROUNDS} seeded rounds`, () => {
 				`merge round ${round}`,
 			);
 		}
-	});
+		// Millions of assertions: about 5 s alone, and more in a busy shard. The
+		// default limit is 5 s; the rounds are seeded, so none are dropped.
+	}, 30_000);
 
 	test("narration keeps every title inside its quotes, and names no unknown provider", () => {
 		const rng = mulberry32(777);

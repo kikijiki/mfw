@@ -38,7 +38,7 @@ interface Fixture {
 		unit: string;
 		limit: number;
 		used: number;
-		reported?: { value: number };
+		measured?: number;
 		fraction: number;
 		window: string;
 		windowStart?: number;
@@ -67,6 +67,7 @@ async function setup(fx: Fixture = {}) {
 	const byId = new Map(tasks.map((t) => [t.id, t]));
 	const svc = {
 		name: "alpha",
+		integrationBranch: "trunk",
 		handle,
 		inbox: { list: async () => fx.items ?? [] },
 		budgets: {
@@ -412,7 +413,10 @@ describe("lead.glance", () => {
 
 	test("each override forces its sentence first", async () => {
 		const cases: [Partial<InboxItem>, string][] = [
-			[{ kind: "main_red", severity: "critical", ref: "brain" }, "Main is red"],
+			[
+				{ kind: "main_red", severity: "critical", ref: "brain" },
+				"\u201ctrunk\u201d is red",
+			],
 			[
 				{
 					kind: "auth_hold",
@@ -558,6 +562,7 @@ describe("lead.glance", () => {
 					unit: "usd",
 					limit: 50,
 					used: 31,
+					measured: 31,
 					fraction: 0.62,
 					window: "week",
 					windowStart: 1_700_000_000_000,
@@ -571,23 +576,25 @@ describe("lead.glance", () => {
 			usedUsd: 31,
 			hostUsd: 31,
 			reportedUsd: 0,
+			runningUsd: 0,
+			beyondUsd: 0,
 			fraction: 0.62,
 			window: "week",
 			// when the count began: the screen says "since ...", never a calendar period it cannot back
 			windowStart: 1_700_000_000_000,
+			scope: "project",
 		});
 	});
 
 	test("the cap counts what the agents' tools reported as well as what the host measured", async () => {
-		// The real daemon's case: the host basis (`used`) is 0 and the agents booked $45 of a $50 cap.
+		// The real daemon's case: the host measured nothing and the agents booked $45 of a $50 cap.
 		const { api } = await setup({
 			budgets: [
 				{
 					unit: "usd",
 					limit: 50,
-					used: 0,
-					reported: { value: 45 },
-					fraction: 0,
+					used: 45,
+					fraction: 0.9,
 					window: "week",
 				},
 				{ unit: "usd", limit: 10, used: 4, fraction: 0.4, window: "day" },
@@ -599,9 +606,12 @@ describe("lead.glance", () => {
 			usedUsd: 45,
 			hostUsd: 0,
 			reportedUsd: 45,
+			runningUsd: 0,
+			beyondUsd: 0,
 			fraction: 0.9,
 			window: "week",
 			windowStart: 0,
+			scope: "project",
 		});
 	});
 });
@@ -850,9 +860,9 @@ describe("the cap reads the same on the glance and on the spending screen, at ev
 					{
 						unit: "usd",
 						limit: 50,
-						used: 5,
-						reported: { value: 40 },
-						fraction: 0.1,
+						used: 45,
+						measured: 5,
+						fraction: 0.9,
 						window: "week",
 					},
 				],

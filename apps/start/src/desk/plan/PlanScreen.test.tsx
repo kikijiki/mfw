@@ -10,7 +10,7 @@ import { type LiveChannel, LiveContext } from "../../lib/live";
 import { makeQueryClient, TRPCProvider } from "../../lib/trpc";
 import { glanceInput } from "../lead/glanceInput";
 import { NavToken } from "../lead/screenTurn";
-import { sinceWords } from "../screens/spend/spendView";
+import { sinceWords, soFarWords } from "../screens/spend/spendView";
 import { testSplit } from "../shell/testing";
 import { type DeskLayout, DeskLayoutProvider } from "../shell/useDeskLayout";
 import {
@@ -57,6 +57,7 @@ const brain = {
 	liveTurnRunId: null,
 	failures: 0,
 	error: null,
+	holds: [],
 };
 
 const glance = (budget: Glance["spend"]["budget"] = null): Glance => ({
@@ -579,8 +580,9 @@ describe("PlanScreen: the agents at work", () => {
 			runs: [run(1, "H-3"), run(2, "H-7")],
 			glance: glance({
 				limitUsd: 5,
-				usedUsd: 0,
-				fraction: 0,
+				usedUsd: 1,
+				runningUsd: 1,
+				fraction: 0.2,
 				window: "day",
 				// the UTC day's own midnight
 				windowStart: Math.floor(NOW / 86_400_000) * 86_400_000,
@@ -620,6 +622,34 @@ describe("PlanScreen: the agents at work", () => {
 		expect(html).not.toContain("this week");
 		expect(html).toContain('role="meter"');
 		expect(html).toContain('aria-valuenow="78"');
+	});
+
+	test("a machine-wide budget's meter says it counts every desk", () => {
+		const budget = {
+			limitUsd: 5,
+			usedUsd: 222,
+			fraction: 44,
+			window: "day",
+			windowStart: Math.floor(NOW / 86_400_000) * 86_400_000,
+		};
+		const wide = render({
+			plan: nineCards(),
+			glance: glance({ ...budget, scope: "machine" }),
+		});
+		const since = soFarWords(sinceWords(budget.windowStart, NOW));
+		// No longer than a desk's own caption by more than a word: the meter's
+		// column is narrow, and another line takes height from the plan above.
+		const caption = `${since}, all desks, agents’ figures`;
+		expect(wide).toContain(caption);
+		expect(caption.length).toBeLessThanOrEqual(
+			`${since}, as the agents report it`.length + 3,
+		);
+		const own = render({
+			plan: nineCards(),
+			glance: glance({ ...budget, scope: "project" }),
+		});
+		expect(own).toContain(`${since}, as the agents report it`);
+		expect(own).not.toContain("all desks");
 	});
 
 	test("a seven-day budget says since when, never 'this week' or 'per 7d'", () => {

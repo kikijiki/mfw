@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { findOwnershipConflicts, type OwnershipConflict } from "@mfw/board";
@@ -24,11 +24,37 @@ import type {
 } from "@mfw/core/types";
 import type { ProjectDbHandle } from "@mfw/db/client";
 import { appendEvent, type EventBus, type StoredEvent } from "@mfw/db/eventlog";
-import { clarifications, groupIdOf, runSteps, runs } from "@mfw/db/schema";
-import { and, eq, isNotNull, isNull } from "drizzle-orm";
+import {
+	clarifications,
+	groupIdOf,
+	mergeJobs,
+	runSteps,
+	runs,
+} from "@mfw/db/schema";
+import { and, eq, gt, isNotNull, isNull } from "drizzle-orm";
+import { type Actor, requireOwner } from "./auth/actor.ts";
+import { CardLedger } from "./card-ledger.ts";
+import type { SavedChecks } from "./check-policy.ts";
+import {
+	type Check,
+	checkKey,
+	checksOf,
+	distinct,
+	type Inherited,
+	inheritedChecks,
+	type LineageSource,
+} from "./checks-baseline.ts";
+import { eachIsolated } from "./isolated.ts";
+import type { LandingChecks, ProjectChecks } from "./landing-checks.ts";
+import { LandingNowError } from "./landing-gate.ts";
+import { PLAIN } from "./lead/plain-errors.ts";
 import { type LifecycleService, TaskUnmergedError } from "./lifecycle.ts";
 import type { Logger } from "./log.ts";
+import type { CancelCause, ContentAuthor } from "./merge-approval.ts";
+import { AlreadyLandedError, type MergeQueue } from "./merge-queue.ts";
+import { noteTemplate, recurringSource } from "./recurring-checks.ts";
 import { refusalFix } from "./refusal-fix.ts";
+import { type CheckLine, checkLines } from "./run-checks.ts";
 import { orderBatch } from "./tasks/batch.ts";
 import {
 	type AttachmentInfo,
@@ -50,6 +76,7 @@ import {
 	TaskConflict,
 	type TaskCriterion,
 	type TaskFile,
+	TaskGoneError,
 	TaskOwnershipHeldError,
 	type TaskRecord,
 	TaskIndex as TaskStore,
@@ -204,6 +231,7 @@ export interface BulkMoveResult {
 			| "missing"
 			| "changed"
 			| "claimed"
+			| "landing"
 			| "waiting_for_answers"
 			| "unmerged";
 	}>;
@@ -294,13 +322,37 @@ function applyCriteriaOp(
 	return { items: next, itemId: hit.id };
 }
 
+/** A call through the API: the owner (`human`) or an API token (`token`). Both
+ * are held to the same guards on what they may move. */
+export function isPersonCall(actor: StatusActor): actor is "human" | "token" {
+	return actor === "human" || actor === "token";
+}
+
 export type StatusActor =
 	| "scheduler"
 	| "human"
+	| "token"
 	| "brain"
 	| "verifier"
 	| "watchdog"
-	| "boot";
+	| "boot"
+	// Found in the board's files: nobody signed in made the move.
+	| "unattributed";
+
+/** One check of a task or of the tasks under it (`TaskService.heldChecks`). */
+export interface HeldTaskCheck {
+	/** Names the check to `retireCheck`. */
+	key: string;
+	/** The check as it is shown: data. */
+	lines: CheckLine[];
+	/** Whether the task itself holds it. */
+	here: boolean;
+	/** How many tasks under it hold it. */
+	below: number;
+}
+
+const checkId = (check: Check): string =>
+	createHash("sha256").update(checkKey(check)).digest("hex").slice(0, 32);
 
 export interface CreateTaskInput {
 	title: string;
@@ -339,6 +391,9 @@ export interface CreateTaskInput {
 	reopenWhen?: ReopenCondition[];
 	/** Provenance and idempotency key (`brain:<actionId>#<n>`); see `createBatch`. */
 	createdBy?: string | null;
+	/** Tasks this one replaces, beyond what the fields above name (a merge).
+	 *  Not stored: it is read once, for the checks the new task inherits. */
+	derivedFrom?: string[];
 }
 
 export interface EditTaskPatch {
@@ -423,6 +478,14 @@ export class TaskClaimedError extends Error {
 	}
 }
 
+/** An approval of a task with nothing waiting for one. */
+export class NotInReviewError extends Error {
+	constructor(why: "notInReview" | "nothingToApprove" = "notInReview") {
+		super(PLAIN[why]);
+		this.name = "NotInReviewError";
+	}
+}
+
 /** A draft remains in its own state until expansion completes. Archiving is the
  * only human status change that cancels a queued (not active) expansion. */
 export class DraftStatusError extends Error {
@@ -477,6 +540,17 @@ function assertTokenMayRewrite(rec: TaskRecord, token: TokenAuthor): void {
 		rec.id,
 		"changing the instructions of a task that can be dispatched needs the runs:act scope",
 	);
+}
+
+/** Who is making an edit, for the approval it may withdraw. */
+function authorOf(opts?: {
+	by?: ContentAuthor;
+	token?: TokenAuthor;
+	source?: "api" | "file" | "brain";
+}): ContentAuthor {
+	if (opts?.token) return "token";
+	if (opts?.by) return opts.by;
+	return opts?.source === "brain" ? "lead" : "unnamed";
 }
 
 /** Parking must not re-arm finished work or a pending reopen condition. */
@@ -599,6 +673,14 @@ export interface ReopenCommandCandidate {
 	commands: RunCondition[];
 }
 
+/** Who put the task on the board: an API token is never read as a person. */
+function sourceOf(fm: {
+	source: TaskSource;
+	created_by?: string | null;
+}): TaskSource {
+	return fm.created_by?.startsWith("token:") ? "token" : fm.source;
+}
+
 /** Project a stored record into the row shape the daemon reads everywhere. */
 export function toRow(
 	rec: TaskRecord,
@@ -668,7 +750,7 @@ export function toRow(
 		parentId: fm.parent,
 		splitFromId: fm.split_from,
 		lifetimeDefId: fm.lifetime_def,
-		source: fm.source,
+		source: sourceOf(fm),
 		createdAt: created,
 		updatedAt: new Date(rec.state.updatedAt ?? created.getTime()),
 		dependsOn: fm.depends_on,
@@ -699,7 +781,32 @@ export class TaskService {
 	 *  work. Absent (tests, no git) = no branch guard. */
 	closeGuard: Pick<LifecycleService, "unmergedBranch" | "discardRun"> | null =
 		null;
+	/** Set by boot (the merge queue): withdrawing a task's work cancels its
+	 *  merge job. Absent (no queue) = there is nothing to cancel. */
+	mergeGuard: Pick<
+		MergeQueue,
+		| "gate"
+		| "cancelForTask"
+		| "cancelForRun"
+		| "recheckTask"
+		| "reconcile"
+		| "settleLanded"
+		| "assertNotLanded"
+		| "openTaskIds"
+		| "taskCreated"
+		| "taskRemoved"
+		| "taskBaseline"
+		| "taskChecksSeen"
+		| "taskChecksChanged"
+		| "retireTaskCheck"
+		| "contentChanged"
+	> | null = null;
 	private suspended = false;
+
+	/** Cards the board cannot read (`TaskStore.unreadableCards`). */
+	unreadableCards(): { id: string; file: string }[] {
+		return this.store.unreadableCards();
+	}
 
 	/** True while the circuit breaker holds the index at its last good state. */
 	get isBoardSuspended(): boolean {
@@ -707,13 +814,16 @@ export class TaskService {
 	}
 
 	/**
-	 * MFW-48: what an unannotated task is verified against (the project's
-	 * standard checks), so a merge is never decided on an exit code alone.
+	 * MFW-48: the project's standard checks are what an unannotated task is
+	 * verified against, so a merge is never decided on an exit code alone.
 	 * Resolved per call rather than written into the task file, so tightening
-	 * the project default covers every task that has none.
+	 * them covers every task that has none. Only the source is kept, never what
+	 * it returned.
 	 */
-	private readonly mergeChecks: VerificationPlan | null;
+	private readonly saved: SavedChecks;
 	private readonly boardDir: string;
+	/** Follows every card this service writes; the merge queue shares it. */
+	readonly cardLedger: CardLedger;
 
 	constructor(opts: {
 		handle: ProjectDbHandle;
@@ -725,14 +835,18 @@ export class TaskService {
 		config: BoardConfig;
 		taskKey: string;
 		log: Logger;
-		mergeChecks?: VerificationPlan | null;
+		checks: SavedChecks;
 	}) {
+		this.saved = opts.checks;
 		this.handle = opts.handle;
 		this.bus = opts.bus;
 		this.log = opts.log;
-		this.mergeChecks = opts.mergeChecks ?? null;
 		this.boardDir = opts.boardDir;
+		this.cardLedger = new CardLedger(opts.handle, (path) =>
+			this.refuseCardWriteWhileLanding(path),
+		);
 		this.store = new TaskStore({
+			aroundWrite: this.cardLedger.aroundWrite,
 			boardDir: opts.boardDir,
 			stateDir: opts.stateDir,
 			config: opts.config,
@@ -741,27 +855,31 @@ export class TaskService {
 		});
 	}
 
-	/** Project-wide merge checks followed by focused task checks. A task can
-	 *  strengthen project policy but can never replace it. */
-	effectiveVerification(
-		taskVerification: VerificationPlan | null,
-	): VerificationPlan | null {
-		const checks = [] as VerificationPlan["checks"];
-		const seen = new Set<string>();
-		for (const plan of [this.mergeChecks, taskVerification]) {
-			for (const check of plan?.checks ?? []) {
-				const key = JSON.stringify(check);
-				if (seen.has(key)) continue;
-				seen.add(key);
-				checks.push(check);
-			}
-		}
-		return checks.length > 0 ? { verifier: "deterministic", checks } : null;
+	/**
+	 * The one place every rewrite of a card passes (`CardLedger`): while a task's
+	 * work is landing, only the landing itself may write its card. It refuses
+	 * and never waits: it runs under the board's own lock.
+	 */
+	private refuseCardWriteWhileLanding(path: string): void {
+		const gate = this.mergeGuard?.gate;
+		for (const id of gate?.landingIds() ?? [])
+			if (this.store.get(id)?.path === path) gate?.assertNotLanding(id);
 	}
 
-	/** Repository-wide policy, exposed separately for regression sweeps. */
-	projectMergeChecks(): VerificationPlan | null {
-		return this.mergeChecks;
+	/**
+	 * The checks saved now for a task with these checks of its own: the
+	 * project's, then these. A task can strengthen project policy but can never
+	 * replace it. Read on every call (`SavedChecks`).
+	 */
+	savedChecks(
+		taskVerification: VerificationPlan | null,
+	): Promise<LandingChecks> {
+		return this.saved.of(taskVerification);
+	}
+
+	/** The project's checks as saved now. */
+	savedProjectChecks(): Promise<ProjectChecks> {
+		return this.saved.project();
 	}
 
 	/**
@@ -832,6 +950,8 @@ export class TaskService {
 	async load(): Promise<LoadReport> {
 		const report = await this.store.load();
 		await this.noteSuspension(report.suspended, report.loaded);
+		await this.forgetRemoved(report.changes);
+		await this.noteChecksSeen(this.store.list().map((rec) => rec.id));
 		for (const q of report.quarantined) {
 			await this.emit({
 				type: "task.quarantined",
@@ -839,6 +959,39 @@ export class TaskService {
 			});
 		}
 		return report;
+	}
+
+	/**
+	 * A card found with no record of its own (from before this was kept, or
+	 * written outside mfw): what it holds when first read is what it must keep.
+	 */
+	private async noteChecksSeen(ids: readonly string[]): Promise<void> {
+		const guard = this.mergeGuard;
+		if (!guard || this.suspended) return;
+		await eachIsolated(
+			ids,
+			async (id) => {
+				const rec = this.store.get(id);
+				if (rec)
+					await guard.taskChecksSeen(id, rec.file.frontmatter.verification);
+			},
+			this.log,
+			"could not record a card's checks",
+		);
+	}
+
+	/** A card deleted in the files takes its floor with it. */
+	private async forgetRemoved(
+		changes: readonly Pick<ExternalChange, "kind" | "id">[],
+	): Promise<void> {
+		const guard = this.mergeGuard;
+		if (!guard || this.suspended) return;
+		await eachIsolated(
+			changes.filter((c) => c.kind === "deleted").map((c) => c.id),
+			(id) => guard.taskRemoved(id),
+			this.log,
+			"could not forget a deleted card's checks",
+		);
 	}
 
 	/**
@@ -916,7 +1069,12 @@ export class TaskService {
 				events.push({
 					type: "task.status_changed",
 					taskId: c.id,
-					payload: { from: c.from, to: c.to, actor: "human" },
+					payload: { from: c.from, to: c.to, actor: "unattributed" },
+				});
+			} else if (c.kind === "unreadable") {
+				events.push({
+					type: "task.quarantined",
+					payload: { file: c.file ?? c.id, reason: c.reason ?? "unreadable" },
 				});
 			} else if (c.kind === "edited") {
 				events.push({
@@ -931,6 +1089,35 @@ export class TaskService {
 			}
 		}
 		await this.emit(...events);
+		await this.forgetRemoved(changes);
+		await this.noteChecksSeen(
+			changes.filter((c) => c.kind !== "deleted").map((c) => c.id),
+		);
+		// A move or delete made in the files withdraws the work as one made here.
+		for (const c of changes) {
+			const cause: CancelCause | null =
+				c.kind === "deleted"
+					? "deleted"
+					: c.kind === "moved" && c.from !== c.to
+						? c.to === "archived"
+							? "archived"
+							: "moved"
+						: null;
+			// Both wait out a landing in progress, and ask git first. One that
+			// fails here is judged again by the queue; the others go on.
+			try {
+				if (cause) await this.mergeGuard?.cancelForTask(c.id, cause, "host");
+				else if (c.kind === "edited" || c.kind === "unreadable")
+					await this.mergeGuard?.recheckTask(c.id);
+			} catch (err) {
+				this.log.error(
+					{ err, taskId: c.id },
+					"could not re-check the merge jobs of a changed task",
+				);
+			}
+		}
+		// What landed, or stopped half-way, is brought in line on every scan.
+		await this.mergeGuard?.reconcile();
 		return changes;
 	}
 
@@ -940,13 +1127,18 @@ export class TaskService {
 
 	async create(
 		input: CreateTaskInput,
-		opts: { token?: TokenAuthor } = {},
+		opts: { token?: TokenAuthor; by?: ContentAuthor } = {},
 	): Promise<TaskWithRefs> {
 		// In the document itself, so the task is never on the board unmarked. It
 		// is also an idempotency key, so each create needs its own value.
 		const createdBy = opts.token
 			? `token:${opts.token.id}#${randomUUID()}`
 			: input.createdBy;
+		const author = authorOf({
+			...opts,
+			source: input.createdBy?.startsWith("brain:") ? "brain" : undefined,
+		});
+		const lineage = await this.lineageOf(input, author);
 		const spec: CreateInput = {
 			title: input.title,
 			body: input.body,
@@ -956,7 +1148,7 @@ export class TaskService {
 			labels: input.labels,
 			dependsOn: input.dependsOn,
 			criteria: criteriaFrom(input.criteria ?? []),
-			verification: input.verification ?? null,
+			verification: lineage.plan,
 			spikeTimebox: input.spikeTimebox,
 			requiresResources: input.requiresResources,
 			executionTarget: input.executionTarget,
@@ -966,7 +1158,10 @@ export class TaskService {
 			parentId: input.parentId ?? null,
 			splitFromId: input.splitFromId ?? null,
 			lifetimeDefId: input.lifetimeDefId ?? null,
-			source: input.source ?? "human",
+			// The board's own vocabulary (its schema declares the values). A
+			// token's task is told apart by `created_by` (`sourceOf`).
+			// Only a card the owner made through mfw says it is a person's.
+			source: input.source ?? (author === "owner" ? "human" : "unattributed"),
 			status: input.status,
 			draftPrompt: input.draftPrompt ?? null,
 			afterExpansion: input.afterExpansion ?? "ready",
@@ -982,8 +1177,26 @@ export class TaskService {
 			...(createdBy ? { createdBy } : {}),
 			...(input.id ? { id: input.id } : {}),
 		};
-		const created = await this.store.createWithOutcome(spec);
+		// A new child changes what its parent asks for.
+		const created = await this.changingChildren([input.parentId], author, () =>
+			this.store.createWithOutcome(spec),
+		);
 		const { replayed } = created;
+		// The owner's checks are accepted as written; nobody else's are. A replay
+		// found a card that already has its baseline.
+		if (!replayed)
+			await this.mergeGuard?.taskCreated(
+				created.record.id,
+				author,
+				created.record.file.frontmatter.verification,
+				lineage.inherited,
+			);
+		if (!replayed && input.lifetimeDefId)
+			await noteTemplate(
+				this.handle,
+				input.lifetimeDefId,
+				input.verification ?? null,
+			);
 		const rec = opts.token
 			? ((await this.store.patchState(created.record.id, {
 					tokenAuthoredBy: opts.token.id,
@@ -995,13 +1208,62 @@ export class TaskService {
 				type: "task.created",
 				taskId: rec.id,
 				payload: {
-					source: rec.file.frontmatter.source,
+					source: sourceOf(rec.file.frontmatter),
 					title: rec.file.frontmatter.title,
 					...(createdBy ? { createdBy } : {}),
 				},
 			});
 		}
 		return toRow(rec);
+	}
+
+	/**
+	 * What a task being made carries from the ones it is made from: the tasks it
+	 * replaces or was split from, the one it is filed under or was found by, and
+	 * the previous one of the same recurring definition. The owner writes their
+	 * own task as they like; anyone else's keeps every check of its sources, and
+	 * only the owner's approval of the new task lets it land by itself.
+	 */
+	private async lineageOf(
+		input: CreateTaskInput,
+		author: ContentAuthor,
+	): Promise<{ plan: VerificationPlan | null; inherited?: Inherited }> {
+		const own = input.verification ?? null;
+		const guard = this.mergeGuard;
+		if (author === "owner" || !guard) return { plan: own };
+		const previous = input.lifetimeDefId
+			? this.store
+					.list()
+					.filter(
+						(r) => r.file.frontmatter.lifetime_def === input.lifetimeDefId,
+					)
+					.sort((a, b) => b.num - a.num)[0]?.id
+			: undefined;
+		const ids = new Set(
+			[
+				...(input.derivedFrom ?? []),
+				input.splitFromId,
+				input.parentId,
+				input.discoveredFrom,
+			].filter((id): id is string => !!id),
+		);
+		const sources: LineageSource[] = [];
+		for (const id of ids)
+			sources.push({
+				plan: this.store.get(id)?.file.frontmatter.verification ?? null,
+				baseline: await guard.taskBaseline(id),
+			});
+		// The one before in a recurring definition hands on less than any other.
+		if (input.lifetimeDefId && previous)
+			sources.push(
+				await recurringSource(
+					this.handle,
+					input.lifetimeDefId,
+					own,
+					await guard.taskBaseline(previous),
+				),
+			);
+		return inheritedChecks(own, sources);
 	}
 
 	/**
@@ -1014,6 +1276,7 @@ export class TaskService {
 		requestId?: string,
 		afterExpansion: "backlog" | "ready" = "ready",
 		requireReview = false,
+		opts: { token?: TokenAuthor; by?: ContentAuthor } = {},
 	): Promise<TaskWithRefs> {
 		const text = rawText.trim();
 		if (text.length === 0) {
@@ -1025,17 +1288,19 @@ export class TaskService {
 				.find((record) => record.file.frontmatter.capture_id === requestId);
 			if (existing) return toRow(existing);
 		}
-		const task = await this.create({
-			title: deriveDraftTitle(text),
-			body: text,
-			status: "draft",
-			draftPrompt: text,
-			afterExpansion,
-			readyMode: afterExpansion === "backlog" ? "manual" : "automatic",
-			requireReview,
-			captureId: requestId ?? null,
-			source: "human",
-		});
+		const task = await this.create(
+			{
+				title: deriveDraftTitle(text),
+				body: text,
+				status: "draft",
+				draftPrompt: text,
+				afterExpansion,
+				readyMode: afterExpansion === "backlog" ? "manual" : "automatic",
+				requireReview,
+				captureId: requestId ?? null,
+			},
+			opts,
+		);
 		this.onDraftCaptured?.();
 		return task;
 	}
@@ -1202,7 +1467,19 @@ export class TaskService {
 	 * A live owner must be stopped first, since deleting underneath it discards
 	 * the task identity its result and finalizer are correlated with.
 	 */
-	async remove(id: string): Promise<boolean> {
+	async remove(id: string, by: ContentAuthor = "unnamed"): Promise<boolean> {
+		const parent = this.store.get(id)?.file.frontmatter.parent;
+		return this.withdrawing(id, async () => {
+			await this.refuseIfJustLanded(id);
+			const removed = await this.changingChildren([parent], by, () =>
+				this.removeChecked(id),
+			);
+			if (removed) await this.mergeGuard?.cancelForTask(id, "deleted", "human");
+			return removed;
+		});
+	}
+
+	private async removeChecked(id: string): Promise<boolean> {
 		this.assertBelievable("delete a task from");
 		const rec = this.store.get(id);
 		if (!rec) return false;
@@ -1215,6 +1492,7 @@ export class TaskService {
 		const title = rec.file.frontmatter.title;
 		const removed = await this.store.remove(id);
 		if (!removed) return false;
+		await this.mergeGuard?.taskRemoved(id);
 		await this.emit({
 			type: "task.deleted",
 			taskId: id,
@@ -1321,16 +1599,19 @@ export class TaskService {
 			});
 		if (patch.owns === undefined) return write();
 		await hooks.beforeOwnsRecheck?.();
-		return this.store.withClaimLock(async () => {
-			if (await this.store.holdsClaimNow(id)) {
-				const overlaps = await this.store.liveOwnsOverlaps(
-					id,
-					OwnsSchema.parse(patch.owns),
-				);
-				if (overlaps.length > 0) throw new OwnsOverlapError(id, overlaps);
-			}
-			return write();
-		});
+		// The task's gate before the claim lock: that is the order everywhere.
+		return this.withdrawing(id, () =>
+			this.store.withClaimLock(async () => {
+				if (await this.store.holdsClaimNow(id)) {
+					const overlaps = await this.store.liveOwnsOverlaps(
+						id,
+						OwnsSchema.parse(patch.owns),
+					);
+					if (overlaps.length > 0) throw new OwnsOverlapError(id, overlaps);
+				}
+				return write();
+			}),
+		);
 	}
 
 	/** Move a task under another parent for the brain (board hierarchy rules apply). */
@@ -1374,10 +1655,17 @@ export class TaskService {
 			);
 		}
 		try {
-			const { record, changed } = await this.store.setParent(id, parentId, {
-				...(opts.baseRev !== undefined ? { baseRev: opts.baseRev } : {}),
-				editedBy: opts.editedBy,
-			});
+			// Both parents' children change; the one writing is the brain, or the
+			// owner overriding it.
+			const { record, changed } = await this.changingChildren(
+				[cur.file.frontmatter.parent, parentId],
+				opts.source === "brain" ? "lead" : "owner",
+				() =>
+					this.store.setParent(id, parentId, {
+						...(opts.baseRev !== undefined ? { baseRev: opts.baseRev } : {}),
+						editedBy: opts.editedBy,
+					}),
+			);
 			if (changed) {
 				await this.touch(id);
 				await this.emit({
@@ -1436,12 +1724,14 @@ export class TaskService {
 			}
 			return this.moveChecked(id, to, "brain", opts.reason, by);
 		};
-		if (to !== "archived" || !this.closeGuard) return run();
 		const guard = this.closeGuard;
-		return this.store.withClaimLock(async () => {
-			const unmerged = await guard.unmergedBranch(id);
-			if (unmerged) throw new TaskUnmergedError(id, unmerged);
-			return run();
+		return this.withdrawing(id, async () => {
+			if (to !== "archived" || !guard) return run();
+			return this.store.withClaimLock(async () => {
+				const unmerged = await guard.unmergedBranch(id);
+				if (unmerged) throw new TaskUnmergedError(id, unmerged);
+				return run();
+			});
 		});
 	}
 
@@ -1490,6 +1780,20 @@ export class TaskService {
 	): Promise<{ children: TaskWithRefs[]; original: TaskWithRefs }> {
 		const original = this.store.get(id);
 		if (!original) throw new Error(`unknown task ${id}`);
+		// Held for the whole split, so it is refused as one while the task lands.
+		return this.withdrawing(id, () =>
+			this.splitHeld(original, into, keep, by, hooks),
+		);
+	}
+
+	private async splitHeld(
+		original: TaskRecord,
+		into: (CreateTaskInput & { ref?: string })[],
+		keep: "archive" | "epic",
+		by: { actionId: string },
+		hooks: { afterWrite?: (index: number) => Promise<void> | void },
+	): Promise<{ children: TaskWithRefs[]; original: TaskWithRefs }> {
+		const { id } = original;
 		const children = await this.createBatch(
 			into.map((c) => ({
 				...c,
@@ -1502,6 +1806,9 @@ export class TaskService {
 			hooks,
 		);
 		const stamp = `brain:${by.actionId}`;
+		// Splitting a task changes what it asks for, whatever the split leaves on
+		// its card: children filed elsewhere, or an epic that stays an epic.
+		await this.mergeGuard?.cancelForTask(id, "changed_by_lead", "brain");
 		if (keep === "epic") {
 			if (original.file.frontmatter.type !== "epic") {
 				await this.edit(
@@ -1555,6 +1862,20 @@ export class TaskService {
 			if (!r) throw new Error(`unknown task ${id}`);
 			return r;
 		});
+		// Every original is held for the whole merge.
+		return ids.reduceRight(
+			(inner, id) => () => this.withdrawing(id, inner),
+			() => this.mergeHeld(recs, ids, into, by, hooks),
+		)();
+	}
+
+	private async mergeHeld(
+		recs: TaskRecord[],
+		ids: string[],
+		into: Parameters<TaskService["mergeByBrain"]>[1],
+		by: { actionId: string },
+		hooks: { afterWrite?: (index: number) => Promise<void> | void },
+	): Promise<{ merged: TaskWithRefs; archived: string[] }> {
 		const first = recs[0] as TaskRecord;
 		const inSet = new Set(ids);
 		const PRIORITY = ["critical", "high", "medium", "low"] as const;
@@ -1593,10 +1914,7 @@ export class TaskService {
 						),
 					]),
 					owns,
-					verification:
-						into.verification !== undefined
-							? into.verification
-							: first.file.frontmatter.verification,
+					verification: into.verification ?? null,
 					...(into.criteria ? { criteria: into.criteria } : {}),
 					parentId: first.file.frontmatter.parent,
 					requireReview: recs.some((r) => r.file.frontmatter.require_review),
@@ -1604,6 +1922,8 @@ export class TaskService {
 					status: "backlog",
 					readyMode: "automatic",
 					source: "planner",
+					// Every original's checks come with it, not the first one's alone.
+					derivedFrom: ids,
 				},
 			],
 			by,
@@ -1652,13 +1972,16 @@ export class TaskService {
 		id: string,
 		body: string,
 		baseHash?: string,
+		by: ContentAuthor = "unnamed",
 	): Promise<SpecDoc | null> {
 		this.assertBelievable("edit a task on");
-		const saved = await this.store.withTaskDir(id, async (dir) => {
-			const doc = await writeSpec(dir, body, baseHash);
-			if (doc === null) throw new SpecConflictError(id, await readSpec(dir));
-			return doc;
-		});
+		const saved = await this.changingContent(id, by, () =>
+			this.store.withTaskDir(id, async (dir) => {
+				const doc = await writeSpec(dir, body, baseHash);
+				if (doc === null) throw new SpecConflictError(id, await readSpec(dir));
+				return doc;
+			}),
+		);
 		if (saved === null) return null;
 		await this.emitExtrasEdit(id, "spec");
 		return saved;
@@ -1675,8 +1998,8 @@ export class TaskService {
 		bytes: Uint8Array,
 	): Promise<AttachmentInfo | null> {
 		this.assertBelievable("edit a task on");
-		const info = await this.store.withTaskDir(id, (dir) =>
-			putAttachment(dir, name, bytes),
+		const info = await this.withdrawing(id, () =>
+			this.store.withTaskDir(id, (dir) => putAttachment(dir, name, bytes)),
 		);
 		if (info === null) return null;
 		await this.emitExtrasEdit(id, "attachments");
@@ -1690,8 +2013,8 @@ export class TaskService {
 
 	async removeAttachment(id: string, name: string): Promise<boolean> {
 		this.assertBelievable("edit a task on");
-		const removed = await this.store.withTaskDir(id, (dir) =>
-			deleteAttachment(dir, name),
+		const removed = await this.withdrawing(id, () =>
+			this.store.withTaskDir(id, (dir) => deleteAttachment(dir, name)),
 		);
 		if (!removed) return false;
 		await this.emitExtrasEdit(id, "attachments");
@@ -1720,11 +2043,26 @@ export class TaskService {
 	 * recognises, not a breaker exemption (see `TaskStore.wipe`).
 	 */
 	async wipe(): Promise<{ deleted: string[] }> {
+		// Every task with a job that could land is held for the whole wipe.
+		const queued = (await this.mergeGuard?.openTaskIds()) ?? [];
+		const held = queued.reduce(
+			(inner, id) => () => this.withdrawing(id, inner),
+			() => this.wipeHeld(),
+		);
+		const result = await held();
+		return result;
+	}
+
+	private async wipeHeld(): Promise<{ deleted: string[] }> {
 		this.assertBelievable("wipe");
 		const titles = new Map(
 			this.store.list().map((r) => [r.id, r.file.frontmatter.title]),
 		);
 		const deleted = await this.store.wipe();
+		for (const id of deleted) {
+			await this.mergeGuard?.taskRemoved(id);
+			await this.mergeGuard?.cancelForTask(id, "deleted", "human");
+		}
 		await this.emit(
 			...deleted.map(
 				(id): MfwEvent => ({
@@ -1751,9 +2089,165 @@ export class TaskService {
 			editedBy?: string;
 			/** Set when an API token makes this edit. */
 			token?: TokenAuthor;
+			/** `owner` for the owner's own edit: it keeps an approval to merge. */
+			by?: ContentAuthor;
 		},
 	): Promise<TaskWithRefs> {
-		const before = await this.assertEditable(id, opts?.source);
+		// Every edit, whatever it names: what the card asks for before and after
+		// says whether an approval is touched, not a list of fields.
+		return this.changingContent(id, authorOf(opts), () =>
+			this.editHeld(id, patch, opts),
+		);
+	}
+
+	// ---------- retiring a check a task and its descendants are held to ----------
+
+	/** The tasks filed under `id`, at any depth. */
+	private descendantsOf(id: string): string[] {
+		const all = this.store.list();
+		const found = new Set([id]);
+		for (const parent of found)
+			for (const rec of all)
+				if (rec.file.frontmatter.parent === parent) found.add(rec.id);
+		found.delete(id);
+		return sortIds([...found]);
+	}
+
+	/** A task's own checks: those on its card and those in its floor. */
+	private async ownChecks(id: string): Promise<Check[]> {
+		const rec = this.store.get(id);
+		if (!rec) return [];
+		const floor = (await this.mergeGuard?.taskBaseline(id))?.required ?? [];
+		return distinct([...checksOf(rec.file.frontmatter.verification), ...floor]);
+	}
+
+	/**
+	 * The checks of a task and of the tasks under it, each once, with how many
+	 * of them each one holds: what the owner can retire from here in one action.
+	 * The project's checks are not among them. Null: no such task.
+	 */
+	async heldChecks(id: string): Promise<HeldTaskCheck[] | null> {
+		if (!this.store.get(id)) return null;
+		const held = new Map<string, HeldTaskCheck>();
+		for (const taskId of [id, ...this.descendantsOf(id)]) {
+			for (const check of await this.ownChecks(taskId)) {
+				const key = checkId(check);
+				const entry = held.get(key) ?? {
+					key,
+					lines: checkLines({
+						plan: { verifier: "deterministic", checks: [check] },
+						prefix: null,
+					}),
+					here: false,
+					below: 0,
+				};
+				if (taskId === id) entry.here = true;
+				else entry.below++;
+				held.set(key, entry);
+			}
+		}
+		return [...held.values()];
+	}
+
+	/**
+	 * The OWNER retires a check from a task and everything under it: it leaves
+	 * each card and each floor, so nothing runs it for them or hands it to a new
+	 * child. A merge the owner already approved still runs what it was approved
+	 * with. Refused as a whole while any of that work is landing. Returns the
+	 * tasks that held it.
+	 */
+	async retireCheck(by: Actor, id: string, key: string): Promise<string[]> {
+		// Only the owner lowers a floor.
+		requireOwner(by);
+		const ids = [id, ...this.descendantsOf(id)];
+		for (const taskId of ids) this.mergeGuard?.gate.assertNotLanding(taskId);
+		const retired: string[] = [];
+		for (const taskId of ids) {
+			const check = (await this.ownChecks(taskId)).find(
+				(c) => checkId(c) === key,
+			);
+			if (!check) continue;
+			const plan = this.store.get(taskId)?.file.frontmatter.verification;
+			const rest = checksOf(plan).filter((c) => checkId(c) !== key);
+			if (plan && rest.length < plan.checks.length)
+				await this.changingContent(taskId, "owner", () =>
+					this.editHeld(
+						taskId,
+						{
+							verification: rest.length > 0 ? { ...plan, checks: rest } : null,
+						},
+						{ evenIfClaimed: true },
+					),
+				);
+			await this.mergeGuard?.retireTaskCheck(taskId, check);
+			retired.push(taskId);
+		}
+		return retired;
+	}
+
+	/** `write` changes which tasks are children of `parents`. */
+	private changingChildren<T>(
+		parents: readonly (string | null | undefined)[],
+		by: ContentAuthor,
+		write: () => Promise<T>,
+	): Promise<T> {
+		// In id order: two moves in opposite directions must not wait on each other.
+		return sortIds([...new Set(parents.filter((p) => p != null))]).reduceRight(
+			(inner, parent) => () => this.changingContent(parent, by, inner),
+			write,
+		)();
+	}
+
+	/**
+	 * A write that may change what a task asks for: one at a time per task, and
+	 * refused while its work is landing. The merge queue is told what the write
+	 * changed and who made it.
+	 */
+	private changingContent<T>(
+		id: string,
+		by: ContentAuthor,
+		write: () => Promise<T>,
+	): Promise<T> {
+		const guard = this.mergeGuard;
+		if (!guard) return write();
+		return this.withdrawing(id, async () => {
+			const before = await this.approvalTask(id);
+			try {
+				return await write();
+			} finally {
+				const after = await this.approvalTask(id);
+				await guard.contentChanged(
+					id,
+					by,
+					before?.substance ?? null,
+					after?.substance ?? null,
+				);
+				if (before && after)
+					await guard.taskChecksChanged(
+						id,
+						by,
+						before.taskPlan,
+						after.taskPlan,
+					);
+			}
+		});
+	}
+
+	private async editHeld(
+		id: string,
+		patch: EditTaskPatch,
+		opts?: {
+			baseRev?: number;
+			source?: "api" | "file" | "brain";
+			editedBy?: string;
+			token?: TokenAuthor;
+			/** Only the owner's retiring of a check: it must not wait for a run. */
+			evenIfClaimed?: boolean;
+		},
+	): Promise<TaskWithRefs> {
+		const before = opts?.evenIfClaimed
+			? this.store.get(id)
+			: await this.assertEditable(id, opts?.source);
 		const token = opts?.token;
 		const rewrites = patch.body !== undefined || patch.title !== undefined;
 		let result: { record: TaskRecord; fields: string[] };
@@ -1859,6 +2353,25 @@ export class TaskService {
 	async editCriteria(
 		id: string,
 		op: CriteriaOp,
+		opts?: {
+			baseRev?: number;
+			source?: "api" | "brain";
+			token?: TokenAuthor;
+			by?: ContentAuthor;
+		},
+	): Promise<{ task: TaskWithRefs; itemId: string }> {
+		// The reviewer's standing covers its tick of a met criterion, no more.
+		const named = authorOf(opts);
+		const by =
+			named === "reviewer" && !(op.op === "set" && op.checked) ? "lead" : named;
+		return this.changingContent(id, by, () =>
+			this.editCriteriaHeld(id, op, opts),
+		);
+	}
+
+	private async editCriteriaHeld(
+		id: string,
+		op: CriteriaOp,
 		opts?: { baseRev?: number; source?: "api" | "brain"; token?: TokenAuthor },
 	): Promise<{ task: TaskWithRefs; itemId: string }> {
 		await this.assertEditable(id, opts?.source);
@@ -1949,11 +2462,86 @@ export class TaskService {
 		to: TaskStatus,
 		actor: StatusActor,
 		reason?: string,
-		opts: { discard?: boolean; token?: TokenAuthor } = {},
+		opts: {
+			discard?: boolean;
+			token?: TokenAuthor;
+			/** Why a merge job of this task is cancelled, when the move itself does not say. */
+			withdrawal?: CancelCause;
+		} = {},
 	): Promise<TaskWithRefs> {
+		return this.withdrawing(id, () =>
+			this.moveGuarded(id, to, actor, reason, opts),
+		);
+	}
+
+	/**
+	 * Run a change that may withdraw a task's approved work: refused
+	 * (`LandingNowError`) while that work is landing, and no landing starts
+	 * while it runs.
+	 */
+	withdrawing<T>(id: string, fn: () => Promise<T>): Promise<T> {
+		// A card nobody can read takes no change, and is not "no such task".
+		const run = async () => {
+			await this.store.assertReadable(id);
+			return fn();
+		};
+		return this.mergeGuard ? this.mergeGuard.gate.change(id, run) : run();
+	}
+
+	/**
+	 * Before a person (or the brain) takes work back: git is asked, and work it
+	 * shows on the target is recorded, closed, and the withdrawal refused.
+	 */
+	async refuseIfJustLanded(id: string): Promise<void> {
+		const landed = await this.mergeGuard?.settleLanded(id);
+		if (landed != null) throw new AlreadyLandedError(id, landed);
+	}
+
+	/** What a merge job's approval is re-checked against, read from disk, and
+	 *  the checks a new approval of it would carry, from the same reading. */
+	async approvalTask(id: string) {
+		const now = await this.store.statusAndClaimNow(id);
+		if (!now) return null;
+		const { verification, ...task } = now;
+		const checks = await this.saved.of(verification);
+		return { ...task, checks, taskPlan: verification };
+	}
+
+	private async moveGuarded(
+		id: string,
+		to: TaskStatus,
+		actor: StatusActor,
+		reason: string | undefined,
+		opts: {
+			discard?: boolean;
+			token?: TokenAuthor;
+			withdrawal?: CancelCause;
+		},
+	): Promise<TaskWithRefs> {
+		if (opts.token && to === "archived" && (await this.dropsAcceptedChecks(id)))
+			throw new TokenTaskStateError(
+				id,
+				"archiving an open task that has checks the owner accepted needs the owner",
+			);
+		// Closing it as done is what a landing does anyway: nothing to refuse.
+		if (
+			(isPersonCall(actor) || actor === "brain") &&
+			this.store.get(id)?.status !== to
+		) {
+			if (to === "done") await this.mergeGuard?.settleLanded(id);
+			else await this.refuseIfJustLanded(id);
+		}
 		const guard = this.closeGuard;
-		if (actor !== "human" || (to !== "done" && to !== "archived") || !guard)
-			return this.moveChecked(id, to, actor, reason, undefined, opts.token);
+		if (!isPersonCall(actor) || (to !== "done" && to !== "archived") || !guard)
+			return this.moveChecked(
+				id,
+				to,
+				actor,
+				reason,
+				undefined,
+				opts.token,
+				opts.withdrawal,
+			);
 		const cur = this.store.get(id);
 		if (!cur) throw new Error(`unknown task ${id}`);
 		if (cur.status === to) return toRow(cur);
@@ -1967,7 +2555,7 @@ export class TaskService {
 			if (!opts.discard) throw new TaskUnmergedError(id, unmerged);
 			await guard.discardRun(
 				unmerged.runId,
-				"human",
+				actor,
 				`closed as ${to} with discard`,
 			);
 		}
@@ -1978,6 +2566,16 @@ export class TaskService {
 			if (again) throw new TaskUnmergedError(id, again);
 			return this.moveChecked(id, to, actor, reason, undefined, opts.token);
 		});
+	}
+
+	/** Whether putting this task away would be rid of checks the owner
+	 *  accepted: it has some, and its work has not landed. */
+	async dropsAcceptedChecks(id: string): Promise<boolean> {
+		const status = this.store.get(id)?.status;
+		if (status === undefined || status === "done" || status === "archived")
+			return false;
+		const floor = await this.mergeGuard?.taskBaseline(id);
+		return !!floor && (floor.unreadable || floor.required.length > 0);
 	}
 
 	/** Assert a human may close this task without stranding unmerged work
@@ -1995,37 +2593,39 @@ export class TaskService {
 		reason?: string,
 		editedBy?: string,
 		token?: TokenAuthor,
+		withdrawal?: CancelCause,
 	): Promise<TaskWithRefs> {
 		const cur = this.store.get(id);
-		if (!cur) throw new Error(`unknown task ${id}`);
+		if (!cur) throw new TaskGoneError(id);
 		if (cur.status === to && (to !== "blocked" || !reason)) return toRow(cur);
 		const tokenCheck = token
 			? (rec: TaskRecord) => assertTokenMayMove(rec, to, token)
 			: undefined;
 		tokenCheck?.(cur);
-		if (actor === "human" && to === "in_progress") {
+		const person = isPersonCall(actor);
+		if (person && to === "in_progress") {
 			throw new HumanInProgressError(id);
 		}
-		// Only humans are guarded: the scheduler, verifier and finalizer
+		// Only people's calls are guarded: the scheduler, verifier and finalizer
 		// legitimately move a claimed task through a run's lifecycle.
-		if (actor === "human" && isClaimLive(cur, Date.now())) {
+		if (person && isClaimLive(cur, Date.now())) {
 			const runId = cur.state.leadRunId ?? cur.state.claimedByGroupId;
 			if (runId) throw new TaskClaimedError(id, runId);
 		}
 		if (
-			actor === "human" &&
+			person &&
 			cur.status === "draft" &&
 			(await this.waitingForAnswersTaskIds()).has(id)
 		) {
 			throw new DraftAwaitingAnswersError(id);
 		}
-		if (actor === "human" && to === "draft") {
+		if (person && to === "draft") {
 			throw new DraftStatusError(id, to);
 		}
-		if (actor === "human" && cur.status === "draft" && to !== "archived") {
+		if (person && cur.status === "draft" && to !== "archived") {
 			throw new DraftStatusError(id, to);
 		}
-		if (actor === "human" && (to === "backlog" || to === "ready")) {
+		if (person && (to === "backlog" || to === "ready")) {
 			const readyMode = to === "backlog" ? "manual" : "automatic";
 			const intent = await this.store.update(id, (draft, locked) => {
 				tokenCheck?.(locked);
@@ -2055,6 +2655,14 @@ export class TaskService {
 			tokenCheck,
 		);
 		if (!rec) throw new Error(`unknown task ${id}`);
+		// After the write, so a refused move cancels nothing.
+		if (from !== to && (isPersonCall(actor) || actor === "brain")) {
+			await this.mergeGuard?.cancelForTask(
+				id,
+				withdrawal ?? (to === "archived" ? "archived" : "moved"),
+				actor,
+			);
+		}
 		await this.clearFeedbackOnClose(id, to);
 		if (from !== to) {
 			await this.emit({
@@ -2099,6 +2707,13 @@ export class TaskService {
 				await this.move(id, to, actor);
 				result.moved.push(id);
 			} catch (error) {
+				if (
+					error instanceof LandingNowError ||
+					error instanceof AlreadyLandedError
+				) {
+					result.skipped.push({ id, reason: "landing" });
+					continue;
+				}
 				if (error instanceof TaskUnmergedError) {
 					result.skipped.push({ id, reason: "unmerged" });
 					continue;
@@ -2239,6 +2854,13 @@ export class TaskService {
 			throw error;
 		}
 		if (!rec) return false;
+		// A new run replaces whatever was approved before it.
+		await this.mergeGuard?.cancelForTask(
+			id,
+			"new_run",
+			isPersonCall(actor) ? actor : "host",
+			{ keepHolder: runId },
+		);
 		await this.emit(
 			{
 				type: "task.claimed",
@@ -2298,9 +2920,38 @@ export class TaskService {
 		actor: StatusActor,
 		reason?: string,
 	): Promise<TaskWithRefs | null> {
+		const apply = () => this.releaseNow(id, runId, to, actor, reason);
+		// A person (or the brain) taking a task from its run withdraws its work;
+		// the host's own releases are re-checked when the job comes to land.
+		if (!isPersonCall(actor) && actor !== "brain") return apply();
+		return this.withdrawing(id, async () => {
+			if (to !== "done") await this.refuseIfJustLanded(id);
+			const from = this.store.get(id)?.status;
+			const released = await apply();
+			if (released && from !== to) {
+				await this.mergeGuard?.cancelForTask(
+					id,
+					to === "archived" ? "archived" : "moved",
+					actor,
+				);
+			}
+			return released;
+		});
+	}
+
+	private async releaseNow(
+		id: string,
+		runId: string | null,
+		to: TaskStatus,
+		actor: StatusActor,
+		reason?: string,
+		/** Only the close of a landed task takes a card out of the archive. */
+		unarchive = false,
+	): Promise<TaskWithRefs | null> {
 		const before = this.store.get(id);
 		if (!before) return null;
-		if (before.status === "archived" && to !== "archived") return null;
+		if (before.status === "archived" && to !== "archived" && !unarchive)
+			return null;
 		const holder = runId === null ? null : await this.holderOf(runId);
 		const result = await this.store.releaseClaim(
 			id,
@@ -2350,11 +3001,28 @@ export class TaskService {
 		id: string,
 		runId: string,
 	): Promise<{ to: TaskStatus | null; violation: string | null }> {
+		const closing = await this.mayCloseAsMerged(id, runId);
+		if (!closing) return { to: null, violation: null };
+		if (closing.movedFrom !== null) {
+			await this.emit({
+				type: "merge.moved_while_landing",
+				taskId: id,
+				runId,
+				payload: { from: closing.movedFrom },
+			});
+		}
 		// The work landed: whatever happens to the status, review rounds are spent.
 		await this.clearReviewRound(id);
 		let violation: string;
 		try {
-			const rec = await this.release(id, runId, "done", "scheduler", "merged");
+			const rec = await this.releaseNow(
+				id,
+				runId,
+				"done",
+				"scheduler",
+				"merged",
+				true,
+			);
 			return { to: rec ? "done" : null, violation: null };
 		} catch (e) {
 			if (!(e instanceof RuleViolationError)) throw e;
@@ -2381,17 +3049,68 @@ export class TaskService {
 		return { to: null, violation };
 	}
 
+	/**
+	 * Only a job the queue recorded as landed closes a task: one that was
+	 * cancelled or never merged keeps the status it was given. Work that is on
+	 * the target is landed wherever its card was moved meanwhile, so the task is
+	 * closed, naming where it was (`movedFrom`). Two tasks are left alone: one
+	 * another run now claims, and one in review for a newer run.
+	 */
+	private async mayCloseAsMerged(
+		id: string,
+		runId: string,
+	): Promise<{ movedFrom: TaskStatus | null } | null> {
+		const [job] = await this.handle.db
+			.select({ state: mergeJobs.state, enqueuedAt: mergeJobs.enqueuedAt })
+			.from(mergeJobs)
+			.where(eq(mergeJobs.runId, runId));
+		const task = await this.store.statusAndClaimNow(id);
+		const refuse = () => {
+			this.log.warn(
+				{ taskId: id, runId, job: job?.state ?? null, status: task?.status },
+				"not closing a task as merged: its work did not land, or it has moved on",
+			);
+			return null;
+		};
+		if (job?.state !== "merged" || !task) return refuse();
+		if (task.status === "done") return { movedFrom: null };
+		if (task.claimedByGroupId !== null) {
+			return task.claimedByGroupId === (await this.holderOf(runId))
+				? { movedFrom: null }
+				: refuse();
+		}
+		const [newer] = await this.handle.db
+			.select({ id: runs.id })
+			.from(runs)
+			.where(
+				and(
+					eq(runs.taskId, id),
+					eq(runs.kind, "task"),
+					isNotNull(runs.branch),
+					gt(runs.startedAt, job.enqueuedAt),
+				),
+			)
+			.limit(1);
+		if (newer && task.status === "review") return refuse();
+		return { movedFrom: task.status === "review" ? null : task.status };
+	}
+
 	/** Extend the lease of whatever task `runId` currently holds. */
 	async renewLease(runId: string, leaseMs: number): Promise<boolean> {
 		let renewed = false;
 		const holder = await this.holderOf(runId);
-		for (const rec of this.store.list()) {
-			if (rec.state.claimedByGroupId !== holder) continue;
-			await this.store.patchState(rec.id, {
-				leaseExpiresAt: Date.now() + leaseMs,
-			});
-			renewed = true;
-		}
+		await eachIsolated(
+			this.store.list(),
+			async (rec) => {
+				if (rec.state.claimedByGroupId !== holder) return;
+				await this.store.patchState(rec.id, {
+					leaseExpiresAt: Date.now() + leaseMs,
+				});
+				renewed = true;
+			},
+			this.log,
+			"could not renew a task's lease",
+		);
 		return renewed;
 	}
 
@@ -2403,17 +3122,19 @@ export class TaskService {
 	 */
 	async expireStaleLeases(now = Date.now()): Promise<string[]> {
 		const expired: string[] = [];
-		for (const rec of this.store.list()) {
+		const expire = async (rec: TaskRecord): Promise<void> => {
 			const runId = rec.state.leadRunId ?? rec.state.claimedByGroupId;
-			if (runId === null || rec.state.leaseExpiresAt === null) continue;
-			if (isClaimLive(rec, now)) continue;
+			if (runId === null || rec.state.leaseExpiresAt === null) return;
+			if (isClaimLive(rec, now)) return;
+			// Its card is the landing's until it is closed; the next pass looks again.
+			if (this.mergeGuard?.gate.isLanding(rec.id)) return;
 			const [cleanup] = await this.handle.db
 				.select({ status: runSteps.status })
 				.from(runSteps)
 				.where(
 					and(eq(runSteps.runId, runId), eq(runSteps.step, "reap_leftovers")),
 				);
-			if (cleanup && cleanup.status !== "done") continue;
+			if (cleanup && cleanup.status !== "done") return;
 			const from = rec.status;
 			const to: TaskStatus = from === "in_progress" ? "ready" : from;
 			await this.store.patchState(rec.id, {
@@ -2442,7 +3163,13 @@ export class TaskService {
 			}
 			await this.emit(...events);
 			expired.push(rec.id);
-		}
+		};
+		await eachIsolated(
+			this.store.list(),
+			expire,
+			this.log,
+			"could not expire a task's lease",
+		);
 		return expired;
 	}
 
@@ -2461,7 +3188,6 @@ export class TaskService {
 	async recordDraftExpandFailure(
 		id: string,
 		maxAttempts: number,
-		_fallbackVerification?: VerificationPlan,
 	): Promise<{
 		exhausted: boolean;
 		attempts: number;
@@ -2495,7 +3221,14 @@ export class TaskService {
 			owns?: string[];
 			modelTier?: ModelTier | null;
 		},
-		_fallbackVerification?: VerificationPlan,
+	): Promise<TaskWithRefs> {
+		// An agent wrote these: never the owner's, whoever asked for the draft.
+		return this.changingContent(id, "lead", () => this.expandDraft(id, entry));
+	}
+
+	private async expandDraft(
+		id: string,
+		entry: Parameters<TaskService["applyDraftExpansion"]>[1],
 	): Promise<TaskWithRefs> {
 		const result = await this.store.update(id, (draft, rec) => {
 			if (rec.status !== "draft") {
@@ -2570,22 +3303,22 @@ export class TaskService {
 	 * it to ready by hand. Parked tasks whose `task_done` reopen conditions
 	 * all hold are reopened here too (see `reopenWhereTasksDone`). */
 	async promoteReady(): Promise<string[]> {
-		const promoted = await this.reopenWhereTasksDone();
+		const { reopened: promoted, failed } = await this.reopenWhereTasksDone();
 		const templates = this.templateCache();
 		const byId = new Map(this.store.list().map((r) => [r.id, r]));
-		for (const rec of this.store.list()) {
-			if (rec.status !== "backlog") continue;
-			if (rec.file.frontmatter.ready_mode === "manual") continue;
+		const promote = async (rec: TaskRecord): Promise<void> => {
+			if (rec.status !== "backlog") return;
+			if (rec.file.frontmatter.ready_mode === "manual") return;
 			// Automatic promotion requires a real specification; a title-only
 			// capture/import stays in backlog until expanded or moved explicitly.
 			if (rec.file.body.trim().length === 0 && rec.file.criteria.length === 0) {
-				continue;
+				return;
 			}
 			const unmet = rec.file.frontmatter.depends_on.some(
 				(d) => byId.get(d)?.status !== "done",
 			);
-			if (unmet) continue;
-			if ((await this.templateMissing(rec, templates)).length > 0) continue;
+			if (unmet) return;
+			if ((await this.templateMissing(rec, templates)).length > 0) return;
 			await this.store.setStatus(rec.id, "ready", null);
 			await this.emit({
 				type: "task.status_changed",
@@ -2598,7 +3331,17 @@ export class TaskService {
 				},
 			});
 			promoted.push(rec.id);
-		}
+		};
+		failed.push(
+			...(await eachIsolated(
+				this.store.list(),
+				promote,
+				this.log,
+				"could not move a task to ready",
+			)),
+		);
+		// Every task has had its turn: now the caller hears of the failure.
+		if (failed.length > 0) throw failed[0];
 		return promoted;
 	}
 
@@ -2635,14 +3378,22 @@ export class TaskService {
 	 * Cheap enough for every scheduler tick. A task that also has a command
 	 * condition waits for maintenance (`reopenCommandCandidates`).
 	 */
-	private async reopenWhereTasksDone(): Promise<string[]> {
+	private async reopenWhereTasksDone(): Promise<{
+		reopened: string[];
+		failed: unknown[];
+	}> {
 		const reopened: string[] = [];
-		for (const { rec, tasksDone } of this.reopenScan()) {
-			const conditions = rec.file.frontmatter.reopen_when;
-			if (!tasksDone || conditions.some(isRunCondition)) continue;
-			if (await this.reopen(rec.id, conditions)) reopened.push(rec.id);
-		}
-		return reopened;
+		const failed = await eachIsolated(
+			this.reopenScan(),
+			async ({ rec, tasksDone }) => {
+				const conditions = rec.file.frontmatter.reopen_when;
+				if (!tasksDone || conditions.some(isRunCondition)) return;
+				if (await this.reopen(rec.id, conditions)) reopened.push(rec.id);
+			},
+			this.log,
+			"could not reopen a task",
+		);
+		return { reopened, failed };
 	}
 
 	/**

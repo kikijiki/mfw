@@ -17,6 +17,8 @@ const facts = (over: Partial<RightsFacts> = {}): RightsFacts => ({
 	ownerAuthored: () => false,
 	knownCommands: new Set(),
 	changedFiles: [],
+	hasRunToLand: () => false,
+	dropsAccepted: () => false,
 	...over,
 });
 
@@ -30,6 +32,8 @@ const EXPECTED: Record<ActionClass, { clean: Right; tainted: Right }> = {
 	merge_select: { clean: "notify_after", tainted: "notify_after" },
 	goal_scope: { clean: "notify_after", tainted: "ask_first" },
 	verification_change: { clean: "notify_after", tainted: "ask_first" },
+	checks_after_run: { clean: "notify_after", tainted: "notify_after" },
+	checks_dropped: { clean: "ask_first", tainted: "ask_first" },
 	budget_lower: { clean: "notify_after", tainted: "ask_first" },
 	nonproduction_deploy: { clean: "notify_after", tainted: "ask_first" },
 	adr_proposal: { clean: "notify_after", tainted: "ask_first" },
@@ -151,6 +155,46 @@ describe("classifyAction", () => {
 		expect(
 			classifyAction("update_task", args, facts({ ownerAuthored: () => true })),
 		).toContain("verification_change");
+	});
+
+	test("changing checks once a run has work to land is told, not asked", () => {
+		for (const patch of [
+			{ verification: null },
+			{ verification: { checks: [{ files_exist: ["README.md"] }] } },
+			{ checks_edit: { remove: [0] } },
+		]) {
+			const classes = classifyAction(
+				"update_task",
+				{ id: "T", patch },
+				facts({ hasRunToLand: (id) => id === "T" }),
+			);
+			expect(classes).toContain("checks_after_run");
+			expect(decide(classes, ["owner_board"]).right).toBe("notify_after");
+		}
+		expect(
+			classifyAction(
+				"update_task",
+				{ id: "T", patch: { priority: "high" } },
+				facts({ hasRunToLand: () => true }),
+			),
+		).not.toContain("checks_after_run");
+	});
+
+	test("only archiving an open task with accepted checks asks: a split or merge carries them", () => {
+		const held = facts({ dropsAccepted: (id) => id === "T" });
+		for (const [tool, args, asks] of [
+			["set_status", { id: "T", to: "archived" }, true],
+			["set_status", { id: "T", to: "backlog" }, false],
+			["set_status", { id: "U", to: "archived" }, false],
+			["split_task", { id: "T", into: [{}, {}] }, false],
+			["merge_tasks", { ids: ["U", "T"], into: {} }, false],
+		] as const) {
+			const classes = classifyAction(tool, args, held);
+			expect([tool, classes.includes("checks_dropped")]).toEqual([tool, asks]);
+			expect(decide(classes, ["owner_board"]).right).toBe(
+				asks ? "ask_first" : "notify_after",
+			);
+		}
 	});
 
 	test("scope edits are goal scope on owner tasks only", () => {

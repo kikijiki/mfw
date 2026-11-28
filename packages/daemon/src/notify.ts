@@ -1,4 +1,5 @@
 import type { Logger } from "./log.ts";
+import { type OutwardText, wireText } from "./outward.ts";
 import { runProc } from "./proc.ts";
 import { requireHostTool } from "./sandbox.ts";
 
@@ -42,7 +43,20 @@ export interface Notification {
 	project: string;
 	taskId?: string | null;
 	runId?: string | null;
-	message: string;
+	/** Made by `outward.ts`: free text from anywhere else does not typecheck. */
+	message?: OutwardText;
+}
+
+/** A notification as a sink gets it: the text, flattened by `wireText`. */
+type Wire = Omit<Notification, "message"> & { message: string };
+
+/** What a caller says about one notification. */
+export interface NotifyDetail {
+	project?: string;
+	taskId?: string | null;
+	runId?: string | null;
+	message?: OutwardText;
+	utilization?: number;
 }
 
 export interface DeliveryResult {
@@ -64,7 +78,7 @@ export interface NotifyConfig {
 export interface Notifier {
 	notify(
 		kind: NotificationType,
-		detail: Record<string, unknown>,
+		detail: NotifyDetail,
 	): Promise<DeliveryResult[]>;
 	send(n: Notification): Promise<DeliveryResult[]>;
 	stats(): NotifierStats;
@@ -94,20 +108,28 @@ export class ConfigNotifier implements Notifier {
 	/** Convenience shape used by the finalization steps. */
 	async notify(
 		kind: NotificationType,
-		detail: Record<string, unknown>,
+		detail: NotifyDetail,
 	): Promise<DeliveryResult[]> {
 		return this.send({
 			type: kind,
-			project: String(detail.project ?? ""),
-			taskId: detail.taskId as string | undefined,
-			runId: detail.runId as string | undefined,
-			message: String(detail.message ?? kind),
+			project: detail.project ?? "",
+			taskId: detail.taskId ?? undefined,
+			runId: detail.runId ?? undefined,
+			message: detail.message,
 		});
 	}
 
-	async send(n: Notification): Promise<DeliveryResult[]> {
+	async send(notification: Notification): Promise<DeliveryResult[]> {
 		const timeoutMs = this.cfg.timeoutMs ?? 15_000;
 		const jobs: Promise<DeliveryResult>[] = [];
+		const n: Wire = {
+			...notification,
+			// With nothing to say, a notification names its kind, a host word.
+			message:
+				notification.message === undefined
+					? notification.type
+					: wireText(notification.message),
+		};
 
 		if (this.cfg.webhook) jobs.push(this.postWebhook(n, timeoutMs));
 		if (this.cfg.command) jobs.push(this.runCommand(n, timeoutMs));
@@ -134,7 +156,7 @@ export class ConfigNotifier implements Notifier {
 	}
 
 	private async postWebhook(
-		n: Notification,
+		n: Wire,
 		timeoutMs: number,
 	): Promise<DeliveryResult> {
 		const t0 = Date.now();
@@ -163,7 +185,7 @@ export class ConfigNotifier implements Notifier {
 	}
 
 	private async runCommand(
-		n: Notification,
+		n: Wire,
 		timeoutMs: number,
 	): Promise<DeliveryResult> {
 		const t0 = Date.now();

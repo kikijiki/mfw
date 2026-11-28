@@ -18,8 +18,10 @@ import { sweepRunEgress } from "./containment/egress-run.ts";
 import { runEventsPath } from "./containment/run-dir.ts";
 import { ingestFinalRunEgress, ingestRunEgress } from "./egress-ledger.ts";
 import type { StepRunner } from "./finalize/step-runner.ts";
+import { eachIsolated } from "./isolated.ts";
 import type { Logger } from "./log.ts";
-import type { NotificationType } from "./notify.ts";
+import type { NotificationType, NotifyDetail } from "./notify.ts";
+import { hostLine, type OutwardText, said } from "./outward.ts";
 import { RunEventTail } from "./run-event-tail.ts";
 import {
 	CLAIM_HOLDING_RUN_STATES,
@@ -120,10 +122,7 @@ export interface SupervisorDeps {
 	 */
 	eventTail?: RunEventTail;
 	/** Pings for activity that needs a human; once per run and kind. */
-	notify?: (
-		kind: NotificationType,
-		detail: Record<string, unknown>,
-	) => Promise<unknown>;
+	notify?: (kind: NotificationType, detail: NotifyDetail) => Promise<unknown>;
 	/**
 	 * Drained every pass. Merging is the tail of finalizing a run, so it lives
 	 * on the loop that always runs, not on the opt-in scheduler (otherwise
@@ -186,6 +185,17 @@ const ACTIVITY_NOTIFICATION: Partial<Record<RunActivity, NotificationType>> = {
 	needs_answer: "needs_answer",
 	stalled: "stalled",
 };
+
+/** What the ping says: an agent's own words only inside quotation marks. */
+export function activityMessage(detail: ActivityResult["detail"]): OutwardText {
+	if (detail.question)
+		return hostLine`the agent asks: ${said(detail.question)}`;
+	if (detail.approvalSummary)
+		return hostLine`the agent waits for your permission: ${said(detail.approvalSummary)}`;
+	return detail.stallCause === "background"
+		? hostLine`turn ended with background work still running`
+		: hostLine`no output for a while`;
+}
 
 /** States the loop still has work to do for. */
 const EGRESS_INGEST_EVERY_MS = 10_000;
@@ -473,7 +483,12 @@ export class Supervisor {
 			// A held job has left the queue, so the next one may still merge.
 			for (;;) {
 				const outcome = await this.deps.mergeQueue?.tick();
-				if (outcome !== "merged" && outcome !== "held") break;
+				if (
+					outcome !== "merged" &&
+					outcome !== "held" &&
+					outcome !== "cancelled"
+				)
+					break;
 				if (++drained > 50) break; // never starve the rest of the pass
 			}
 		} catch (e) {
@@ -614,7 +629,11 @@ export class Supervisor {
 			isBrainTurnRun(run) && this.deps.brainRuntime
 				? this.deps.brainRuntime.turnTimeoutMs()
 				: limits.wallMs;
-		if (wallMs > 0 && now - run.startedAt.getTime() > wallMs) {
+		// A run waiting at a turn boundary for the owner's answer to a spending
+		// pause is neither hung nor spending its wall time, and its tree is not
+		// changing.
+		if (fold.heldSince !== null) return;
+		if (wallMs > 0 && now - run.startedAt.getTime() - fold.heldMs > wallMs) {
 			await this.kill(run, "watchdog-wall", stats);
 			return;
 		}
@@ -786,12 +805,7 @@ export class Supervisor {
 			.notify(kind, {
 				runId: run.id,
 				...(run.taskId ? { taskId: run.taskId } : {}),
-				message:
-					result.detail.question ??
-					result.detail.approvalSummary ??
-					(result.detail.stallCause === "background"
-						? "turn ended with background work still running"
-						: "no output for a while"),
+				message: activityMessage(result.detail),
 			})
 			.catch((e) => {
 				this.log.warn({ err: e, runId: run.id }, "activity notify failed");
@@ -881,11 +895,11 @@ export class Supervisor {
 		const sessions = new Set(await this.deps.host.listSessions());
 		const live = await this.deps.registry.list({ states: [...LIVE_STATES] });
 
-		for (const run of live) {
+		const recoverRun = async (run: (typeof live)[number]) => {
 			// These rows already have an observed outcome and no execution session.
 			// Preserve it (do not rewrite start_failed as interrupted); the normal
 			// pass resumes their idempotent finalization journal.
-			if (run.state === "ended" || run.state === "finalizing") continue;
+			if (run.state === "ended" || run.state === "finalizing") return;
 			if (run.executionTarget !== "local" && this.deps.execution) {
 				let observation: Awaited<
 					ReturnType<NonNullable<SupervisorDeps["execution"]>["observeRun"]>
@@ -899,7 +913,7 @@ export class Supervisor {
 						"remote reconciliation observation is uncertain; retaining run and admission",
 					);
 					report.adopted++;
-					continue;
+					return;
 				}
 				if (
 					observation.state === "running" ||
@@ -913,7 +927,7 @@ export class Supervisor {
 					}
 					report.adopted++;
 					await this.renewUncertain(run);
-					continue;
+					return;
 				}
 				if (observation.state === "exited") {
 					await this.deps.registry.transition(run.id, "ended");
@@ -931,12 +945,12 @@ export class Supervisor {
 					});
 					report.interrupted++;
 				}
-				continue;
+				return;
 			}
 			const alive = sessions.has(this.deps.host.session(run.id));
 			if (alive) {
 				report.adopted++;
-				continue;
+				return;
 			}
 			const exit = await this.deps.host.readExit(
 				this.deps.registry.runDir(run.id),
@@ -957,7 +971,8 @@ export class Supervisor {
 				});
 				report.interrupted++;
 			}
-		}
+		};
+		await eachIsolated(live, recoverRun, this.log, "could not reconcile a run");
 
 		// C4: a crashed finalizer's claim must not block this boot forever.
 		report.staleClaimsCleared =
@@ -1015,7 +1030,7 @@ export class Supervisor {
 			...(await this.deps.tasks.list("draft")),
 		].filter((task) => task.claimedByGroupId !== null);
 		let released = 0;
-		for (const task of claimed) {
+		const releaseIfOrphaned = async (task: (typeof claimed)[number]) => {
 			// No claim at all (crash between the claiming rename and the state
 			// write, or the state directory was wiped): nothing can be running it.
 			// A group keeps its claim while any member can still finalize, and
@@ -1039,7 +1054,7 @@ export class Supervisor {
 				) {
 					held = true;
 				}
-				if (held) continue;
+				if (held) return;
 			}
 			// Keyed on the claim seen above: if a resume/repair has since moved it
 			// to a new run, `release` no-ops.
@@ -1051,7 +1066,13 @@ export class Supervisor {
 				"claiming run is gone",
 			);
 			if (rec) released++;
-		}
+		};
+		await eachIsolated(
+			claimed,
+			releaseIfOrphaned,
+			this.log,
+			"could not release an orphaned claim",
+		);
 		return released;
 	}
 

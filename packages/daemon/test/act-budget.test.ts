@@ -25,6 +25,7 @@ import {
 	type InboxSeverity,
 } from "../src/inbox.ts";
 import { type BrainUnit, brainUnit } from "./support/brain-unit.ts";
+import { OWNER } from "./support/owner.ts";
 
 const HOUR = 3_600_000;
 const NOW = 1_800_000_000_000;
@@ -605,6 +606,7 @@ describe("act budget: decision rights and the breaker", () => {
 		expect(out.summary.debt.count).toBeGreaterThanOrEqual(1);
 
 		const res = await u.runtime.actions.resolveHeld({
+			by: OWNER,
 			actionId: id,
 			approve: false,
 		});

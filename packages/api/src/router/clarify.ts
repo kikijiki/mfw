@@ -1,3 +1,4 @@
+import { actorOf, statusActorOf } from "@mfw/daemon/auth/actor";
 import { recordHumanAction, taskOfRun } from "@mfw/daemon/human-actions";
 import { PLAIN } from "@mfw/daemon/lead/plain-errors";
 import { TRPCError } from "@trpc/server";
@@ -16,6 +17,12 @@ const REFUSALS = {
 		"PRECONDITION_FAILED",
 		PLAIN.questionTaken,
 	],
+} as const;
+
+const REPLAN_SENTENCE = {
+	over_budget: PLAIN.replanOverBudget,
+	spending_limit: PLAIN.replanSpendingLimit,
+	launch: PLAIN.replanFailed,
 } as const;
 
 function inPlainWords(error: unknown): never {
@@ -108,15 +115,21 @@ export const clarifyRouter = createTRPCRouter({
 					}),
 				),
 				continuePlanning: z.boolean().default(false),
+				/** The owner's "Run anyway" for the re-plan. */
+				overBudget: z.literal(true).optional(),
 			}),
 		)
 		.mutation(async ({ ctx, input }) => {
+			const by = actorOf(ctx.principal);
 			const result = await ctx.svc.clarify
 				.answer(input.runId, input.answers, {
+					by,
 					continuePlanning: input.continuePlanning,
+					...(input.overBudget ? { overBudget: true } : {}),
 				})
 				.catch(inPlainWords);
 			await recordHumanAction(ctx.svc, {
+				by,
 				action: "runs.answer",
 				runId: input.runId,
 				taskId: await taskOfRun(ctx.svc, input.runId),
@@ -125,7 +138,15 @@ export const clarifyRouter = createTRPCRouter({
 					continuePlanning: input.continuePlanning,
 				},
 			});
-			return result;
+			// The daemon's own words stay in its log: a client gets the host's
+			// sentence for the typed reason.
+			const c = result.continuation;
+			return c.status === "failed"
+				? {
+						...result,
+						continuation: { ...c, message: REPLAN_SENTENCE[c.reason] },
+					}
+				: result;
 		}),
 
 	/**
@@ -173,7 +194,7 @@ export const clarifyRouter = createTRPCRouter({
 					source.taskId,
 					null,
 					"archived",
-					"human",
+					statusActorOf(actorOf(ctx.principal)),
 					"archived while awaiting clarification answers",
 				);
 				if (!moved) {

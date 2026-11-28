@@ -1031,6 +1031,7 @@ export async function flowSpans(
 				inArray(events.type, [
 					"merge.completed",
 					"merge.abandoned",
+					"merge.cancelled",
 					"merge.parked",
 					"verify.check",
 					"task.held_for_resource",

@@ -1,10 +1,13 @@
 import { ModelId } from "@mfw/core/model-id";
+import { actorLabel, actorOf, requireOwner } from "@mfw/daemon/auth/actor";
 import {
 	brainSchema,
 	docSourceSchema,
 	routingSchema,
 	watchdogSchema,
 } from "@mfw/daemon/config";
+import { recordHumanAction } from "@mfw/daemon/human-actions";
+import { contentAuthorOf } from "@mfw/daemon/merge-approval";
 import {
 	RunPodPlacementRequestSchema,
 	RunPodProjectPolicySchema,
@@ -39,6 +42,29 @@ const notifyInput = z.object({
 
 export const settingsRouter = createTRPCRouter({
 	get: projectProcedure.query(({ ctx }) => ctx.svc.settings.get()),
+
+	/** The project's saved checks as they stand against what the owner accepted. */
+	projectChecks: projectProcedure.query(({ ctx }) =>
+		ctx.svc.mergeQueue.projectChecks(),
+	),
+
+	/**
+	 * The owner accepts the saved project checks, for EVERY task of the
+	 * project. `hash` is `projectChecks`'s: the checks the caller was shown.
+	 * Owner only: no token scope reaches it.
+	 */
+	acceptProjectChecks: projectProcedure
+		.input(z.object({ hash: z.string().min(1).max(128) }))
+		.mutation(async ({ ctx, input }) => {
+			const owner = requireOwner(actorOf(ctx.principal));
+			await ctx.svc.mergeQueue.acceptProjectChecks(owner, input.hash);
+			await recordHumanAction(ctx.svc, {
+				by: owner,
+				action: "settings.acceptProjectChecks",
+				input: { hash: input.hash },
+			});
+			return { accepted: true };
+		}),
 
 	update: projectProcedure
 		.input(
@@ -117,7 +143,13 @@ export const settingsRouter = createTRPCRouter({
 				}),
 			}),
 		)
-		.mutation(({ ctx, input }) => ctx.svc.settings.update(input.patch)),
+		.mutation(({ ctx, input }) =>
+			ctx.svc.settings.update(
+				input.patch,
+				// The owner's change of the checks keeps a waiting approval.
+				contentAuthorOf(actorOf(ctx.principal)),
+			),
+		),
 
 	/**
 	 * Machine-wide per-provider rate-limit holds. A hold covers one provider
@@ -135,7 +167,7 @@ export const settingsRouter = createTRPCRouter({
 			.mutation(async ({ ctx, input }) => {
 				await ctx.orchestrator.providerHolds.clear(input.key);
 				ctx.orchestrator.log.info(
-					{ key: input.key, actor: "human" },
+					{ key: input.key, actor: actorLabel(actorOf(ctx.principal)) },
 					"provider hold cleared",
 				);
 				for (const p of ctx.orchestrator.list()) p.scheduler.wake();

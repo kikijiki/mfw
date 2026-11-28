@@ -36,6 +36,8 @@ import { RunRegistry } from "../src/run-registry.ts";
 import { TaskOwnershipHeldError } from "../src/tasks/index.ts";
 import { makeTasks } from "./fixtures/board.ts";
 import { useCheckClones } from "./support/check-clones.ts";
+import { noSpendingLimit } from "./support/no-spending-limit.ts";
+import { OWNER } from "./support/owner.ts";
 import { onRunTree } from "./support/scripted-driver.ts";
 
 async function waitFor(cond: () => Promise<boolean>, timeoutMs = 8000) {
@@ -157,6 +159,9 @@ async function fixture(
 		// Mutable on purpose: tests change the project's routing mid-flight.
 		routing: () => live,
 		providerHolds: opts.providerHolds,
+		spending: noSpendingLimit(),
+		ownerPaused: async () => false,
+		dispatchStopped: async () => null,
 		defaults: {
 			leaseMs: 60_000,
 			// no sandbox here: autonomy would be refused at launch
@@ -259,8 +264,8 @@ describe("RunEngine v2", () => {
 				owns: ["src/shared/file.ts"],
 			});
 			const results = await Promise.allSettled([
-				f.engine.startTask(first.id, { actor: "human" }),
-				f.engine.startTask(second.id, { actor: "scheduler" }),
+				f.engine.startTask(first.id, { by: OWNER }),
+				f.engine.startTask(second.id),
 			]);
 			expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
 			const failure = results.find((r) => r.status === "rejected");
@@ -281,7 +286,7 @@ describe("RunEngine v2", () => {
 			).toMatchObject({ code: "owns-overlap", waitingFor: [winner.taskId] });
 			await f.registry.recordExit(winner.id, { outcome: "completed" });
 			await f.tasks.release(winner.taskId, winner.id, "done", "scheduler");
-			await f.engine.startTask(loser.id, { actor: "human" });
+			await f.engine.startTask(loser.id, { by: OWNER });
 			expect(launched).toHaveLength(2);
 		} finally {
 			await f.handle.close();
@@ -1099,7 +1104,7 @@ describe("RunEngine v2", () => {
 		const t = await f.tasks.create({ title: "hand run" });
 		await f.tasks.move(t.id, "ready", "human");
 		f.seen.length = 0;
-		await f.engine.startTask(t.id, { actor: "human" });
+		await f.engine.startTask(t.id, { by: OWNER });
 		const claim = f.seen.find((e) => e.type === "task.status_changed");
 		expect((claim?.payload as { actor?: string } | undefined)?.actor).toBe(
 			"human",

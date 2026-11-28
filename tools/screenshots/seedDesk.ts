@@ -621,6 +621,15 @@ const tsec = (
 	...over,
 });
 
+/** The other buttons that start a run: section name, action, the call refused first. */
+const CONFIRMS: readonly (readonly [string, string, string])[] = [
+	["import", "confirmImport", "runs.startImport"],
+	["plan", "confirmPlan", "runs.startPlan"],
+	["session", "confirmSession", "sessions.start"],
+	["add-attempt", "confirmAddAttempt", "groups.addAttempt"],
+	["override", "confirmOverride", "brain.override"],
+];
+
 const ALL_DESK_SECTIONS: readonly Section[] = [
 	sec(
 		"plan-nine",
@@ -868,6 +877,64 @@ const ALL_DESK_SECTIONS: readonly Section[] = [
 		waitFor: ".dk-spend__line",
 		action: "spendHttp",
 	}),
+	// A spending cap crossed on the running daemon: the note, and the screen while it waits.
+	sec("spend-pause-note", "A spending pause's note on the desk", "relay", {
+		action: "spendPauseNote",
+	}),
+	sec("spend-pause-note-phone", "A spending pause's note, phone", "relay", {
+		...phone,
+		action: "spendPauseNote",
+	}),
+	sec("spend-pause-screen", "Spending while a pause waits", "relay", {
+		path: "/p/{p:relay}/spend",
+		waitFor: ".dk-spend__line",
+		action: "spendPauseScreen",
+	}),
+	sec(
+		"spend-pause-screen-phone",
+		"Spending while a pause waits, phone",
+		"relay",
+		{
+			...phone,
+			path: "/p/{p:relay}/spend",
+			waitFor: ".dk-spend__line",
+			action: "spendPauseScreen",
+		},
+	),
+	sec("spend-pause-browser", "Real input on the pause's note", "relay", {
+		action: "spendPauseBrowser",
+	}),
+	sec(
+		"spend-pause-browser-phone",
+		"Real input on the pause's note, phone",
+		"relay",
+		{
+			...phone,
+			action: "spendPauseBrowser",
+		},
+	),
+	sec("spend-run-confirm", "Run on a desk at its spending limit", "relay", {
+		action: "spendRunConfirm",
+		waitFor: "[role=alertdialog], [role=dialog]",
+		refuses: "runs.startTask",
+		refusesStatus: 412,
+	}),
+	// Every other button that starts a run, each really asked, cancelled and
+	// confirmed. Slow, so only with `MFW_SHOTS_CONFIRMS=1` (not in `screenshots:ci`).
+	...(process.env.MFW_SHOTS_CONFIRMS === "1" ? CONFIRMS : []).map(
+		([name, action, refuses]) =>
+			sec(
+				`spend-confirm-${name}`,
+				`Over a limit: ${name} asks first`,
+				"relay",
+				{
+					action,
+					waitFor: ".dk-chrome",
+					refuses,
+					refusesStatus: 412,
+				},
+			),
+	),
 	sec("spend-empty", "A desk with nothing booked", "blank", {
 		path: "/p/{p:blank}/spend",
 		waitFor: ".dk-spend__line",

@@ -20,6 +20,10 @@ import { MergeQueue } from "../src/merge-queue.ts";
 import type { TaskService } from "../src/task-service.ts";
 import { BoardRepo } from "../src/tasks/board-git.ts";
 import { MFW_EXCLUDE, makeTasks } from "./fixtures/board.ts";
+import {
+	claimedByTheMergingRun,
+	noProjectChecks,
+} from "./fixtures/merge-approval.ts";
 
 /**
  * Ordinary git commands and concurrent writers both reach the board. Each test
@@ -309,6 +313,8 @@ describe("board writes and merges at the same time", () => {
 
 		const queue = new MergeQueue({
 			handle: e.handle,
+			approvalTask: claimedByTheMergingRun(e.handle),
+			checkPolicy: noProjectChecks,
 			bus: new EventBus(),
 			projectRoot: e.root,
 			log: silentLogger(),

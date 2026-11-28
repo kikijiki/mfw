@@ -23,6 +23,7 @@ import { useToast } from "~/lib/toast";
 import type { RouterOutputs } from "~/lib/trpc";
 import { useTRPC } from "~/lib/trpc";
 import { href } from "~/routes";
+import { shown } from "../../lib/shownData";
 
 type Model = RouterOutputs["openrouter"]["get"];
 const AUTO_REFRESH_MS = 15_000;
@@ -324,8 +325,8 @@ function UsageTable({
 						key={row.name}
 						className="grid grid-cols-[minmax(0,1fr)_auto] gap-3 px-3 py-2"
 					>
-						<TipDiv className="min-w-0 truncate" tip={row.name} clipped>
-							{row.name}
+						<TipDiv className="min-w-0 truncate" tip={shown(row.name)} clipped>
+							{shown(row.name)}
 						</TipDiv>
 						<div className="text-right mfw-num">
 							<div>{money(row.usage)}</div>

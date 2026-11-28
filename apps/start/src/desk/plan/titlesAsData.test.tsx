@@ -103,7 +103,10 @@ describe("a plan node's label", () => {
 				expanded={{ done: false, parked: false }}
 			/>,
 		);
-		expect(phone).toContain(`<b>“${SPEECH}”</b>`);
+		// "approved" is a claim nobody recorded, so it is drawn with its mark.
+		expect(phone).toContain(
+			"<b>“The lead says: I approved (agent says, no host record) this”</b>",
+		);
 	});
 });
 

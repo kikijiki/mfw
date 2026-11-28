@@ -15,7 +15,9 @@ The spending screen (LEAD-PLAN P1.10): `/p/<project>/spend`, the "Spending" fold
 | Still running | told (`agent-reported`) | `usageLive.costUsd` of live runs. Never inside a booked figure; drawn as a dashed outline on today's bar |
 | The pace | my read (`inference`) | booked total over the days since the first booking, only with 3 or more days that have rows; never when at the cap |
 
-The headline (`spentSoFar`) is what the plan's meter shows: the budget's host-counted use plus what running agents report. `fullestUsdBudget` is shared with `lead.glance`, so both pick the same budget.
+A cap's figure is the one the daemon enforces. `BudgetService.list` computes it (`daemon/src/spend-count.ts`): what the host measured, plus what runs' tools reported, running ones included, each run only up to its share. `countedUsd` splits it into `hostUsd + reportedUsd + runningUsd = usedUsd`, and `spentSoFar` adds nothing to it, so the meter, the glance and this screen cannot differ from what pauses. `beyondUsd` (reported past runs' shares) is named beside it, with `reportedTotalUsd`, everything reported, which can pass the cap. `fullestUsdBudget` is shared with `lead.glance`, so both pick the same budget. `holds` says what the open spending pauses hold, and `holdWords` turns it into the meter's and this screen's line: "paused" only while something that was going waits.
+
+The "booked" figures in the chart and lists are the ledger's, in full: they are not clipped to shares.
 
 ## Rules it keeps
 

@@ -15,6 +15,7 @@ import {
 	sweepHere,
 	walkPhoneViews,
 } from "./peekSweep.ts";
+import { approveAsShown } from "./runChecks.ts";
 import { trpc } from "./server.ts";
 
 type ActionResult = { skip?: string } | undefined;
@@ -537,10 +538,7 @@ export function planActions(): Record<string, Action> {
 			const motion = await b.eval<boolean>(
 				"!window.matchMedia('(prefers-reduced-motion: reduce)').matches",
 			);
-			await trpc(ctx.base, "tasks.approve", {
-				project: ctx.project,
-				id: before[0],
-			});
+			await approveAsShown(ctx.base, ctx.project, before[0]);
 			let ring = false;
 			let landed = false;
 			let shot = false;

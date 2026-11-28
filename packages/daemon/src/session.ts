@@ -8,6 +8,7 @@ import {
 	sessions,
 } from "@mfw/db/schema";
 import { and, desc, eq, isNull } from "drizzle-orm";
+import { type Actor, type OwnerActor, requireOwner } from "./auth/actor.ts";
 import type { Logger } from "./log.ts";
 import type { RunRegistry, StepRow } from "./run-registry.ts";
 import type { TaskService } from "./task-service.ts";
@@ -82,6 +83,8 @@ export class SessionService {
 		opts: {
 			reuse?: { workspacePath: string; branch: string; baseSha?: string };
 			sessionId?: string;
+			by: OwnerActor;
+			overBudget?: boolean;
 		},
 	) => Promise<{ runId: string }>;
 
@@ -146,7 +149,12 @@ export class SessionService {
 	 * reusing the relevant workspace when there is one. Idempotent: an
 	 * already-opened session returns its existing run.
 	 */
-	async open(id: string): Promise<{ runId: string }> {
+	async open(
+		id: string,
+		opts: { by: Actor; overBudget?: boolean },
+	): Promise<{ runId: string }> {
+		// Only the owner opens a session.
+		const owner = requireOwner(opts.by);
 		const session = await this.get(id);
 		if (!session) throw new NotFoundError(`unknown session ${id}`);
 		if (session.openedRunId) return { runId: session.openedRunId };
@@ -169,6 +177,8 @@ export class SessionService {
 		const { runId } = await this.startSession(session.context, {
 			reuse,
 			sessionId: id,
+			by: owner,
+			...(opts.overBudget ? { overBudget: true } : {}),
 		});
 		await this.deps.handle.db
 			.update(sessions)

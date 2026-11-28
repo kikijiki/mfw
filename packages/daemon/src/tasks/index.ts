@@ -19,6 +19,7 @@ import type {
 } from "@mfw/board-core";
 import {
 	BoardStore,
+	DocumentNotFoundError,
 	HierarchyError,
 	KeyedLock,
 	MalformedDocumentError,
@@ -28,9 +29,14 @@ import {
 } from "@mfw/board-core";
 import type { TaskStatus } from "@mfw/core/types";
 import { parseStatusMap, type StatusMap } from "../board-status-map.ts";
+import type { CardSeal } from "../card-seal.ts";
+import { readCardSeal } from "../card-seal-read.ts";
+import { PLAIN } from "../lead/plain-errors.ts";
 import type { Logger } from "../log.ts";
+import { taskSubstance } from "../task-substance.ts";
+import { UnreadableCardError } from "../unreadable-card.ts";
 import { ACCEPTANCE_FIELD, toChecklist } from "./acceptance.ts";
-import { flatBoardError } from "./extras.ts";
+import { flatBoardError, readSpec } from "./extras.ts";
 import {
 	emptyRunState,
 	patchRunState,
@@ -40,9 +46,12 @@ import {
 } from "./run-state.ts";
 import {
 	dematerializeTaskFields,
+	InvalidCardError,
 	materializeTaskFrontmatter,
 	type ReopenCondition,
+	readsNoSource,
 	type TaskFrontmatter,
+	type VerificationPlan,
 } from "./types.ts";
 
 /**
@@ -58,7 +67,7 @@ import {
  * `board-core/src/store.ts`'s header comment).
  */
 
-export { TaskOwnershipHeldError };
+export { TaskOwnershipHeldError, UnreadableCardError };
 
 export class TaskConflict extends Error {
 	constructor(
@@ -70,28 +79,53 @@ export class TaskConflict extends Error {
 	}
 }
 
-export class MalformedTaskFileError extends Error {
+export class MalformedTaskFileError extends UnreadableCardError {
 	constructor(
-		readonly id: string,
+		id: string,
 		readonly path: string,
-		readonly reason: string,
+		reason: string,
 	) {
-		super(
+		super(id, reason);
+		this.message =
 			`task ${id} cannot be changed because ${path} is malformed: ${reason}. ` +
-				"Repair the task file on disk, then retry; its bytes were left unchanged.",
-		);
+			"Repair the task file on disk, then retry; its bytes were left unchanged.";
 		this.name = "MalformedTaskFileError";
 	}
 }
+
+/** A write to a task whose card is no longer on the board. */
+export class TaskGoneError extends Error {
+	constructor(readonly id: string) {
+		super(PLAIN.taskOffBoard);
+		this.name = "TaskGoneError";
+	}
+}
+
+/** What a read of a card can fail with that is the card's own doing. */
+const CARD_FILE_ERRORS: ReadonlySet<string> = new Set([
+	"EACCES",
+	"EPERM",
+	"EISDIR",
+	"ENOTDIR",
+	"ELOOP",
+	"ENAMETOOLONG",
+]);
+
+const messageOf = (e: unknown): string =>
+	e instanceof Error ? e.message : String(e);
 
 /** `@mfw/board-core`'s `MalformedDocumentError` carries no id (it only knows
  * the file path) — translate it to the daemon's own, id-carrying class at
  * every boundary a caller might be mid-mutation against a known task id. */
 function translateMalformed(e: unknown, id: string): never {
+	translateIfMalformed(e, id);
+	throw e;
+}
+
+function translateIfMalformed(e: unknown, id: string): void {
 	if (e instanceof MalformedDocumentError) {
 		throw new MalformedTaskFileError(id, e.path, e.reason);
 	}
-	throw e;
 }
 
 /** `MFW-12-slug` → `MFW-12`, for a malformed task whose frontmatter cannot be
@@ -201,9 +235,12 @@ export interface HierarchyProblem {
 }
 
 export interface ExternalChange {
-	kind: "created" | "edited" | "moved" | "deleted";
+	kind: "created" | "edited" | "moved" | "deleted" | "unreadable";
 	id: string;
 	title: string;
+	/** For `unreadable`: the card's file, and why it cannot be read. */
+	file?: string;
+	reason?: string;
 	from?: TaskStatus;
 	to?: TaskStatus;
 }
@@ -251,6 +288,8 @@ export interface TaskIndexDeps {
 	config: BoardConfig;
 	taskKey: string;
 	log: Logger;
+	/** Runs around every card the store writes (`CardLedger.aroundWrite`). */
+	aroundWrite?: (path: string, write: () => Promise<void>) => Promise<void>;
 }
 
 export class TaskIndex {
@@ -284,16 +323,21 @@ export class TaskIndex {
 	private readonly boardLock: KeyedLock;
 	private readonly index = new Map<string, TaskRecord>();
 	private readonly seen = new Map<string, string>(); // id -> hash
+	/** Cards the last load set aside, by id: not in the index and not deleted. */
+	private broken = new Map<string, { file: string; reason: string }>();
 	private suspicion: BoardSuspicion | null = null;
+	private readonly log: Logger;
 	private wiping = 0;
 
 	constructor(deps: TaskIndexDeps) {
 		this.config = deps.config;
+		this.log = deps.log;
 		this.root = deps.boardDir;
 		this.state = deps.stateDir;
 		this.taskKey = deps.taskKey;
-		this.board = new BoardStore(deps.boardDir, deps.config, {
+		this.board = new BoardStore(deps.boardDir, readsNoSource(deps.config), {
 			stateDir: join(deps.stateDir, ".board"),
+			aroundWrite: deps.aroundWrite,
 		});
 		this.boardLock = new KeyedLock(join(deps.stateDir, "locks"));
 		// Parsing here IS the attach check: a board whose statuses cannot be
@@ -315,6 +359,12 @@ export class TaskIndex {
 
 	get tasksDir(): string {
 		return join(this.root, "tasks");
+	}
+
+	/** The cards that are there and cannot be read, as of the last scan. They
+	 *  are on no list, so something has to say they exist. */
+	unreadableCards(): { id: string; file: string }[] {
+		return [...this.broken].map(([id, { file }]) => ({ id, file }));
 	}
 
 	get boardSuspicion(): BoardSuspicion | null {
@@ -395,12 +445,51 @@ export class TaskIndex {
 
 	/** Re-read one task fresh from disk (bypassing the in-memory index). */
 	private async reread(id: string): Promise<TaskRecord | undefined> {
-		const doc = await this.board.readDocument("task", id);
+		const doc = await this.readCard(id);
 		if (!doc) return undefined;
-		const rec = await this.toRecord(doc);
+		const rec = await this.asCard(id, () => this.toRecord(doc));
 		this.index.set(id, rec);
 		this.seen.set(id, doc.hash);
 		return rec;
+	}
+
+	/**
+	 * The card `id` as the disk has it, or null when there is none. Throws
+	 * `UnreadableCardError` for one that is there and cannot be read: board-core
+	 * answers null for a file it cannot open.
+	 */
+	private async readCard(id: string): Promise<BoardDocument | null> {
+		const doc = await this.asCard(id, () =>
+			this.board.readDocument("task", id),
+		);
+		if (doc) return doc;
+		const unreadable = (await this.board.unreadableEntries("task")).find(
+			(entry) => this.idOfCardPath(entry.path) === id,
+		);
+		if (unreadable) throw new UnreadableCardError(id, unreadable.reason);
+		return null;
+	}
+
+	/** `read`, with whatever is the card's own fault named as such. */
+	private async asCard<T>(id: string, read: () => Promise<T>): Promise<T> {
+		try {
+			return await read();
+		} catch (e) {
+			const code = (e as NodeJS.ErrnoException).code;
+			translateIfMalformed(e, id);
+			if (
+				e instanceof InvalidCardError ||
+				(code !== undefined && CARD_FILE_ERRORS.has(code))
+			)
+				throw new UnreadableCardError(id, messageOf(e));
+			throw e;
+		}
+	}
+
+	/** Refuses for a card that is there and cannot be read; a missing one passes. */
+	async assertReadable(id: string): Promise<void> {
+		const doc = await this.readCard(id);
+		if (doc) await this.asCard(id, () => this.toRecord(doc));
 	}
 
 	// --- load / refresh / circuit breaker ------------------------------------
@@ -438,6 +527,17 @@ export class TaskIndex {
 		const before = new Map(this.index);
 		const docs = await this.board.listDocuments("task");
 		const currentIds = new Set(docs.map((d) => d.id));
+		const issues = (await this.board.validate()).filter(
+			(issue) => issue.type === "task",
+		);
+		// Present and unreadable is not lost: the breaker counts it as found.
+		const unparsed = [
+			...issues
+				.filter((issue) => issue.kind === "document")
+				.map((issue) => ({ path: issue.path, reason: issue.message })),
+			...(await this.board.unreadableEntries("task")),
+		].map((entry) => ({ ...entry, id: this.idOfCardPath(entry.path) }));
+		for (const entry of unparsed) currentIds.add(entry.id);
 		const suspicion = this.assessScan(before, currentIds);
 		if (suspicion) {
 			report.suspended = suspicion;
@@ -446,9 +546,15 @@ export class TaskIndex {
 		}
 		this.suspicion = null;
 
-		for (const issue of await this.board.validate()) {
-			if (issue.type !== "task") continue;
+		for (const issue of issues) {
 			report.quarantined.push({ file: issue.path, reason: issue.message });
+		}
+
+		const broken = new Map<string, { file: string; reason: string }>();
+		for (const entry of unparsed) {
+			broken.set(entry.id, { file: entry.path, reason: entry.reason });
+			if (!report.quarantined.some((q) => q.file === entry.path))
+				report.quarantined.push({ file: entry.path, reason: entry.reason });
 		}
 
 		// Build the new index beside the live one and swap it in with no await
@@ -458,7 +564,16 @@ export class TaskIndex {
 		const nextIndex = new Map<string, TaskRecord>();
 		const nextSeen = new Map<string, string>();
 		for (const doc of docs) {
-			const rec = await this.toRecord(doc, { skipBumpCheck: true });
+			let rec: TaskRecord;
+			try {
+				rec = await this.toRecord(doc, { skipBumpCheck: true });
+			} catch (e) {
+				// One bad card is set aside; every other one still loads.
+				broken.set(doc.id, { file: doc.path, reason: messageOf(e) });
+				report.quarantined.push({ file: doc.path, reason: messageOf(e) });
+				nextSeen.set(doc.id, doc.hash);
+				continue;
+			}
 			nextIndex.set(doc.id, rec);
 			nextSeen.set(doc.id, doc.hash);
 			report.loaded++;
@@ -487,14 +602,35 @@ export class TaskIndex {
 				});
 			}
 		}
+		// A second file claiming a readable card's id does not make it unreadable.
+		for (const id of nextIndex.keys()) broken.delete(id);
+		for (const [id, card] of broken) {
+			if (this.broken.has(id)) continue;
+			report.changes.push({
+				kind: "unreadable",
+				id,
+				title: before.get(id)?.file.frontmatter.title ?? id,
+				...card,
+			});
+		}
+		this.broken = broken;
 		this.index.clear();
 		this.seen.clear();
 		for (const [id, rec] of nextIndex) this.index.set(id, rec);
 		for (const [id, hash] of nextSeen) this.seen.set(id, hash);
 		// After the swap: reopening rewrites a card through the live index.
-		for (const rec of nextIndex.values()) await this.finishReopen(rec);
+		for (const rec of nextIndex.values()) {
+			try {
+				await this.finishReopen(rec);
+			} catch (e) {
+				this.log.error(
+					{ err: e, taskId: rec.id },
+					"could not finish reopening a task",
+				);
+			}
+		}
 		for (const [id, prev] of before) {
-			if (!this.index.has(id)) {
+			if (!this.index.has(id) && !broken.has(id)) {
 				report.changes.push({
 					kind: "deleted",
 					id,
@@ -521,6 +657,14 @@ export class TaskIndex {
 		return report.changes;
 	}
 
+	/** The task id a card's file or directory is named for. */
+	private idOfCardPath(path: string): string {
+		const name = this.flatLayout
+			? basename(path, ".md")
+			: basename(dirname(path));
+		return idFromTaskDirName(this.taskKey, name) ?? name;
+	}
+
 	private async pruneOrphanState(): Promise<void> {
 		// Sidecars for a task no longer on the board are dead weight; drop them.
 		const { readdir } = await import("node:fs/promises");
@@ -533,7 +677,8 @@ export class TaskIndex {
 		for (const name of names) {
 			if (!name.endsWith(".json")) continue;
 			const id = name.replace(/\.run\.json$|\.json$/, "");
-			if (this.index.has(id)) continue;
+			// An unreadable card keeps its claim: it is still on the board.
+			if (this.index.has(id) || this.broken.has(id)) continue;
 			await rm(join(this.state, "state", "tasks", name), { force: true }).catch(
 				() => {},
 			);
@@ -602,6 +747,49 @@ export class TaskIndex {
 		);
 	}
 
+	/** Status, claim, card seal, substance and the task's own checks read from
+	 * disk (never the cache), or null: no such task. Which tasks are its
+	 * children comes from the index: a child made by hand counts from the next
+	 * scan. Throws for a plan that cannot be read, never reads it as none. */
+	async statusAndClaimNow(id: string): Promise<{
+		status: TaskStatus;
+		claimedByGroupId: string | null;
+		card: CardSeal | null;
+		substance: string;
+		verification: VerificationPlan | null;
+	} | null> {
+		const doc = await this.readCard(id);
+		if (!doc) return null;
+		const lease = await readLease(this.state, id);
+		return this.asCard(id, async () => {
+			// The whole card, as a load reads it: one the board cannot show is
+			// not one an approval may rest on.
+			const { verification } = materializeTaskFrontmatter(
+				doc.fields,
+				doc.id,
+				doc.rev,
+				this.statusMap,
+			);
+			return {
+				verification,
+				status: this.readStatus(doc.fields) as TaskStatus,
+				claimedByGroupId: lease.claimedByGroupId,
+				card: await readCardSeal(doc.path),
+				substance: taskSubstance({
+					title: String(doc.fields.title ?? ""),
+					body: doc.body,
+					criteria: criteriaOf(doc.fields),
+					spec: this.flatLayout ? "" : (await readSpec(dirname(doc.path))).body,
+					verification,
+					type: String(doc.fields.type ?? ""),
+					children: this.list()
+						.filter((r) => r.file.frontmatter.parent === id)
+						.map((r) => r.id),
+				}),
+			};
+		});
+	}
+
 	/**
 	 * Where a new task with no explicit status starts: `backlog`, or for a board
 	 * whose status map has no backlog column the nearest role it does declare,
@@ -662,7 +850,7 @@ export class TaskIndex {
 			workload_secret_grants: input.workloadSecretGrants ?? [],
 			require_review: input.requireReview ?? false,
 			created: now.toISOString(),
-			source: input.source ?? "human",
+			source: input.source ?? "unattributed",
 			split_from: input.splitFromId ?? null,
 			lifetime_def: input.lifetimeDefId ?? null,
 			blocked_reason: null,
@@ -762,6 +950,9 @@ export class TaskIndex {
 				return { fields: patchFields, body: draft.body.trim() };
 			});
 		} catch (e) {
+			if (e instanceof InvalidCardError)
+				throw new UnreadableCardError(id, e.message);
+			if (e instanceof DocumentNotFoundError) throw new TaskGoneError(id);
 			translateMalformed(e, id);
 		}
 		if (!result) {
@@ -842,7 +1033,11 @@ export class TaskIndex {
 		for (const doc of await this.board.listDocuments("task")) {
 			const by = doc.fields.created_by;
 			if (typeof by === "string" && by.startsWith(prefix)) {
-				out.push(await this.toRecord(doc));
+				try {
+					out.push(await this.toRecord(doc));
+				} catch (e) {
+					this.log.error({ err: e, taskId: doc.id }, "a card cannot be read");
+				}
 			}
 		}
 		return out;
@@ -1348,13 +1543,11 @@ export class TaskIndex {
 	private async wipeLocked(): Promise<string[]> {
 		for (const issue of await this.board.validate()) {
 			if (issue.type !== "task") continue;
-			// A flat task's file is the document itself; a directory-layout
-			// task's id is the name of the directory holding it.
-			const name = this.flatLayout
-				? basename(issue.path, ".md")
-				: basename(dirname(issue.path));
-			const id = idFromTaskDirName(this.taskKey, name) ?? name;
-			throw new MalformedTaskFileError(id, issue.path, issue.message);
+			throw new MalformedTaskFileError(
+				this.idOfCardPath(issue.path),
+				issue.path,
+				issue.message,
+			);
 		}
 		this.wiping++;
 		try {

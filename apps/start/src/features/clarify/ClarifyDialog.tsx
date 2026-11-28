@@ -15,7 +15,12 @@ import { AppLink } from "../../components/AppLink";
 import { Empty } from "../../components/Empty";
 import { ErrorState } from "../../components/ErrorState";
 import { LoadingRows } from "../../components/Loading";
+import {
+	askedByResult,
+	OverBudgetConfirm,
+} from "../../components/OverBudgetConfirm";
 import { Chip } from "../../components/Page";
+import { replanFailure } from "../../lib/holds";
 import { useGo } from "../../lib/nav";
 import { useToast } from "../../lib/toast";
 import type { RouterOutputs } from "../../lib/trpc";
@@ -140,6 +145,8 @@ function ClarifyForm({
 	const [continuationFailure, setContinuationFailure] = useState<string | null>(
 		null,
 	);
+	/** The re-plan waits for the owner's "Run anyway". */
+	const [askingOverBudget, setAskingOverBudget] = useState(false);
 	const [confirmingArchive, setConfirmingArchive] = useState(false);
 
 	const runId = clarification.runId;
@@ -203,17 +210,26 @@ function ClarifyForm({
 	const answer = useMutation(
 		trpc.clarify.answer.mutationOptions({
 			meta: { label: "Answer" },
-			onMutate: () => setContinuationFailure(null),
+			onMutate: () => {
+				setContinuationFailure(null);
+				setAskingOverBudget(false);
+			},
 			onSuccess: (result) => {
 				invalidate();
 				if (result.continuation.status === "failed") {
-					setContinuationFailure(result.continuation.message);
+					const said = replanFailure(result.continuation.reason);
+					setContinuationFailure(said);
+					// Not a failure to report: it is a question.
+					if (result.continuation.reason === "over_budget") {
+						setAskingOverBudget(true);
+						return;
+					}
 					toast({
 						tone: "error",
 						title: resumes
 							? "Answers saved; the agent did not resume"
 							: "Answers saved; expansion did not start",
-						description: result.continuation.message,
+						description: said,
 						duration: 0,
 					});
 					return;
@@ -354,12 +370,18 @@ function ClarifyForm({
 						color: "var(--mfw-warn)",
 					}}
 				>
-					<strong>Your answers are saved.</strong>{" "}
-					{resumes ? "The agent did not resume" : "Expansion did not start"}:{" "}
-					{continuationFailure}. Nothing needs to be retyped; use{" "}
+					{continuationFailure} Nothing needs to be retyped; use{" "}
 					{resumes ? "Answer and resume" : "Continue expansion"} to retry.
 				</div>
 			) : null}
+			<OverBudgetConfirm
+				start={askedByResult(askingOverBudget, {
+					variables: answer.variables,
+					isPending: answer.isPending,
+					mutate: answer.mutate,
+					reset: () => setAskingOverBudget(false),
+				})}
+			/>
 
 			{confirmingArchive ? (
 				<div

@@ -19,6 +19,8 @@ export type PreflightCode =
 	| "provider_held"
 	/** A resource budget the task depends on is exhausted (`budgets.ts`); waitingFor = [budget key]. */
 	| "budget_exhausted"
+	/** The owner paused the task, and the start is not the owner's; waitingFor = [task id]. */
+	| "task_paused"
 	/** Autonomous approval without a usable bwrap sandbox (missing, or isolation is `none`). */
 	| "sandbox_unavailable"
 	/** The sandbox exists but the minimal probe failed (`containment/minimal-probe.ts`). */

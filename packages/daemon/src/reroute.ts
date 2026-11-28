@@ -1,12 +1,19 @@
 import type { ProjectDbHandle } from "@mfw/db/client";
 import type { EventBus } from "@mfw/db/eventlog";
 import { ulid } from "@mfw/db/ids";
+import { type Actor, requireOwner } from "./auth/actor.ts";
 import { finishHumanOverride, recordHumanOverride } from "./human-override.ts";
 import type { RouteInput } from "./routing.ts";
 import type { GroupRunSpec, RunEngine } from "./run-engine.ts";
 import { TaskNotClaimableError } from "./run-engine.ts";
+import {
+	type HoldReaders,
+	stillHeldOn,
+	type TaskStillHeld,
+} from "./run-pause.ts";
 import type { RunRegistry } from "./run-registry.ts";
 import { CLAIM_HOLDING_RUN_STATES } from "./run-registry.ts";
+import type { StartedBy } from "./spend-gate.ts";
 
 /**
  * Reroute (U4-04): a person moves a run's work to another harness, model or
@@ -56,13 +63,25 @@ export interface RerouteInput {
 	brief?: string;
 	/** Why the person did this; recorded on the decision. */
 	reason?: string;
+	/** The owner's "Run anyway" past a spending limit. */
+	overBudget?: boolean;
+	/** Who asks. A reroute is the owner's. */
+	by: Actor;
 }
 
 export interface RerouteDeps {
 	handle: ProjectDbHandle;
 	bus: EventBus;
 	registry: Pick<RunRegistry, "get" | "getGroup">;
-	engine: Pick<RunEngine, "stop" | "startGroupRun">;
+	engine: Pick<
+		RunEngine,
+		| "stop"
+		| "startGroupRun"
+		| "assertSpendAllows"
+		| "resolveTaskExecutionTarget"
+	>;
+	/** The task's holds: a resume lifts the owner's own pause (`run-pause.ts`). */
+	holds: HoldReaders;
 	/** Ask the supervisor to finalize the stopped run promptly. */
 	wake?: () => void;
 	/** How long to wait for the stopped run to settle. Default 60s. */
@@ -76,12 +95,15 @@ export interface RerouteResult {
 	runId: string;
 	groupId: string;
 	decisionId: number;
+	/** After a resume: what still holds the task from starting by itself. */
+	stillHeld: TaskStillHeld[];
 }
 
 export async function rerouteRun(
 	deps: RerouteDeps,
 	input: RerouteInput,
 ): Promise<RerouteResult> {
+	const owner = requireOwner(input.by);
 	const run = await deps.registry.get(input.runId);
 	if (!run) throw new RerouteError("run_not_found", `no run '${input.runId}'`);
 	if (run.kind !== "task" || !run.taskId) {
@@ -137,6 +159,42 @@ export async function rerouteRun(
 			"Its task is no longer waiting on it. Open the task and start it again, or reopen it first, if more work is needed.",
 		);
 
+	const keepProvider = input.keepRoute ? (run.harness ?? run.providerId) : null;
+	const pick: NonNullable<GroupRunSpec["pick"]> = {
+		...(input.harness
+			? { provider: input.harness }
+			: keepProvider
+				? { provider: keepProvider }
+				: {}),
+		...(input.model
+			? { model: input.model }
+			: input.keepRoute
+				? { model: run.model }
+				: {}),
+		...(input.effort ? { effort: input.effort } : {}),
+		// A person's pick ranks above the task's own pin and the brain's routes.
+		overrideHumanPin: true,
+	};
+	const who: StartedBy = {
+		by: owner,
+		...(input.overBudget ? { overBudget: true } : {}),
+	};
+
+	// 0. a spending limit that would refuse the new run is said before the old
+	// one is stopped: a refusal, or a question, costs nothing.
+	await deps.engine.assertSpendAllows(
+		run.taskId,
+		{
+			pick,
+			target: await deps.engine.resolveTaskExecutionTarget(
+				run.taskId,
+				undefined,
+				input.target,
+			),
+		},
+		who,
+	);
+
 	// 1. stop, keeping the workspace.
 	if (await live(run.id)) {
 		await deps.engine.stop(run.id);
@@ -162,28 +220,13 @@ export async function rerouteRun(
 	// 2. the decision, before the effect, so the new run names it.
 	const newRunId = ulid();
 	const groupId = joining?.id ?? newRunId;
-	const keepProvider = input.keepRoute ? (run.harness ?? run.providerId) : null;
-	const pick: NonNullable<GroupRunSpec["pick"]> = {
-		...(input.harness
-			? { provider: input.harness }
-			: keepProvider
-				? { provider: keepProvider }
-				: {}),
-		...(input.model
-			? { model: input.model }
-			: input.keepRoute
-				? { model: run.model }
-				: {}),
-		...(input.effort ? { effort: input.effort } : {}),
-		// A person's pick ranks above the task's own pin and the brain's routes.
-		overrideHumanPin: true,
-	};
 	const reason =
 		input.reason?.trim() ||
 		(input.keepRoute
 			? `resumed ${run.id} on its own route`
 			: `rerouted ${run.id} from ${run.harness ?? run.providerId ?? "?"}:${run.model}`);
 	const decisionId = await recordHumanOverride(deps, {
+		by: owner,
 		action: input.keepRoute ? "resume" : "reroute",
 		taskId: run.taskId,
 		subjectRunId: run.id,
@@ -210,6 +253,7 @@ export async function rerouteRun(
 		role: joining ? "attempt" : "implement",
 		decisionId,
 		originRef: "human:ui",
+		who,
 		brief:
 			input.brief?.trim() ||
 			`A person moved this work from ${run.harness ?? run.providerId ?? "another harness"}:${run.model} to a new route. Continue in the existing workspace; do not start over.`,
@@ -233,5 +277,23 @@ export async function rerouteRun(
 		ok: true,
 		result: { runId: newRunId, groupId, stopped: run.id },
 	});
-	return { stoppedRunId: run.id, runId: newRunId, groupId, decisionId };
+	// A resume lifts the owner's pause of the task, and only once the run is
+	// going: a resume that failed leaves the task as it was, held.
+	let stillHeld: TaskStillHeld[] = [];
+	if (input.keepRoute) {
+		await deps.holds.executor.setHumanHolds({
+			taskIds: [run.taskId],
+			paused: false,
+			reason: `resumed ${run.id}`,
+			decisionId,
+		});
+		stillHeld = await stillHeldOn(deps.holds, [run.taskId]);
+	}
+	return {
+		stoppedRunId: run.id,
+		runId: newRunId,
+		groupId,
+		decisionId,
+		stillHeld,
+	};
 }

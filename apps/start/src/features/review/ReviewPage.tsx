@@ -1,13 +1,10 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
 	ArrowLeft,
-	Check,
 	CircleCheck,
 	CircleX,
 	FileDiff,
-	GitMerge,
 	ScrollText,
-	ThumbsDown,
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 
@@ -31,12 +28,16 @@ import { LoadingRows } from "../../components/Loading";
 import { Chip, Field, Page, PageHeader, Panel } from "../../components/Page";
 import { useKeyBindings } from "../../lib/keyboard";
 import { useGo, useWideViewport } from "../../lib/nav";
+import { shown } from "../../lib/shownData";
 import { useToast } from "../../lib/toast";
 import type { RouterOutputs } from "../../lib/trpc";
 import { useTRPC } from "../../lib/trpc";
 import { href } from "../../routes";
+import { ChangedChecks, LandingChecksPanel } from "./CheckPlanPanel";
+import { CANCELS_HINT, DecisionBar, decisionFor } from "./DecisionBar";
 import { DiffView } from "./DiffView";
 import { nextAfterDecision, reviewQueue, stepReview } from "./navigation";
+import { ReviewTitle } from "./ReviewTitle";
 import { VerdictChip, VerdictHistory } from "./VerdictHistory";
 
 /**
@@ -48,6 +49,7 @@ import { VerdictChip, VerdictHistory } from "./VerdictHistory";
 const MIN_REASON = 10;
 
 const REVIEW_CAUSE_LABEL = {
+	checks_changed: "The checks changed: your approval is needed",
 	critic_flagged: "Assisted review flagged concerns",
 	critic_unavailable: "Assisted review could not decide",
 	human_required: "Human review required by policy",
@@ -56,6 +58,7 @@ const REVIEW_CAUSE_LABEL = {
 	reviewer_not_independent: "No reviewer independent of the worker",
 	reviewer_modified_checkout:
 		"Reviewer edited the work; its verdict was discarded",
+	spending_limit: "Review not run: spending limit",
 } as const;
 
 /**
@@ -90,7 +93,8 @@ export function ReviewPage({
 	const queryClient = useQueryClient();
 	const go = useGo();
 	const { toast } = useToast();
-	const wide = useWideViewport() && !embedded;
+	const wideViewport = useWideViewport();
+	const wide = wideViewport && !embedded;
 
 	const bundle = useQuery(trpc.review.bundle.queryOptions({ project, taskId }));
 	const comments = useQuery(
@@ -99,12 +103,15 @@ export function ReviewPage({
 	const task = useQuery(trpc.tasks.get.queryOptions({ project, id: taskId }));
 	const inbox = useQuery(trpc.inbox.list.queryOptions());
 	const [rejectOpen, setRejectOpen] = useState(false);
+	/** The hash of the checks whose end has been on this screen. */
+	const [seenChecks, setSeenChecks] = useState<string | null>(null);
 
-	// Decidable only in `review` with no merge in flight. `mergeJob` is set from
-	// approve until the branch lands or parks (the task stays in `review` meanwhile).
-	const mergeJob = bundle.data?.mergeJob ?? null;
-	const readOnly =
-		(task.data ? task.data.status !== "review" : false) || Boolean(mergeJob);
+	// What can still be decided: nothing once the work is landing or has
+	// landed; while an approval waits, only taking it back.
+	const decision = decisionFor(
+		task.data?.status,
+		bundle.data?.mergeJob ?? null,
+	);
 
 	const files = useMemo(() => bundle.data?.files ?? [], [bundle.data]);
 	const activeFile =
@@ -154,6 +161,11 @@ export function ReviewPage({
 		return previous;
 	};
 
+	const refreshDecision = () =>
+		queryClient.invalidateQueries(
+			trpc.review.bundle.queryFilter({ project, taskId }),
+		);
+
 	const approve = useMutation(
 		trpc.tasks.approve.mutationOptions({
 			meta: { label: "Approve" },
@@ -165,15 +177,9 @@ export function ReviewPage({
 				if (ctx?.previous)
 					queryClient.setQueryData(trpc.inbox.list.queryKey(), ctx.previous);
 			},
-			onSuccess: () => {
-				toast({
-					tone: "success",
-					title: "Approved, merging",
-					description:
-						"The branch is queued behind the merge lock. A failure comes back as an inbox item.",
-				});
-				afterDecision();
-			},
+			// No toast: whether it is waiting, paused, landed or withdrawn is the
+			// decision bar's to say, from the job as it is now.
+			onSuccess: () => afterDecision(),
 			onSettled: () => {
 				void queryClient.invalidateQueries(trpc.inbox.list.queryFilter());
 				void queryClient.invalidateQueries(
@@ -182,6 +188,8 @@ export function ReviewPage({
 				void queryClient.invalidateQueries(
 					trpc.tasks.list.queryFilter({ project }),
 				);
+				// What can still be decided, without waiting for the live channel.
+				void refreshDecision();
 			},
 		}),
 	);
@@ -236,6 +244,7 @@ export function ReviewPage({
 				void queryClient.invalidateQueries(
 					trpc.tasks.get.queryFilter({ project, id: taskId }),
 				);
+				void refreshDecision();
 			},
 		}),
 	);
@@ -340,6 +349,11 @@ export function ReviewPage({
 		}),
 	);
 
+	// Shown only while there is still something to decide about it.
+	const plan = bundle.data?.checkPlan;
+	const changedPlan = decision.approve === "on" && plan?.changed ? plan : null;
+	const unread = changedPlan !== null && seenChecks !== changedPlan.hash;
+
 	const fileIndex = files.findIndex((f) => f.path === activeFile?.path);
 
 	useKeyBindings([
@@ -347,14 +361,18 @@ export function ReviewPage({
 			key: "a",
 			label: "Approve & merge",
 			group: "Review",
-			enabled: !readOnly && !approve.isPending && !rejectOpen,
-			run: () => approve.mutate({ project, id: taskId }),
+			enabled:
+				decision.approve === "on" &&
+				!approve.isPending &&
+				!rejectOpen &&
+				!unread,
+			run: () => approveShown(),
 		},
 		{
 			key: "r",
 			label: "Reject…",
 			group: "Review",
-			enabled: !readOnly && !rejectOpen,
+			enabled: decision.reject === "on" && !rejectOpen,
 			run: () => setRejectOpen(true),
 		},
 		{
@@ -396,93 +414,112 @@ export function ReviewPage({
 		},
 	]);
 
+	/** Approving names the checks on screen: moved since, and it is refused. */
+	const approveShown = () => {
+		const checksHash = bundle.data?.checkPlan?.hash;
+		approve.mutate({
+			project,
+			id: taskId,
+			...(checksHash ? { checksHash } : {}),
+		});
+	};
+
 	const run = bundle.data?.run ?? null;
 	const usage = run?.usage ?? null;
 
+	// On a phone the sheet leaves little room, and its own header already names
+	// the task: while there are checks to read before approving, they get it.
+	const checksFirst = embedded && !wideViewport && changedPlan !== null;
+
 	return (
 		<Page className="h-full">
-			<PageHeader
-				back={
-					embedded ? undefined : (
-						<Button size="xs" variant="ghost" asChild>
-							<AppLink to={href.board(project)}>
-								<ArrowLeft aria-hidden />
-								Board
-								{position >= 0 ? ` (${position + 1} of ${queue.length})` : ""}
-							</AppLink>
-						</Button>
-					)
-				}
-				title={
-					<span className="flex flex-wrap items-baseline gap-2">
-						<Mono value={taskId} />
-						<span>{task.data?.title ?? ""}</span>
-						{bundle.data?.reviewCause ? (
-							<Chip tone="warn">
-								{REVIEW_CAUSE_LABEL[bundle.data.reviewCause]}
-							</Chip>
-						) : null}
-					</span>
-				}
-				meta={
-					run ? (
+			{checksFirst ? null : (
+				<PageHeader
+					back={
+						embedded ? undefined : (
+							<Button size="xs" variant="ghost" asChild>
+								<AppLink to={href.board(project)}>
+									<ArrowLeft aria-hidden />
+									Board
+									{position >= 0 ? ` (${position + 1} of ${queue.length})` : ""}
+								</AppLink>
+							</Button>
+						)
+					}
+					title={
+						<span className="flex flex-wrap items-baseline gap-2">
+							<Mono value={taskId} />
+							<ReviewTitle title={task.data?.title ?? ""} />
+							{bundle.data?.reviewCause ? (
+								<Chip tone="warn">
+									{REVIEW_CAUSE_LABEL[bundle.data.reviewCause]}
+								</Chip>
+							) : null}
+						</span>
+					}
+					meta={
+						run ? (
+							<>
+								<span>attempt {run.attempt}</span>
+								<span>{run.model}</span>
+								<Duration ms={run.durationMs} />
+								<Cost usd={usage?.costUsd ?? null} />
+								{usage?.inputTokens != null || usage?.outputTokens != null ? (
+									<Tokens
+										count={(usage.inputTokens ?? 0) + (usage.outputTokens ?? 0)}
+									/>
+								) : null}
+								{bundle.data?.branch ? (
+									<AppLink
+										to={href.repoBranch(project, bundle.data.branch)}
+										className="mfw-num"
+										title="Open this branch in the repo view"
+									>
+										{shown(bundle.data.branch)}
+										{bundle.data.target
+											? ` → ${shown(bundle.data.target)}`
+											: ""}
+									</AppLink>
+								) : null}
+							</>
+						) : null
+					}
+					actions={
 						<>
-							<span>attempt {run.attempt}</span>
-							<span>{run.model}</span>
-							<Duration ms={run.durationMs} />
-							<Cost usd={usage?.costUsd ?? null} />
-							{usage?.inputTokens != null || usage?.outputTokens != null ? (
-								<Tokens
-									count={(usage.inputTokens ?? 0) + (usage.outputTokens ?? 0)}
-								/>
+							{embedded ? null : (
+								<Button size="sm" variant="ghost" asChild>
+									<AppLink to={href.task(project, taskId)}>Task</AppLink>
+								</Button>
+							)}
+							{run ? (
+								<Button size="sm" variant="ghost" asChild>
+									<AppLink to={href.run(project, run.runId)}>
+										<ScrollText aria-hidden /> Transcript
+									</AppLink>
+								</Button>
 							) : null}
-							{bundle.data?.branch ? (
-								<AppLink
-									to={href.repoBranch(project, bundle.data.branch)}
-									className="mfw-num"
-									title="Open this branch in the repo view"
-								>
-									{bundle.data.branch} → integration
-								</AppLink>
-							) : null}
+							<Button
+								size="sm"
+								variant="outline"
+								title="Previous task in the review queue ([)"
+								aria-label="Previous task in the review queue"
+								onClick={() => goToQueue(-1)}
+							>
+								[
+							</Button>
+							<Button
+								size="sm"
+								variant="outline"
+								title="Next task in the review queue (])"
+								aria-label="Next task in the review queue"
+								onClick={() => goToQueue(1)}
+							>
+								]
+							</Button>
 						</>
-					) : null
-				}
-				actions={
-					<>
-						{embedded ? null : (
-							<Button size="sm" variant="ghost" asChild>
-								<AppLink to={href.task(project, taskId)}>Task</AppLink>
-							</Button>
-						)}
-						{run ? (
-							<Button size="sm" variant="ghost" asChild>
-								<AppLink to={href.run(project, run.runId)}>
-									<ScrollText aria-hidden /> Transcript
-								</AppLink>
-							</Button>
-						) : null}
-						<Button
-							size="sm"
-							variant="outline"
-							title="Previous task in the review queue ([)"
-							aria-label="Previous task in the review queue"
-							onClick={() => goToQueue(-1)}
-						>
-							[
-						</Button>
-						<Button
-							size="sm"
-							variant="outline"
-							title="Next task in the review queue (])"
-							aria-label="Next task in the review queue"
-							onClick={() => goToQueue(1)}
-						>
-							]
-						</Button>
-					</>
-				}
-			/>
+					}
+				/>
+			)}
 
 			{bundle.isLoading ? (
 				<div className="p-3">
@@ -503,79 +540,90 @@ export function ReviewPage({
 					description="No changes are available for this task."
 				/>
 			) : (
-				<div className="flex min-h-0 flex-1 flex-col gap-3 overflow-auto p-3 lg:flex-row">
-					<FileList
-						files={files}
-						active={activeFile?.path}
-						onSelect={onSelectFile}
-						comments={comments.data ?? []}
-						wide={wide}
-					/>
+				<div className="flex min-h-0 flex-1 flex-col gap-3 overflow-auto p-3">
+					{/* Above the diff: on a phone the side panels are below it. */}
+					{changedPlan ? (
+						<ChangedChecks
+							plan={changedPlan}
+							onSeen={() => setSeenChecks(changedPlan.hash)}
+						/>
+					) : null}
+					<div className="flex flex-1 shrink-0 flex-col gap-3 lg:flex-row">
+						<FileList
+							files={files}
+							active={activeFile?.path}
+							onSelect={onSelectFile}
+							comments={comments.data ?? []}
+							wide={wide}
+						/>
 
-					<div className="min-w-0 flex-1">
-						{activeFile ? (
-							<DiffView
-								key={activeFile.path}
-								file={activeFile}
-								comments={fileComments}
-								unified={!wide}
-								adding={addComment.isPending}
-								onAdd={({ line, side, body }) =>
-									addComment.mutate({
-										project,
-										taskId,
-										file: activeFile.path,
-										line,
-										side,
-										body,
-									})
-								}
-								onResolve={(id, resolved) =>
-									resolveComment.mutate({ project, id, resolved })
-								}
-								onRemove={(id) => removeComment.mutate({ project, id })}
-							/>
-						) : (
-							<Empty title="No files changed." reason="none" />
-						)}
-						{bundle.data.truncated ? (
-							<p className="mt-2" style={{ color: "var(--mfw-warn)" }}>
-								This diff was truncated: the branch touches more files than the
-								review bundle carries. Inspect the branch directly before
-								approving.
-							</p>
-						) : null}
+						<div className="min-w-0 flex-1">
+							{activeFile ? (
+								<DiffView
+									key={activeFile.path}
+									file={activeFile}
+									comments={fileComments}
+									unified={!wide}
+									adding={addComment.isPending}
+									onAdd={({ line, side, body }) =>
+										addComment.mutate({
+											project,
+											taskId,
+											file: activeFile.path,
+											line,
+											side,
+											body,
+										})
+									}
+									onResolve={(id, resolved) =>
+										resolveComment.mutate({ project, id, resolved })
+									}
+									onRemove={(id) => removeComment.mutate({ project, id })}
+								/>
+							) : (
+								<Empty title="No files changed." reason="none" />
+							)}
+							{bundle.data.truncated ? (
+								<p className="mt-2" style={{ color: "var(--mfw-warn)" }}>
+									This diff was truncated: the branch touches more files than
+									the review bundle carries. Inspect the branch directly before
+									approving.
+								</p>
+							) : null}
+						</div>
+
+						<Verdict
+							project={project}
+							taskId={taskId}
+							acceptanceCriteria={bundle.data.acceptanceCriteria}
+							checks={bundle.data.checks}
+							checkPlan={bundle.data.checkPlan ?? null}
+							acceptance={bundle.data.acceptance}
+							scope={bundle.data.scope}
+							review={bundle.data.review}
+							runId={run?.runId ?? null}
+						/>
 					</div>
-
-					<Verdict
-						project={project}
-						taskId={taskId}
-						acceptanceCriteria={bundle.data.acceptanceCriteria}
-						checks={bundle.data.checks}
-						acceptance={bundle.data.acceptance}
-						scope={bundle.data.scope}
-						review={bundle.data.review}
-						runId={run?.runId ?? null}
-					/>
 				</div>
 			)}
 
-			{readOnly ? (
-				<ReadOnlyBar
-					status={task.data?.status}
-					mergeJob={mergeJob}
-					total={(comments.data ?? []).length}
-				/>
-			) : (
-				<ActionBar
-					unresolved={unresolved.length}
-					total={(comments.data ?? []).length}
-					approving={approve.isPending}
-					disabled={!bundle.data?.branch}
-					onApprove={() => approve.mutate({ project, id: taskId })}
-					onReject={() => setRejectOpen(true)}
-				/>
-			)}
+			<DecisionBar
+				decision={decision}
+				unresolved={unresolved.length}
+				total={(comments.data ?? []).length}
+				approving={approve.isPending}
+				disabled={!bundle.data?.branch}
+				checks={
+					changedPlan === null
+						? null
+						: changedPlan.since === "never"
+							? "unaccepted"
+							: "changed"
+				}
+				unread={unread}
+				onApprove={approveShown}
+				onReject={() => setRejectOpen(true)}
+			/>
 
 			<RejectDialog
 				open={rejectOpen}
@@ -583,6 +631,7 @@ export function ReviewPage({
 				project={project}
 				taskId={taskId}
 				pending={reject.isPending}
+				cancelsMerge={decision.hint !== null}
 				onSubmit={(reason) => reject.mutate({ project, id: taskId, reason })}
 			/>
 		</Page>
@@ -618,12 +667,12 @@ function FileList({
 						borderRadius: "var(--mfw-radius-sm)",
 						color: "var(--mfw-fg)",
 					}}
-					value={active ?? ""}
-					onChange={(e) => onSelect(e.target.value)}
+					value={encodeURIComponent(active ?? "")}
+					onChange={(e) => onSelect(decodeURIComponent(e.target.value))}
 				>
 					{files.map((f) => (
-						<option key={f.path} value={f.path}>
-							{f.path} ({f.status})
+						<option key={f.path} value={encodeURIComponent(f.path)}>
+							{shown(f.path)} ({f.status})
 						</option>
 					))}
 				</select>
@@ -669,11 +718,11 @@ function FileList({
 								/>
 								<TipSpan
 									className="mfw-num min-w-0 flex-1 truncate"
-									tip={`${f.path} (${f.status})`}
+									tip={shown(`${f.path} (${f.status})`)}
 									clipped
 									dir="rtl"
 								>
-									{f.path}
+									{shown(f.path)}
 								</TipSpan>
 								{open > 0 ? <Chip tone="accent">{open}</Chip> : null}
 							</button>
@@ -690,6 +739,7 @@ function Verdict({
 	taskId,
 	acceptanceCriteria,
 	checks,
+	checkPlan,
 	acceptance,
 	scope,
 	review,
@@ -699,6 +749,7 @@ function Verdict({
 	taskId: string;
 	acceptanceCriteria: RouterOutputs["review"]["bundle"]["acceptanceCriteria"];
 	checks: RouterOutputs["review"]["bundle"]["checks"];
+	checkPlan: RouterOutputs["review"]["bundle"]["checkPlan"];
 	acceptance: RouterOutputs["review"]["bundle"]["acceptance"];
 	scope: RouterOutputs["review"]["bundle"]["scope"];
 	review: RouterOutputs["review"]["bundle"]["review"];
@@ -790,23 +841,26 @@ function Verdict({
 			{scope && scope.outside.length > 0 ? (
 				<Panel title="Changed outside declared scope">
 					<p style={{ color: "var(--mfw-fg-muted)" }}>
-						Declared: <span className="mfw-num">{scope.owns.join(", ")}</span>
+						Declared:{" "}
+						<span className="mfw-num">{shown(scope.owns.join(", "))}</span>
 					</p>
 					<ul className="mt-1 flex flex-col gap-0.5">
 						{scope.outside.map((path) => (
 							<TipLi
 								key={path}
 								className="mfw-num min-w-0 truncate"
-								tip={path}
+								tip={shown(path)}
 								clipped
 								style={{ color: "var(--mfw-warn)" }}
 							>
-								{path}
+								{shown(path)}
 							</TipLi>
 						))}
 					</ul>
 				</Panel>
 			) : null}
+
+			{checkPlan ? <LandingChecksPanel plan={checkPlan} /> : null}
 
 			<Panel title="Verification checks">
 				{checks.length === 0 ? (
@@ -831,7 +885,9 @@ function Verdict({
 											style={{ color: "var(--mfw-critical)" }}
 										/>
 									)}
-									<span className="mfw-num min-w-0 truncate">{c.name}</span>
+									<span className="mfw-num min-w-0 truncate">
+										{shown(c.name)}
+									</span>
 								</span>
 								{c.detail ? (
 									<pre
@@ -970,138 +1026,16 @@ function ReportBody({ report }: { report: Record<string, unknown> }) {
 	);
 }
 
-/** Sticky on phone, where it is the only thing that has to stay reachable. */
-function ActionBar({
-	unresolved,
-	total,
-	approving,
-	disabled,
-	onApprove,
-	onReject,
-}: {
-	unresolved: number;
-	total: number;
-	approving: boolean;
-	disabled: boolean;
-	onApprove: () => void;
-	onReject: () => void;
-}) {
-	return (
-		<div
-			className="sticky bottom-0 flex flex-wrap items-center gap-2 border-t px-3 py-2"
-			style={{
-				borderColor: "var(--mfw-border)",
-				background: "var(--mfw-bg-subtle)",
-			}}
-		>
-			<span style={{ color: "var(--mfw-fg-muted)" }}>
-				{total} comment{total === 1 ? "" : "s"}
-				{unresolved > 0 ? ` (${unresolved} unresolved)` : ""}
-			</span>
-			<span className="flex-1" />
-			<Button
-				className="min-h-9 flex-1 sm:flex-none"
-				variant="outline"
-				disabled={disabled}
-				onClick={onReject}
-			>
-				<ThumbsDown aria-hidden /> Reject… <Kbd>r</Kbd>
-			</Button>
-			<Button
-				className="min-h-9 flex-1 sm:flex-none"
-				disabled={disabled || approving}
-				onClick={onApprove}
-			>
-				<Check aria-hidden />
-				{approving ? "Approving…" : "Approve & merge"} <Kbd>a</Kbd>
-			</Button>
-		</div>
-	);
-}
-
-/** What each in-flight merge state means to someone deciding whether to wait. */
-const MERGE_STATE_LABEL: Record<string, string> = {
-	queued: "queued behind the merge lock",
-	merging: "merging",
-	rebasing: "rebasing onto the target branch",
-	reverifying: "re-verifying after rebase",
-};
-
-/** Replaces the ActionBar when nothing is left to decide: task left `review`, or its branch is queued or mid-merge. */
-function ReadOnlyBar({
-	status,
-	mergeJob,
-	total,
-}: {
-	status: string | undefined;
-	mergeJob: RouterOutputs["review"]["bundle"]["mergeJob"];
-	total: number;
-}) {
-	const message = mergeJob
-		? mergeJob.paused
-			? "Approved, but the merge queue is paused (main is red). Still queued behind the lock."
-			: `Approved: ${MERGE_STATE_LABEL[mergeJob.state] ?? mergeJob.state}.`
-		: status === "done"
-			? "Already merged. Read only."
-			: `No longer awaiting review (status: ${status ?? "unknown"}). Read only.`;
-
-	return (
-		<div
-			className="sticky bottom-0 flex flex-wrap items-center gap-2 border-t px-3 py-2"
-			style={{
-				borderColor: "var(--mfw-border)",
-				background: "var(--mfw-bg-subtle)",
-			}}
-		>
-			{mergeJob ? (
-				<GitMerge
-					aria-hidden
-					className="size-4 shrink-0"
-					style={{
-						color: mergeJob.paused ? "var(--mfw-warn)" : "var(--mfw-fg-muted)",
-					}}
-				/>
-			) : (
-				<CircleCheck
-					aria-hidden
-					className="size-4 shrink-0"
-					style={{ color: "var(--mfw-ok)" }}
-				/>
-			)}
-			<span style={{ color: "var(--mfw-fg-muted)" }}>{message}</span>
-			<span className="flex-1" />
-			<span style={{ color: "var(--mfw-fg-faint)" }}>
-				{total} comment{total === 1 ? "" : "s"}
-			</span>
-		</div>
-	);
-}
-
-function Kbd({ children }: { children: string }) {
-	return (
-		<span
-			aria-hidden
-			className="mfw-num ml-1 border px-1"
-			style={{
-				borderColor: "var(--mfw-border)",
-				borderRadius: "var(--mfw-radius-sm)",
-				fontSize: "var(--mfw-text-2xs)",
-				opacity: 0.7,
-			}}
-		>
-			{children}
-		</span>
-	);
-}
-
 function RejectDialog({
 	open,
 	onOpenChange,
 	project,
 	taskId,
 	pending,
+	cancelsMerge,
 	onSubmit,
 }: {
+	cancelsMerge: boolean;
 	open: boolean;
 	onOpenChange: (open: boolean) => void;
 	project: string;
@@ -1138,6 +1072,7 @@ function RejectDialog({
 							The task returns to <strong>ready</strong> and the next attempt is
 							told why. A reason is required, it is the only thing that makes
 							the retry different from the last one.
+							{cancelsMerge ? ` ${CANCELS_HINT}.` : null}
 						</div>
 					</DialogDescription>
 				</DialogHeader>

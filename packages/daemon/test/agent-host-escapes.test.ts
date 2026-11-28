@@ -2,8 +2,8 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { AgentHost } from "../src/agent-host.ts";
 import { runProc } from "../src/proc.ts";
+import { PermittedAgentHost } from "./support/launch-permit.ts";
 import { sandboxedSpec } from "./support/sandboxed-launch.ts";
 import { TEST_TMUX_SOCKET } from "./support/tmux-test-socket.ts";
 
@@ -61,7 +61,7 @@ describe("G3: agent-writable startup files do not run on the host", () => {
 		await writeFile(driverScript, "process.exit(0);");
 		const savedHome = process.env.HOME;
 		process.env.HOME = home;
-		const host = new AgentHost();
+		const host = new PermittedAgentHost();
 		try {
 			// no server may be running, so this launch starts it (and reads its config)
 			await runProc(["tmux", "-L", TEST_TMUX_SOCKET, "kill-server"], {

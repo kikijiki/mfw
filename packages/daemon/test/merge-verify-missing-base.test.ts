@@ -3,11 +3,12 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ulid } from "@mfw/db/ids";
-import { runs } from "@mfw/db/schema";
+import { engineKv, runs } from "@mfw/db/schema";
 import { boot } from "../src/boot.ts";
 import { loadConfig, toBootProjects } from "../src/config.ts";
 import { git, gitOk } from "../src/git.ts";
 import { silentLogger } from "../src/log.ts";
+import { runChecksKey } from "../src/run-checks.ts";
 
 /**
  * Wave 2 exit review, m1: verifying the merge commit answered "passed" when
@@ -48,14 +49,19 @@ test("a merge whose run has no base commit is not verified, so it does not land"
 		const svc = orch.list()[0];
 		if (!svc) throw new Error("no project");
 		const before = await gitOk(["rev-parse", "refs/heads/main"], root);
-		const task = await svc.tasks.create({
-			title: "t",
-			status: "ready",
-			verification: {
-				verifier: "deterministic",
-				checks: [{ run: "true", expect_exit: 0 }],
+		// A project and a task whose checks the owner accepts.
+		await svc.mergeQueue.ownerAcceptsProjectChecks();
+		const task = await svc.tasks.create(
+			{
+				title: "t",
+				status: "ready",
+				verification: {
+					verifier: "deterministic",
+					checks: [{ run: "true", expect_exit: 0 }],
+				},
 			},
-		});
+			{ by: "owner" },
+		);
 		const runId = ulid();
 		await svc.handle.db.insert(runs).values({
 			id: runId,
@@ -68,6 +74,17 @@ test("a merge whose run has no base commit is not verified, so it does not land"
 			integrationBranch: "main",
 			startedAt: new Date(),
 		});
+		// Inserted by hand, so given the record a started run has.
+		const starting = await svc.mergeQueue.startingChecks(task.id);
+		await svc.handle.withTx((tx) =>
+			tx.insert(engineKv).values({
+				key: runChecksKey(runId),
+				value: starting as unknown as Record<string, unknown>,
+				updatedAt: new Date(),
+			}),
+		);
+		// An automatic merge travels with the run's claim on its task.
+		await svc.tasks.reclaimForRetry(task.id, runId);
 		await svc.mergeQueue.enqueue({
 			runId,
 			taskId: task.id,

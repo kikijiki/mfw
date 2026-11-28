@@ -43,7 +43,16 @@ const VIEW_MODEL_FILES = [
 	"lead/task-source.ts",
 ].map((f) => join(ROOT, "packages/daemon/src", f));
 
-const WORD = new RegExp(`\\b(${STRONG_WORDS.join("|")})\\b`, "i");
+/**
+ * Of the free-text guard's wider list, the words no UI string uses today, so a
+ * label cannot start to. The others ("completed", "finished", "landed",
+ * "released", "accepted", ...) name run states and actions in hundreds of
+ * honest places; on text someone else wrote, the guard itself marks them
+ * (`claims-words.test.ts`).
+ */
+const UNUSED_CLAIMS = ["shipped", "published", "successful"];
+const SCANNED = [...STRONG_WORDS, ...UNUSED_CLAIMS];
+const WORD = new RegExp(`\\b(${SCANNED.join("|")})\\b`, "i");
 // A negation is the opposite of a claim: "not verified" asserts nothing strong.
 const NEGATED =
 	/\b(not|never|un|no|cannot be|could not be|nothing is|isn't|without)\s+(\w+\s+)?(verified|merged|deployed|healthy|passing|fixed)\b/i;
@@ -114,9 +123,13 @@ const ALLOWED: Record<string, [number, string]> = {
 		"negated: 'not verified'",
 	],
 	// Host-observed: the value is read from a host record, not from run state.
-	"apps/start/src/features/review/ReviewPage.tsx": [
+	"apps/start/src/features/review/CheckPlanPanel.tsx": [
+		4,
+		"the changed-checks heading and column title for `since: verified`, which the daemon says only when the run's record holds a passing verification, the record's key in the column titles and the comparison that picks the heading",
+	],
+	"apps/start/src/features/review/DecisionBar.tsx": [
 		1,
-		"'Already merged' is read from git, not from a run state",
+		"compares the merge job's state, a host record, to its 'merged' value; never drawn",
 	],
 	"apps/start/src/features/repo/branches.tsx": [
 		2,
@@ -152,8 +165,8 @@ const ALLOWED: Record<string, [number, string]> = {
 		"'merged' is the digest's kind id for merge.completed events (history.ts), an enum value never drawn as a label",
 	],
 	"packages/daemon/src/lead/since.ts": [
-		3,
-		"'merged' is the digest's kind id for merge.completed events, used as a key and a switch case; the sentences say 'landed on main'",
+		4,
+		"'merged' is the digest's kind id for merge.completed events, used as a key, a comparison and a switch case; the sentences say 'landed on' the recorded target",
 	],
 	"packages/daemon/src/history.ts": [
 		3,
@@ -200,6 +213,7 @@ function literalHits(source: string): string[] {
 describe("strong-word status labels come from the claim guard", () => {
 	test("the scanner sees a strong word and ignores css and negations", () => {
 		expect(literalHits(`const a = "merged";`)).toEqual(["merged"]);
+		expect(literalHits(`const a = "Shipped";`)).toEqual(["Shipped"]);
 		expect(literalHits(`const a = "fixed inset-0 z-50";`)).toEqual([]);
 		expect(literalHits(`const a = "not verified by the host";`)).toEqual([]);
 		expect(literalHits(`// "verified"`)).toEqual([]);

@@ -19,7 +19,8 @@ const row = (over: Partial<BudgetRowLike> = {}): BudgetRowLike => ({
 	unit: "usd",
 	limit: 100,
 	warnAt: 0.8,
-	liveRunPolicy: "stop",
+	runLimit: null,
+	runShare: null,
 	used: 110,
 	fraction: 1.1,
 	phase: "exhausted",
@@ -28,7 +29,7 @@ const row = (over: Partial<BudgetRowLike> = {}): BudgetRowLike => ({
 });
 
 describe("budget draft validation", () => {
-	test("a resource draft becomes a set input with its unit field and policy", () => {
+	test("a resource draft becomes a set input with its unit field", () => {
 		const d = {
 			...blankDraft("resource"),
 			key: " runpod:main ",
@@ -39,16 +40,11 @@ describe("budget draft validation", () => {
 			scope: "project",
 			kind: "resource",
 			key: "runpod:main",
-			entry: {
-				window: "month",
-				limitUsd: 200,
-				warnAt: 0.8,
-				liveRunPolicy: "stop",
-			},
+			entry: { window: "month", limitUsd: 200, warnAt: 0.8 },
 		});
 	});
 
-	test("an agent draft in tokens has no live-run policy; an empty warn is omitted", () => {
+	test("an agent draft in tokens: an empty warn, share and run cap are omitted", () => {
 		const out = validateBudgetDraft({
 			...blankDraft("agent"),
 			key: "claude-cli",
@@ -76,6 +72,8 @@ describe("budget draft validation", () => {
 		[{ limit: "0" }, /greater than zero/],
 		[{ limit: "abc" }, /greater than zero/],
 		[{ warnPercent: "150" }, /between 1 and 100/],
+		[{ runLimit: "-3" }, /run's cap/],
+		[{ runSharePercent: "0" }, /share must be/],
 		[{ unit: "tokens" as const, limit: "1.5" }, /whole number/],
 	])("refuses %j", (over, message) => {
 		expect(() =>
@@ -89,12 +87,15 @@ describe("budget draft validation", () => {
 	});
 
 	test("editing a row round-trips through the draft", () => {
-		const r = row({ limit: 250, warnAt: 0.5, liveRunPolicy: "finish_turn" });
+		// Saving a budget again must not drop what its runs are capped at.
+		const r = row({ limit: 250, warnAt: 0.5, runLimit: 30, runShare: 0.2 });
 		const out = validateBudgetDraft(draftOf(r));
-		expect(out.entry).toMatchObject({
+		expect(out.entry).toEqual({
+			window: "month",
 			limitUsd: 250,
 			warnAt: 0.5,
-			liveRunPolicy: "finish_turn",
+			runLimit: 30,
+			runShare: 0.2,
 		});
 	});
 });
@@ -123,18 +124,11 @@ describe("budget readings", () => {
 		expect(barPercent({ fraction: 0.256 })).toBe(26);
 	});
 
-	test("each kind says what exhaustion does", () => {
-		expect(consequenceOf({ kind: "agent", liveRunPolicy: "stop" })).toMatch(
-			/held until the window resets/,
-		);
-		expect(consequenceOf({ kind: "resource", liveRunPolicy: "stop" })).toMatch(
-			/live runs are stopped/,
-		);
-		expect(
-			consequenceOf({ kind: "resource", liveRunPolicy: "finish_turn" }),
-		).toMatch(/after their turn/);
-		expect(consequenceOf({ kind: "brain", liveRunPolicy: "stop" })).toMatch(
-			/paused/,
-		);
+	test("each kind says that a cap pauses and asks", () => {
+		for (const kind of ["agent", "resource", "brain"] as const) {
+			expect(consequenceOf({ kind })).toMatch(/paus/);
+			expect(consequenceOf({ kind })).toMatch(/asks you what to do/);
+			expect(consequenceOf({ kind })).not.toMatch(/stop|kill/i);
+		}
 	});
 });

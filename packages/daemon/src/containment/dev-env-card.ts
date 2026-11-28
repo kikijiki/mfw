@@ -174,7 +174,7 @@ export function describeEnvCard(raw: Record<string, unknown>): {
 	const plan = a.plan ? ` ${planLines(a.plan).join("\n").slice(0, 6000)}` : "";
 	return {
 		title: `decide: dev environment of ${a.project} at ${String(a.commit).slice(0, 12)}`,
-		detail: `Approving lets mfw evaluate this ${a.source} environment, once, at commit ${a.commit}, and give the result to every run. ${envReachStatement(String(a.source))} It records these files: ${files}.${changed}${setup} ${trusted} Declining refuses the project's runs until \`mfw env allow\`.${plan}`,
+		detail: `A yes lets mfw evaluate this ${a.source} environment, once, at commit ${a.commit}, and give the result to every run. ${envReachStatement(String(a.source))} It records these files: ${files}.${changed}${setup} ${trusted} Declining refuses the project's runs until \`mfw env allow\`.${plan}`,
 	};
 }
 

@@ -14,8 +14,11 @@
  *   2. the visibility pause: `data-hidden` pauses the loops and the blink timer
  *      stops; it resumes on return;
  *   3. the offscreen pause: a face scrolled out of view is marked and paused;
- *   4. the frame budget: ten faces animating for 5 s, as TaskDuration, layout
- *      count and the frame gaps seen by requestAnimationFrame;
+ *   4. the frame budget: ten faces, five windows moving and five still in turn:
+ *      what the animation adds to TaskDuration (`motion-cpu-budget.ts`), layout
+ *      count and the frame gaps seen by requestAnimationFrame. Set
+ *      PERF_BURN_MS to burn that long in every moving frame, to see the check
+ *      fail;
  *   5. screenshots of every face state at 1x and 3x, in Daylight and in Lamp.
  *
  * Needs Chrome: set CHROME, or have google-chrome-stable on PATH. Exits
@@ -25,6 +28,7 @@
 import { spawn } from "node:child_process";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { judgeMotionCpu, MIN_WINDOWS } from "./motion-cpu-budget.ts";
 
 const root = resolve(import.meta.dir, "..");
 const desk = join(root, "apps/start/src/desk");
@@ -353,35 +357,53 @@ try {
 			script: get("ScriptDuration"),
 		};
 	};
-	// Three 2 s windows; the CPU figure is their median, so one noisy window cannot decide.
-	const WINDOW = 2;
-	const m0 = await metric();
-	const cpus: number[] = [];
-	let prev = m0;
-	let m1 = m0;
-	for (let i = 0; i < 3; i++) {
+	// Windows in turn, still then moving, so that drift on the machine hits both.
+	const WINDOW = 1.5;
+	const burn = Number(process.env.PERF_BURN_MS ?? 0);
+	if (burn > 0)
+		await evalJs(
+			`(() => { const burn = () => { if (!document.documentElement.hasAttribute("data-motion")) { const end = performance.now() + ${burn}; while (performance.now() < end); } requestAnimationFrame(burn); }; burn(); return true })()`,
+		);
+	const still: number[] = [];
+	const moving: number[] = [];
+	let layouts = 0;
+	let styles = 0;
+	let script = 0;
+	for (let i = 0; i < MIN_WINDOWS * 2; i++) {
+		const isStill = i % 2 === 0;
+		await evalJs(
+			isStill
+				? `document.documentElement.setAttribute("data-motion","reduce")`
+				: `document.documentElement.removeAttribute("data-motion")`,
+		);
+		await Bun.sleep(250);
+		const from = await metric();
 		await Bun.sleep(WINDOW * 1000);
-		m1 = await metric();
-		cpus.push((m1.task - prev.task) / WINDOW);
-		prev = m1;
+		const to = await metric();
+		(isStill ? still : moving).push((to.task - from.task) / WINDOW);
+		if (!isStill) {
+			layouts += to.layout - from.layout;
+			styles += to.style - from.style;
+			script += to.script - from.script;
+		}
 	}
 	const gaps = await evalJs<number[]>("window.__gaps");
 	const sorted = [...gaps].sort((a, b) => a - b);
 	const p95 = sorted[Math.floor(sorted.length * 0.95)] ?? 0;
 	const over = gaps.filter((g) => g > 24).length;
-	const cpu = [...cpus].sort((a, b) => a - b)[1] ?? 1;
 	const faces = await evalJs<number>(
 		`document.querySelectorAll(".dk-face").length`,
 	);
+	const cpu = judgeMotionCpu(still, moving);
 	record(
-		"10 faces animating: CPU < 3% (TaskDuration)",
-		faces === 10 && cpu < 0.03,
-		`${(cpu * 100).toFixed(2)}% median of ${cpus.map((c) => (c * 100).toFixed(2)).join(", ")} over 3x${WINDOW} s, ${faces} faces (headless, software raster)`,
+		"10 faces animating: the CPU it adds (TaskDuration)",
+		faces === 10 && cpu.ok,
+		`${cpu.detail}; ${faces} faces (headless, software raster)`,
 	);
 	record(
 		"10 faces animating: no layout thrash",
-		m1.layout - m0.layout < 30,
-		`LayoutCount +${m1.layout - m0.layout}, style recalcs +${m1.style - m0.style}, script ${((m1.script - m0.script) * 1000).toFixed(0)} ms`,
+		layouts < 30,
+		`LayoutCount +${layouts}, style recalcs +${styles}, script ${(script * 1000).toFixed(0)} ms (moving windows)`,
 	);
 	record(
 		"10 faces animating: frames stay inside the budget",

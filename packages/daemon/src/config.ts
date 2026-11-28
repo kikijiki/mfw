@@ -134,17 +134,47 @@ export type StoredBrainConfig = z.infer<typeof brainSchema>;
  * (epoch-aligned buckets of that length, so the reset instant is exact).
  */
 export const BUDGET_WINDOW = /^(?:hour|day|week|month|[1-9][0-9]{0,3}[mhd])$/;
+const BUDGET_ENTRY_KEYS = [
+	"window",
+	"limitUsd",
+	"limitTokens",
+	"limitSlotHours",
+	"warnAt",
+	"runLimit",
+	"runShare",
+] as const;
+
+/** An unknown key in a budget is refused by name: a limit that looks set and is not is the worst case. */
+const unknownKeys =
+	(what: string, valid: readonly string[]) =>
+	(issue: { code?: string; keys?: string[] }) =>
+		issue.code === "unrecognized_keys"
+			? `unknown ${what} key ${(issue.keys ?? []).join(", ")}; valid keys: ${[...valid].sort().join(", ")}`
+			: undefined;
+
 export const budgetEntrySchema = z
-	.object({
-		window: z.string().regex(BUDGET_WINDOW),
-		limitUsd: z.number().positive().optional(),
-		limitTokens: z.number().int().positive().optional(),
-		limitSlotHours: z.number().positive().optional(),
-		/** Fraction of the limit (0..1) at which `budget.threshold` fires once per window. */
-		warnAt: z.number().gt(0).lte(1).optional(),
-		/** Resource budgets only: what to do with runs already live on the resource. */
-		liveRunPolicy: z.enum(["stop", "finish_turn"]).optional(),
-	})
+	.strictObject(
+		{
+			window: z.string().regex(BUDGET_WINDOW),
+			limitUsd: z.number().positive().optional(),
+			limitTokens: z.number().int().positive().optional(),
+			limitSlotHours: z.number().positive().optional(),
+			/** Fraction of the limit (0..1) at which `budget.threshold` fires once per window. */
+			warnAt: z.number().gt(0).lte(1).optional(),
+			/**
+			 * The cap each run has of its own on this budget, in the budget's unit.
+			 * A run whose reported spend reaches it pauses and asks, and only this
+			 * much of what it reports counts against the budget.
+			 */
+			runLimit: z.number().positive().optional(),
+			/**
+			 * Without `runLimit`: the fraction of the limit one run's reported spend
+			 * may fill (`DEFAULT_RUN_SHARE`, 0.5; a project's own brain budget, 1).
+			 */
+			runShare: z.number().gt(0).lte(1).optional(),
+		},
+		{ error: unknownKeys("budget", BUDGET_ENTRY_KEYS) },
+	)
 	.refine(
 		(b) =>
 			[b.limitUsd, b.limitTokens, b.limitSlotHours].filter(
@@ -156,11 +186,14 @@ export type BudgetEntry = z.infer<typeof budgetEntrySchema>;
 
 const budgetKey = z.string().regex(/^[A-Za-z0-9._:@*-]{1,80}$/);
 /** `agents` keyed by provider hold key, `resources` by `runpod:<acct>` / `host:<id>`, `brain` for the brain's own spend. */
-export const budgetsSchema = z.object({
-	agents: z.record(budgetKey, budgetEntrySchema).optional(),
-	resources: z.record(budgetKey, budgetEntrySchema).optional(),
-	brain: budgetEntrySchema.optional(),
-});
+export const budgetsSchema = z.strictObject(
+	{
+		agents: z.record(budgetKey, budgetEntrySchema).optional(),
+		resources: z.record(budgetKey, budgetEntrySchema).optional(),
+		brain: budgetEntrySchema.optional(),
+	},
+	{ error: unknownKeys("budgets", ["agents", "resources", "brain"]) },
+);
 export type StoredBudgets = z.infer<typeof budgetsSchema>;
 
 /**

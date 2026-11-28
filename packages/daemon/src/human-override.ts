@@ -3,11 +3,13 @@ import { appendEvent, type EventBus, type StoredEvent } from "@mfw/db/eventlog";
 import { ulid } from "@mfw/db/ids";
 import { brainActions, brainSessions, decisions } from "@mfw/db/schema";
 import { desc, eq } from "drizzle-orm";
+import { type Actor, requireOwner } from "./auth/actor.ts";
 import type { BrainActionExecutor } from "./brain-runtime/executor.ts";
 import { type HumanAction, recordHumanAction } from "./human-actions.ts";
 import type { Logger } from "./log.ts";
 import type { GroupRunSpec } from "./run-engine.ts";
 import type { RunRegistry } from "./run-registry.ts";
+import { OverBudgetError, type StartedBy } from "./spend-gate.ts";
 import type { TaskService } from "./task-service.ts";
 
 /**
@@ -20,6 +22,8 @@ import type { TaskService } from "./task-service.ts";
  */
 
 export interface HumanOverrideInput {
+	/** These are the owner's overrides: anyone else is refused before a row is written. */
+	by: Actor;
 	action: HumanAction;
 	taskId: string | null;
 	subjectRunId: string | null;
@@ -36,11 +40,13 @@ export async function recordHumanOverride(
 	deps: { handle: ProjectDbHandle; bus: EventBus },
 	o: HumanOverrideInput,
 ): Promise<number> {
+	const by = requireOwner(o.by);
 	const nowMs = o.now ?? Date.now();
 	const id =
 		(await recordHumanAction(
 			deps,
 			{
+				by,
 				action: o.action,
 				taskId: o.taskId,
 				runId: o.subjectRunId,
@@ -89,17 +95,22 @@ export async function finishHumanOverride(
 		| { ok: true; result: Record<string, unknown> }
 		| { ok: false; error: string },
 ): Promise<void> {
-	await handle.db
-		.update(decisions)
-		.set(
-			outcome.ok
-				? { output: { status: "applied", result: outcome.result } }
-				: {
-						status: "failed",
-						output: { status: "failed", error: outcome.error },
-					},
-		)
-		.where(eq(decisions.id, id));
+	// Through the database's one writer: the effect being settled may still have
+	// writes of its own running, and a write beside an open transaction blocks
+	// the process until SQLite gives up.
+	await handle.withTx(async (tx) => {
+		await tx
+			.update(decisions)
+			.set(
+				outcome.ok
+					? { output: { status: "applied", result: outcome.result } }
+					: {
+							status: "failed",
+							output: { status: "failed", error: outcome.error },
+						},
+			)
+			.where(eq(decisions.id, id));
+	});
 }
 
 // ---------------------------------------------------------------------------
@@ -175,6 +186,8 @@ export interface HumanOverrideDeps {
 	engine: {
 		stop(runId: string): Promise<void>;
 		startGroupRun(spec: GroupRunSpec): Promise<{ runId: string }>;
+		/** Throws what continuing `runId`'s work would, on a spending limit. */
+		assertContinueAllowed(runId: string, who: StartedBy): Promise<void>;
 	};
 	executor: Pick<
 		BrainActionExecutor,
@@ -443,11 +456,14 @@ export class HumanOverrideService {
 	async override(
 		decisionId: number,
 		reason: string,
+		/** Who overrides, and the owner's "Run anyway" when that starts a run. */
+		opts: { by: Actor; overBudget?: boolean },
 	): Promise<{
 		decisionId: number;
 		preview: OverridePreview;
 		applied: string[];
 	}> {
+		const owner = requireOwner(opts.by);
 		const why = reason.trim();
 		if (!why) {
 			throw new OverrideError(
@@ -467,6 +483,17 @@ export class HumanOverrideService {
 			throw new OverrideError("not_overridable", preview.summary);
 		}
 
+		const who: StartedBy = {
+			by: owner,
+			...(opts.overBudget ? { overBudget: true } : {}),
+		};
+		// A start a spending limit would refuse is said, or asked about, before
+		// anything is recorded or moved.
+		for (const step of preview.steps) {
+			if (step.op === "continue_run")
+				await this.deps.engine.assertContinueAllowed(step.runId, who);
+		}
+
 		// The override row is minted first so the effects can name it
 		// (`human:override-<n>`, `spawned_by_decision_id`); `overridden_by` and
 		// the event land in one transaction after the effects held.
@@ -474,6 +501,7 @@ export class HumanOverrideService {
 		const overrideId = await recordHumanAction(
 			this.deps,
 			{
+				by: owner,
 				action: "override",
 				taskId: d.taskId,
 				runId: d.subjectRunId,
@@ -499,7 +527,7 @@ export class HumanOverrideService {
 		const applied: string[] = [];
 		try {
 			for (const step of preview.steps) {
-				await this.applyStep(step, overrideId, why);
+				await this.applyStep(step, overrideId, why, who);
 				applied.push(step.summary);
 			}
 		} catch (e) {
@@ -509,6 +537,8 @@ export class HumanOverrideService {
 				error,
 			});
 			this.deps.log.warn({ err: e, decisionId, overrideId }, "override failed");
+			// The limit tripped since the question above: the same question again.
+			if (e instanceof OverBudgetError) throw e;
 			throw new OverrideError(
 				"step_failed",
 				`${error}${applied.length ? ` (already applied: ${applied.join("; ")})` : ""}`,
@@ -556,6 +586,7 @@ export class HumanOverrideService {
 		step: InverseStep,
 		overrideId: number,
 		reason: string,
+		who: StartedBy,
 	): Promise<void> {
 		const { tasks, engine, registry } = this.deps;
 		switch (step.op) {
@@ -623,6 +654,7 @@ export class HumanOverrideService {
 					actionId: `override-${overrideId}`,
 					decisionId: overrideId,
 					originRef: `human:override-${overrideId}`,
+					who,
 					workspace: { mode: "continue", runId: step.runId },
 				});
 				return;
@@ -645,9 +677,12 @@ export class HumanOverrideService {
 
 	/** Write to the brain. `about` is a node ref (`task:T-1`, `run:<id>`, `decision:<n>`). */
 	async message(input: {
+		by: Actor;
 		text: string;
 		about?: string;
 	}): Promise<{ decisionId: number; about: string | null }> {
+		// The lead reads this as the owner's words.
+		const by = requireOwner(input.by);
 		const text = input.text.trim();
 		if (!text) throw new Error("a message to the brain needs text");
 		if (text.length > MAX_TEXT) {
@@ -689,6 +724,7 @@ export class HumanOverrideService {
 			(await recordHumanAction(
 				this.deps,
 				{
+					by,
 					action: "brain.message",
 					taskId,
 					runId,

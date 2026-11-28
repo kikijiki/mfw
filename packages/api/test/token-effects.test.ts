@@ -9,7 +9,6 @@ import type { Orchestrator, ProjectServices } from "@mfw/daemon/services";
 import { openProjectDb } from "@mfw/db/client";
 import { EventBus } from "@mfw/db/eventlog";
 import { decisions } from "@mfw/db/schema";
-import { eq } from "drizzle-orm";
 import { makeTasks } from "../../daemon/test/fixtures/board.ts";
 import { appRouter } from "../src/root.ts";
 import { createCallerFactory, type TokenAuditSink } from "../src/trpc.ts";
@@ -95,18 +94,23 @@ describe("a token's task", () => {
 			title: "from a token",
 		});
 		await asOwner.tasks.create({ project: "demo", title: "from the owner" });
-		const rows = await handle.db
-			.select()
-			.from(decisions)
-			.where(eq(decisions.role, "human"));
-		const inputs = rows.map((r) => r.input as Record<string, unknown>);
-		expect(inputs.find((i) => i.title === "from a token")?.principal).toEqual({
-			kind: "token",
-			id: "token:t1",
-			name: "ci",
+		const rows = await handle.db.select().from(decisions);
+		const rowOf = (title: string) => {
+			const row = rows.find(
+				(r) => (r.input as Record<string, unknown>).title === title,
+			);
+			return {
+				role: row?.role,
+				principal: (row?.input as Record<string, unknown>)?.principal,
+			};
+		};
+		expect(rowOf("from a token")).toEqual({
+			role: "token",
+			principal: { kind: "token", id: "token:t1", name: "ci" },
 		});
-		expect(
-			inputs.find((i) => i.title === "from the owner")?.principal,
-		).toBeUndefined();
+		expect(rowOf("from the owner")).toEqual({
+			role: "human",
+			principal: undefined,
+		});
 	});
 });

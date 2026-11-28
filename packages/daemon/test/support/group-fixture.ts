@@ -146,6 +146,8 @@ export async function groupFixture(
 		return svc;
 	};
 	await start();
+	// A project its owner added: what an unattended merge is judged against.
+	await svc.mergeQueue.ownerAcceptsProjectChecks();
 
 	const fx: GroupFixture = {
 		root,
@@ -164,14 +166,19 @@ export async function groupFixture(
 			await writeFile(controlPath, JSON.stringify(c));
 		},
 		async task(title, extra = {}) {
-			const t = await svc.tasks.create({
-				title,
-				verification: {
-					verifier: "deterministic",
-					checks: [{ files_exist: ["feature.txt"] }],
+			// The owner's task, whose checks they therefore accept; one marked as
+			// the lead's (`createdBy`) is the lead's.
+			const t = await svc.tasks.create(
+				{
+					title,
+					verification: {
+						verifier: "deterministic",
+						checks: [{ files_exist: ["feature.txt"] }],
+					},
+					...extra,
 				},
-				...extra,
-			});
+				"createdBy" in extra ? {} : { by: "owner" },
+			);
 			await svc.tasks.move(t.id, "ready", "human");
 			return t.id;
 		},

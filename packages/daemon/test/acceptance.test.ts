@@ -6,6 +6,7 @@ import { loadBoardConfig } from "@mfw/board-core";
 import { openProjectDb, type ProjectDbHandle } from "@mfw/db/client";
 import { EventBus } from "@mfw/db/eventlog";
 import { ulid } from "@mfw/db/ids";
+import { mergeJobs, runs } from "@mfw/db/schema";
 import pino from "pino";
 import { boot } from "../src/boot.ts";
 import {
@@ -20,7 +21,7 @@ import {
 	BoardUpgradeError,
 	upgradeBoardYaml,
 } from "../src/tasks/acceptance.ts";
-import { MFW_EXCLUDE } from "./fixtures/board.ts";
+import { MFW_EXCLUDE, savedProject } from "./fixtures/board.ts";
 
 /** The default board.yaml without the acceptance field, as a hand-written board might be. */
 function boardYamlWithoutAcceptance(key = "MFW"): string {
@@ -132,6 +133,7 @@ async function service(dir: string): Promise<Svc> {
 		config: await loadBoardConfig(join(dir, "board.yaml")),
 		taskKey: "MFW",
 		log: silentLogger(),
+		checks: savedProject(),
 	});
 	await svc.load();
 	return { dir, handle, svc };
@@ -203,7 +205,7 @@ describe("acceptance criteria persistence", () => {
 				"    slugFrom: title\n    rules:\n      - { id: done-accepted, field: acceptance, when: { status: done }, forbid: { done: false } }\n",
 			),
 		);
-		const { svc } = await service(dir);
+		const { svc, handle } = await service(dir);
 		const t = await svc.create({
 			title: "t",
 			status: "ready",
@@ -211,6 +213,25 @@ describe("acceptance criteria persistence", () => {
 		});
 		const runId = ulid();
 		expect(await svc.tryClaim(t.id, runId, 60_000)).toBe(true);
+		// What the queue has written by the time it calls the merge tail.
+		await handle.db.insert(runs).values({
+			id: runId,
+			kind: "task",
+			taskId: t.id,
+			label: "landed",
+			model: "sonnet",
+			cwd: dir,
+			startedAt: new Date(),
+		});
+		await handle.db.insert(mergeJobs).values({
+			runId,
+			taskId: t.id,
+			branch: "mfw/landed",
+			targetBranch: "main",
+			state: "merged",
+			enqueuedAt: new Date(),
+			updatedAt: new Date(),
+		});
 		const landed = await svc.releaseMerged(t.id, runId);
 		expect(landed.to).toBe("review");
 		expect(landed.violation).toContain("done-accepted");

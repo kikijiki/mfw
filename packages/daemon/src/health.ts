@@ -6,7 +6,7 @@ import {
 	runs,
 	spendLedger,
 } from "@mfw/db/schema";
-import { and, desc, eq, gte, inArray, lte, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, lte, ne, sql } from "drizzle-orm";
 import type { TaskService } from "./task-service.ts";
 
 /** Health and metrics, derived entirely from tables the engine already writes (no separate bookkeeping to drift). */
@@ -153,7 +153,13 @@ export class Health {
 			})
 			.from(spendLedger)
 			.innerJoin(runs, eq(runs.id, spendLedger.runId))
-			.where(gte(runs.startedAt, since));
+			// A slot-time row is not a run's usage (`tokens_in` holds seconds).
+			.where(
+				and(
+					gte(runs.startedAt, since),
+					ne(spendLedger.source, "host_slot_time"),
+				),
+			);
 		const ledger = new Map<
 			string,
 			{ usd: number; tokensIn: number; tokensOut: number }

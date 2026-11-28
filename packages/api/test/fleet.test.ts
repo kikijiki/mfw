@@ -75,7 +75,6 @@ async function setup() {
 					unit: "usd",
 					limit: 10,
 					warnAt: null,
-					liveRunPolicy: "stop",
 					used: 2.25,
 					fraction: 0.225,
 					windowStart: 0,

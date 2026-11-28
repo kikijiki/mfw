@@ -94,14 +94,122 @@ describe("everyday titles and everyday answers", () => {
 		});
 	}
 
-	test("an everyday title of two words matches whole and in its own capitals", () => {
+	test("an everyday title of two words matches whole, in any capitals and punctuation", () => {
 		const title = "Search performance";
 		expect(shaped(`First. See ${title} today.`, [title]).frames).toEqual([
 			title,
 		]);
 		expect(
 			shaped("I care about search performance here.", [title]).frames,
+		).toEqual(["search performance"]);
+		expect(shaped("SEARCH, PERFORMANCE!", [title]).frames).toEqual([
+			"SEARCH, PERFORMANCE",
+		]);
+		expect(
+			shaped("The search was slow, performance too.", [title]).frames,
 		).toEqual([]);
+	});
+
+	for (const title of [
+		"Release it",
+		"Retry now",
+		"Start now",
+		"Run again",
+		"Run build",
+		"Sync now",
+		"No errors",
+		"No changes",
+		"Tests failing",
+		"Build failed",
+	]) {
+		test(`the two-word title ${title} never comes back in the lead's voice`, () => {
+			for (const said of [
+				title,
+				title.toLowerCase(),
+				title.toUpperCase(),
+				title.replace(" ", ", "),
+				title.replace(" ", "-"),
+			])
+				expect(shaped(`It reads ${said}. Done here.`, [title]).frames).toEqual([
+					said,
+				]);
+		});
+	}
+
+	test("a one-word title of four letters or more is found in any capitals", () => {
+		for (const title of ["Docs", "Tests", "Dependencies", "Performance"])
+			expect(
+				shaped(`Look at ${title.toLowerCase()} today.`, [title]).frames,
+			).toEqual([title.toLowerCase()]);
+	});
+
+	test("under a tenth of ten answers is framed on a board full of two-word titles", () => {
+		const board = [
+			...TITLES,
+			"Release it",
+			"Retry now",
+			"Start now",
+			"Run again",
+			"Run build",
+			"Sync now",
+			"No errors",
+			"No changes",
+			"Tests failing",
+			"Build failed",
+		];
+		let framed = 0;
+		let all = 0;
+		const found: string[] = [];
+		for (const answer of ANSWERS) {
+			const s = shaped(answer, board);
+			framed += s.frames.reduce((n, f) => n + f.length, 0);
+			all += s.plain.length;
+			found.push(...s.frames);
+		}
+		console.log(
+			`framed: ${framed}/${all} characters, ${JSON.stringify(found)}`,
+		);
+		expect(ANSWERS).toHaveLength(10);
+		expect(framed / all).toBeLessThan(0.1);
+	});
+
+	test("under a tenth is framed even when ten answers use those phrases in passing", () => {
+		const board = [
+			"Release it",
+			"Retry now",
+			"Run again",
+			"Run build",
+			"No errors",
+			"No changes",
+			"Tests failing",
+			"Build failed",
+		];
+		const talk = [
+			"I looked at the importer and there are no changes since this morning. The next step is the review of the schema, which I can start when you like.",
+			"The worker log shows the install step stopping early. I would not run again before we know why the registry refused the request.",
+			"Two cards are waiting on the search work. I would start with the query card, because the page depends on what it returns.",
+			"The checks ran on the branch and I saw no errors in the output. I have no host record for that run yet, so treat it as my reading.",
+			"Nothing needs you right now. I will write again when the agent on the login page reports back with its result.",
+			"Spend today is a little over four dollars. Most of it went to the two longer runs on the report page and the export format.",
+			"The header wraps at phone width. The tab row measures itself once, so it keeps the narrow layout after the window grows again.",
+			"I held the dependency update back, since it edits the same lock file as the refactor and the two would conflict when merged.",
+			"You can pause the project first and change the model after that. Runs that are already going keep the setting they started with.",
+			"The branch has two commits. The first adds the table and the second fills it from the events the host already writes down.",
+		];
+		let framed = 0;
+		let all = 0;
+		const found: string[] = [];
+		for (const answer of talk) {
+			const s = shaped(answer, board);
+			framed += s.frames.reduce((n, f) => n + f.length, 0);
+			all += s.plain.length;
+			found.push(...s.frames);
+		}
+		console.log(
+			`framed in passing talk: ${framed}/${all}, ${JSON.stringify(found)}`,
+		);
+		expect(found.length).toBeGreaterThan(0);
+		expect(framed / all).toBeLessThan(0.1);
 	});
 
 	test("a link whose words only brush a title is not swallowed by a frame", () => {

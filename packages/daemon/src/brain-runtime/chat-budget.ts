@@ -1,6 +1,7 @@
 import { mkdir, readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { writeFileAtomic } from "@mfw/core/fsatomic";
+import { MAX_SPEND_TOKENS, spendAmount } from "@mfw/db/spend";
 import { serializeFileMutation } from "../serialized-file-mutation.ts";
 
 /**
@@ -8,6 +9,13 @@ import { serializeFileMutation } from "../serialized-file-mutation.ts";
  * work turns). It is its own ledger in `$MFW_HOME`, shared by every project and
  * separate from `spend_ledger`, so chat use never counts toward the act
  * breaker's spend threshold or a project's brain budget.
+ *
+ * It is not one of the `spend_ledger` budgets and raises no pause: chat is
+ * read-only questions with no work in flight to hold, and over the limit each
+ * question is still answered, from the records, with a line saying the chat
+ * budget is used up (`chat-fallback.ts` `over_budget`). Nothing goes quiet.
+ * No run shares it, so a turn's figure counts in full; over-counting is the
+ * safe direction.
  *
  * A turn reserves its full token cap at admission and is charged what it used
  * when it settles. A crash leaves the reservation in place until it ages out
@@ -107,12 +115,11 @@ export class ChatBudget {
 	private totals(turns: LedgerTurn[]) {
 		return {
 			turns: turns.length,
-			tokens: turns.reduce(
-				(n, t) =>
-					n + (t.open ? Math.max(t.tokens, this.config.turnTokens) : t.tokens),
-				0,
-			),
-			usd: turns.reduce((n, t) => n + t.usd, 0),
+			tokens: turns.reduce((n, t) => {
+				const used = spendAmount(t.tokens, MAX_SPEND_TOKENS) ?? 0;
+				return n + (t.open ? Math.max(used, this.config.turnTokens) : used);
+			}, 0),
+			usd: turns.reduce((n, t) => n + (spendAmount(t.usd) ?? 0), 0),
 		};
 	}
 
@@ -150,8 +157,9 @@ export class ChatBudget {
 	/** Add what one model step used. Written before the next step starts. */
 	charge(id: string, tokens: number, usd: number): Promise<void> {
 		return this.update(id, (t) => {
-			t.tokens += tokens;
-			t.usd += usd;
+			// A reported figure can only add: see `spendAmount`.
+			t.tokens += spendAmount(tokens, MAX_SPEND_TOKENS) ?? 0;
+			t.usd += spendAmount(usd) ?? 0;
 		});
 	}
 

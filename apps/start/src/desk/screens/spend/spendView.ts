@@ -1,4 +1,8 @@
-import type { SpendBudget, SpendView } from "@mfw/daemon/lead/spend";
+import type {
+	SpendBudget,
+	SpendHolds,
+	SpendView,
+} from "@mfw/daemon/lead/spend";
 
 /**
  * The spend screen's pure part: which state it is in, the sentences the lead
@@ -117,6 +121,8 @@ export const SPEND_EVENTS: ReadonlySet<string> = new Set([
 	"run.started",
 	"run.state_changed",
 	"run.usage_sampled",
+	"budget.paused",
+	"budget.pause_resolved",
 	"merge.completed",
 ]);
 
@@ -131,24 +137,53 @@ export const NEAR = 0.8;
 
 /**
  * What the owner has spent so far against the cap, as the plan's meter says
- * it: what the host counts against the budget plus what agents still at work
- * report. One function, so the two screens cannot differ.
+ * it: the figure the daemon enforces (host-measured, plus what agents' tools
+ * reported, running ones included, each run up to its share). The screen adds
+ * nothing, so it cannot differ from what pauses.
  */
-export function spentSoFar(
-	v: Pick<SpendView, "running">,
-	b: SpendBudget,
-): number {
-	return b.usedUsd + v.running.usd;
+export function spentSoFar(b: SpendBudget): number {
+	return b.usedUsd;
 }
 
-function fractionUsed(v: Pick<SpendView, "running">, b: SpendBudget): number {
-	return b.limitUsd > 0 ? spentSoFar(v, b) / b.limitUsd : 0;
+function fractionUsed(b: SpendBudget): number {
+	return b.limitUsd > 0 ? spentSoFar(b) / b.limitUsd : 0;
+}
+
+/**
+ * What the open spending pauses hold, in words that are true of it: "paused"
+ * only while something that was going waits; "held" when only what comes next
+ * does. Null when they hold nothing.
+ */
+export function holdWords(
+	holds: SpendHolds | undefined,
+): { mark: "paused" | "held"; line: string } | null {
+	if (!holds) return null;
+	const said = (mark: "paused" | "held", what: string) => ({
+		mark,
+		line: `${mark}: ${what}`,
+	});
+	if (holds.limit) return said(holds.limit, "a spending limit is reached");
+	if (holds.running > 0)
+		return said(
+			"paused",
+			holds.running === 1
+				? "1 run waits at its own cap"
+				: `${holds.running} runs wait at their own caps`,
+		);
+	if (holds.finished > 0)
+		return said(
+			"held",
+			holds.finished === 1
+				? "1 finished run used its share"
+				: `${holds.finished} finished runs used their share`,
+		);
+	return null;
 }
 
 export function stateOf(v: SpendView): SpendState {
 	const nothing = v.totals.rows === 0 && v.running.runs === 0;
 	if (!v.budget) return nothing ? "empty" : "no-budget";
-	const f = fractionUsed(v, v.budget);
+	const f = fractionUsed(v.budget);
 	if (f >= 1) return "over";
 	if (f >= NEAR) return "near";
 	return nothing ? "empty" : "under";
@@ -226,18 +261,44 @@ export function stateLine(v: SpendView, period: Period): string {
 		case "no-budget":
 			return "No budget is set for this desk. You can set one under Capacity.";
 		case "under":
-			return `${percent(v)} percent of the cap is used ${since(v)}.`;
+			return `${percent(v)} percent of ${capWords(v)} is used ${since(v)}.`;
 		case "near":
-			return `Close to the cap: ${percent(v)} percent used ${since(v)}.`;
+			return `Close to ${capWords(v)}: ${percent(v)} percent used ${since(v)}.`;
 		case "over":
 			return v.budget
-				? `This ${scopeWord(v)} is at the cap, counting ${since(v)}. The count starts again ${untilWords(v.budget.resetsAt, v.asOf)}.`
+				? `${atCap(v)}, counting ${since(v)}. The count starts again ${untilWords(v.budget.resetsAt, v.asOf)}.`
 				: "";
 	}
 }
 
+/**
+ * Whose cap the figure is. It comes from the budget's own scope, not from the
+ * screen's: a machine-wide budget counts every desk, so on one desk's screen it
+ * is never "this desk's", and in the room one desk's budget is not the room's.
+ */
+const sharedWithOtherDesks = (v: SpendView): boolean =>
+	v.scope === "project" && v.budget?.scope === "machine";
+const capWords = (v: SpendView): string =>
+	sharedWithOtherDesks(v)
+		? "the cap all desks on this machine share"
+		: "the cap";
+function atCap(v: SpendView): string {
+	if (sharedWithOtherDesks(v))
+		return "The cap all desks on this machine share is reached";
+	if (v.scope === "room" && v.budget?.scope === "project")
+		return "One desk is at its own cap";
+	return `This ${scopeWord(v)} is at the cap`;
+}
+
+/** What to say beside a figure that holds more than this screen's ledger, or null. */
+export function sharedFigureLine(v: SpendView): string | null {
+	return sharedWithOtherDesks(v)
+		? "This figure counts the spending of every desk on this machine, so it can be far more than this desk’s own ledger below."
+		: null;
+}
+
 const percent = (v: SpendView): number =>
-	Math.round((v.budget ? fractionUsed(v, v.budget) : 0) * 100);
+	Math.round((v.budget ? fractionUsed(v.budget) : 0) * 100);
 const since = (v: SpendView): string =>
 	sinceWords(v.budget?.windowStart, v.asOf);
 /** "desk" for one desk, "room" for every desk together. */

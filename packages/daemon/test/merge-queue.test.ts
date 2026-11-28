@@ -29,6 +29,12 @@ import {
 	type PushSettings,
 } from "../src/merge-queue.ts";
 import { MFW_EXCLUDE } from "./fixtures/board.ts";
+import {
+	acceptNoProjectChecks,
+	claimedByTheMergingRun,
+	noProjectChecks,
+	ONE_CHECK,
+} from "./fixtures/merge-approval.ts";
 
 interface Fixture {
 	root: string;
@@ -73,6 +79,7 @@ async function fixture(
 	await writeFile(join(root, ".git/info/exclude"), MFW_EXCLUDE);
 
 	const handle = await openProjectDb(join(root, ".mfw"));
+	await acceptNoProjectChecks(handle);
 	const bus = new EventBus();
 	const merged: Fixture["merged"] = [];
 	const parked: Fixture["parked"] = [];
@@ -80,11 +87,12 @@ async function fixture(
 	const sentToReady: Fixture["sentToReady"] = [];
 	const queue = new MergeQueue({
 		handle,
+		approvalTask: claimedByTheMergingRun(handle, () => ONE_CHECK),
+		checkPolicy: noProjectChecks,
 		bus,
 		projectRoot: root,
 		log: silentLogger(),
 		reverify,
-		hasChecks: async () => true,
 		onMerged: async (job, sha) => {
 			await onMergedTail?.(job, sha);
 			merged.push({ job, sha });
@@ -751,9 +759,12 @@ describe("MergeQueue v2, real git matrix", () => {
 		await git(["add", "-A"], root);
 		await git(["commit", "-q", "-m", "init"], root);
 		const handle = await openProjectDb(join(root, ".mfw"));
+		await acceptNoProjectChecks(handle);
 		const parked: Fixture["parked"] = [];
 		const queue = new MergeQueue({
 			handle,
+			approvalTask: claimedByTheMergingRun(handle, () => ONE_CHECK),
+			checkPolicy: noProjectChecks,
 			bus: new EventBus(),
 			projectRoot: root,
 			log: silentLogger(),
@@ -823,9 +834,12 @@ describe("MergeQueue v2, real git matrix", () => {
 		await git(["add", "-A"], root);
 		await git(["commit", "-q", "-m", "init"], root);
 		const handle = await openProjectDb(join(root, ".mfw"));
+		await acceptNoProjectChecks(handle);
 		const parked: Fixture["parked"] = [];
 		const queue = new MergeQueue({
 			handle,
+			approvalTask: claimedByTheMergingRun(handle, () => ONE_CHECK),
+			checkPolicy: noProjectChecks,
 			bus: new EventBus(),
 			projectRoot: root,
 			log: silentLogger(),
@@ -1003,6 +1017,7 @@ describe("MergeQueue v2, real git matrix", () => {
 		expect(await f.queue.byRun(runId)).toEqual({
 			state: "queued",
 			error: null,
+			targetBranch: "main",
 		});
 		await f.cleanup();
 	});
@@ -1487,15 +1502,19 @@ describe("no branch may change the board on its way in", () => {
 });
 
 describe("operator actions on a parked job", () => {
-	test("retry, abandon and sendToReady all refuse a job that is not parked", async () => {
+	test("retry and sendToReady refuse a job that is not parked; abandon cancels a queued one", async () => {
 		const f = await fixture();
 		const runId = await f.makeBranchRun("mfw/t1", "a.txt", "x\n");
 		await f.queue.enqueue({ runId, branch: "mfw/t1", targetBranch: "main" });
 		const jobId = await f.jobIdFor(runId); // still "queued"
 		await expect(f.queue.retry(jobId)).rejects.toThrow(/not parked/);
-		await expect(f.queue.abandon(jobId)).rejects.toThrow(/not parked/);
 		await expect(f.queue.sendToReady(jobId)).rejects.toThrow(/not parked/);
 		await expect(f.queue.retry(999_999)).rejects.toThrow(/unknown merge job/);
+		await f.queue.abandon(jobId);
+		expect((await f.queue.byRun(runId))?.state).toBe("cancelled");
+		// Ended: a second click is a stale one.
+		await expect(f.queue.abandon(jobId)).rejects.toThrow(/not parked/);
+		expect(await f.queue.tick()).toBe("idle");
 		await f.cleanup();
 	});
 

@@ -8,6 +8,7 @@ import { ErrorState } from "../../components/ErrorState";
 import { LoadingRows } from "../../components/Loading";
 import { Chip } from "../../components/Page";
 import { RelativeTime } from "../../components/RelativeTime";
+import { shown } from "../../lib/shownData";
 import type { RouterOutputs } from "../../lib/trpc";
 import { useTRPC } from "../../lib/trpc";
 import { href } from "../../routes";
@@ -104,10 +105,10 @@ export function BranchLink({
 				"mfw-num inline-flex min-w-0 items-center gap-1",
 				className,
 			)}
-			title={name}
+			title={shown(name)}
 		>
 			<GitBranch aria-hidden className="size-3.5 shrink-0" />
-			<span className="truncate">{shortRef(name)}</span>
+			<span className="truncate">{shown(shortRef(name))}</span>
 		</AppLink>
 	);
 }
@@ -353,16 +354,16 @@ export function ChangedFiles({
 								</TipSpan>
 								<TipSpan
 									className="mfw-num min-w-0 flex-1 truncate"
-									tip={row.path}
+									tip={shown(row.path)}
 									clipped
 								>
 									{row.oldPath ? (
 										<>
-											<span style={MUTED}>{row.oldPath}</span>
+											<span style={MUTED}>{shown(row.oldPath)}</span>
 											{" → "}
 										</>
 									) : null}
-									{row.path}
+									{shown(row.path)}
 								</TipSpan>
 								{row.similarity !== null && row.similarity < 100 ? (
 									<span className="mfw-num shrink-0" style={FAINT}>

@@ -7,6 +7,7 @@ import { Input } from "~/components/ui/input";
 import { ErrorState } from "../../components/ErrorState";
 import { LoadingRows } from "../../components/Loading";
 import { Chip, Panel } from "../../components/Page";
+import { shown } from "../../lib/shownData";
 import { useToast } from "../../lib/toast";
 import { useTRPC } from "../../lib/trpc";
 import {
@@ -156,7 +157,7 @@ export function BrainSettings({ project }: { project: string }) {
 								)}
 								{providers.map((p) => (
 									<option key={p.id} value={p.id}>
-										{p.name}
+										{shown(p.name)}
 									</option>
 								))}
 							</select>

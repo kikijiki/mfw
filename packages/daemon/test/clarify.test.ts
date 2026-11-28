@@ -19,6 +19,7 @@ import { silentLogger } from "../src/log.ts";
 import { RunRegistry } from "../src/run-registry.ts";
 import type { TaskService } from "../src/task-service.ts";
 import { makeTasks } from "./fixtures/board.ts";
+import { OWNER } from "./support/owner.ts";
 
 /**
  * The clarify gate, end to end at the service level: raise → read → answer →
@@ -30,15 +31,31 @@ interface Env {
 	dir: string;
 	handle: ProjectDbHandle;
 	bus: EventBus;
-	clarify: ClarifyService;
+	clarify: OwnerAnswers;
 	replan: ReplanFn;
 	tasks: TaskService;
-	replans: {
-		goal: string;
-		answers: { question: string; answer: string }[];
-		sourceRunId: string;
-		continuationRunId: string;
-	}[];
+	replans: Parameters<ReplanFn>[0][];
+}
+
+/** The service as the owner's session drives it: an answer is theirs unless the test says whose. */
+type AnswerOpts = Parameters<ClarifyService["answer"]>[2];
+type OwnerAnswers = Omit<ClarifyService, "answer"> & {
+	answer(
+		runId: string,
+		answers: Parameters<ClarifyService["answer"]>[1],
+		opts?: Partial<AnswerOpts>,
+	): ReturnType<ClarifyService["answer"]>;
+};
+
+function asOwner(service: ClarifyService): OwnerAnswers {
+	const answer = service.answer.bind(service);
+	return Object.assign(service, {
+		answer: (
+			runId: string,
+			answers: Parameters<ClarifyService["answer"]>[1],
+			opts: Partial<AnswerOpts> = {},
+		) => answer(runId, answers, { by: OWNER, ...opts }),
+	}) as OwnerAnswers;
 }
 
 const envs: Env[] = [];
@@ -57,7 +74,9 @@ async function freshEnv(replanOverride?: ReplanFn): Promise<Env> {
 		dir,
 		handle,
 		bus,
-		clarify: new ClarifyService({ handle, bus, log: silentLogger(), replan }),
+		clarify: asOwner(
+			new ClarifyService({ handle, bus, log: silentLogger(), replan }),
+		),
 		replan,
 		tasks,
 		replans,
@@ -224,6 +243,8 @@ describe("ClarifyService", () => {
 				answers: [{ question: "Stripe or Adyen?", answer: "Stripe" }],
 				sourceRunId: "RUN1",
 				continuationRunId: result.continuation.runId,
+				// A person's answer starts the re-plan as the owner's run.
+				who: { by: OWNER },
 			},
 		]);
 	});
@@ -281,6 +302,7 @@ describe("ClarifyService", () => {
 		);
 		expect(failed.continuation).toEqual({
 			status: "failed",
+			reason: "launch",
 			message: "launch acknowledgement lost",
 		});
 		expect(failed.clarification.items[0]?.answer).toBe("Stripe");
@@ -294,12 +316,14 @@ describe("ClarifyService", () => {
 			"Answers saved; continuation needs retry",
 		);
 
-		const afterRestart = new ClarifyService({
-			handle: env.handle,
-			bus: env.bus,
-			log: silentLogger(),
-			replan: env.replan,
-		});
+		const afterRestart = asOwner(
+			new ClarifyService({
+				handle: env.handle,
+				bus: env.bus,
+				log: silentLogger(),
+				replan: env.replan,
+			}),
+		);
 		const retried = await afterRestart.answer("RUN1", [], {
 			continuePlanning: true,
 		});

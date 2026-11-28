@@ -9,6 +9,7 @@ import { ErrorState } from "../../components/ErrorState";
 import { LoadingRows } from "../../components/Loading";
 import { MarkdownField } from "../../components/MarkdownField";
 import { Panel } from "../../components/Page";
+import { shown } from "../../lib/shownData";
 import { type TRPCError, useTRPC } from "../../lib/trpc";
 import { attachmentUrl, humanSize, isImageAttachment } from "./attachments";
 
@@ -191,7 +192,9 @@ export function AttachmentsPanel({
 					dataBase64,
 				});
 			} catch (e) {
-				setError(`${file.name}: ${e instanceof Error ? e.message : String(e)}`);
+				setError(
+					`${shown(file.name)}: ${e instanceof Error ? e.message : String(e)}`,
+				);
 				break;
 			}
 		}
@@ -230,10 +233,10 @@ export function AttachmentsPanel({
 											file.name,
 										)}
 										className="min-w-0 flex-1 truncate underline"
-										tip={file.name}
+										tip={shown(file.name)}
 										clipped
 									>
-										{file.name}
+										{shown(file.name)}
 									</TipA>
 									<span className="shrink-0" style={faint}>
 										{humanSize(file.size)}
@@ -241,7 +244,7 @@ export function AttachmentsPanel({
 									<Button
 										size="icon"
 										variant="ghost"
-										aria-label={`Delete attachment ${file.name}`}
+										aria-label={`Delete attachment ${shown(file.name)}`}
 										disabled={remove.isPending}
 										onClick={() =>
 											remove.mutate({ project, id: taskId, name: file.name })

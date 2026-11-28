@@ -46,12 +46,21 @@ export function presenceOf(input: PresenceInput): Presence {
 	const waiting = input.actItems > 0;
 	const { brain } = input;
 	const mood = moodOf(input, brain);
+	// A spending pause freezes work, and may have put the lead on hold itself: it is said over every mood but a broken one.
+	const pause =
+		waiting &&
+		input.spendPause === true &&
+		mood !== "offline" &&
+		mood !== "off" &&
+		mood !== "stuck";
 	const asks = waiting && (mood === "watching" || mood === "resting");
 	return {
 		mood,
 		waiting,
-		face: faceFor(mood, asks),
-		words: wordsFor(mood, asks, input),
+		face: faceFor(mood, asks || pause),
+		words: pause
+			? "waiting for you at a spending limit"
+			: wordsFor(mood, asks, input),
 	};
 }
 

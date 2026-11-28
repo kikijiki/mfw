@@ -18,6 +18,7 @@ import { Empty } from "../../components/Empty";
 import { ErrorState } from "../../components/ErrorState";
 import { LoadingRows } from "../../components/Loading";
 import { Chip, Panel } from "../../components/Page";
+import { shown } from "../../lib/shownData";
 import { useToast } from "../../lib/toast";
 import type { RouterOutputs } from "../../lib/trpc";
 import { useTRPC } from "../../lib/trpc";
@@ -215,7 +216,7 @@ function ProviderRow({
 						style={{ color: "var(--mfw-fg-faint)" }}
 					/>
 				)}
-				<span className="font-medium">{provider.name}</span>
+				<span className="font-medium">{shown(provider.name)}</span>
 				<Mono value={provider.id} />
 				{provider.drivable ? (
 					<Chip tone="ok">usable</Chip>

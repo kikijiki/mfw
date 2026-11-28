@@ -9,17 +9,21 @@ import { loadHostEvidence } from "../claims-evidence.ts";
 import type { InboxItem } from "../inbox.ts";
 import { startOfLocalDay } from "../project-summary.ts";
 import type { RunListFilter } from "../run-registry.ts";
+import { guardHostText } from "./host-text.ts";
 import {
 	buildNarration,
 	cleanTitle,
 	greeting,
+	LABEL_MAX,
 	type NarrationFacts,
 	noteTitle,
 } from "./narration.ts";
 import { compareNotes, isWaiting } from "./note-order.ts";
-import { sanitizeBlock } from "./quote-data.ts";
+import { sanitizeBlock, sanitizeData } from "./quote-data.ts";
 import {
+	type CountedBudget,
 	fullestUsdBudget,
+	holdsOf,
 	localDayNumber,
 	localDayStart,
 	type TzInput,
@@ -67,6 +71,7 @@ const ACTIVE_RUN_STATES: NonNullable<RunListFilter["states"]> = [
 /** The slice of a project's services the glance reads, so a test can supply it. */
 export interface GlanceSource {
 	name: string;
+	integrationBranch: string;
 	handle: { db: ProjectDb };
 	tasks: {
 		graph(): Promise<{
@@ -89,15 +94,12 @@ export interface GlanceSource {
 	};
 	budgets: {
 		list(): Promise<
-			{
+			({
 				unit: string;
-				limit: number;
-				used: number;
-				reported?: { value: number };
-				fraction: number;
 				window: string;
 				windowStart?: number;
-			}[]
+				scope?: string;
+			} & CountedBudget)[]
 		>;
 	};
 	events: { latestSeq(): Promise<number> };
@@ -331,6 +333,7 @@ export async function collectGlance(
 	const hourShift =
 		input.localHour === undefined ? 0 : input.localHour - serverHour;
 	const facts: NarrationFacts = {
+		branch: src.integrationBranch,
 		mainRed: has("main_red"),
 		authHold: authHold ? authHold.id.replace(/^auth_hold:/, "") : null,
 		egressBudget: has("egress_budget"),
@@ -370,6 +373,7 @@ export async function collectGlance(
 							? note.ref
 							: null,
 					critical: note.severity === "critical",
+					pause: note.kind === "budget",
 				}
 			: null,
 		folded,
@@ -413,14 +417,25 @@ export async function collectGlance(
 			directionsOpen: directions.filter((d) => d.status === "drafting").length,
 			breakerOpen,
 			stuckItem,
+			spendPause: act.some((i) => i.kind === "budget"),
 		},
 		note: note
 			? {
 					id: note.id,
 					kind: note.kind,
 					severity: note.severity,
-					title: guard(cleanTitle(noteTitle(note.kind, note.title))),
-					detail: guard(sanitizeBlock(note.detail, 2000)),
+					title: guardHostText(
+						cleanTitle(noteTitle(note.kind, note.title)),
+						note.hostText?.title,
+						guard,
+						(piece) => sanitizeData(piece, LABEL_MAX),
+					),
+					detail: guardHostText(
+						sanitizeBlock(note.detail, 2000),
+						note.hostText?.detail,
+						guard,
+						(piece) => sanitizeBlock(piece, 2000),
+					),
 					ref: note.ref,
 					ts: note.ts,
 				}
@@ -437,11 +452,16 @@ export async function collectGlance(
 						usedUsd: fullest.totalUsd,
 						hostUsd: fullest.hostUsd,
 						reportedUsd: fullest.reportedUsd,
+						runningUsd: fullest.runningUsd,
+						beyondUsd: fullest.beyondUsd,
 						fraction: fullest.fraction,
 						window: fullest.window,
 						windowStart: fullest.windowStart,
+						scope: fullest.scope === "machine" ? "machine" : "project",
 					}
 				: null,
+			pauses: budgets.reduce((n, b) => n + (b.pauses ?? 0), 0),
+			holds: holdsOf(budgets),
 			claim: "agent-reported",
 		},
 	});

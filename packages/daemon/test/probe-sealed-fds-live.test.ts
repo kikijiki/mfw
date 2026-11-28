@@ -15,7 +15,6 @@ import { join } from "node:path";
 import { openProjectDb, type ProjectDbHandle } from "@mfw/db/client";
 import type { CompileHost } from "../src/containment/compile-bwrap.ts";
 import type { Check } from "../src/containment/host-caps.ts";
-import { collectProbe } from "../src/containment/probe-collect.ts";
 import {
 	attestSandbox,
 	buildProbePlan,
@@ -29,6 +28,7 @@ import {
 import { parseSandboxProfile } from "../src/containment/profile.ts";
 import { discoverToolchain } from "../src/containment/toolchain.ts";
 import { liveGate } from "./support/live-gate.ts";
+import { collectProbeWith as collectProbe } from "./support/probe-collect.test-only.ts";
 
 /** Security review P7, m6: 101 MB stayed open in the daemon until a later GC.
  * Every path out of a probe must release the descriptors by itself: no gc call,

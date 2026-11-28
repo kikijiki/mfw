@@ -359,6 +359,12 @@ describe("write rules", () => {
 		const act = token(["runs:act"]);
 		allowed(act, "runs.startTask", { project: "a", taskId: "T" });
 		refused(act, "runs.startTask", { project: "a", taskId: "T", model: "x" });
+		// "Run anyway" past a spending limit is the owner's answer, never a token's.
+		refused(act, "runs.startTask", {
+			project: "a",
+			taskId: "T",
+			overBudget: true,
+		});
 	});
 
 	test("run lists cannot include the brain's internal runs", () => {

@@ -13,6 +13,7 @@ import type {
 	PendingSpawn,
 	TaskHolds,
 } from "./brain-runtime/executor.ts";
+import { branchPhrase } from "./lead/plain-errors.ts";
 import type { Logger } from "./log.ts";
 import { refusalFix } from "./refusal-fix.ts";
 import type { RunRegistry, RunRow } from "./run-registry.ts";
@@ -125,6 +126,8 @@ export interface SchedulerDeps {
 	budgetHold?: (
 		task: TaskRow,
 	) => Promise<{ key: string; until: number; reason: string } | null>;
+	/** The branch work lands on, for the red-branch reason. */
+	integrationBranch?: string;
 	/** For `status()`: every provider hold in force on this machine. */
 	providerHolds?: {
 		active(): Promise<Record<string, { until: number; reason: string }>>;
@@ -567,6 +570,7 @@ export class Scheduler {
 		const repair = red?.repairRunId
 			? await this.deps.registry.get(red.repairRunId)
 			: null;
+		const branch = branchPhrase(this.deps.integrationBranch);
 		const phase = red?.escalated
 			? "needs_attention"
 			: (repair?.state ?? (red?.repairRunId ? "pending" : "detected"));
@@ -592,12 +596,12 @@ export class Scheduler {
 				red?.red === true
 					? {
 							reason: red.repairRunId
-								? `main is red: recovery ${red.repairRunId} is ${phase.replaceAll("_", " ")}`
+								? `${branch} is red: recovery ${red.repairRunId} is ${phase.replaceAll("_", " ")}`
 								: red.causeTaskId
 									? red.escalated
-										? `main is red (${red.causeTaskId}): repair has not converged, needs a human`
-										: `main is red (${red.causeTaskId})`
-									: "main is red",
+										? `${branch} is red (${red.causeTaskId}): repair has not converged, needs a human`
+										: `${branch} is red (${red.causeTaskId})`
+									: `${branch} is red`,
 							causeTaskId: red.causeTaskId ?? null,
 							selfRepairEligible:
 								this.deps.config.selfRepairMainRed === true &&

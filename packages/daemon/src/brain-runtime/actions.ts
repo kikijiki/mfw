@@ -23,7 +23,12 @@ import {
 import { spendTotals } from "@mfw/db/spend";
 import { and, asc, desc, eq, ne, sql } from "drizzle-orm";
 import { z } from "zod";
-import { guardWithRecords } from "../claims-evidence.ts";
+import { type Actor, requireOwner } from "../auth/actor.ts";
+import {
+	guardWithRecords,
+	latestEventSeq,
+	ownerApprovalStamp,
+} from "../claims-evidence.ts";
 import { ENV_ALLOW_TOOL } from "../containment/dev-env-card.ts";
 import { recordHumanAction } from "../human-actions.ts";
 import { finishHumanOverride, recordHumanOverride } from "../human-override.ts";
@@ -38,7 +43,7 @@ import {
 } from "../merge-gate.ts";
 import { isIndependent } from "../review-verdict.ts";
 import type { GroupRunSpec } from "../run-engine.ts";
-import type { RunRegistry } from "../run-registry.ts";
+import { CLAIM_HOLDING_RUN_STATES, type RunRegistry } from "../run-registry.ts";
 import type { TaskService, TaskWithRefs } from "../task-service.ts";
 import { orderBatch } from "../tasks/batch.ts";
 import {
@@ -67,7 +72,7 @@ import {
 	type RightsTable,
 	verificationCommands,
 } from "./decision-rights.ts";
-import type { BrainActionExecutor } from "./executor.ts";
+import type { BrainActionExecutor, TaskHold } from "./executor.ts";
 import {
 	knownNonOwnerTask,
 	sessionProvenance,
@@ -541,6 +546,20 @@ function withoutMemo(args: Record<string, unknown>): Record<string, unknown> {
 	return rest;
 }
 
+/** A held task, with every reason: the owner's is not the lead's to lift. */
+function heldRejection(taskId: string, held: readonly TaskHold[]) {
+	return reject(
+		"task_paused",
+		`${taskId} is held (${held.map((h) => `${h.by}: ${h.reason}`).join("; ")})`,
+		{
+			kind: "ui",
+			text: held.some((h) => h.by === "human")
+				? "The owner paused it. Only the owner resumes it."
+				: "Use resume to lift your own pause first.",
+		},
+	);
+}
+
 function breakerRejection(s: ActBreakerState): Verdict {
 	return reject(
 		"breaker_open",
@@ -933,13 +952,34 @@ export class BrainActionService {
 					? await this.deps.world.changedFiles(run).catch(() => null)
 					: null;
 		}
+		const toLand =
+			typeof args.id === "string" && (await this.hasRunToLand(args.id));
+		const archived =
+			tool === "set_status" && args.to === "archived" ? String(args.id) : null;
+		const drops =
+			archived !== null &&
+			(await this.deps.tasks.dropsAcceptedChecks(archived));
 		return {
+			dropsAccepted: (id) => drops && id === archived,
 			ownerAuthored: (id) => !nonOwner.has(id),
+			hasRunToLand: (id) => toLand && id === args.id,
 			knownCommands: new Set(
 				trusted.flatMap((t) => verificationCommands(t.verification)),
 			),
 			changedFiles,
 		};
+	}
+
+	private async hasRunToLand(taskId: string): Promise<boolean> {
+		const status = (await this.deps.tasks.get(taskId))?.status;
+		if (status === "done" || status === "archived") return false;
+		const rows = await this.deps.registry.list({ taskId });
+		return rows.some(
+			(run) =>
+				run.kind === "task" &&
+				(CLAIM_HOLDING_RUN_STATES.includes(run.state) ||
+					run.verifiedSha !== null),
+		);
 	}
 
 	/**
@@ -1005,10 +1045,13 @@ export class BrainActionService {
 	 * crash before the effect is replayed by `executor.recover()`.
 	 */
 	async resolveHeld(input: {
+		/** A card is the owner's to answer. */
+		by: Actor;
 		actionId: string;
 		approve: boolean;
 		reason?: string;
 	}): Promise<HeldResolution> {
+		requireOwner(input.by);
 		// One answer at a time for a card: an approval saves what it approves BEFORE the card moves, so two answers side by side could save one and move the card by the other. The one that waits finds the card answered.
 		const before = this.answering.get(input.actionId) ?? Promise.resolve();
 		const mine = before
@@ -1027,6 +1070,7 @@ export class BrainActionService {
 	private readonly answering = new Map<string, Promise<unknown>>();
 
 	private async answerHeld(input: {
+		by: Actor;
 		actionId: string;
 		approve: boolean;
 		reason?: string;
@@ -1091,6 +1135,18 @@ export class BrainActionService {
 						},
 					};
 		}
+		// A yes on the merge queue's card approves one run's pinned commit: read
+		// before the card moves and the queue runs again.
+		const subject = subjectOf(row.args);
+		const stamp =
+			row.tool === HOST_MERGE_TOOL && input.approve
+				? await ownerApprovalStamp(
+						requireOwner(input.by),
+						this.deps.handle.db,
+						subject.runId,
+						await latestEventSeq(this.deps.handle.db),
+					)
+				: {};
 		let moved: boolean;
 		try {
 			moved = await this.transitionHeld(row, next, input.approve, reason);
@@ -1108,15 +1164,15 @@ export class BrainActionService {
 			!input.approve &&
 			row.tool === ENV_ALLOW_TOOL &&
 			!(await this.recordEnvRefusal(row.args));
-		const subject = subjectOf(row.args);
 		await recordHumanAction(
 			this.deps,
 			{
+				by: input.by,
 				action: input.approve ? "brain.approve" : "brain.decline",
 				taskId: subject.taskId,
 				runId: subject.runId,
 				reason,
-				input: { actionId: row.id, tool: row.tool },
+				input: { actionId: row.id, tool: row.tool, ...stamp },
 				kind: "override",
 				output: { status: next.status },
 			},
@@ -1318,6 +1374,7 @@ export class BrainActionService {
 	 * refusal carries its `fix` text. One `role: human` decision records it.
 	 */
 	async selectWinnerAsHuman(input: {
+		by: Actor;
 		runId: string;
 		groupId?: string;
 		reason?: string;
@@ -1330,6 +1387,7 @@ export class BrainActionService {
 		  }
 		| { ok: false; rejection: Rejection }
 	> {
+		const owner = requireOwner(input.by);
 		const reason = input.reason?.trim() || "winner chosen by a person";
 		const args: Record<string, unknown> = {
 			runId: input.runId,
@@ -1345,6 +1403,7 @@ export class BrainActionService {
 		};
 		const run = await this.deps.registry.get(input.runId);
 		const decisionId = await recordHumanOverride(this.deps, {
+			by: owner,
 			action: "select_winner",
 			taskId: run?.taskId ?? null,
 			subjectRunId: input.runId,
@@ -1377,6 +1436,7 @@ export class BrainActionService {
 	 * a task pin because a person made it.
 	 */
 	async addAttemptAsHuman(input: {
+		by: Actor;
 		groupId: string;
 		harness?: string;
 		model?: string;
@@ -1384,10 +1444,13 @@ export class BrainActionService {
 		target?: string;
 		brief?: string;
 		reason?: string;
+		/** The owner's "Run anyway" past a spending limit. */
+		overBudget?: boolean;
 	}): Promise<
 		| { ok: true; runId: string; groupId: string; decisionId: number }
 		| { ok: false; rejection: Rejection }
 	> {
+		const owner = requireOwner(input.by);
 		const group = await this.deps.registry.getGroup(input.groupId);
 		if (!group) {
 			return {
@@ -1411,10 +1474,11 @@ export class BrainActionService {
 			...(input.target ? { target: input.target } : {}),
 			...(input.brief ? { brief: input.brief } : {}),
 		};
-		const verdict = await this.validate("spawn", args);
+		const verdict = await this.validate("spawn", args, undefined, true);
 		if (!verdict.ok) return { ok: false, rejection: verdict.rejection };
 		const runId = ulid();
 		const decisionId = await recordHumanOverride(this.deps, {
+			by: owner,
 			action: "add_attempt",
 			taskId: group.taskId,
 			subjectRunId: null,
@@ -1433,6 +1497,10 @@ export class BrainActionService {
 				role: "attempt",
 				decisionId,
 				originRef: "human:ui",
+				who: {
+					by: owner,
+					...(input.overBudget ? { overBudget: true } : {}),
+				},
 				...(input.brief ? { brief: input.brief } : {}),
 				pick: {
 					...(input.harness ? { provider: input.harness } : {}),
@@ -1468,16 +1536,20 @@ export class BrainActionService {
 	 * scheduler nor the brain starts runs for a paused task. One human decision.
 	 */
 	async holdAsHuman(input: {
+		/** The owner's own pause: nobody else places or lifts it. */
+		by: Actor;
 		taskIds: readonly string[];
 		subtree?: string;
 		paused: boolean;
 		reason?: string;
 	}): Promise<{ decisionId: number; taskIds: string[] }> {
+		const owner = requireOwner(input.by);
 		const reason =
 			input.reason?.trim() ||
 			(input.paused ? "paused by a person" : "resumed by a person");
 		const first = input.taskIds[0] ?? input.subtree ?? null;
 		const decisionId = await recordHumanOverride(this.deps, {
+			by: owner,
 			action: input.paused ? "pause" : "resume",
 			taskId: first,
 			subjectRunId: null,
@@ -1799,6 +1871,8 @@ export class BrainActionService {
 		a: Record<string, unknown>,
 		/** The turn making the call, for what it was shown; absent for the owner's yes on a card. */
 		turnRunId?: string,
+		/** A person's own start (`addAttemptAsHuman`). */
+		owner = false,
 	): Promise<Verdict> {
 		switch (tool) {
 			case "create_tasks":
@@ -1816,7 +1890,7 @@ export class BrainActionService {
 			case "answer_question":
 				return this.vAnswer(a);
 			case "spawn":
-				return this.vSpawn(a);
+				return this.vSpawn(a, owner);
 			case "spawn_attempts":
 				return this.vSpawnAttempts(a);
 			case "select_winner":
@@ -2649,13 +2723,7 @@ export class BrainActionService {
 			);
 		}
 		const held = (await this.deps.executor.holds())[t.id];
-		if (held) {
-			return reject(
-				"task_paused",
-				`${t.id} is held (${held.by}): ${held.reason}`,
-				{ kind: "ui", text: "Use resume to lift your own pause first." },
-			);
-		}
+		if (held) return heldRejection(t.id, held);
 		if (t.status === "draft") {
 			if (t.draftPhase === "waiting_for_answers") {
 				return reject(
@@ -2792,7 +2860,11 @@ export class BrainActionService {
 		return accept({ runId, taskId: run.taskId });
 	}
 
-	private async vSpawn(a: Record<string, unknown>): Promise<Verdict> {
+	private async vSpawn(
+		a: Record<string, unknown>,
+		/** The owner's own added attempt. */
+		owner = false,
+	): Promise<Verdict> {
 		const taskId = String(a.taskId);
 		const t = await this.task(taskId);
 		if (!t) return this.missingTask(taskId);
@@ -2830,13 +2902,7 @@ export class BrainActionService {
 			);
 		}
 		const held = (await this.deps.executor.holds())[taskId];
-		if (held) {
-			return reject(
-				"task_paused",
-				`${taskId} is held (${held.by}): ${held.reason}`,
-				{ kind: "ui", text: "Use resume to lift your own pause first." },
-			);
-		}
+		if (held) return heldRejection(taskId, held);
 		const paused = await this.deps.world.dispatchPaused?.();
 		if (paused) {
 			return reject(
@@ -2984,10 +3050,14 @@ export class BrainActionService {
 				},
 			);
 		}
-		const routeHeld = await this.deps.world.routeHeld?.(t, {
-			...(typeof a.harness === "string" ? { provider: a.harness } : {}),
-			...(typeof a.model === "string" ? { model: a.model } : {}),
-		});
+		// The owner's own start overrides a held route, as the Run button does,
+		// and the spending chokepoint asks them at the start.
+		const routeHeld = owner
+			? null
+			: await this.deps.world.routeHeld?.(t, {
+					...(typeof a.harness === "string" ? { provider: a.harness } : {}),
+					...(typeof a.model === "string" ? { model: a.model } : {}),
+				});
 		if (routeHeld) {
 			return reject(
 				"provider_held",
@@ -3303,6 +3373,16 @@ export class BrainActionService {
 		}
 		if (a.subtree && !(await this.task(String(a.subtree)))) {
 			return this.missingTask(String(a.subtree));
+		}
+		if (tool === "resume" && !a.subtree) {
+			const holds = await this.deps.executor.holds();
+			if (ids.every((id) => holds[id]?.every((h) => h.by === "human"))) {
+				return reject(
+					"owner_paused",
+					`the owner paused ${ids.join(", ")}: only the owner resumes it`,
+					{ kind: "ui", text: "Leave it, or ask with notify_human." },
+				);
+			}
 		}
 		return accept({ tool, taskIds: ids, subtree: a.subtree ?? null });
 	}

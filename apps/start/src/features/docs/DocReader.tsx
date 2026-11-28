@@ -5,6 +5,7 @@ import { AppLink } from "../../components/AppLink";
 import { AuthImage } from "../../components/AuthImage";
 import { Chip } from "../../components/Page";
 import { RelativeTime } from "../../components/RelativeTime";
+import { shown } from "../../lib/shownData";
 import type { RouterOutputs } from "../../lib/trpc";
 import { href } from "../../routes";
 import { DOC_ASSET_BASE, DocMarkdown } from "./DocMarkdown";
@@ -85,7 +86,7 @@ export function DocReader({
 						) : null}
 						<CopyButton
 							label="Copy path"
-							text={entry.path.replace(/^board:/, "")}
+							text={shown(entry.path.replace(/^board:/, ""))}
 						/>
 						<CopyButton
 							label="Copy link"
@@ -105,7 +106,7 @@ export function DocReader({
 						</span>
 					) : null}
 					<span className="mfw-num" style={muted}>
-						{entry.path}
+						{shown(entry.path)}
 					</span>
 					{entry.date ? <span style={muted}>{entry.date}</span> : null}
 					{entry.modifiedAt > 0 ? (

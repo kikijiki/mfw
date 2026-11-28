@@ -185,7 +185,8 @@ export function ChromeView({
 						to={home}
 						navigate={navigate}
 						className="dk-pile"
-						aria-label={`${view.needsTotal} ${view.needsTotal === 1 ? "note" : "notes"} waiting`}
+						data-ring={view.pausesTotal > 0 ? "pause" : undefined}
+						aria-label={`${view.needsTotal} ${view.needsTotal === 1 ? "note" : "notes"} waiting${view.pausesTotal > 0 ? ", with a spending pause" : ""}`}
 					>
 						<PileIcon />
 						<span>{view.needsTotal}</span>

@@ -30,8 +30,14 @@ import { basename, join, resolve } from "node:path";
 import { windowBounds } from "@mfw/daemon/budgets";
 import { openProjectDb } from "@mfw/db/client";
 import { ulid } from "@mfw/db/ids";
-import { brainSessions, engineKv, events, spendLedger } from "@mfw/db/schema";
-import { and, desc, eq, gte, lt, lte, sql } from "drizzle-orm";
+import {
+	brainSessions,
+	engineKv,
+	events,
+	runs,
+	spendLedger,
+} from "@mfw/db/schema";
+import { and, desc, eq, gte, isNull, lt, lte, sql } from "drizzle-orm";
 import {
 	buildScaleBoard,
 	writeScaleBoard,
@@ -82,6 +88,7 @@ import { seedHistory } from "./screenshots/seedHistory.ts";
 import { SEED_PLAN as BASE_SEED_PLAN } from "./screenshots/seedPlan.ts";
 import { sinceActions } from "./screenshots/sinceActions.ts";
 import { seedBulkLedger, spendActions } from "./screenshots/spendActions.ts";
+import { spendConfirms } from "./screenshots/spendConfirms.ts";
 import { taskActions } from "./screenshots/taskActions.ts";
 
 /** `MFW_SHOTS_DESK=1` photographs the plan screen's own desks and sections (`seedDesk.ts`) instead of the usual ones; the default run is unchanged. */
@@ -582,6 +589,7 @@ async function main(): Promise<number> {
 		opts,
 		ids,
 		outDir,
+		reposDir,
 		clockMs: seedNow,
 		storage: seen,
 	});
@@ -839,6 +847,19 @@ async function configure(
 			return Number(r?.usd ?? 0);
 		};
 		weekSpend += await sum(week.start, week.end);
+		// A cap counts what live runs report too: size it with them, or the seeded
+		// desks open already over their cap, paused, with the account held.
+		const [live] = await handle.db
+			.select({
+				usd: sql<number>`coalesce(sum(json_extract(${runs.usageLive}, '$.costUsd')), 0)`,
+			})
+			.from(runs)
+			.where(and(eq(runs.providerId, "claude-cli"), isNull(runs.finishedAt)));
+		weekSpend += Number(live?.usd ?? 0);
+		// `MFW_SHOTS_SPEND_OVER=1`: leave running spend out, so every desk opens
+		// paused at its cap (to check that a paused desk's screens still fit).
+		if (process.env.MFW_SHOTS_SPEND_OVER === "1")
+			weekSpend -= Number(live?.usd ?? 0);
 		// `MFW_SHOTS_SPEND_BULK=1`: 100,000 more ledger rows on the `ledger` desk (an account key the budgets do not match), for the spend timing check.
 		if (process.env.MFW_SHOTS_SPEND_BULK === "1" && s.project.key === "ledger")
 			await seedBulkLedger(handle.db, Date.now());
@@ -914,6 +935,8 @@ interface CaptureInput {
 	opts: Options;
 	ids: IdMaps;
 	outDir: string;
+	/** Where the seeded repositories are, one folder per desk. */
+	reposDir: string;
 	clockMs: number;
 	storage: Record<string, string>;
 }
@@ -980,6 +1003,8 @@ interface ActionContext {
 	/** Stop the server being photographed (the last thing a section may do). */
 	stopServer: () => Promise<void>;
 	project: string | null;
+	/** That project's repository, for an action that adds a record the seed has none of. */
+	repo: string | null;
 	route: string;
 	/** The Chrome binary of this run (null with Firefox), for a check that needs a second browser. */
 	chrome: string | null;
@@ -1011,6 +1036,7 @@ const ACTIONS: Record<string, Action> = {
 	...chatActions(),
 	...taskActions(),
 	...spendActions(),
+	...spendConfirms(),
 	...pointingActions(),
 	/** The spending screen's period menu, with the real pointer: week -> 14 days -> 30 days, bars follow. */
 	async spendPeriod(b) {
@@ -1380,6 +1406,12 @@ async function capture(input: CaptureInput): Promise<{
 							project: section.project
 								? (input.ids.projects[section.project] ?? null)
 								: null,
+							repo: section.project
+								? join(
+										input.reposDir,
+										input.ids.projects[section.project] ?? "",
+									)
+								: null,
 							route,
 							chrome: opts.chrome ?? null,
 						});
@@ -1453,9 +1485,14 @@ async function capture(input: CaptureInput): Promise<{
 						}
 						if (
 							section.refuses &&
-							issue.kind === "http" &&
-							issue.text.startsWith("HTTP 400: ") &&
-							issue.text.includes(`/api/trpc/${section.refuses}?`)
+							((issue.kind === "http" &&
+								issue.text.startsWith(
+									`HTTP ${section.refusesStatus ?? 400}: `,
+								) &&
+								issue.text.includes(`/api/trpc/${section.refuses}?`)) ||
+								(section.refusesStatus !== undefined &&
+									issue.kind === "console" &&
+									issue.text.includes(section.refuses)))
 						) {
 							log(`  (expected refusal: ${issue.text.slice(0, 120)})`);
 							continue;

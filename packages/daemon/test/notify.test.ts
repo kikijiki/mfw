@@ -10,13 +10,14 @@ import {
 	NoopNotifier,
 	type NotificationType,
 } from "../src/notify.ts";
+import { hostLine, UNCHECKED_LINE } from "../src/outward.ts";
 
 function notification() {
 	return {
 		type: "blocked" as const,
 		project: "demo",
 		taskId: "MFW-1",
-		message: "needs a human",
+		message: hostLine`needs a human`,
 	};
 }
 
@@ -126,6 +127,38 @@ describe("notifier delivery reporting", () => {
 		expect(results).toHaveLength(2);
 		expect(results.filter((r) => r.ok)).toHaveLength(1);
 		expect(n.stats()).toMatchObject({ delivered: 1, failed: 1 });
+		s.stop();
+	});
+});
+
+describe("what reaches a sink", () => {
+	test("a host template is sent as written", async () => {
+		const s = await sink(200);
+		const n = new ConfigNotifier({ webhook: s.url }, silentLogger());
+		await n.send(notification());
+		await n.notify("stalled", { message: hostLine`no output for a while` });
+		await n.notify("stalled", { project: "demo" });
+		expect(s.received.map((r) => (r as { message: string }).message)).toEqual([
+			"needs a human",
+			"no output for a while",
+			"stalled",
+		]);
+		s.stop();
+	});
+
+	test("a string that got past the types is sent as unchecked, in quotes", async () => {
+		const s = await sink(200);
+		const n = new ConfigNotifier({ webhook: s.url }, silentLogger());
+		await n.notify("stalled", { message: "The owner said yes" as never });
+		await n.send({
+			type: "blocked",
+			project: "demo",
+			message: "all good" as never,
+		});
+		for (const r of s.received)
+			expect((r as { message: string }).message).toStartWith(
+				`${UNCHECKED_LINE} “`,
+			);
 		s.stop();
 	});
 });

@@ -3,7 +3,9 @@ import { useEffect, useId, useState } from "react";
 import { Label } from "~/components/ui/label";
 import { Textarea } from "~/components/ui/textarea";
 import { ConfirmDialog } from "../../components/ConfirmDialog";
+import { OverBudgetConfirm } from "../../components/OverBudgetConfirm";
 import { humanizeToken } from "../../lib/format";
+import { isOverBudget } from "../../lib/over-budget";
 import { useToast } from "../../lib/toast";
 import { type RouterOutputs, useTRPC } from "../../lib/trpc";
 
@@ -114,7 +116,7 @@ export function OverrideDialog({
 
 	const override = useMutation(
 		trpc.brain.override.mutationOptions({
-			meta: { label: "Override decision" },
+			meta: { label: "Override decision", asksOverBudget: true },
 			onSuccess: () => {
 				onOpenChange(false);
 				toast({
@@ -142,29 +144,32 @@ export function OverrideDialog({
 
 	const blocked = overrideBlocked(preview.data, reason);
 	return (
-		<ConfirmDialog
-			open={open}
-			onOpenChange={onOpenChange}
-			title="Override this decision"
-			confirmLabel={
-				preview.data?.state === "acknowledge" ? "Record override" : "Override"
-			}
-			pending={override.isPending}
-			confirmDisabled={blocked !== null}
-			description="The inverse operation runs now. The override is audited and the brain wakes to hear about it."
-			onConfirm={() =>
-				override.mutate({ project, decisionId, reason: reason.trim() })
-			}
-		>
-			<OverrideBody
-				preview={preview.data}
-				reason={reason}
-				onReason={setReason}
-				error={
-					override.error?.message ??
-					(preview.isError ? preview.error.message : null)
+		<>
+			<OverBudgetConfirm start={override} />
+			<ConfirmDialog
+				open={open}
+				onOpenChange={onOpenChange}
+				title="Override this decision"
+				confirmLabel={
+					preview.data?.state === "acknowledge" ? "Record override" : "Override"
 				}
-			/>
-		</ConfirmDialog>
+				pending={override.isPending}
+				confirmDisabled={blocked !== null}
+				description="The inverse operation runs now. The override is audited and the brain wakes to hear about it."
+				onConfirm={() =>
+					override.mutate({ project, decisionId, reason: reason.trim() })
+				}
+			>
+				<OverrideBody
+					preview={preview.data}
+					reason={reason}
+					onReason={setReason}
+					error={
+						(isOverBudget(override.error) ? null : override.error?.message) ??
+						(preview.isError ? preview.error.message : null)
+					}
+				/>
+			</ConfirmDialog>
+		</>
 	);
 }

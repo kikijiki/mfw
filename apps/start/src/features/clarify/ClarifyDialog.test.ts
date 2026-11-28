@@ -50,8 +50,10 @@ describe("clarification actions", () => {
 
 	test("keeps a failed continuation open and makes persistence explicit", () => {
 		expect(source).toContain('role="alert"');
-		expect(source).toContain("Your answers are saved.");
-		expect(source).toContain("Expansion did not start");
+		// The sentence is the host's, by the typed reason (it says what is saved).
+		expect(source).toContain("replanFailure(result.continuation.reason)");
+		expect(source).toContain("expansion did not start");
+		expect(source).toContain("Nothing needs to be retyped");
 	});
 
 	test("refetches task ownership even when answering or launch fails", () => {

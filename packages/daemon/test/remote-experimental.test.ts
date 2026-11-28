@@ -9,6 +9,7 @@ import {
 } from "../src/remote-experimental.ts";
 import { RunPodExecutionTarget } from "../src/runpod-execution-target.ts";
 import { SshExecutionTarget } from "../src/ssh-execution-target.ts";
+import { permitted } from "./support/launch-permit.ts";
 
 const prepareRequest = {
 	owner: { runId: "r1", ownerKey: "k1" },
@@ -91,36 +92,41 @@ describe("remote targets are experimental", () => {
 
 	test("launch refuses autonomous runs before touching the remote", async () => {
 		const request = {
+			owner: { runId: "r1" },
 			globalLeaseRef: "x",
 			driver: { env: {}, approvalMode: "autonomous" },
 		} as never;
-		const ssh = new SshExecutionTarget({
-			hosts: {
-				require: async () => {
+		const ssh = permitted(
+			new SshExecutionTarget({
+				hosts: {
+					require: async () => {
+						throw new Error("touched");
+					},
+					list: async () => [],
+				},
+				projectRoot: "/unused",
+				integrationBranch: "main",
+				enabled: true,
+				transport: () => {
 					throw new Error("touched");
 				},
-				list: async () => [],
-			},
-			projectRoot: "/unused",
-			integrationBranch: "main",
-			enabled: true,
-			transport: () => {
-				throw new Error("touched");
-			},
-		});
+			}),
+		);
 		await expect(ssh.launch(request)).rejects.toMatchObject({
 			code: "remote_autonomy_unsupported",
 		});
-		const runpod = new RunPodExecutionTarget({
-			account: {
-				command: async () => {
-					throw new Error("touched");
-				},
-			} as never,
-			projectRoot: "/unused",
-			integrationBranch: "main",
-			enabled: true,
-		});
+		const runpod = permitted(
+			new RunPodExecutionTarget({
+				account: {
+					command: async () => {
+						throw new Error("touched");
+					},
+				} as never,
+				projectRoot: "/unused",
+				integrationBranch: "main",
+				enabled: true,
+			}),
+		);
 		await expect(runpod.launch(request)).rejects.toMatchObject({
 			code: "remote_autonomy_unsupported",
 		});

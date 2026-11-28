@@ -11,12 +11,12 @@ import {
 } from "node:fs";
 import net from "node:net";
 import { join, resolve } from "node:path";
-import type { LaunchSpec } from "../src/agent-host.ts";
 import {
 	processStartTicks,
 	runEgressPaths,
 	sweepRunEgress,
 } from "../src/containment/egress-run.ts";
+import type { UnpermittedSpec } from "./support/launch-permit.ts";
 
 /**
  * The proxy's life through the real generated `run.sh`, with a fake driver and
@@ -98,7 +98,7 @@ afterEach(() => {
 });
 
 /** A driver that records its pid and runs until its release file appears. */
-function spec(): LaunchSpec {
+function spec(): UnpermittedSpec {
 	const driver = join(base, "driver.ts");
 	writeFileSync(
 		driver,

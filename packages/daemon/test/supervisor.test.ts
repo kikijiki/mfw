@@ -10,7 +10,7 @@ import { eq } from "drizzle-orm";
 import type { StepRunner } from "../src/finalize/step-runner.ts";
 import { git } from "../src/git.ts";
 import { silentLogger } from "../src/log.ts";
-import type { NotificationType } from "../src/notify.ts";
+import type { NotificationType, NotifyDetail } from "../src/notify.ts";
 import { RunRegistry } from "../src/run-registry.ts";
 import { createRunWorkspace } from "../src/run-workspace/factory.ts";
 import { isBookkeeping } from "../src/scope-watchdog.ts";
@@ -99,10 +99,7 @@ async function fixture(
 		ownedElsewhere?: (runId: string) => Promise<boolean>;
 		renewAdmission: (runId: string) => Promise<unknown>;
 		releaseSlots: (runId: string) => Promise<unknown>;
-		notify: (
-			kind: NotificationType,
-			detail: Record<string, unknown>,
-		) => Promise<unknown>;
+		notify: (kind: NotificationType, detail: NotifyDetail) => Promise<unknown>;
 	}> = {},
 ): Promise<Fixture> {
 	const root = await mkdtemp(join(tmpdir(), "mfw-sup-"));
@@ -432,6 +429,61 @@ describe("Supervisor v2: watchdog", () => {
 		await f.cleanup();
 	});
 
+	/** A running run, `age` old, whose transcript carries these hold changes (ms ago, waiting). */
+	async function heldRun(
+		f: Fixture,
+		age: number,
+		holds: readonly (readonly [number, boolean])[],
+	) {
+		const run = await seedRun(f, { state: "running", startedAgo: age });
+		f.host.alive.add(run.id);
+		const dir = f.registry.runDir(run.id);
+		await mkdir(dir, { recursive: true });
+		await writeFile(
+			join(dir, "events.jsonl"),
+			holds
+				.map(
+					([ago, waiting], seq) =>
+						`${JSON.stringify({ ts: new Date(f.now.value - ago).toISOString(), seq, type: "hold", waiting })}\n`,
+				)
+				.join(""),
+		);
+		return run;
+	}
+
+	test("a run held for the owner's answer is never killed, however long it waits", async () => {
+		const f = await fixture({ wallMs: 1000, idleMs: 1000 });
+		await heldRun(f, 3_600_000, [[3_599_900, true]]);
+		// Past both limits: its transcript has been silent since it was held.
+		f.now.value += 3_600_000;
+		const stats = await f.sup.pass();
+		expect(stats.killed).toBe(0);
+		expect(f.host.killed).toEqual([]);
+		await f.cleanup();
+	});
+
+	test("time spent held is not run time", async () => {
+		const f = await fixture({ wallMs: 60_000, idleMs: 0 });
+		// An hour old, of which all but ten seconds were spent waiting.
+		await heldRun(f, 3_600_000, [
+			[3_599_000, true],
+			[9_000, false],
+		]);
+		expect((await f.sup.pass()).killed).toBe(0);
+		await f.cleanup();
+	});
+
+	test("a released run that used its wall time apart from the wait is still killed", async () => {
+		const f = await fixture({ wallMs: 60_000, idleMs: 0 });
+		const run = await heldRun(f, 3_600_000, [
+			[3_000_000, true],
+			[100_000, false],
+		]);
+		await f.sup.pass();
+		expect(f.host.killed).toEqual([{ runId: run.id, reason: "watchdog-wall" }]);
+		await f.cleanup();
+	});
+
 	test("idle is measured on events.jsonl, not raw.log heartbeats", async () => {
 		const f = await fixture({ idleMs: 1000, wallMs: 0 });
 		const run = await seedRun(f, { state: "running" });
@@ -526,7 +578,10 @@ describe("Supervisor: activity", () => {
 			{ idleMs: 0, wallMs: 0 },
 			{
 				notify: async (kind, detail) => {
-					pings.push({ kind, detail });
+					pings.push({
+						kind,
+						detail: { ...detail, message: String(detail.message) },
+					});
 				},
 			},
 		);
@@ -570,7 +625,8 @@ describe("Supervisor: activity", () => {
 				kind: "approval_pending",
 				detail: expect.objectContaining({
 					runId: run.id,
-					message: "rm -rf dist",
+					// The agent's own words, only inside quotation marks.
+					message: "the agent waits for your permission: “rm -rf dist”",
 				}),
 			},
 		]);

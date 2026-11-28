@@ -3,6 +3,7 @@ import { useMemo, useState } from "react";
 import { AuthImage } from "../../components/AuthImage";
 
 import { Empty } from "../../components/Empty";
+import { shown } from "../../lib/shownData";
 import { href } from "../../routes";
 import { DocMarkdown } from "../docs/DocMarkdown";
 import {
@@ -100,7 +101,7 @@ export function ImageView({
 		>
 			<AuthImage
 				src={fileAssetUrl(FILE_ASSET_BASE(), source, path)}
-				alt={path}
+				alt={shown(path)}
 				className="max-h-full max-w-full object-contain"
 				onError={() => setFailed(true)}
 			/>

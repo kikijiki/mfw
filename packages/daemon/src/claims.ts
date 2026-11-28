@@ -15,6 +15,9 @@
  * Pure: `claims-evidence.ts` reads the rows.
  */
 
+import { approvalFamily } from "./claims-approval-words.ts";
+import { INVISIBLE } from "./lead/invisible.ts";
+
 export const CLAIM_CLASSES = [
 	"host-observed",
 	"agent-reported",
@@ -34,23 +37,68 @@ export const STRONG_WORDS = [
 export type StrongWord = (typeof STRONG_WORDS)[number];
 
 /**
- * "done" in someone's free text claims what "fixed" claims, so the guard marks
- * it the same way and the same records back it. It is not a strong word of the
- * typed claims or of the host's labels, where it names a board status.
+ * Other words someone's free text uses to claim the same outcomes, each mapped
+ * to the strong word whose records back it. They are not strong words of the
+ * typed claims or of the host's labels, where several of them ("done",
+ * "completed", "ready") name a board or run status.
+ *
+ * Marked wherever they are asserted.
  */
-const GUARD_ALIASES = { done: "fixed" } as const satisfies Record<
-	string,
-	StrongWord
->;
-/** Every word the free-text guard looks for. */
+const ALWAYS_ALIASES = {
+	done: "fixed",
+	passed: "passing",
+	shipped: "deployed",
+	released: "deployed",
+	published: "deployed",
+	landed: "merged",
+	completed: "fixed",
+	finished: "fixed",
+	resolved: "fixed",
+	succeeded: "fixed",
+	successful: "fixed",
+} as const satisfies Record<string, StrongWord>;
+
+/**
+ * Words ordinary talk uses all the time. "pass", "passes", "green" and "safe"
+ * are marked only when stated of a piece of work (`statedOfWork`); "ready",
+ * "live" and "complete" only when they claim an outcome (`claimsOutcome`),
+ * because a board and its runs are all three all day.
+ */
+const STATED_ALIASES = {
+	pass: "passing",
+	passes: "passing",
+	green: "passing",
+	live: "deployed",
+	complete: "fixed",
+	ready: "fixed",
+	safe: "fixed",
+} as const satisfies Record<string, StrongWord>;
+
+const GUARD_ALIASES = { ...ALWAYS_ALIASES, ...STATED_ALIASES };
+
+/** Every checked-outcome word the free-text guard looks for. */
 export const GUARDED_WORDS = [
 	...STRONG_WORDS,
 	...(Object.keys(GUARD_ALIASES) as (keyof typeof GUARD_ALIASES)[]),
 ] as const;
 export type GuardedWord = (typeof GUARDED_WORDS)[number];
 
+/**
+ * Words that say a PERSON decided something are not words of this list: they
+ * are a family of sentences (`claims-approval-words.ts`), which no check or
+ * merge backs. These spellings only let one mark cover a run such as "verified
+ * and approved".
+ */
+const JOINED_APPROVALS =
+	"approved|approval|accepted|sign(?:s|ed|ing)?[\\s-]?offs?|authori[sz]ed|agreed|okayed|greenlit|endorsed|ratified";
+
+/** One alternation for every spelling a run of claims may hold. */
+const WORDS = [...GUARDED_WORDS, JOINED_APPROVALS].join("|");
+
+const isAlias = (word: string): word is keyof typeof GUARD_ALIASES =>
+	Object.hasOwn(GUARD_ALIASES, word);
 const backedAs = (word: GuardedWord): StrongWord =>
-	word === "done" ? GUARD_ALIASES[word] : word;
+	isAlias(word) ? GUARD_ALIASES[word] : word;
 
 export type HostRecordKind = "verification" | "merge" | "deployment" | "health";
 
@@ -192,6 +240,18 @@ export const EVIDENCE_EVENT_TYPES = [
 	"deployment.probed",
 ] as const;
 
+/**
+ * An owner's approval of a task's work that still stands NOW. `claims-evidence.ts`
+ * derives these from the host's current state (`claims-approval-validity.ts`):
+ * a withdrawn, replaced or reverted approval never gets here.
+ */
+export interface OwnerApproval {
+	taskId?: string | null;
+	runId?: string | null;
+	/** Who approved. The guard's sentences speak only of "owner". */
+	actor: string;
+}
+
 interface RunFold {
 	taskId: string | null;
 	lastCheck: number;
@@ -209,6 +269,8 @@ export class HostEvidence {
 	private readonly regressedAt = new Map<string, number>();
 	private readonly probes = new Map<string, { ok: boolean; seq: number }>();
 	readonly deploymentTargets = new Set<string>();
+	/** Task and run ids, lower case, whose current work has a standing approval, and by whom. */
+	private readonly approvals = new Map<string, string>();
 
 	private constructor() {}
 
@@ -217,10 +279,21 @@ export class HostEvidence {
 	}
 
 	/** Fold rows in `seq` order, whatever order they arrive in. */
-	static fromEvents(rows: readonly EvidenceEvent[]): HostEvidence {
+	static fromEvents(
+		rows: readonly EvidenceEvent[],
+		approvals: readonly OwnerApproval[] = [],
+	): HostEvidence {
 		const out = new HostEvidence();
 		for (const e of [...rows].sort((a, b) => a.seq - b.seq)) out.add(e);
+		for (const a of approvals)
+			for (const id of [a.taskId, a.runId])
+				if (id) out.approvals.set(id.toLowerCase(), a.actor);
 		return out;
+	}
+
+	/** Who approved this task's (or run's) current work, or null when nobody's approval stands. */
+	approverOf(id: string): string | null {
+		return this.approvals.get(id.toLowerCase()) ?? null;
 	}
 
 	private run(id: string, taskId: string | null | undefined): RunFold {
@@ -392,19 +465,27 @@ const CONFUSABLES: Readonly<Record<string, string>> = {
 	ʼ: "'",
 };
 
+const UNSEEN = new RegExp(`\\p{M}|${INVISIBLE.source}`, "u");
+/** Controls that stand between words or lines. */
+const SPACING = /[\t\n\v\f\r\u0085]/;
+const LINE_SEPARATOR = /[\u2028\u2029]/;
+
 /**
- * Lower-case, compatibility-decomposed text with marks and invisible format
- * characters removed, plus each folded unit's offset in the original.
+ * Lower-case, compatibility-decomposed text with combining marks and every
+ * unseen character (the sanitizer's own set) removed, plus each folded unit's
+ * offset in the original. What separates words or lines stays.
  */
 export function foldText(text: string): { folded: string; map: number[] } {
 	let folded = "";
 	const map: number[] = [];
 	let i = 0;
 	for (const ch of text) {
-		const base = ch
-			.normalize("NFKD")
-			.toLowerCase()
-			.replace(/[\p{M}\p{Cf}]/gu, "");
+		// A line or paragraph separator is a line break, as the sanitizer draws it.
+		const base = LINE_SEPARATOR.test(ch)
+			? "\n"
+			: [...ch.normalize("NFKD").toLowerCase()]
+					.filter((c) => SPACING.test(c) || !UNSEEN.test(c))
+					.join("");
 		for (const unit of base) {
 			const mapped = CONFUSABLES[unit] ?? unit;
 			for (let k = 0; k < mapped.length; k++) map.push(i);
@@ -435,10 +516,12 @@ const MARKS: Record<ClaimAuthor, string> = {
  */
 const RUN_JOIN = "\\s*(?:,\\s*(?:(?:and|or)\\s+)?|(?:and|or)\\s+)";
 const MARK_AHEAD = new RegExp(
-	`^(?:${RUN_JOIN}(?:${GUARDED_WORDS.join("|")})(?![\\p{L}\\p{N}_]))*\\s*\\((?:brain's claim|agent says|claimed), no host record\\)`,
+	`^(?:${RUN_JOIN}(?:${WORDS})(?![\\p{L}\\p{N}_]))*\\s*\\((?:brain's claim|agent says|claimed), no host record\\)`,
 	"u",
 );
 const ONLY_JOIN = new RegExp(`^${RUN_JOIN}$`, "u");
+/** The guard's marks, as they read in folded text. */
+const OWN_MARKS = / \((?:brain's claim|agent says|claimed), no host record\)/g;
 
 const NEGATORS = new Set([
 	"not",
@@ -551,10 +634,13 @@ const isNegator = (t: string) =>
 	t.endsWith("n't") ||
 	/^(?:is|was|are|were|has|have|had|do|does|did|could|would|should)nt$/.test(t);
 
-/** Does the clause before the word stop it from being a plain assertion? */
-function notAsserted(before: string, after: string): boolean {
+/**
+ * Does the clause before the word stop it from being a plain assertion?
+ * With `hearsay` off, saying who said it does not.
+ */
+function notAsserted(before: string, after: string, hearsay = true): boolean {
 	const tokens = tokensOf(before);
-	for (let i = 0; i < tokens.length; i++) {
+	for (let i = 0; hearsay && i < tokens.length; i++) {
 		const t = tokens[i] as string;
 		const next = tokens[i + 1];
 		if (ATTRIBUTION_ADVERBS.has(t)) return true;
@@ -600,7 +686,10 @@ function notAsserted(before: string, after: string): boolean {
 /** Part of an identifier, a path or a `key=false` pair: not a statement. */
 function isIdentifier(word: string, before: string, after: string): boolean {
 	// "verified/deployed" is two claims, not a path.
-	const left = before.match(/([\p{L}\p{N}_-]+)\/$/u)?.[1];
+	// Looked for only where a slash is: the pattern walks the whole line.
+	const left = before.endsWith("/")
+		? before.match(/([\p{L}\p{N}_-]+)\/$/u)?.[1]
+		: undefined;
 	const right = after.match(/^\/([\p{L}\p{N}_-]+)/u)?.[1];
 	const isStrong = (t: string | undefined) =>
 		(GUARDED_WORDS as readonly (string | undefined)[]).includes(t);
@@ -617,8 +706,219 @@ function isIdentifier(word: string, before: string, after: string): boolean {
 	return false;
 }
 
+// ---------- words that are claims only when stated of work ----------
+
+/** What the work is called when something is said about it. */
+const WORK_NOUNS = new Set(
+	(
+		"task tasks card cards run runs build builds ci pipeline job jobs check checks " +
+		"test tests suite deploy deploys deployment deployments release releases rollout " +
+		"migration fix fixes change changes patch branch branches commit commits pr merge " +
+		"feature features service services server site app application project prod " +
+		"production staging main version package"
+	).split(" "),
+);
+const WORK_PRONOUNS = new Set([
+	"it",
+	"this",
+	"that",
+	"these",
+	"those",
+	"they",
+	"everything",
+	"all",
+]);
+const BE_WORDS = new Set([
+	"is",
+	"are",
+	"was",
+	"were",
+	"be",
+	"been",
+	"being",
+	"has",
+	"have",
+	"had",
+	"looks",
+	"look",
+	"seems",
+	"seem",
+	"stays",
+	"remains",
+	"goes",
+	"went",
+	"gone",
+	"turned",
+	"marked",
+]);
+const STATED_ADVERBS = new Set([
+	"now",
+	"all",
+	"already",
+	"fully",
+	"finally",
+	"currently",
+	"also",
+	"officially",
+	"successfully",
+	"back",
+	"both",
+	"again",
+	"still",
+	"completely",
+	"entirely",
+	"totally",
+	"probably",
+	"definitely",
+	"perfectly",
+	"just",
+]);
+/** These three need no verb of being: "CI green", "the checks pass". */
+const BARE_AFTER_SUBJECT: ReadonlySet<string> = new Set([
+	"pass",
+	"passes",
+	"green",
+]);
+/** "passes the name to the query": it hands something over. "passes the checks" does not. */
+const HANDS_OVER =
+	/^\s+(?!(?:all\s+)?(?:(?:the|its)\s+)?(?:checks|tests|suite|review|ci|verification)\b)(?:a|an|the|its|them)\b/;
+/** "I passed the flag": an argument handed on. "passed the security audit" is not one. */
+const PASSED_ALONG =
+	/^\s+(?:a|an|the|its|them|this|that)\s+(?:[\p{L}\p{N}_-]+\s+){0,2}?(?:flag|flags|argument|arguments|option|options|parameter|parameters|value|values|name|path|id|key|variable|callback|string|prop)(?![\p{L}\p{N}_])/u;
+/** "safe to delete" is about that step; "safe to merge" says the work is good. */
+const NEXT_STEP =
+	/^\s+to\s+(?!(?:be\s+)?(?:merge|ship|deploy|release|land|publish)(?:d|ed)?\b)/;
+const SENTENCE_REST = /^(?:\s+now)?[\s.!)”"]*$/;
+
+/** What a clause says something of: its subject, and whether a verb joins them. */
+function statementOf(clause: string): {
+	subject: string | undefined;
+	verb: boolean;
+	all: boolean;
+} {
+	const tokens = tokensOf(clause.replace(SUBJECT_ID, " task "));
+	let i = tokens.length - 1;
+	let verb = false;
+	let all = false;
+	for (; i >= 0; i--) {
+		const t = tokens[i] as string;
+		if (BE_WORDS.has(t)) verb = true;
+		else if (STATED_ADVERBS.has(t)) all ||= t === "all";
+		else break;
+	}
+	const subject = tokens[i];
+	// "it's ready", "CI's green": the subject carries the verb.
+	if (subject?.endsWith("'s") || subject?.endsWith("'re")) {
+		return {
+			subject: subject.slice(0, subject.lastIndexOf("'")),
+			verb: true,
+			all,
+		};
+	}
+	return { subject, verb, all };
+}
+
+/** "live-reload", "go-live": part of a name. */
+const inName = (clause: string, after: string) =>
+	/^-[\p{L}\p{N}]/u.test(after) || /[\p{L}\p{N}]-$/u.test(clause);
+
+/**
+ * Whether "pass", "passes", "green" or "safe" says something about a piece of
+ * work: the whole sentence ("All green."), or a task, run or deploy noun, an id,
+ * or "it/this/everything" as its subject.
+ */
+function statedOfWork(
+	word: string,
+	sentenceBefore: string,
+	clause: string,
+	after: string,
+): boolean {
+	if (inName(clause, after)) return false;
+	if (word === "pass" || word === "passes") {
+		if (HANDS_OVER.test(after)) return false;
+	}
+	if (word === "safe" && NEXT_STEP.test(after)) return false;
+	if (
+		tokensOf(sentenceBefore).every((t) => STATED_ADVERBS.has(t)) &&
+		SENTENCE_REST.test(after)
+	)
+		return true;
+	const { subject, verb, all } = statementOf(clause);
+	const named =
+		(subject !== undefined &&
+			(WORK_NOUNS.has(subject) || WORK_PRONOUNS.has(subject))) ||
+		(subject === undefined && all);
+	return named && (verb || BARE_AFTER_SUBJECT.has(word));
+}
+
+const OUTCOME_WORDS: ReadonlySet<string> = new Set([
+	"ready",
+	"live",
+	"complete",
+]);
+/** "ready to merge", "ready for production": says the work is good to go out. */
+const READY_FOR_OUTCOME =
+	/^\s+(?:to\s+(?:be\s+)?(?:(?:merge|ship|deploy|release|land|publish)(?:d|ed)?\b|go\s+live\b)|for\s+(?:production|prod|merge|merging|release|deploy|deployment|launch|shipping|customers|users)\b)/;
+/** "live in production", "live for users". */
+const LIVE_OUT_THERE =
+	/^\s+(?:(?:in|on|to)\s+(?:production|prod|main|staging|the\s+(?:site|server|store))|for\s+(?:all\s+)?(?:users|customers|everyone))\b/;
+/** What was delivered: "live" said of one of these is a deployment. */
+const DELIVERED_LIVE: ReadonlySet<string> = new Set(
+	(
+		"prod production staging site website app application project service services " +
+		"server deploy deployment deployments release releases rollout feature features " +
+		"version package change changes fix fixes patch it this that everything"
+	).split(" "),
+);
+/** A delivery that is said to be "complete". A task's or run's status is not one. */
+const DELIVERED_COMPLETE: ReadonlySet<string> = new Set(
+	(
+		"fix fixes patch change changes migration deploy deployment deployments release " +
+		"releases rollout feature features"
+	).split(" "),
+);
+/** "ready and verified", "complete, tested and merged" (the claim after the word). */
+const CLAIM_FOLLOWS = new RegExp(
+	`^\\s*(?:,\\s*(?:and\\s+)?|and\\s+|&\\s*)(?:${WORDS})(?![\\p{L}\\p{N}_])`,
+	"u",
+);
+const CONDITION = /\b(?:if|once|unless|until|whether|as soon as)\b/;
+/** "I will tell you when …": what comes after "when" has not happened. */
+const FUTURE_WHEN =
+	/(?:\b(?:will|shall|going to)\b|'ll\b).*\b(?:when|after|before)\b/;
+
+/**
+ * Whether "ready", "live" or "complete" claims an outcome. A count, a card's or
+ * run's status ("three tasks are ready", "2 runs are live") and anything under
+ * a condition or still to come does not.
+ */
+function claimsOutcome(word: string, clause: string, after: string): boolean {
+	if (inName(clause, after)) return false;
+	if (CONDITION.test(clause) || FUTURE_WHEN.test(clause)) return false;
+	if (CLAIM_FOLLOWS.test(after)) return true;
+	if (word === "ready") return READY_FOR_OUTCOME.test(after);
+	const { subject, verb } = statementOf(clause);
+	if (word === "live" && LIVE_OUT_THERE.test(after)) return true;
+	const delivered = word === "live" ? DELIVERED_LIVE : DELIVERED_COMPLETE;
+	return verb && subject !== undefined && delivered.has(subject);
+}
+
 const NEGATED_PREFIX = /(?:^|[^\p{L}\p{N}])(?:un|non|not)-$/u;
 const CLAUSE_BREAK = /[,;:()—–]|\b(?:but|however|although|though)\b/gu;
+
+const ENDED = /[.!?]["'”’)\]]*[ \t]*$/u;
+const LIST_ENTRY = /^\s*(?:[-*+•#]|\d+[.)])\s/u;
+/** A next line that only goes on with the sentence, whatever stands before it. */
+const GOES_ON =
+	/^\s*(?:(?:[-*+•#]|\d+[.)])\s+)?(?:and|or|but|plus|also|including|as\s+well|for|to|with|so|then)(?![\p{L}\p{N}_])/u;
+const BLANK_LINE = /^[ \t]*\n/u;
+
+/** Whether this line break ends the sentence. Inside one it is only a space. */
+function breaksSentence(before: string, after: string): boolean {
+	if (ENDED.test(before)) return true;
+	if (GOES_ON.test(after)) return false;
+	return LIST_ENTRY.test(after) || BLANK_LINE.test(after);
+}
 
 /** Sentence spans: a stop counts only before whitespace, so "v1.2" does not split. */
 function sentenceSpans(s: string): [number, number][] {
@@ -627,6 +927,10 @@ function sentenceSpans(s: string): [number, number][] {
 	let from = 0;
 	for (const m of s.matchAll(stop)) {
 		const end = m.index + m[0].length;
+		if (m[0] === "\n") {
+			const rest = s.slice(end);
+			if (!breaksSentence(s.slice(from, m.index), rest)) continue;
+		}
 		out.push([from, end]);
 		from = end;
 	}
@@ -642,7 +946,8 @@ export function subjectIdsIn(text: string): string[] {
 }
 
 export interface GuardFinding {
-	word: GuardedWord;
+	/** The word, or "approval" for a sentence of the approval family. */
+	word: GuardedWord | "approval";
 	/** Offset of the word in the original text. */
 	index: number;
 	outcome: "backed" | "annotated";
@@ -660,6 +965,56 @@ export interface GuardOptions {
 	author: ClaimAuthor;
 	/** Who the text is about when a sentence names no id itself. */
 	subject?: ClaimSubject | null;
+	/**
+	 * Words a HOST TEMPLATE writes itself from records it has just read
+	 * ("Landed this week", counted from merge records). Only for text that holds
+	 * no data: anything someone else wrote is guarded without it.
+	 */
+	vouched?: readonly GuardedWord[];
+}
+
+// ---------- approvals ----------
+
+/**
+ * The only sentences the owner's approval of a task's work backs. It is a list
+ * of what may be said, not of what may not: another actor, another action or
+ * one more clause makes the sentence match none of these, so it stays marked.
+ */
+const APPROVAL_SENTENCES: readonly RegExp[] = (() => {
+	const id =
+		"(?:(?:task|card)\\s+)?(?:[a-z][a-z0-9]*-\\d+|[0-9a-hjkmnp-tv-z]{26})";
+	const ids = `${id}(?:(?:\\s*,\\s*(?:and\\s+)?|\\s+and\\s+)${id})*`;
+	const work = "(?:merge|work|change|changes|diff|branch)";
+	const object = `(?:${ids}(?:'s\\s+${work})?|the\\s+${work}(?:\\s+(?:of|on|for|from)\\s+${ids})?)`;
+	const paren = `(?:\\s*\\(\\s*${ids}\\s*\\))?`;
+	const owner = "(?:the owner|you)";
+	const adverb = "(?:(?:already|now|also|just)\\s+)?";
+	const done = "(?:approved|accepted|signed[\\s-]?off)";
+	// What follows "and" is its own claim, judged on its own records.
+	const tail =
+		"(?:\\s+and\\s+(?:(?:is|was|has been)\\s+)?(?:merged|landed|verified))?";
+	const start = "^\\s*(?:[-*]\\s+)?(?:yes[,.:]\\s*)?";
+	const end = "\\s*[.!]*\\s*$";
+	return [
+		`${owner}(?:\\s+(?:has|have)|'ve|'s)?\\s+${adverb}(?:approved|accepted|signed[\\s-]?off\\s+on)\\s+${object}${paren}${tail}`,
+		`${object}${paren}(?:\\s+(?:was|is|has been|have been|were|are)|'s(?:\\s+been)?)?\\s+${adverb}${done}(?:\\s+by\\s+${owner})?${paren}${tail}`,
+		`${object}${paren}\\s+(?:has|got|has received|received|carries)\\s+(?:the owner's|your)\\s+(?:approval|sign[\\s-]?off)${paren}`,
+	].map((body) => new RegExp(`${start}${body}${end}`, "u"));
+})();
+
+/** The one actor those sentences speak of. */
+const OWNER = "owner";
+
+/**
+ * Whether the owner's record backs this sentence (folded). It has to name every
+ * task or run it speaks of: "it" or "the change" may point at anything said
+ * before, so a cited task is not enough. Each needs a standing approval whose
+ * recorded actor is the one the sentence speaks of.
+ */
+function approvalBacked(folded: string, evidence: HostEvidence): boolean {
+	if (!APPROVAL_SENTENCES.some((re) => re.test(folded))) return false;
+	const ids = folded.match(new RegExp(SUBJECT_ID.source, "gi")) ?? [];
+	return ids.length > 0 && ids.every((id) => evidence.approverOf(id) === OWNER);
 }
 
 function sentenceBacks(
@@ -700,6 +1055,8 @@ export function guardText(
 	const findings: GuardFinding[] = [];
 	/** An unbacked word: where a marker would go after it, and where it starts and ends in the folded text. */
 	const unbacked: { at: number; from: number; to: number }[] = [];
+	/** The sentence before the one being read, without the guard's marks. */
+	let previous = "";
 	for (const [start, stop] of sentenceSpans(folded)) {
 		const raw = folded.slice(start, stop);
 		const question = /\?+\s*$/.test(raw);
@@ -707,6 +1064,34 @@ export function guardText(
 			map[start] ?? 0,
 			map[start + raw.length] ?? text.length,
 		);
+		// The family is judged by the sentence, so it gets one mark of its own. Marks
+		// already there are blanked in place: a second pass judges the same words.
+		const unmarked = raw.replace(OWN_MARKS, (m) => " ".repeat(m.length));
+		const family = approvalFamily(unmarked, sentence, previous);
+		previous = unmarked;
+		// A bare "OK" is the weakest of the family: the mark goes after a plainer
+		// word of it when the sentence has one.
+		const first =
+			family.find((h) => !/^ok(?:ay)?$/.test(unmarked.slice(h.from, h.to))) ??
+			family[0];
+		if (
+			first &&
+			!family.some((h) => MARK_AHEAD.test(folded.slice(start + h.to)))
+		) {
+			const index = map[start + first.from] ?? 0;
+			if (approvalBacked(unmarked, evidence)) {
+				findings.push({ word: "approval", index, outcome: "backed" });
+			} else {
+				findings.push({ word: "approval", index, outcome: "annotated" });
+				unbacked.push({
+					at: map[start + first.to] ?? text.length,
+					from: start + first.from,
+					to: start + first.to,
+				});
+			}
+		}
+		/** Where the last claim of this sentence ended: a word joined to it shares its subject. */
+		let claimEnd: number | null = null;
 		for (const w of raw.matchAll(WORD_RE)) {
 			const word = w[1] as GuardedWord;
 			const at = w.index;
@@ -714,7 +1099,9 @@ export function guardText(
 			const after = raw.slice(end);
 			const whole = folded.slice(start + end);
 			if (question || MARK_AHEAD.test(whole)) continue;
-			const before = raw.slice(0, at);
+			// Read as the author wrote it: a mark's brackets would end a clause, and
+			// a second pass would then judge a later word another way.
+			const before = raw.slice(0, at).replace(OWN_MARKS, "");
 			if (isIdentifier(word, before, after)) continue;
 			if (NEGATED_PREFIX.test(before)) continue;
 			const breaks = [...before.matchAll(CLAUSE_BREAK)];
@@ -723,6 +1110,18 @@ export function guardText(
 				? before.slice((last.index ?? 0) + last[0].length)
 				: before;
 			if (notAsserted(clause, after)) continue;
+			if (word === "passed" && PASSED_ALONG.test(after)) continue;
+			if (
+				Object.hasOwn(STATED_ALIASES, word) &&
+				!(claimEnd !== null && ONLY_JOIN.test(raw.slice(claimEnd, at))) &&
+				!(OUTCOME_WORDS.has(word)
+					? claimsOutcome(word, clause, after)
+					: statedOfWork(word, before, clause, after))
+			) {
+				continue;
+			}
+			claimEnd = end;
+			if (opts.vouched?.includes(word)) continue;
 			const index = map[start + at] ?? 0;
 			if (sentenceBacks(word, sentence, evidence, opts.subject)) {
 				findings.push({ word, index, outcome: "backed" });
@@ -736,6 +1135,8 @@ export function guardText(
 			}
 		}
 	}
+	unbacked.sort((a, b) => a.from - b.from);
+	findings.sort((a, b) => a.index - b.index);
 	// One marker per run: a word whose successor is the next unbacked word, joined only by
 	// "and", "or" or a comma, leaves the marker to the last of the run. Every word is still
 	// annotated (covered by that marker), so none can read as fact.
@@ -772,7 +1173,7 @@ export function stripClaimMarks(text: string): string {
 
 /** One short instruction for the brain's prompts. */
 export const CLAIM_INSTRUCTION =
-	'Say "verified", "deployed", "healthy", "passing", "merged", "fixed" or "done" only when a host record shows it; otherwise write "agent says" or "unverified". Unbacked uses are marked.';
+	'Say "verified", "deployed", "healthy", "passing", "merged", "fixed", "done" or another word for a checked outcome ("passed", "green", "shipped", "released", "landed", "completed", "ready to merge", "live in production") only when a host record shows it; otherwise write "agent says" or "unverified". Say that something is approved, accepted, signed off, authorized or agreed to ("the owner said yes", "LGTM") only for the owner\'s own recorded decision about a task you name, in a sentence that says only that, such as "The owner approved MFW-12." Any other sentence about approval is marked, including that one is needed or not needed. Unbacked uses are marked.';
 
 /** A statement with no strong word of its own, tagged with its class. */
 export function statement(

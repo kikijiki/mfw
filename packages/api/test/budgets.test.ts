@@ -45,6 +45,7 @@ describe("budgets router", () => {
 		expect(calls[0]).toEqual([
 			"set",
 			{
+				by: { kind: "owner" },
 				scope: "machine",
 				kind: "brain",
 				key: "brain",

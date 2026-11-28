@@ -59,7 +59,8 @@ export function dispatchLabel(status: DispatchStatusLike): string {
 		case "held":
 			return "Rate-limited";
 		case "main_red":
-			return status.recovery?.repairRunId ? "Recovering main" : "Main is red";
+			// The chip has no room for a name; the reason beside it gives it.
+			return status.recovery?.repairRunId ? "Recovering" : "Checks are red";
 		case "board_suspended":
 			return "Board suspended";
 	}
@@ -101,8 +102,8 @@ export function dispatchExplain(status: DispatchStatusLike): string {
 			return `Playing, but mfw is holding dispatch itself${because}. It resumes on its own when the hold expires.`;
 		case "main_red":
 			return status.recovery?.repairRunId
-				? `Playing, but ordinary work is held${because}. The recovery run is ${status.recovery.phase.replaceAll("_", " ")}; its verified merge is allowed through the breaker, then main is checked immediately.`
-				: `Playing, but mfw stopped itself${because}: nothing new starts while the integration branch is broken. It resumes when main goes green.`;
+				? `Playing, but ordinary work is held${because}. The recovery run is ${status.recovery.phase.replaceAll("_", " ")}; its verified merge is allowed through the breaker, then the branch is checked immediately.`
+				: `Playing, but mfw stopped itself${because}: nothing new starts while the integration branch is broken. It resumes when the branch goes green.`;
 		case "board_suspended":
 			return `Playing, but mfw stopped itself${because}: it does not trust the board on disk. It resumes once the board reloads cleanly.`;
 	}

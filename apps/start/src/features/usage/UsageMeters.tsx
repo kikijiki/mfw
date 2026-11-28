@@ -6,6 +6,7 @@ import { TipA, TipDiv } from "~/components/ui/tooltip";
 import { harnessMonogram } from "../../components/agent/look";
 import { useNow } from "../../components/RelativeTime";
 import { getLiveHub, type LiveClient } from "../../lib/live-hub";
+import { shown } from "../../lib/shownData";
 import { useTRPC, useTRPCClient } from "../../lib/trpc";
 import { cn } from "../../lib/utils";
 import { href, withBase } from "../../routes";
@@ -189,7 +190,7 @@ export function SubscriptionRow({ view }: { view: SubscriptionView }) {
 				>
 					{harnessMonogram(view.provider)}
 				</span>
-				<span className="truncate font-medium">{view.name}</span>
+				<span className="truncate font-medium">{shown(view.name)}</span>
 				{view.plan ? (
 					<span className="truncate" style={{ color: "var(--mfw-fg-faint)" }}>
 						{view.plan}
@@ -347,7 +348,7 @@ export function UsageStrip({
 		>
 			{views.map((v) => (
 				<span key={v.provider} className="inline-flex items-center gap-1.5">
-					<span className="font-medium">{v.name}</span>
+					<span className="font-medium">{shown(v.name)}</span>
 					{v.meters.length === 0 ? (
 						<span>
 							{v.status === "unavailable"

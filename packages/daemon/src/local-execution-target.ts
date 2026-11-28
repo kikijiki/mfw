@@ -29,6 +29,8 @@ export interface LocalExecutionHost {
 		event:
 			| { type: "steer"; message: string }
 			| { type: "interrupt" }
+			| { type: "hold" }
+			| { type: "release" }
 			| {
 					type: "approval";
 					requestId: string;
@@ -145,6 +147,7 @@ export class LocalExecutionTarget implements ExecutionTarget {
 		if (before.state !== "absent") return;
 		try {
 			await this.deps.host.launch({
+				permit: request.permit,
 				runId: request.owner.runId,
 				runDir: request.runDir,
 				cwd: request.workspace.executionPath,
@@ -200,6 +203,10 @@ export class LocalExecutionTarget implements ExecutionTarget {
 		switch (command.type) {
 			case "interrupt":
 				await this.deps.host.appendControl(ref.runDir, { type: "interrupt" });
+				return;
+			case "hold":
+			case "release":
+				await this.deps.host.appendControl(ref.runDir, command);
 				return;
 			case "kill":
 				await this.deps.host.kill(ref.runDir, ref.owner.runId, command.reason);

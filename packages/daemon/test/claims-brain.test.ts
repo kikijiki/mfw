@@ -7,6 +7,7 @@ import type { InferenceClient } from "../src/brain.ts";
 import { ChatBudget } from "../src/brain-runtime/chat-budget.ts";
 import type { ChatAnswer } from "../src/brain-runtime/chat-thread.ts";
 import { CLAIM_INSTRUCTION } from "../src/claims.ts";
+import { UNCHECKED_LINE, wireText } from "../src/outward.ts";
 import { type BrainUnit, brainUnit } from "./support/brain-unit.ts";
 
 let u: BrainUnit;
@@ -153,9 +154,35 @@ describe("stored brain text", () => {
 			title: string;
 			body: string;
 		};
-		expect(sent.title).toBe(`MFW-9 is fixed ${MARK}`);
+		expect(sent.title).toBe(`${UNCHECKED_LINE} MFW-9 is fixed ${MARK}`);
 		expect(sent.body).toBe(`It was merged ${MARK}.`);
 		const d = await row(r.decisionId);
 		expect((d?.input as { title: string }).title).toBe(title);
+	});
+
+	// The wiring itself: without the builder in the executor, the page and what
+	// the daemon makes of it would carry the lead's words bare.
+	test("a page with nothing to mark still starts with the line", async () => {
+		const turnRunId = await turn();
+		await u.runtime.actions.act({
+			turnRunId,
+			tool: "notify_human",
+			args: {
+				rationale: "tell the owner",
+				kind: "fyi",
+				title: "Disk space",
+				body: "The build host is nearly full.‮",
+			},
+		});
+		const sent = u.effects.find((e) => e.tool === "notify_human")?.args[0] as {
+			title: string;
+			body: string;
+			message: unknown;
+		};
+		expect(wireText(sent.message)).toBe(
+			`${UNCHECKED_LINE} [fyi] Disk space: The build host is nearly full.`,
+		);
+		expect(sent.title).toBe(`${UNCHECKED_LINE} Disk space`);
+		expect(sent.body).toBe("The build host is nearly full.");
 	});
 });

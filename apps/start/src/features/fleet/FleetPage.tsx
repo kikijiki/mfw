@@ -15,6 +15,7 @@ import { Chip, Page, PageHeader, Panel, Scroller } from "../../components/Page";
 import { useNow } from "../../components/RelativeTime";
 import { formatCost } from "../../lib/format";
 import { useGo } from "../../lib/nav";
+import { shown } from "../../lib/shownData";
 import { type RouterOutputs, useTRPC } from "../../lib/trpc";
 import { href, withBase } from "../../routes";
 import { UsagePanelBody, useUsage } from "../usage/UsageMeters";
@@ -305,7 +306,9 @@ export function FleetView({
 											key={p.podId}
 											className="flex flex-wrap items-center gap-2"
 										>
-											<span className="mfw-num">{p.name || p.podId}</span>
+											<span className="mfw-num">
+												{shown(p.name) || shown(p.podId)}
+											</span>
 											<span style={{ color: "var(--mfw-fg-muted)" }}>
 												{p.phase}
 											</span>

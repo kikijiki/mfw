@@ -1,12 +1,16 @@
 import { availableParallelism } from "node:os";
 import type { HostProbeKind } from "@mfw/core/host-observation";
+import { actorLabel, actorOf } from "@mfw/daemon/auth/actor";
+import type { Principal } from "@mfw/daemon/auth/service";
 import { detectHostResourceRecommendations } from "@mfw/daemon/host-resource-detection";
 import { ResourceError } from "@mfw/daemon/resources/types";
 import { z } from "zod";
 import { createTRPCRouter, publicProcedure } from "../trpc.ts";
 
 const id = z.string().trim().min(1).max(200);
-const actor = z.string().trim().min(1).max(200);
+/** Who the ledger names: the caller's principal, never a field of the input. */
+const callerOf = (ctx: { principal: Principal }) =>
+	actorLabel(actorOf(ctx.principal));
 const reason = z.string().trim().min(1).max(2_000);
 const version = z.bigint().positive();
 const fingerprint = z.string().regex(/^[a-f0-9]{64}$/);
@@ -165,7 +169,7 @@ export const hostResourcesRouter = createTRPCRouter({
 				})),
 				{
 					expectedGeneration: input.expectedGeneration,
-					actor: "local-operator",
+					actor: callerOf(ctx),
 				},
 			);
 		}),
@@ -185,31 +189,25 @@ export const hostResourcesRouter = createTRPCRouter({
 		),
 
 	createDefinition: publicProcedure
-		.input(definition.extend({ actor }).strict())
-		.mutation(({ ctx, input }) => {
-			const { actor: operator, ...values } = input;
-			return ctx.orchestrator.hostResources.putDefinition(
-				{ ...values, version: 1n },
-				{ expectedVersion: null, actor: operator },
-			);
-		}),
+		.input(definition)
+		.mutation(({ ctx, input }) =>
+			ctx.orchestrator.hostResources.putDefinition(
+				{ ...input, version: 1n },
+				{ expectedVersion: null, actor: callerOf(ctx) },
+			),
+		),
 
 	updateDefinition: publicProcedure
 		.input(
 			definition
-				.extend({ expectedVersion: version, actor, reason: reason.optional() })
+				.extend({ expectedVersion: version, reason: reason.optional() })
 				.strict(),
 		)
 		.mutation(({ ctx, input }) => {
-			const {
-				expectedVersion,
-				actor: operator,
-				reason: why,
-				...values
-			} = input;
+			const { expectedVersion, reason: why, ...values } = input;
 			return ctx.orchestrator.hostResources.putDefinition(
 				{ ...values, version: expectedVersion },
-				{ expectedVersion, actor: operator, reason: why },
+				{ expectedVersion, actor: callerOf(ctx), reason: why },
 			);
 		}),
 
@@ -220,13 +218,15 @@ export const hostResourcesRouter = createTRPCRouter({
 					resourceId: id,
 					expectedVersion: version,
 					draining: z.boolean(),
-					actor,
 					reason: reason.optional(),
 				})
 				.strict(),
 		)
 		.mutation(({ ctx, input }) =>
-			ctx.orchestrator.hostResources.setDefinitionDrain(input),
+			ctx.orchestrator.hostResources.setDefinitionDrain({
+				...input,
+				actor: callerOf(ctx),
+			}),
 		),
 
 	setEnabled: publicProcedure
@@ -236,41 +236,37 @@ export const hostResourcesRouter = createTRPCRouter({
 					resourceId: id,
 					expectedVersion: version,
 					enabled: z.boolean(),
-					actor,
 					reason,
 				})
 				.strict(),
 		)
 		.mutation(({ ctx, input }) =>
-			ctx.orchestrator.hostResources.setDefinitionEnabled(input),
+			ctx.orchestrator.hostResources.setDefinitionEnabled({
+				...input,
+				actor: callerOf(ctx),
+			}),
 		),
 
 	createBinding: publicProcedure
-		.input(binding.extend({ actor }).strict())
-		.mutation(({ ctx, input }) => {
-			const { actor: operator, ...values } = input;
-			return ctx.orchestrator.hostResources.putBinding(
-				{ ...values, version: 1n },
-				{ expectedVersion: null, actor: operator },
-			);
-		}),
+		.input(binding)
+		.mutation(({ ctx, input }) =>
+			ctx.orchestrator.hostResources.putBinding(
+				{ ...input, version: 1n },
+				{ expectedVersion: null, actor: callerOf(ctx) },
+			),
+		),
 
 	updateBinding: publicProcedure
 		.input(
 			binding
-				.extend({ expectedVersion: version, actor, reason: reason.optional() })
+				.extend({ expectedVersion: version, reason: reason.optional() })
 				.strict(),
 		)
 		.mutation(({ ctx, input }) => {
-			const {
-				expectedVersion,
-				actor: operator,
-				reason: why,
-				...values
-			} = input;
+			const { expectedVersion, reason: why, ...values } = input;
 			return ctx.orchestrator.hostResources.putBinding(
 				{ ...values, version: expectedVersion },
-				{ expectedVersion, actor: operator, reason: why },
+				{ expectedVersion, actor: callerOf(ctx), reason: why },
 			);
 		}),
 
@@ -290,7 +286,6 @@ export const hostResourcesRouter = createTRPCRouter({
 				.object({
 					leaseId: id,
 					expectedFence: z.bigint().positive(),
-					actor,
 					reason,
 					confirmed: z.literal(true),
 				})
@@ -298,6 +293,9 @@ export const hostResourcesRouter = createTRPCRouter({
 		)
 		.mutation(({ ctx, input }) => {
 			const { confirmed: _confirmed, ...force } = input;
-			return ctx.orchestrator.hostResources.forceRelease(force);
+			return ctx.orchestrator.hostResources.forceRelease({
+				...force,
+				actor: callerOf(ctx),
+			});
 		}),
 });

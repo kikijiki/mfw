@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
+import { AUTH_HOLD_REASON } from "./auth-failure.ts";
 import type { ResourceStore } from "./resources/store.ts";
 import { ResourceError } from "./resources/types.ts";
 import type { ProviderHold } from "./routing.ts";
@@ -9,11 +10,17 @@ import type { ProviderHold } from "./routing.ts";
  * A quota belongs to an account and one account serves every project here, so
  * a Claude limit hit in project A holds Claude in project B and never Codex.
  *
- * Keys are `routing.holdKeyOf(harness, endpoint)`. Each key is one pool, so a
- * hold parks exactly the work that needs that account. An unreadable hold
- * throws: it never reads as "no hold". The project-level `dispatch_hold`
- * (manual quiet periods, trigger `hold_dispatch`) still holds every provider
- * of that one project.
+ * Keys are `routing.holdKeyOf(harness, endpoint)`, so a hold parks exactly the
+ * work that needs that account. An unreadable hold throws: it never reads as
+ * "no hold". The project-level `dispatch_hold` (manual quiet periods, trigger
+ * `hold_dispatch`) still holds every provider of that one project.
+ *
+ * An account's holds are a SET. Each source (a rate limit, a failed login, the
+ * usage monitor, each project's spending limit) places its own and clears its
+ * own: none replaces, shortens or hides another, and the account is held while
+ * any is left. A spending limit is never read from here to refuse a start: the
+ * budget service is asked itself (`spend-gate.ts`). Its hold only makes
+ * routing prefer a free account.
  *
  * A rate-limit or login message from a run is sandbox-reported: an agent can
  * forge it. {@link ProviderHoldStore.report} therefore holds only the reporting
@@ -52,6 +59,41 @@ export interface StoredProviderHold {
 
 const POOL_PREFIX = "provider.";
 
+/** The reason of the usage monitor's own holds starts with this (`usage-monitor.ts`). */
+export const USAGE_HOLD_PREFIX = "subscription usage";
+
+type ProviderHoldSource = "rate_limit" | "auth" | "usage" | "budget";
+
+function holdSourceOf(reason: string): ProviderHoldSource {
+	if (reason === "budget") return "budget";
+	if (reason === AUTH_HOLD_REASON) return "auth";
+	return reason.startsWith(USAGE_HOLD_PREFIX) ? "usage" : "rate_limit";
+}
+
+type HoldKind = "budget" | "auth" | "rate_limit";
+
+const kindOf = (source: ProviderHoldSource): HoldKind =>
+	source === "usage" ? "rate_limit" : source;
+
+/** What keeps one source's hold apart from the account's others. */
+function poolOf(
+	key: string,
+	source: ProviderHoldSource,
+	project: string | undefined,
+): string {
+	// Two projects' limits on one account are two holds: neither lifts the other.
+	if (source === "budget")
+		return providerPoolId(`${key}\0budget\0${project ?? ""}`);
+	if (source === "usage") return providerPoolId(`${key}\0usage`);
+	return providerPoolId(key);
+}
+
+interface HeldEntry extends StoredProviderHold {
+	pool: string;
+	kind: HoldKind;
+	source: ProviderHoldSource;
+}
+
 /** One pool per key; a hash keeps two keys that slug alike apart. */
 export function providerPoolId(key: string): string {
 	const slug = key
@@ -77,19 +119,17 @@ export class ProviderHoldStore {
 		return run;
 	}
 
-	private async read(): Promise<
-		Map<
-			string,
-			StoredProviderHold & { pool: string; kind: "budget" | "rate_limit" }
-		>
-	> {
-		const out = new Map<
-			string,
-			StoredProviderHold & { pool: string; kind: "budget" | "rate_limit" }
-		>();
+	/** Every hold in force, by account key. */
+	private async read(): Promise<Map<string, HeldEntry[]>> {
+		const out = new Map<string, HeldEntry[]>();
 		for (const hold of await this.store.holds()) {
 			if (!hold.poolId.startsWith(POOL_PREFIX)) continue;
-			if (hold.reason !== "budget" && hold.reason !== "rate_limit") continue;
+			if (
+				hold.reason !== "budget" &&
+				hold.reason !== "rate_limit" &&
+				hold.reason !== "auth"
+			)
+				continue;
 			let detail: z.infer<typeof HoldDetailSchema>;
 			try {
 				detail = HoldDetailSchema.parse(JSON.parse(hold.detail));
@@ -105,18 +145,22 @@ export class ProviderHoldStore {
 					"CORRUPT",
 				);
 			}
-			const current = out.get(detail.key);
-			if (current && current.until >= hold.until) continue;
-			out.set(detail.key, {
+			const of = out.get(detail.key) ?? [];
+			out.set(detail.key, of);
+			of.push({
 				until: hold.until,
 				reason: detail.reason,
 				pool: hold.poolId,
 				kind: hold.reason,
+				source:
+					hold.reason === "budget" ? "budget" : holdSourceOf(detail.reason),
 				...(detail.runId ? { runId: detail.runId } : {}),
 				...(detail.project ? { project: detail.project } : {}),
 				...(detail.since === undefined ? {} : { since: detail.since }),
 			});
 		}
+		// The one that lasts longest first: it says when the account is free.
+		for (const of of out.values()) of.sort((a, b) => b.until - a.until);
 		return out;
 	}
 
@@ -134,18 +178,19 @@ export class ProviderHoldStore {
 		key: string,
 		hold: { until: number; reason: string; runId?: string; project?: string },
 	): Promise<StoredProviderHold> {
-		const current = (await this.read()).get(key);
+		const source = holdSourceOf(hold.reason);
+		const poolId = poolOf(key, source, hold.project);
+		const kind = kindOf(source);
+		// Only this source's own earlier hold: the others are not looked at.
+		const current = (await this.read())
+			.get(key)
+			?.find((h) => h.pool === poolId && h.kind === kind);
 		if (current && current.until >= hold.until) return this.public(current);
-		const poolId = providerPoolId(key);
 		await this.store.definePool({
 			id: poolId,
 			title: key,
 			dimensions: [{ kind: "meter", name: "usage" }],
 		});
-		const kind = hold.reason === "budget" ? "budget" : "rate_limit";
-		if (current && current.kind !== kind) {
-			await this.store.clearHold(poolId, current.kind, "core");
-		}
 		const since = current?.since ?? this.now();
 		await this.store.placeHold({
 			poolId,
@@ -238,19 +283,42 @@ export class ProviderHoldStore {
 		};
 	}
 
-	clear(key: string): Promise<void> {
+	/**
+	 * Lift one source's hold (for `budget`, one project's) and no other. With no
+	 * source, all of them: only for the owner's "clear" (Settings).
+	 */
+	clear(
+		key: string,
+		only?: { source: ProviderHoldSource; project?: string },
+	): Promise<void> {
 		return this.serialized(async () => {
-			const poolId = providerPoolId(key);
-			await this.store.clearHold(poolId, "rate_limit", "core");
-			await this.store.clearHold(poolId, "budget", "core");
+			for (const h of (await this.read()).get(key) ?? []) {
+				if (only && h.source !== only.source) continue;
+				if (only?.project !== undefined && h.project !== only.project) continue;
+				await this.store.clearHold(h.pool, h.kind, "core");
+			}
 		});
 	}
 
-	/** Every hold still in force. */
+	/** Per held account, the hold that lasts longest: until when it is held. */
 	async active(): Promise<Record<string, StoredProviderHold>> {
 		const held = await this.read();
 		return Object.fromEntries(
-			[...held].map(([key, hold]) => [key, this.public(hold)]),
+			[...held].map(([key, of]) => [
+				key,
+				this.public(of[0] as StoredProviderHold),
+			]),
+		);
+	}
+
+	/**
+	 * Every hold in force on every account. Ask this whether an account is held
+	 * for a given reason: the longest one says nothing about the others.
+	 */
+	async activeAll(): Promise<Record<string, StoredProviderHold[]>> {
+		const held = await this.read();
+		return Object.fromEntries(
+			[...held].map(([key, of]) => [key, of.map((h) => this.public(h))]),
 		);
 	}
 

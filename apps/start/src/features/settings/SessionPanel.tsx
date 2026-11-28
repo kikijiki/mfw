@@ -11,6 +11,7 @@ import {
 	signOut,
 	signOutEverywhere,
 } from "../../lib/auth-client";
+import { shown } from "../../lib/shownData";
 
 const MIN_PASSWORD = 12;
 
@@ -140,7 +141,7 @@ export function SessionPanel() {
 									{!revokeAll && (
 										<Checkbox
 											id={`keep-passkey-${p.id}`}
-											aria-label={`Keep ${p.name}`}
+											aria-label={`Keep ${shown(p.name)}`}
 											checked={keep.includes(p.id)}
 											onCheckedChange={(on) =>
 												setKeep((ids) =>
@@ -152,7 +153,7 @@ export function SessionPanel() {
 										/>
 									)}
 									<span className="min-w-0">
-										<span className="font-medium">{p.name}</span>{" "}
+										<span className="font-medium">{shown(p.name)}</span>{" "}
 										<span className="text-muted-foreground">
 											{p.rpId} · added {new Date(p.createdAt).toLocaleString()}{" "}
 											from {p.createdFrom ?? "unknown"} · last used{" "}

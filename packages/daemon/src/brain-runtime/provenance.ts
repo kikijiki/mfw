@@ -107,15 +107,21 @@ function tokenTouched(t: TaskAuthorship): boolean {
 /**
  * Who wrote a task. Only a task a person created through mfw, and no API token
  * has written to since, counts as the owner's: a board file can arrive through
- * a merge, so it does not.
+ * a merge, so one that names no source, or one mfw does not know, does not
+ * (`storedSource`).
  */
 export function taskProvenance(t: TaskAuthorship): Provenance {
 	if (t.createdBy?.startsWith("brain:") || tokenTouched(t)) return "agent";
 	return t.source === "human" ? "owner_board" : "agent";
 }
 
-/** False only for a task known to come from the brain, a run or a token (`RightsFacts.ownerAuthored`). */
+/**
+ * False only for a task known to come from the brain, a run or a token
+ * (`RightsFacts.ownerAuthored`). That fact only ever makes the lead ask before
+ * it rewrites a task, so a card nobody can be named for keeps the protection;
+ * it lends no trust to anything on the card (`taskProvenance`).
+ */
 export function knownNonOwnerTask(t: TaskAuthorship): boolean {
 	if (t.createdBy?.startsWith("brain:") || tokenTouched(t)) return true;
-	return ["brain", "planner", "followup"].includes(t.source ?? "");
+	return ["token", "brain", "planner", "followup"].includes(t.source ?? "");
 }

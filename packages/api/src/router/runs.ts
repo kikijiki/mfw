@@ -5,10 +5,12 @@ import {
 } from "@mfw/core/activity";
 import { ModelId } from "@mfw/core/model-id";
 import { parseAgentEvents } from "@mfw/daemon/agents/events";
+import { actorOf, requireOwner, statusActorOf } from "@mfw/daemon/auth/actor";
 import { recordHumanAction, taskOfRun } from "@mfw/daemon/human-actions";
 import { PLAIN } from "@mfw/daemon/lead/plain-errors";
 import { rerouteRun } from "@mfw/daemon/reroute";
 import { parseRoutingRecord } from "@mfw/daemon/routing";
+import { pauseRun } from "@mfw/daemon/run-pause";
 import { runPipsByTask } from "@mfw/daemon/run-pips";
 import type { ProjectServices } from "@mfw/daemon/services";
 import { TRPCError } from "@trpc/server";
@@ -245,6 +247,7 @@ export const runsRouter = createTRPCRouter({
 			await ctx.svc.engine.stop(input.runId);
 			ctx.svc.supervisor.wake(); // finalize promptly, never inline
 			await recordHumanAction(ctx.svc, {
+				by: actorOf(ctx.principal),
 				action: "runs.stop",
 				runId: input.runId,
 				taskId: await taskOfRun(ctx.svc, input.runId),
@@ -252,10 +255,42 @@ export const runsRouter = createTRPCRouter({
 			return { ok: true };
 		}),
 
+	/**
+	 * The owner's Pause: stop the run, keeping its workspace, and hold its task
+	 * until the owner resumes the run or the task. Owner only.
+	 */
+	pause: projectProcedure
+		.input(z.object({ runId: z.string() }))
+		.mutation(async ({ ctx, input }) => {
+			const out = await pauseRun(
+				{
+					registry: ctx.svc.registry,
+					engine: ctx.svc.engine,
+					actions: ctx.svc.brainRuntime.actions,
+				},
+				input.runId,
+				actorOf(ctx.principal),
+			);
+			ctx.svc.supervisor.wake(); // finalize promptly, never inline
+			await recordHumanAction(ctx.svc, {
+				by: actorOf(ctx.principal),
+				action: "runs.stop",
+				runId: input.runId,
+				taskId: out.taskId,
+				input: { pause: true },
+			});
+			return { ok: true as const, held: out.taskId !== null };
+		}),
+
 	/** Saves the run's workspace and branch to `wip/<task>-<run>`, then removes both. PRECONDITION_FAILED (`RunLiveError`) while the run is live. */
 	discard: projectProcedure
 		.input(z.object({ runId: z.string() }))
-		.mutation(({ ctx, input }) => ctx.svc.lifecycle.discardRun(input.runId)),
+		.mutation(({ ctx, input }) =>
+			ctx.svc.lifecycle.discardRun(
+				input.runId,
+				statusActorOf(actorOf(ctx.principal)),
+			),
+		),
 
 	/** Rejects with PRECONDITION_FAILED unless the run's driver verified it drains the steer channel. */
 	steer: projectProcedure
@@ -263,6 +298,7 @@ export const runsRouter = createTRPCRouter({
 		.mutation(async ({ ctx, input }) => {
 			await ctx.svc.engine.steer(input.runId, input.message);
 			await recordHumanAction(ctx.svc, {
+				by: actorOf(ctx.principal),
 				action: "runs.steer",
 				runId: input.runId,
 				taskId: await taskOfRun(ctx.svc, input.runId),
@@ -290,15 +326,25 @@ export const runsRouter = createTRPCRouter({
 			return { ok: true };
 		}),
 
-	/** The Run button: the hand-started path, attributed to "human" in the audit trail. */
+	/** The Run button, and a token's start: each is recorded and limited as who it is. */
 	startTask: projectProcedure
-		.input(z.object({ taskId: z.string(), model: ModelId.optional() }))
+		.input(
+			z.object({
+				taskId: z.string(),
+				model: ModelId.optional(),
+				// Not a token's to give: its input check allows `taskId` alone.
+				overBudget: z.literal(true).optional(),
+			}),
+		)
 		.mutation(async ({ ctx, input }) => {
+			const by = actorOf(ctx.principal);
 			const started = await ctx.svc.engine.startTask(input.taskId, {
 				model: input.model,
-				actor: "human",
+				by,
+				overBudget: input.overBudget,
 			});
 			await recordHumanAction(ctx.svc, {
+				by,
 				action: "runs.start",
 				runId: started.runId,
 				taskId: input.taskId,
@@ -308,13 +354,23 @@ export const runsRouter = createTRPCRouter({
 		}),
 
 	startAction: projectProcedure
-		.input(z.object({ prompt: z.string().min(1), model: ModelId.optional() }))
+		.input(
+			z.object({
+				prompt: z.string().min(1),
+				model: ModelId.optional(),
+				overBudget: z.literal(true).optional(),
+			}),
+		)
 		.mutation(async ({ ctx, input }) => {
+			const by = requireOwner(actorOf(ctx.principal));
 			const started = await ctx.svc.engine.startAction(input.prompt, {
 				model: input.model,
 				originRef: "human:ui",
+				by,
+				overBudget: input.overBudget,
 			});
 			await recordHumanAction(ctx.svc, {
+				by,
 				action: "runs.start",
 				runId: started.runId,
 				reason: input.prompt,
@@ -324,13 +380,23 @@ export const runsRouter = createTRPCRouter({
 		}),
 
 	startPlan: projectProcedure
-		.input(z.object({ goal: z.string().min(1), model: ModelId.optional() }))
+		.input(
+			z.object({
+				goal: z.string().min(1),
+				model: ModelId.optional(),
+				overBudget: z.literal(true).optional(),
+			}),
+		)
 		.mutation(async ({ ctx, input }) => {
+			const by = requireOwner(actorOf(ctx.principal));
 			const started = await ctx.svc.engine.startPlan(input.goal, {
 				model: input.model,
 				originRef: "human:ui",
+				by,
+				overBudget: input.overBudget,
 			});
 			await recordHumanAction(ctx.svc, {
+				by,
 				action: "runs.start",
 				runId: started.runId,
 				reason: input.goal,
@@ -345,16 +411,25 @@ export const runsRouter = createTRPCRouter({
 				model: ModelId.optional(),
 				/** Ids of `docs.suggestions` to record as doc sources along with the survey. */
 				docSources: z.array(z.string().min(1)).max(40).optional(),
+				overBudget: z.literal(true).optional(),
 			}),
 		)
 		.mutation(async ({ ctx, input }) => {
-			// Recorded before the run starts: the survey prompt then names them.
-			const docSources = await ctx.svc.docs.adopt(input.docSources ?? []);
+			let docSources: Awaited<ReturnType<typeof ctx.svc.docs.adopt>> = [];
+			const by = requireOwner(actorOf(ctx.principal));
 			const started = await ctx.svc.engine.startImport({
 				model: input.model,
 				originRef: "human:ui",
+				by,
+				overBudget: input.overBudget,
+				// Recorded before the run starts (the survey prompt then names
+				// them), and only once the start is allowed.
+				beforePrompt: async () => {
+					docSources = await ctx.svc.docs.adopt(input.docSources ?? []);
+				},
 			});
 			await recordHumanAction(ctx.svc, {
+				by,
 				action: "runs.start",
 				runId: started.runId,
 				input: {
@@ -387,6 +462,7 @@ export const runsRouter = createTRPCRouter({
 				keepRoute: z.boolean().optional(),
 				brief: z.string().max(4000).optional(),
 				reason: z.string().max(1000).optional(),
+				overBudget: z.literal(true).optional(),
 			}),
 		)
 		.mutation(async ({ ctx, input }) => {
@@ -397,9 +473,13 @@ export const runsRouter = createTRPCRouter({
 					bus: ctx.svc.bus,
 					registry: ctx.svc.registry,
 					engine: ctx.svc.engine,
+					holds: {
+						executor: ctx.svc.brainRuntime.executor,
+						budgets: ctx.svc.budgets,
+					},
 					wake: () => ctx.svc.supervisor.wake(),
 				},
-				rest,
+				{ ...rest, by: actorOf(ctx.principal) },
 			);
 			return { ok: true as const, ...out };
 		}),

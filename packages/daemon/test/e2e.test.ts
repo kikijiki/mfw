@@ -112,11 +112,16 @@ async function acceptAndMerge(
 	});
 	const run = await svc.registry.get(runId);
 	if (!run?.branch) throw new Error("review candidate has no branch");
+	// As the review screen does: naming the checks it showed. Nobody accepted
+	// this project's or this task's checks before, so an approval must.
+	const shown = await svc.review.bundle(taskId, runId);
 	await svc.mergeQueue.enqueue({
 		runId,
 		taskId,
 		branch: run.branch,
 		targetBranch: run.integrationBranch ?? svc.integrationBranch,
+		ownerApproved: "review",
+		seenChecks: shown.checkPlan?.hash,
 	});
 	expect(await svc.mergeQueue.tick()).toBe("merged");
 }

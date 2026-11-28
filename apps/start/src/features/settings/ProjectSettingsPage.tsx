@@ -7,6 +7,7 @@ import { WipeBoard } from "../board/WipeBoard";
 import { DetachProject } from "../projects/DetachProject";
 import { ProjectAppearanceCard } from "../projects/ProjectAppearance";
 import { BudgetsPanel } from "./BudgetsPanel";
+import { ProjectChecksCard } from "./ProjectChecksCard";
 import { ProjectConfig } from "./ProjectConfig";
 import { ProjectSemaphoresPanel } from "./ResourcesPanel";
 
@@ -115,6 +116,7 @@ export function ProjectSettingsPage({ project }: { project: string }) {
 					{/* Keyed by project so a route change resets the drafts rather than
 					    trying to migrate one project's unsaved edits onto another. */}
 					<div className="flex min-w-0 max-w-[68rem] flex-1 flex-col gap-3">
+						<ProjectChecksCard key={`checks:${project}`} project={project} />
 						<ProjectAppearanceCard project={project} />
 						<ProjectConfig key={project} project={project} />
 						<Panel id="seed" key={`seed:${project}`} title="Seed the board">

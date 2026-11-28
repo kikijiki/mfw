@@ -16,6 +16,7 @@ import { sanitizeData } from "../lead/quote-data.ts";
 import type { Logger } from "../log.ts";
 import type { RoutingDecision } from "../routing.ts";
 import type { RunRegistry } from "../run-registry.ts";
+import type { SpendingGate } from "../spend-gate.ts";
 import type { TaskService } from "../task-service.ts";
 import { readActBreaker } from "./act-breaker.ts";
 import {
@@ -106,6 +107,10 @@ export interface BrainChatDeps {
 	projectName: string;
 	config: () => BrainConfig | null;
 	session: () => Promise<{ status: string } | null>;
+	/** Whether any hold is on the lead (`lead-holds.ts`). */
+	held: () => Promise<boolean>;
+	/** The spending chokepoint (`spend-gate.ts`). */
+	spending: SpendingGate;
 	latestPlan: () => Promise<{ markdown: string } | null>;
 	/** A client with no tools for this route; null when the route has none. */
 	inference?: (route: RoutingDecision) => InferenceClient | null;
@@ -114,6 +119,8 @@ export interface BrainChatDeps {
 	/** The machine-level budget. Without one the model is never called. */
 	budget?: ChatBudget | null;
 	inbox?: FallbackSources["inbox"];
+	/** The branch work lands on, named in answers from the records. */
+	integrationBranch?: string;
 	caps?: Partial<ChatTurnCaps>;
 	now?: () => number;
 }
@@ -296,6 +303,9 @@ export class BrainChat {
 		return {
 			handle,
 			registry,
+			...(this.deps.integrationBranch
+				? { integrationBranch: this.deps.integrationBranch }
+				: {}),
 			capacity: () => reads.capacity(),
 			...(inbox ? { inbox } : {}),
 			...(budget ? { chatUsage: () => budget.usage() } : {}),
@@ -459,7 +469,7 @@ export class BrainChat {
 		if (!cfg || cfg.routes.length === 0) return "off";
 		if (!deps.inference || !deps.budget) return "unavailable";
 		const session = await deps.session();
-		if (!session || session.status === "failed" || session.status === "paused")
+		if (!session || session.status === "failed" || (await deps.held()))
 			return "unavailable";
 		if ((await readActBreaker(deps.handle, this.now())).open)
 			return "breaker_open";
@@ -478,6 +488,22 @@ export class BrainChat {
 				? "unsandboxed_transport"
 				: "unavailable";
 		}
+		// The spending chokepoint, on the account this answer would use.
+		const refused = await deps.spending
+			.admit(
+				{
+					runId: null,
+					kind: "call",
+					accountKey: route.holdKey,
+					taskId: null,
+				},
+				{ ownerConfirmed: false, record: false },
+			)
+			.then(
+				(blocks) => blocks.length > 0,
+				() => true,
+			);
+		if (refused) return "spending_limit";
 		// Claimed with no await since the check; `answer` releases it.
 		if (this.modelTurn) return "busy";
 		this.modelTurn = true;

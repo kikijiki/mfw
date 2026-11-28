@@ -84,7 +84,7 @@ async function fixture(
 		now: opts.now,
 		notifier: {
 			notify: async (kind, detail) => {
-				notifications.push({ kind, detail });
+				notifications.push({ kind, detail: { ...detail } });
 				return [];
 			},
 		},
@@ -868,6 +868,10 @@ describe("retry, dead-lettering and on_failure", () => {
 		expect(failing[0]?.detail).toContain("boom");
 		expect(f.notifications).toHaveLength(1);
 		expect(f.notifications[0]?.kind).toBe("trigger_failed");
+		// Neither the definition's id nor the failure speaks in mfw's voice.
+		expect(String(f.notifications[0]?.detail.message)).toBe(
+			"trigger “deploy-on-merge” failed: “boom”",
+		);
 		expect(f.holds).toEqual([]);
 		await f.cleanup();
 	});

@@ -16,7 +16,7 @@ import { acquireKernelLock } from "../src/kernel-lock.ts";
 import { silentLogger } from "../src/log.ts";
 import { TaskService } from "../src/task-service.ts";
 import { resolveTaskKey } from "../src/tasks/key.ts";
-import { makeTasks } from "./fixtures/board.ts";
+import { makeTasks, savedProject } from "./fixtures/board.ts";
 
 /**
  * The board is the source of truth: these tests cover the filesystem (where
@@ -188,6 +188,7 @@ describe("the database is an optimization", () => {
 			config: await loadBoardConfig(join(env.dir, "board.yaml")),
 			taskKey: "MFW",
 			log: silentLogger(),
+			checks: savedProject(),
 		});
 		await revived.load();
 		const all = await revived.list();

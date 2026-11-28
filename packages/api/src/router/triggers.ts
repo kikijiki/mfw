@@ -1,3 +1,4 @@
+import { actorLabel, actorOf } from "@mfw/daemon/auth/actor";
 import { z } from "zod";
 import { createTRPCRouter, projectProcedure } from "../trpc.ts";
 
@@ -25,7 +26,7 @@ export const triggersRouter = createTRPCRouter({
 		)
 		.mutation(({ ctx, input }) =>
 			ctx.svc.triggers.arm(input.defId, {
-				by: "operator",
+				by: actorLabel(actorOf(ctx.principal)),
 				expectedHash: input.expectedHash,
 				secrets: input.secrets,
 				...(input.mayChange ? { mayChange: input.mayChange } : {}),

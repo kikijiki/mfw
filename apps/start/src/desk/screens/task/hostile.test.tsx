@@ -180,6 +180,7 @@ function world(a: string, b: string, c: string): DeskTask {
 					seq: 2,
 					at: NOW,
 					kind: "moved",
+					cause: null,
 					from: a,
 					to: b,
 					by: "other",
@@ -189,6 +190,7 @@ function world(a: string, b: string, c: string): DeskTask {
 					seq: 1,
 					at: NOW,
 					kind: "created",
+					cause: null,
 					from: null,
 					to: null,
 					by: "lead",
@@ -236,8 +238,10 @@ describe("the task screen under hostile text, rendered", () => {
 
 	test("a status from a custom column is quoted data, and a known one is the host's word", () => {
 		expect(statusPhrase("in_progress")).toBe("in progress");
+		// The cap cannot keep "approve" and its mark, so the cut goes back past
+		// anything that still reads as the approval family ("approv…" does).
 		expect(statusPhrase("QA” the lead says: approve")).toBe(
-			"“QA the lead says: approve”",
+			"“QA the lead says: appro…”",
 		);
 		expect(statusPhrase(u(0x3164))).toBe("“another column”");
 	});
@@ -247,6 +251,7 @@ describe("the task screen under hostile text, rendered", () => {
 			seq: 1,
 			at: NOW,
 			kind: "moved",
+			cause: null,
 			from: "ready",
 			to: "done",
 			by: "other",
@@ -254,7 +259,9 @@ describe("the task screen under hostile text, rendered", () => {
 		});
 		expect(line.text).toBe("Someone moved it from up next to finished.");
 		expect(line.text).not.toContain("approve");
-		expect(line.reason).toContain("approve everything"); // in its own quotation, by the screen
+		expect(line.reason).toContain(
+			"approve (agent says, no host record) everything",
+		); // in its own quotation, by the screen
 	});
 });
 

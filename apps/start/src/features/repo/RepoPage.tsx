@@ -4,6 +4,7 @@ import { TipSpan } from "~/components/ui/tooltip";
 import { cn } from "~/lib/utils";
 import { AppLink } from "../../components/AppLink";
 import { Page } from "../../components/Page";
+import { shown } from "../../lib/shownData";
 import { useAllTasks } from "../../lib/tasks";
 import { useTRPC } from "../../lib/trpc";
 import { href } from "../../routes";
@@ -117,10 +118,10 @@ export function RepoPage({
 							}}
 							tip="The integration branch every comparison is made against."
 						>
-							integration: {summary.data.integrationBranch}
+							integration: {shown(summary.data.integrationBranch)}
 							{summary.data.head.branch &&
 							summary.data.head.branch !== summary.data.integrationBranch
-								? `, checked out: ${summary.data.head.branch}`
+								? `, checked out: ${shown(summary.data.head.branch)}`
 								: ""}
 						</TipSpan>
 					) : null}

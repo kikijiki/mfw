@@ -13,9 +13,8 @@
  *    punctuation, whole and in part, from six letters;
  *  - one under six letters (Done, Fixed, OK, Yes) is matched only whole, as
  *    whole words, in any capitals;
- *  - one of up to five of these words is matched only whole: in any capitals,
- *    spacing and punctuation from three words, and in its own capitals at one
- *    or two.
+ *  - one of up to five of these words is matched only whole, in any capitals,
+ *    spacing and punctuation.
  */
 const WORDS = `
 a about after again all also an and any are as at back be because been before

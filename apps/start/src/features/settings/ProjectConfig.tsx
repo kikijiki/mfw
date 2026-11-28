@@ -42,6 +42,7 @@ import {
 	type VerificationPlan,
 	verificationError,
 } from "../tasks/VerificationBuilder";
+import { ChecksProtection } from "./ChecksProtection";
 import { Setting, Toggle } from "./controls";
 import { ModelPicker, ProviderPicker, ProvidersLink } from "./ProviderPicker";
 
@@ -733,6 +734,9 @@ export function ProjectConfig({ project }: { project: string }) {
 				void queryClient.invalidateQueries(
 					trpc.settings.get.queryFilter({ project }),
 				);
+				void queryClient.invalidateQueries(
+					trpc.settings.projectChecks.queryFilter({ project }),
+				);
 			},
 		}),
 	);
@@ -885,9 +889,9 @@ export function ProjectConfig({ project }: { project: string }) {
 						</Select>
 					</Setting>
 					<Toggle
-						label="Repair broken main automatically"
+						label="Repair a broken integration branch automatically"
 						restart={restart("selfRepairMainRed")}
-						hint="Allows the task that broke main to retry while other work remains paused. Stops after repeated failures."
+						hint="Allows the task that broke it to retry while other work remains paused. Stops after repeated failures."
 						checked={draft.selfRepairMainRed}
 						onChange={(v) => set("selfRepairMainRed", v)}
 					/>
@@ -1124,7 +1128,7 @@ export function ProjectConfig({ project }: { project: string }) {
 					<Setting
 						label="required checks"
 						restart={restart("mergeChecks")}
-						hint="Checks every change must pass before merging. Task-specific checks can add more."
+						hint="Checks every change must pass before merging, for every task in this project. Task-specific checks can add more. A change takes effect as soon as it is saved."
 					>
 						<VerificationBuilder
 							value={draft.mergeChecks}
@@ -1132,6 +1136,7 @@ export function ProjectConfig({ project }: { project: string }) {
 							onChange={(next) => set("mergeChecks", next)}
 						/>
 					</Setting>
+					<ChecksProtection checks={draft.mergeChecks} />
 				</div>
 			</Panel>
 

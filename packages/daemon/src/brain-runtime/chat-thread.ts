@@ -44,6 +44,7 @@ export type ChatFallbackReason =
 	| "unsandboxed_transport"
 	| "breaker_open"
 	| "over_budget"
+	| "spending_limit"
 	| "busy"
 	| "failed"
 	| "interrupted"

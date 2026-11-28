@@ -1,4 +1,4 @@
-import { and, eq, gte, lt, sql } from "drizzle-orm";
+import { type AnyColumn, and, eq, gte, lt, sql } from "drizzle-orm";
 import type { ProjectDb, ProjectDbTx } from "./client.ts";
 import { ulid } from "./ids.ts";
 import { type SpendKind, type SpendSource, spendLedger } from "./schema.ts";
@@ -33,15 +33,39 @@ export interface SpendInput {
 	ts?: Date;
 }
 
-function finite(v: unknown): number | null {
-	return typeof v === "number" && Number.isFinite(v) ? v : null;
+/** The largest dollar or token figure one row can hold: anything above is stored as this. */
+export const MAX_SPEND_USD = 1_000_000_000;
+export const MAX_SPEND_TOKENS = 1_000_000_000_000;
+
+/**
+ * A reported figure as the ledger may keep it. Figures an agent's tool reports
+ * are untrusted, and over-counting is the safe direction for a spending cap:
+ * a figure too large to be real (including +Infinity) is clamped to `max`, so
+ * it still counts. A negative one is 0, so it can never take spend away.
+ * Anything that is not a number (a string, NaN, -Infinity) is no figure.
+ */
+export function spendAmount(v: unknown, max = MAX_SPEND_USD): number | null {
+	if (typeof v !== "number" || Number.isNaN(v) || v === -Infinity) return null;
+	return Math.min(Math.max(v, 0), max);
 }
 
-/** Insert one ledger row. With a run id, `(run_id, source)` is unique: `onConflict` picks keep-first or replace. */
+const tokens = (v: unknown): number | null => {
+	const n = spendAmount(v, MAX_SPEND_TOKENS);
+	return n === null ? null : Math.ceil(n);
+};
+
+/**
+ * Insert one ledger row. With a run id, `(run_id, source)` is the idempotency
+ * key: a replay never adds a second row. `keep` ignores it; `raise` keeps, per
+ * figure, the larger of the two, so a replay or a late report can add spend and
+ * never take any away. `moveTs` also moves the row to the new instant: a charge
+ * that is still accruing counts in the window it is accruing in.
+ */
 export async function recordSpend(
 	db: Writer,
 	input: SpendInput,
-	onConflict: "keep" | "replace" = "keep",
+	onConflict: "keep" | "raise" = "keep",
+	opts: { moveTs?: boolean } = {},
 ): Promise<void> {
 	const row = {
 		id: ulid(),
@@ -51,9 +75,9 @@ export async function recordSpend(
 		runId: input.runId ?? null,
 		brainSessionId: input.brainSessionId ?? null,
 		taskId: input.taskId ?? null,
-		usd: finite(input.usd),
-		tokensIn: finite(input.tokensIn),
-		tokensOut: finite(input.tokensOut),
+		usd: spendAmount(input.usd),
+		tokensIn: tokens(input.tokensIn),
+		tokensOut: tokens(input.tokensOut),
 		estimated: input.estimated ?? false,
 		source: input.source,
 	};
@@ -67,13 +91,19 @@ export async function recordSpend(
 	await q.onConflictDoUpdate({
 		target: [spendLedger.runId, spendLedger.source],
 		set: {
-			usd: row.usd,
-			tokensIn: row.tokensIn,
-			tokensOut: row.tokensOut,
+			usd: larger(spendLedger.usd, row.usd),
+			tokensIn: larger(spendLedger.tokensIn, row.tokensIn),
+			tokensOut: larger(spendLedger.tokensOut, row.tokensOut),
 			accountKey: row.accountKey,
 			taskId: row.taskId,
+			...(opts.moveTs ? { ts: row.ts } : {}),
 		},
 	});
+}
+
+/** SQL: the larger of a stored figure and a new one, either of which may be absent. */
+function larger(column: AnyColumn, value: number | null) {
+	return sql`CASE WHEN ${column} IS NULL THEN ${value} WHEN ${value} IS NULL THEN ${column} ELSE MAX(${column}, ${value}) END`;
 }
 
 /** A finished run's usage at finalize ingest: exactly one `run_usage` row per run, however often ingest repeats. */
@@ -97,14 +127,14 @@ export async function recordRunUsage(
 			source: "run_usage",
 			runId: input.runId,
 			taskId: input.taskId,
-			usd: finite(u.costUsd),
-			tokensIn: finite(u.inputTokens),
-			tokensOut: finite(u.outputTokens),
+			usd: spendAmount(u.costUsd),
+			tokensIn: tokens(u.inputTokens),
+			tokensOut: tokens(u.outputTokens),
 			// A subscription CLI that reports tokens but no dollars is not a measured cost.
-			estimated: finite(u.costUsd) === null,
+			estimated: spendAmount(u.costUsd) === null,
 			ts: input.ts,
 		},
-		"replace",
+		"raise",
 	);
 }
 
@@ -117,9 +147,9 @@ export function cumulativeDelta(
 	cumulative: number | null | undefined,
 	previous: number | null | undefined,
 ): number | null {
-	const now = finite(cumulative);
+	const now = spendAmount(cumulative);
 	if (now === null) return null;
-	const before = finite(previous) ?? 0;
+	const before = spendAmount(previous) ?? 0;
 	return now >= before ? round(now - before) : now;
 }
 
@@ -150,13 +180,15 @@ export async function recordBrainUsage(
 	const c = input.cumulative;
 	if (!c || Object.keys(c).length === 0) return null;
 	const p = input.previous ?? null;
-	const usd = p ? cumulativeDelta(c.costUsd, p.costUsd) : finite(c.costUsd);
+	const usd = p
+		? cumulativeDelta(c.costUsd, p.costUsd)
+		: spendAmount(c.costUsd);
 	const tokensIn = p
 		? cumulativeDelta(c.inputTokens, p.inputTokens)
-		: finite(c.inputTokens);
+		: tokens(c.inputTokens);
 	const tokensOut = p
 		? cumulativeDelta(c.outputTokens, p.outputTokens)
-		: finite(c.outputTokens);
+		: tokens(c.outputTokens);
 	await recordSpend(db, {
 		kind: "brain",
 		accountKey: input.accountKey,
@@ -167,7 +199,7 @@ export async function recordBrainUsage(
 		usd,
 		tokensIn,
 		tokensOut,
-		estimated: finite(c.costUsd) === null,
+		estimated: spendAmount(c.costUsd) === null,
 		ts: input.ts,
 	});
 	return { usd, tokensIn };
@@ -201,7 +233,8 @@ export async function spendTotals(
 	const [row] = await db
 		.select({
 			usd: sql<number>`COALESCE(SUM(${spendLedger.usd}), 0)`,
-			tokensIn: sql<number>`COALESCE(SUM(${spendLedger.tokensIn}), 0)`,
+			// A slot-time row keeps slot-seconds in `tokens_in`: not tokens.
+			tokensIn: sql<number>`COALESCE(SUM(CASE WHEN ${spendLedger.source} = 'host_slot_time' THEN 0 ELSE ${spendLedger.tokensIn} END), 0)`,
 			tokensOut: sql<number>`COALESCE(SUM(${spendLedger.tokensOut}), 0)`,
 			rows: sql<number>`count(*)`,
 		})

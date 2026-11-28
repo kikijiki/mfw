@@ -2,6 +2,7 @@ import { useQuery } from "@tanstack/react-query";
 import { GitBranchPlus, Pause, Play } from "lucide-react";
 
 import { Button } from "~/components/ui/button";
+import { OverBudgetConfirm } from "../../components/OverBudgetConfirm";
 import { useTRPC } from "../../lib/trpc";
 import { RerouteDialog } from "./RerouteDialog";
 import type { RunControls, RunControlTarget } from "./useNodeActions";
@@ -38,7 +39,7 @@ export function RunMoves({
 					size={size}
 					variant="outline"
 					disabled={controls.pause.pending}
-					title="Stop the run and keep its workspace; Resume continues it"
+					title="Stop the run, keep its workspace, and start nothing else on its task until you resume"
 					onClick={controls.pause.send}
 				>
 					<Pause aria-hidden />
@@ -82,6 +83,8 @@ export function RunMoves({
 				error={controls.reroute.error}
 				onSubmit={(pick) => controls.reroute.send(pick)}
 			/>
+			{/* Resume is a reroute on the run's own route, so it asks here too. */}
+			<OverBudgetConfirm start={controls.reroute.asking} />
 		</>
 	);
 }

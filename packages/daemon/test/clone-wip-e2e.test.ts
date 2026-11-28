@@ -48,6 +48,10 @@ import {
 	writeWipLaunchRequest,
 } from "../src/run-workspace/wip-snapshot.ts";
 import { MFW_EXCLUDE } from "./fixtures/board.ts";
+import {
+	claimedByTheMergingRun,
+	noProjectChecks,
+} from "./fixtures/merge-approval.ts";
 import { type CageConfig, cagedSteps } from "./support/caged-launch.ts";
 import { liveGate } from "./support/live-gate.ts";
 
@@ -325,6 +329,8 @@ function queueFor(x: Fixture) {
 	});
 	const queue = new MergeQueue({
 		handle: x.handle,
+		approvalTask: claimedByTheMergingRun(x.handle),
+		checkPolicy: noProjectChecks,
 		bus: new EventBus(),
 		projectRoot: x.project,
 		log: silentLogger(),

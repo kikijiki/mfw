@@ -360,7 +360,7 @@ describe("Scheduler v2: picking", () => {
 		const a = await f.seed({ title: "paused" });
 		const b = await f.seed({ title: "free" });
 		f.spawns.holdsNow = {
-			[a]: { by: "pause", reason: "wait", actionId: "x", at: 1 },
+			[a]: [{ by: "pause", reason: "wait", actionId: "x", at: 1 }],
 		};
 
 		const stats = await f.sched.tick();

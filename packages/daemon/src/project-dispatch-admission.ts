@@ -29,6 +29,11 @@ import {
 import type { RunEngine, TaskDispatchAdmissionPort } from "./run-engine.ts";
 import type { RunRegistry } from "./run-registry.ts";
 import {
+	isSpendRefusal,
+	type StartedBy,
+	TaskPausedError,
+} from "./spend-gate.ts";
+import {
 	runHoldsClaim,
 	type StatusActor,
 	type TaskService,
@@ -197,6 +202,7 @@ export class ProjectDispatchAdmission implements TaskDispatchAdmissionPort {
 		opts: {
 			model?: string;
 			actor?: StatusActor;
+			who?: StartedBy;
 		} = {},
 	): Promise<{ runId: string }> {
 		const actor = opts.actor ?? "scheduler";
@@ -249,6 +255,7 @@ export class ProjectDispatchAdmission implements TaskDispatchAdmissionPort {
 						target,
 						taskId,
 						actor,
+						opts.who,
 					);
 				} catch (error) {
 					if (!(error instanceof DispatchPreflightError)) throw error;
@@ -360,6 +367,7 @@ export class ProjectDispatchAdmission implements TaskDispatchAdmissionPort {
 		runId: string;
 		target: ResolvedExecutionTarget;
 		prepare: () => Promise<import("./run-engine.ts").PreparedTaskRun>;
+		who?: StartedBy;
 	}): Promise<{ runId: string }> {
 		const normalized = this.normalize(input.target);
 		let row = await this.byRun(input.runId);
@@ -387,12 +395,16 @@ export class ProjectDispatchAdmission implements TaskDispatchAdmissionPort {
 					row,
 					input.target,
 					normalized,
-					{},
+					input.who ? { who: input.who } : {},
 					input.prepare,
 				);
 			} catch (error) {
-				// A held route found while preparing is a hold with a fix, not a failure.
-				if (error instanceof DispatchPreflightError) {
+				// A held route found while preparing is a hold with a fix, not a
+				// failure. Refused at the launch, there is a run to compensate.
+				if (
+					error instanceof DispatchPreflightError &&
+					!(await this.deps.registry.get(input.runId))
+				) {
 					throw new AdmissionHeldError(
 						input.taskId,
 						"project",
@@ -540,6 +552,7 @@ export class ProjectDispatchAdmission implements TaskDispatchAdmissionPort {
 		opts: {
 			model?: string;
 			actor?: StatusActor;
+			who?: StartedBy;
 		},
 		prepare?: () => Promise<import("./run-engine.ts").PreparedTaskRun>,
 	): Promise<{ runId: string }> {
@@ -610,7 +623,7 @@ export class ProjectDispatchAdmission implements TaskDispatchAdmissionPort {
 			row = await this.transition(row, "host_active");
 		}
 
-		await this.deps.engine.launchPreparedRun({ runId: row.runId });
+		await this.deps.engine.launchPreparedRun({ runId: row.runId }, opts.who);
 		if (row.state !== "launched") row = await this.transition(row, "launched");
 		return { runId: row.runId };
 	}
@@ -853,7 +866,17 @@ export class ProjectDispatchAdmission implements TaskDispatchAdmissionPort {
 				}
 				if (run?.state === "starting" && lease?.state === "active") {
 					await this.ensureRecoveryOwnership(row, lease);
-					await this.deps.engine.launchPreparedRun({ runId: run.id });
+					try {
+						await this.deps.engine.launchPreparedRun({ runId: run.id });
+					} catch (error) {
+						if (!isSpendRefusal(error) && !(error instanceof TaskPausedError))
+							throw error;
+						// A limit reached, or the owner's pause, since: the run never
+						// starts, and the rest of the recovery goes on.
+						await this.compensate(row.id, message(error));
+						report.compensated++;
+						continue;
+					}
 					const current = await this.byId(row.id);
 					if (current)
 						await this.transition(current, "launched", "launch resumed");

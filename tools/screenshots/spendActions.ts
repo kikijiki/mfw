@@ -14,7 +14,13 @@ import { mintToken, trpc, trpcRaw } from "./server.ts";
 const DAY = 86_400_000;
 const HOUR = 3_600_000;
 
-/** 100,000 ledger rows over the last six and a half days on one desk, on account keys no budget matches. */
+/**
+ * 100,000 ledger rows over the last six days on one desk, none in the future.
+ * Their account keys match no agent budget. The `brain` rows among them still
+ * count toward the machine-wide lead budget, which takes every desk's lead
+ * spending whatever the key: with this seed that budget is far past its cap on
+ * every desk.
+ */
 export async function seedBulkLedger(db: ProjectDb, now: number) {
 	const rows = 100_000;
 	const base = now - 6 * DAY;
@@ -22,7 +28,7 @@ export async function seedBulkLedger(db: ProjectDb, now: number) {
 	for (let i = 0; i < rows; i++) {
 		batch.push({
 			id: `bulk-${i}`,
-			ts: new Date(base + Math.floor((i / rows) * 6.4 * DAY)),
+			ts: new Date(base + Math.floor((i / rows) * 6 * DAY)),
 			kind: i % 9 === 0 ? "brain" : "agent",
 			accountKey: `bulk-cli@ep${i % 12}`,
 			runId: `bulk-run-${i}`,
@@ -66,6 +72,7 @@ interface SpendOut {
 		usedUsd: number;
 		hostUsd: number;
 		reportedUsd: number;
+		runningUsd: number;
 		limitUsd: number;
 		fraction: number;
 	} | null;
@@ -121,8 +128,407 @@ async function pathWhen(
 }
 const isSpend = (p: string) => p.endsWith("/spend");
 
+type Ctx = { base: string; project: string | null };
+
+/**
+ * A real crossing on the seeded daemon: the Claude cap is set just under what
+ * the desks' ledgers already count, over HTTP as the settings page does it, and
+ * the daemon opens its own pause. `runShare: 1` keeps it to the budget's pause.
+ */
+export async function crossTheCap(
+	base: string,
+	project: string,
+): Promise<number> {
+	const list = () =>
+		trpc<{ id: string; used: number; window: string; limit: number }[]>(
+			base,
+			"budgets.list",
+			{ project },
+			"query",
+		);
+	const set = (window: string, limitUsd: number) =>
+		trpc(base, "budgets.set", {
+			project,
+			scope: "machine",
+			kind: "agent",
+			key: "claude-cli",
+			entry: { window, limitUsd, runShare: 1 },
+		});
+	const window = openWindow(Date.now());
+	// First count everything the window holds, under a cap nothing reaches.
+	await set(window, 1_000_000);
+	const used =
+		(await list()).find((b) => b.id === "agent:claude-cli")?.used ?? 0;
+	if (used <= 0) throw new Error("the seeded ledger holds no Claude spend");
+	const limit = Math.max(1, Math.floor(used * 0.9));
+	await set(window, limit);
+	return limit;
+}
+
+const NOTE = `[...document.querySelectorAll('.dk-note')].find((n) => /spending limit is reached/i.test(n.textContent || ''))`;
+
+/**
+ * No sheet over the desk. An open one traps focus, so what is typed at the
+ * note behind it goes nowhere. (The pause can reach the desk by itself while
+ * the Notes sheet is open to look for it.)
+ */
+async function sheetClosed(b: ChromeBrowser): Promise<boolean> {
+	for (let i = 0; i < 20; i++) {
+		if (await b.eval<boolean>(`!document.querySelector('.dk-sheet')`)) {
+			await b.settle(600, 4_000);
+			return true;
+		}
+		await b.key(["Escape"]);
+		await Bun.sleep(250);
+	}
+	return false;
+}
+
+/**
+ * What of the pause's note is in view as the page stands: each figure, the
+ * line on what the raise does and the amount field must be wholly inside the
+ * window and the note, above the buttons, with nothing lying over them. It
+ * scrolls nothing.
+ */
+async function sees(
+	b: ChromeBrowser,
+	pass: (name: string, cond: boolean, detail?: string) => void,
+): Promise<void> {
+	const parts = await b.eval<
+		{ what: string; seen: boolean; box: string }[]
+	>(`(() => {
+		const note = ${NOTE};
+		const acts = note.querySelector('.dk-note__actions').getBoundingClientRect();
+		const paper = note.getBoundingClientRect();
+		const wanted = [
+			...[...note.querySelector('.dk-facts').children].map((e) => [e.textContent, e]),
+			['the raise preview', note.querySelector('.dk-raise')],
+			['the amount field', note.querySelector('input[inputmode="decimal"]')],
+		];
+		return wanted.map(([what, el]) => {
+			if (!el) return { what, seen: false, box: 'absent' };
+			const r = el.getBoundingClientRect();
+			const inside = r.height > 0 && r.top >= 0 && r.left >= 0 && r.right <= window.innerWidth + 1 && r.right <= paper.right + 1 && r.bottom <= Math.min(acts.top, window.innerHeight) + 1;
+			const uncovered = [r.top + 2, r.bottom - 2].every((y) => {
+				const hit = document.elementFromPoint(r.left + r.width / 2, y);
+				return !!hit && (el.contains(hit) || hit.contains(el));
+			});
+			return { what, seen: inside && uncovered, box: [r.top, r.bottom, r.left, r.right, 'acts', acts.top, 'h', window.innerHeight].map((v) => typeof v === 'number' ? Math.round(v) : v).join(' ') };
+		});
+	})()`);
+	const width = await b.eval<string>("innerWidth + 'x' + innerHeight");
+	pass(
+		`the note shows two figures at least, the preview and the field (${width})`,
+		parts.length >= 4,
+		JSON.stringify(parts),
+	);
+	for (const part of parts)
+		pass(
+			`in view without scrolling at ${width}: ${part.what}`,
+			part.seen,
+			part.box,
+		);
+}
+
+/** Bring the pause's note to the front: it may wait behind the desk's other notes. */
+async function frontPauseNote(b: ChromeBrowser): Promise<boolean> {
+	const shown = async () =>
+		(await b.eval<boolean>(`!!(${NOTE})`)) && (await sheetClosed(b));
+	// A deadline, not a count of tries: the daemon opens the pause and the list is
+	// read again on its own time, and one early miss is not an answer.
+	const end = Date.now() + 30_000;
+	for (let i = 0; Date.now() < end; i++) {
+		if (await shown()) return true;
+		await Bun.sleep(250);
+		if (i < 8) continue;
+		for (const opener of ["can wait", "held back"]) {
+			if (await realClick(b, ".dk-lead__held", opener)) break;
+		}
+		if (await realClick(b, "button, a", "spending limit is reached"))
+			await b.settle(600, 4_000);
+		else await sheetClosed(b);
+	}
+	if (await shown()) return true;
+	console.log(
+		"the pause's note did not come to the desk; on screen:",
+		await b.eval<string>(`JSON.stringify({
+			path: location.pathname,
+			notes: [...document.querySelectorAll('.dk-note')].map((n) => (n.textContent || '').slice(0, 90)),
+			folded: [...document.querySelectorAll('.dk-lead__held')].map((n) => n.textContent),
+			sheet: !!document.querySelector('.dk-sheet'),
+		})`),
+	);
+	return false;
+}
+
 export function spendActions() {
 	return {
+		/** The desk with a spending pause's note on it. */
+		async spendPauseNote(
+			b: unknown,
+			ctx: Ctx,
+		): Promise<{ skip: string } | undefined> {
+			if (!(b instanceof ChromeBrowser))
+				return { skip: "needs headless Chrome" };
+			const project = ctx.project ?? "relay";
+			await crossTheCap(ctx.base, project);
+			await b.goto(`${ctx.base}/p/${project}`);
+			await b.settle(1_200, 15_000);
+			if (!(await frontPauseNote(b)))
+				throw new Error("the spending pause's note never came to the desk");
+			await b.settle(900, 8_000);
+			return undefined;
+		},
+
+		/** The spending screen while a pause waits. */
+		async spendPauseScreen(
+			b: unknown,
+			ctx: Ctx,
+		): Promise<{ skip: string } | undefined> {
+			if (!(b instanceof ChromeBrowser))
+				return { skip: "needs headless Chrome" };
+			const project = ctx.project ?? "relay";
+			await crossTheCap(ctx.base, project);
+			await b.goto(`${ctx.base}/p/${project}/spend`);
+			if (!(await b.waitFor(".dk-spend__paused", 15_000)))
+				throw new Error("the spending screen never said a pause waits");
+			await b.settle(900, 8_000);
+			return undefined;
+		},
+
+		/**
+		 * Real Chrome, real input on the note: a raise of nothing is refused in
+		 * place, Enter in the field spends nothing, and the button raises the
+		 * limit by exactly what was typed.
+		 */
+		async spendPauseBrowser(
+			b: unknown,
+			ctx: Ctx,
+		): Promise<{ skip: string } | undefined> {
+			if (!(b instanceof ChromeBrowser))
+				return { skip: "needs headless Chrome" };
+			const project = ctx.project ?? "relay";
+			const limit = await crossTheCap(ctx.base, project);
+			await b.goto(`${ctx.base}/p/${project}`);
+			await b.settle(1_200, 15_000);
+			const done: string[] = [];
+			const pass = (name: string, cond: boolean, detail = "") => {
+				if (!cond)
+					throw new Error(`spend-pause-browser FAILED: ${name} ${detail}`);
+				done.push(`  ok   ${name}`);
+			};
+			pass("the note came to the desk", await frontPauseNote(b));
+			await b.settle(900, 6_000);
+			// As the owner first meets it, with NOTHING scrolled by this check, at
+			// either size: who measured what, what the raise does and the whole
+			// amount field are on the screen, above the buttons, uncovered.
+			await sees(b, pass);
+			const limitNow = async () =>
+				(
+					await trpc<{ id: string; limit: number }[]>(
+						ctx.base,
+						"budgets.list",
+						{ project },
+						"query",
+					)
+				).find((x) => x.id === "agent:claude-cli")?.limit;
+			const field = `(${NOTE})?.querySelector('input[inputmode="decimal"]')`;
+			const retype = async (text: string) => {
+				const at = await b.eval<{ x: number; y: number }>(`(() => {
+					const el = ${field};
+					el.scrollIntoView({ block: 'center' });
+					const r = el.getBoundingClientRect();
+					return { x: Math.round(r.right - 6), y: Math.round(r.top + r.height / 2) };
+				})()`);
+				await b.mouse("mousePressed", at.x, at.y);
+				await b.mouse("mouseReleased", at.x, at.y);
+				// Selected, so what is typed replaces it.
+				await b.eval(`(${field}).select()`);
+				await b.type(text);
+				pass(
+					`typing "${text}" reached the field`,
+					(await b.eval<string>(`${field}?.value ?? ''`)) === text,
+					await b.eval<string>(
+						`(document.activeElement?.tagName ?? '') + ' ' + (${field}?.value ?? '')`,
+					),
+				);
+			};
+			/** Press the raise the way this size asks: a click, or held on a phone. */
+			const raise = async () => {
+				const at = await b.eval<{
+					x: number;
+					y: number;
+					hold: boolean;
+				}>(`(() => {
+					const note = ${NOTE};
+					const el = [...note.querySelectorAll('button')].find((e) => /Raise the limit/.test(e.textContent || ''));
+					el.scrollIntoView({ block: 'center' });
+					const r = el.getBoundingClientRect();
+					return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2), hold: !!el.closest('.dk-hold') || el.classList.contains('dk-hold') };
+				})()`);
+				await b.mouse("mouseMoved", at.x, at.y);
+				await b.mouse("mousePressed", at.x, at.y);
+				if (at.hold) await Bun.sleep(1_800);
+				await b.mouse("mouseReleased", at.x, at.y);
+				await b.settle(1_200, 10_000);
+			};
+			pass(
+				"the field holds the host's suggestion",
+				(await b.eval<string>(`${field}?.value ?? ''`)) ===
+					String(Math.max(1, Math.ceil(limit / 2))),
+			);
+			await retype("0");
+			await raise();
+			const after = await b.eval<string>(`(() => {
+				const note = ${NOTE};
+				const button = note && [...note.querySelectorAll('button')].find((e) => /Raise the limit/.test(e.textContent || ''));
+				const r = button?.getBoundingClientRect();
+				const hit = r && document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+				return JSON.stringify({
+					note: !!note,
+					field: ${field}?.value ?? null,
+					button: button?.textContent ?? null,
+					y: r ? Math.round(r.top) : null,
+					covered: !!button && !!hit && !button.contains(hit),
+					hit: hit ? hit.tagName + '.' + hit.className : null,
+					alert: note?.querySelector('[role=alert]')?.textContent ?? null,
+				});
+			})()`);
+			pass(
+				"a raise of nothing is refused in place",
+				await b.eval<boolean>(
+					`/Write how much to add/.test((${NOTE})?.textContent || '')`,
+				),
+				after,
+			);
+			pass("and changed nothing", (await limitNow()) === limit);
+			await retype("500");
+			const preview = await b.eval<string>(
+				`(${NOTE})?.querySelector('.dk-raise')?.textContent ?? ''`,
+			);
+			pass(
+				"the line under the field says the new limit and what happens to the setting",
+				preview ===
+					`Raising by $500 makes it $${limit + 500}. Your setting goes up from $${limit} to $${limit + 500}.`,
+				preview,
+			);
+			await b.key(["Enter"]);
+			await b.settle(900, 6_000);
+			pass("Enter in the field raises nothing", (await limitNow()) === limit);
+			await raise();
+			pass(
+				"the button raises by what was typed",
+				(await limitNow()) === limit + 500,
+				`${await limitNow()} from ${limit}`,
+			);
+			let gone = false;
+			for (let i = 0; i < 40 && !gone; i++) {
+				await Bun.sleep(250);
+				gone = await b.eval<boolean>(`!(${NOTE})`);
+			}
+			pass("the note leaves the desk", gone);
+			pass(
+				"no sideways scroll",
+				(await b.eval<number>(
+					"document.documentElement.scrollWidth - window.innerWidth",
+				)) <= 1,
+			);
+			console.log(`spend-pause-browser:\n${done.join("\n")}`);
+			return undefined;
+		},
+
+		/**
+		 * Real Chrome, real input: Run on a desk whose agent budget is at its
+		 * limit asks first, and Cancel starts nothing. (The confirmed start is
+		 * covered on a booted daemon: `spend-caps-starts.test.ts`.)
+		 */
+		async spendRunConfirm(
+			b: unknown,
+			ctx: Ctx,
+		): Promise<{ skip: string } | undefined> {
+			if (!(b instanceof ChromeBrowser))
+				return { skip: "needs headless Chrome" };
+			const project = ctx.project ?? "relay";
+			await crossTheCap(ctx.base, project);
+			const [ready] = (
+				await trpc<{ items: { id: string }[] }>(
+					ctx.base,
+					"tasks.list",
+					{ project, status: ["ready"], limit: 1 },
+					"query",
+				)
+			).items;
+			if (!ready) throw new Error("the seeded desk has no ready task");
+			const runCount = async () =>
+				(
+					await trpc<unknown[]>(
+						ctx.base,
+						"runs.list",
+						{ project, taskId: ready.id },
+						"query",
+					)
+				).length;
+			const before = await runCount();
+			// The page that still holds Run (`READ_REBUILT`: the task's old page).
+			await b.goto(`${ctx.base}/_scaffold/p/${project}/tasks/${ready.id}`);
+			await b.settle(1_200, 15_000);
+			const done: string[] = [];
+			const pass = (name: string, cond: boolean, detail = "") => {
+				if (!cond)
+					throw new Error(`spend-run-confirm FAILED: ${name} ${detail}`);
+				done.push(`  ok   ${name}`);
+			};
+			// The page's own read of the task takes a moment.
+			for (let i = 0; i < 60; i++) {
+				if (
+					await b.eval<boolean>(
+						`[...document.querySelectorAll('button')].some((e) => e.textContent?.trim() === 'Run' && !e.disabled)`,
+					)
+				)
+					break;
+				await Bun.sleep(250);
+			}
+			pass(
+				"Run is pressed",
+				await realClick(b, "button", "Run"),
+				await b.eval<string>(
+					`JSON.stringify({ path: location.pathname, buttons: [...document.querySelectorAll('button')].map((e) => (e.textContent || e.getAttribute('aria-label') || '') + (e.disabled ? ' (off: ' + e.title + ')' : '')).slice(0, 40) })`,
+				),
+			);
+			const dialog = `(document.querySelector('[role=alertdialog], [role=dialog]')?.textContent ?? '')`;
+			let said = "";
+			for (let i = 0; i < 40 && !said.includes("Run anyway"); i++) {
+				await Bun.sleep(250);
+				said = await b.eval<string>(dialog);
+			}
+			pass(
+				"the dialog asks in these words",
+				said.includes("This budget is over its limit. Run anyway?"),
+				said,
+			);
+			pass(
+				"and no error toast calls it a failure",
+				await b.eval<boolean>(
+					`!/Run task failed/.test(document.body.textContent || '')`,
+				),
+			);
+			await b.settle(600, 4_000);
+			pass("Cancel is pressed", await realClick(b, "button", "Cancel"));
+			pass("the dialog closes", (await b.eval<string>(dialog)) === "");
+			pass("Cancel started nothing", (await runCount()) === before);
+			pass("Run is pressed again", await realClick(b, "button", "Run"));
+			for (let i = 0; i < 40; i++) {
+				await Bun.sleep(250);
+				if ((await b.eval<string>(dialog)).includes("Run anyway")) break;
+			}
+			pass(
+				"and it asks again",
+				(await b.eval<string>(dialog)).includes("Run anyway?"),
+			);
+			console.log(`spend-run-confirm:\n${done.join("\n")}`);
+			return undefined;
+		},
+
 		/**
 		 * Real Chrome, real input: the deep link, layout without sideways scroll,
 		 * text contrast, the keyboard on the period menu, motion preference, and
@@ -432,7 +838,9 @@ export function spendActions() {
 					v.budget !== null &&
 						v.budget.reportedUsd > 0 &&
 						v.budget.hostUsd === 0 &&
-						v.budget.usedUsd === v.budget.reportedUsd,
+						Math.abs(
+							v.budget.usedUsd - (v.budget.reportedUsd + v.budget.runningUsd),
+						) < 1e-6,
 					JSON.stringify(v.budget),
 				);
 				ok(

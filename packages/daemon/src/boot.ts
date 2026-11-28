@@ -6,7 +6,7 @@ import { loadBoardConfig } from "@mfw/board-core";
 import { openProjectDb, type ProjectDbHandle } from "@mfw/db/client";
 import { EventBus, eventsSince, latestSeq, listEvents } from "@mfw/db/eventlog";
 import { outcomePrior } from "@mfw/db/outcomes";
-import { taskAttemptOutcomes } from "@mfw/db/schema";
+import { groupIdOf, taskAttemptOutcomes } from "@mfw/db/schema";
 import { desc } from "drizzle-orm";
 import { AdrService } from "./adrs.ts";
 import { AgentHost } from "./agent-host.ts";
@@ -37,13 +37,18 @@ import {
 } from "./brain-runtime/fake-brain.ts";
 import { BrainRuntime, resolveBrainConfig } from "./brain-runtime/runtime.ts";
 import { BudgetService } from "./budgets.ts";
+import {
+	CheckPolicy,
+	savedChecksFrom,
+	storedProjectChecks,
+} from "./check-policy.ts";
+import { registerGuardRepo } from "./claims-evidence.ts";
 import { ClarifyService, continuationTerminalError } from "./clarify.ts";
 import { CodexLane } from "./codex-lane.ts";
 import {
 	mfwHome as configuredMfwHome,
 	effectiveAssistance,
 	effectiveReview,
-	FALLBACK_MERGE_CHECKS,
 	loadConfig,
 	mutateConfig,
 	normalizeRoot,
@@ -94,17 +99,21 @@ import {
 } from "./host-registry.ts";
 import type { ProbeTransport } from "./host-registry-probe.ts";
 import { HostService, registryTransport } from "./host-service.ts";
+import { recordHumanAction } from "./human-actions.ts";
 import { InboxService } from "./inbox.ts";
+import { eachIsolated } from "./isolated.ts";
 import {
 	acquireKernelLock,
 	type KernelLock,
 	KernelLockError,
 } from "./kernel-lock.ts";
+import { landingVerification } from "./landing-verify.ts";
 import { LifecycleService } from "./lifecycle.ts";
 import { LifetimeManager } from "./lifetime.ts";
 import { createLocalExecutionTarget } from "./local-execution-target.ts";
 import { type Logger, rootLogger } from "./log.ts";
 import { Maintenance } from "./maintenance.ts";
+import { cancelSentence } from "./merge-approval.ts";
 import { hostExecutedChange } from "./merge-gate.ts";
 import { type MergeJobView, MergeQueue } from "./merge-queue.ts";
 import { makeNotifier, type NotifyConfig } from "./notify.ts";
@@ -117,12 +126,14 @@ import {
 	openRouterCredentialSource,
 } from "./openrouter-client.ts";
 import { OutcomeRecorder } from "./outcome-recorder.ts";
+import { hostLine, said } from "./outward.ts";
 import { assertAppearance } from "./project-appearance.ts";
 import {
 	type AdmissionRecord,
 	type AdmissionTransition,
 	ProjectDispatchAdmission,
 } from "./project-dispatch-admission.ts";
+import { noteLandedDefinitions } from "./recurring-checks.ts";
 import { RepoViewService } from "./repo-view.ts";
 import { BudgetWindows } from "./resources/budget-windows.ts";
 import {
@@ -150,6 +161,7 @@ import { openResourceStore, type ResourceStore } from "./resources/store.ts";
 import { ResourceService } from "./resources.ts";
 import { ReviewService } from "./review.ts";
 import {
+	holdKeyOf,
 	parseExecutionTarget,
 	placeRun,
 	primaryHarness,
@@ -195,7 +207,6 @@ import { Supervisor } from "./supervisor.ts";
 import { TaskService } from "./task-service.ts";
 import { BoardRepo } from "./tasks/board-git.ts";
 import { resolveTaskKey } from "./tasks/key.ts";
-import type { VerificationPlan } from "./tasks/types.ts";
 import { TriggerActionRegistry } from "./triggers/actions.ts";
 import { createAgentAction } from "./triggers/agent-action.ts";
 import { createCreateTaskAction } from "./triggers/create-task-action.ts";
@@ -210,7 +221,6 @@ import {
 } from "./usage/default-probes.ts";
 import { UsageMonitor, type UsageSubscription } from "./usage-monitor.ts";
 import { VerificationCoordinator } from "./verification-coordinator.ts";
-import { type VerificationResult, verifyInClone } from "./verifier.ts";
 import { WorkspaceService } from "./workspace.ts";
 
 /**
@@ -264,12 +274,8 @@ export interface ProjectConfig {
 	brain?: import("./config.ts").StoredBrainConfig;
 	/** Spend budgets (`budgets.ts`); the config file entry, when present, wins live. */
 	budgets?: import("./config.ts").StoredBudgets;
-	/** Wrapper command for verification checks (sandbox or dev-env entrypoint, e.g. `direnv exec .`). Never auto-detected. */
-	checkPrefix?: string;
 	/** The project's development environment (`containment/dev-env-config.ts`). */
 	env?: EnvConfig;
-	/** Repository-wide checks applied to every candidate before merge. */
-	mergeChecks?: VerificationPlan | null;
 	/** Exempt the task that broke main from the red-main dispatch gate so it can repair itself. */
 	selfRepairMainRed?: boolean;
 	/** Push the integration branch after every merge. Default on; no remote means no push and no error. */
@@ -309,6 +315,11 @@ export interface BootOptions {
 	/** Start project/host loops. Provider safety reconciliation remains on. */
 	autostart?: boolean;
 	supervisorIntervalMs?: number;
+	/**
+	 * How many supervisor passes apart maintenance runs, parked merges' retry
+	 * with it. Default 150, about five minutes at the default pass interval.
+	 */
+	maintenanceEveryNPasses?: number;
 	schedulerIntervalMs?: number;
 	/** Machine-wide master stop from config.json. Absent = running; each project's own switch decides. */
 	dispatchPaused?: boolean;
@@ -444,6 +455,7 @@ export async function attachProject(
 	/** Loop period for a scheduler started after boot (settings or dispatch control), so it matches `config.json`. */
 	opts: {
 		schedulerIntervalMs?: number;
+		maintenanceEveryNPasses?: number;
 		/** Machine-wide master stop; all schedulers share this one getter. */
 		globalPaused?: () => { reason: string } | null;
 		/** The one process-global coordinator constructed by Orchestrator. */
@@ -566,8 +578,10 @@ export async function attachProject(
 			? integrationBranch
 			: await resolveIntegrationBranch(boardRoot);
 
-	const configuredMergeChecks =
-		cfg.mergeChecks !== undefined ? cfg.mergeChecks : FALLBACK_MERGE_CHECKS;
+	// The one source of the project's saved checks (`check-policy.ts`).
+	const projectChecks = savedChecksFrom(
+		storedProjectChecks(opts.mfwHome, cfg.name),
+	);
 	const tasks = new TaskService({
 		handle,
 		bus,
@@ -576,8 +590,10 @@ export async function attachProject(
 		config: boardConfig,
 		taskKey,
 		log: plog,
-		mergeChecks: configuredMergeChecks,
+		checks: projectChecks,
 	});
+	// The project's part of the checks an approval to merge carries.
+	const checkPolicy = await CheckPolicy.open(projectChecks);
 	// Board is committed path-scoped and pinned to its own integration branch;
 	// on any other branch the on-disk board belongs to that branch. If
 	// `boardRoot` isn't a git repo (or isn't one yet), `BoardRepo` stays
@@ -599,6 +615,8 @@ export async function attachProject(
 	adrs.onBoardChanged = () => board.touch();
 	// A board the loader distrusts (circuit breaker) must not be committed.
 	tasks.onBoardSuspended = (on) => board.setSuspended(on);
+	// What the claim guard asks git: whether approved work that landed is still in.
+	registerGuardRepo(handle.db, root);
 	const registry = new RunRegistry({
 		handle,
 		bus,
@@ -712,6 +730,7 @@ export async function attachProject(
 				taskId:
 					source?.kind === "plan" ? (source.taskId ?? undefined) : undefined,
 				parentRunId: input.sourceRunId,
+				...input.who,
 			});
 		},
 	});
@@ -795,6 +814,17 @@ export async function attachProject(
 		get reasoningEffort() {
 			return liveRouting.reasoningEffort ?? DEFAULTS.reasoningEffort;
 		},
+		// Late-bound: the budget service is built below.
+		spending: {
+			admit: (subject, o): ReturnType<BudgetService["admit"]> =>
+				budgets.admit(subject, o),
+		},
+		get accountKey() {
+			return holdKeyOf(
+				liveRouting.provider.id,
+				liveRouting.provider.endpoint?.id,
+			);
+		},
 		// Dispatch planning always needs the brain; optional actions (diagnose,
 		// conflicts, review) keep their own gates below.
 		enabled: true,
@@ -826,57 +856,118 @@ export async function attachProject(
 		},
 	);
 	const rebaseOpts = rebaseCloneOptions(root);
-	type MergeVerdict = { passed: boolean; detail?: string; crashed?: boolean };
-	const verdictOf = (result: VerificationResult): MergeVerdict => ({
-		passed: result.passed,
-		// Lets MergeQueue tell a crashed check from a real verification failure.
-		crashed: result.crashed,
-		detail: result.checks
-			.filter((c) => !c.ok)
-			.map((c) => c.check)
-			.join(", "),
-	});
+	// Started once the project is attached.
+	const outcomes = new OutcomeRecorder({ handle, bus, tasks, log: plog });
 	const mergeQueue = new MergeQueue({
 		handle,
 		bus,
 		projectRoot: root,
 		log: plog,
 		envProtectedPaths: envProtected,
+		// `maintenance` is built later; this only runs on a settings change.
+		onProjectChecksMoved: () => maintenance.releaseRetiredChecks(),
 		// The same lookup `reverify` makes, so "has checks" means it runs them.
-		hasChecks: async (job) => {
-			const task = job.taskId ? await tasks.get(job.taskId) : null;
-			return tasks.effectiveVerification(task?.verification ?? null) !== null;
-		},
-		reverify: async (job, baseSha, tipSha) => {
-			const task = job.taskId ? await tasks.get(job.taskId) : null;
-			const dod = tasks.effectiveVerification(task?.verification ?? null);
-			if (!dod) return { passed: true }; // nothing to re-check
-			const run = await registry.get(job.runId);
-			if (!run?.workspacePath || !run.baseSha)
-				return { passed: false, detail: "run workspace is gone" };
-			// After a rebase the candidate sits on the current target, so that is
-			// the baseline its check entry points must match.
-			const opts = {
-				checkPrefix: cfg.checkPrefix,
-				gate: { primaryRoot: root, baseRev: baseSha },
-			};
-			// The merge queue never executes a check on the host. It checks the
-			// exact rebased commit, by id, in a disposable clone: a ref could move.
-			const clones = createCheckClones(root);
-			if (!clones) {
-				return {
-					passed: false,
-					detail: "no verifier sandbox to re-check this run in",
-				};
+		ledger: tasks.cardLedger,
+		checkPolicy,
+		approvalTask: (taskId) => tasks.approvalTask(taskId),
+		boardTrusted: async () =>
+			!tasks.isBoardSuspended && (await board.onIntegrationBranch()),
+		onChecksHeld: async ({ runId, taskId }, sentence) => {
+			const run = await registry.get(runId);
+			const reason =
+				"checks gate → review: the run's checks are no longer ones it may be approved under";
+			if (run?.kind === "repair") {
+				// A repair has no review of its own: a person is told instead.
+				await registry.finish(runId, "failed", reason);
+				await notifier.notify("blocked", {
+					project: cfg.name,
+					taskId,
+					runId,
+					message: hostLine`a repair run was not merged: ${said(sentence)}`,
+				});
+				return;
 			}
-			const result = await verification.foreground(() =>
-				verifyInClone(clones, tipSha, job.runId, dod, run.baseSha as string, {
-					...opts,
-					role: "merge-verify",
-				}),
-			);
-			return verdictOf(result);
+			const task = await tasks.approvalTask(taskId);
+			if (task && run && task.claimedByGroupId === groupIdOf(run)) {
+				await tasks.release(taskId, runId, "review", "scheduler", reason);
+			} else if (
+				task &&
+				task.claimedByGroupId === null &&
+				(task.status === "ready" || task.status === "in_progress")
+			) {
+				await tasks.move(taskId, "review", "scheduler", reason);
+			}
+			if (run?.state === "merging") {
+				await registry.finish(runId, "completed", reason);
+				scheduler.wake();
+			}
+			await notifier
+				.notify("review", {
+					project: cfg.name,
+					taskId,
+					runId,
+					message: hostLine`a run waits for your review: ${said(sentence)}`,
+				})
+				.catch(() => {
+					// best-effort: the review card says it too
+				});
+			// Closing the run made the recorder start writing. Whoever asked for
+			// the merge writes next: not beside that.
+			await outcomes.idle();
 		},
+		onCancelled: async (job, cause, actor) => {
+			const run = await registry.get(job.runId);
+			if (job.taskId && run) {
+				// A claim kept only for this landing goes back with it. A card that
+				// cannot be read must not leave the run `merging`, holding a slot.
+				try {
+					const task = await tasks.approvalTask(job.taskId);
+					if (task && task.claimedByGroupId === groupIdOf(run)) {
+						// Work that now needs the owner waits where they will see it.
+						await tasks.release(
+							job.taskId,
+							job.runId,
+							cause === "needs_owner" && run.kind !== "repair"
+								? "review"
+								: task.status === "in_progress"
+									? "ready"
+									: task.status,
+							"scheduler",
+							cancelSentence(cause),
+						);
+					}
+				} catch (err) {
+					plog.warn(
+						{ err, taskId: job.taskId },
+						"could not give back the claim of a cancelled merge job",
+					);
+				}
+			}
+			if (run?.state === "merging") {
+				await registry.finish(job.runId, "completed", cancelSentence(cause));
+				scheduler.wake();
+			}
+			if (actor === "human" || actor === "token") {
+				await recordHumanAction(
+					{ handle, log: plog },
+					{
+						by: actor,
+						action: "merge.cancel",
+						taskId: job.taskId,
+						runId: job.runId,
+						reason: cancelSentence(cause),
+						input: { cause, mergeJobId: job.id },
+					},
+				);
+			}
+		},
+		// Handed the run's record and nothing of the tasks or the config: what is
+		// checked is the snapshot the queue passes in (`landing-verify.ts`).
+		...landingVerification({
+			projectRoot: root,
+			runOf: (runId) => registry.get(runId),
+			verification,
+		}),
 		// A conflict rebases in a host-owned scratch clone.
 		...(rebaseOpts
 			? {
@@ -889,47 +980,6 @@ export async function attachProject(
 						}),
 				}
 			: {}),
-		// The merge commit itself is verified in a disposable clone before the
-		// ref moves.
-		verifyMerge: async (
-			job: MergeJobView,
-			mergeSha: string,
-		): Promise<MergeVerdict> => {
-			const task = job.taskId ? await tasks.get(job.taskId) : null;
-			const dod = tasks.effectiveVerification(task?.verification ?? null);
-			if (!dod) return { passed: true };
-			const run = await registry.get(job.runId);
-			// As re-verify: no base commit means the checks cannot be run.
-			if (!run?.baseSha) {
-				return {
-					passed: false,
-					detail: "the run has no recorded base commit to verify against",
-				};
-			}
-			const runClones = createCheckClones(root);
-			if (!runClones) {
-				return {
-					passed: false,
-					detail: "no verifier sandbox to check this merge in",
-				};
-			}
-			const result = await verification.foreground(() =>
-				verifyInClone(
-					runClones,
-					mergeSha,
-					`merge-${job.runId}`,
-					dod,
-					run.baseSha as string,
-					{
-						checkPrefix: cfg.checkPrefix,
-						// The target as it was before this merge commit.
-						gate: { primaryRoot: root, baseRev: `${mergeSha}^1` },
-						role: "merge-verify",
-					},
-				),
-			);
-			return verdictOf(result);
-		},
 		onMerged: async (job) => {
 			const mergedRun = await registry.get(job.runId);
 			if (job.taskId && mergedRun?.kind !== "repair") {
@@ -945,7 +995,7 @@ export async function attachProject(
 							project: cfg.name,
 							taskId: job.taskId,
 							runId: job.runId,
-							message: `merged, but a board rule refused done: ${landed.violation}`,
+							message: hostLine`merged, but a board rule refused done: ${said(landed.violation)}`,
 						})
 						.catch(() => {
 							// best-effort: the task's status already says it needs a human
@@ -975,7 +1025,7 @@ export async function attachProject(
 					project: cfg.name,
 					taskId: job.taskId ?? undefined,
 					runId: job.runId,
-					message: reason,
+					message: hostLine`the merge of a repair run was parked: ${said(reason)}`,
 				});
 				return;
 			}
@@ -1008,8 +1058,13 @@ export async function attachProject(
 		landingRoot: join(opts.mfwHome, "landing"),
 		selfRepairMainRed: () => scheduler.selfRepairMainRed,
 		// `triggers` is built later; this only runs once a merge lands.
-		onLandedPaths: (paths) => triggers.disarmForMergedPaths(paths),
+		onLandedPaths: async (paths) => {
+			await noteLandedDefinitions(handle, paths);
+			await triggers.disarmForMergedPaths(paths);
+		},
 	});
+
+	registry.startingChecks = (taskId) => mergeQueue.startingChecks(taskId);
 
 	const executionTargets = new ExecutionTargetRegistry([
 		createLocalExecutionTarget({
@@ -1057,12 +1112,20 @@ export async function attachProject(
 		registry,
 		// Late-bound: the engine and brain runtime are built below.
 		stopRun: (runId): Promise<void> => engine.stop(runId),
+		holdRun: (runId, held): Promise<void> => engine.hold(runId, held),
+		...(opts.runpod
+			? {
+					leaseCost: (ref: string) =>
+						(opts.runpod as RunPodAccountService).leaseCost(ref),
+				}
+			: {}),
 		ledgers: () => opts.ledgers?.() ?? [handle],
-		pauseBrain: (paused): Promise<void> => brainRuntime.setPaused(paused),
+		pauseBrain: (paused): Promise<void> => brainRuntime.setBudgetPause(paused),
 	});
 	// Set once the Docs service exists (after settings); the import prompt reads it lazily.
 	const docsRef: { current: DocsService | null } = { current: null };
 	const engine = new RunEngine({
+		assertStoppable: (runId) => mergeQueue.assertStoppable(runId),
 		handle,
 		registry,
 		tasks,
@@ -1155,8 +1218,13 @@ export async function attachProject(
 		integrationBranch,
 		routing: () => liveRouting,
 		providerHolds: providerHolds.forProject(cfg.name),
-		budgetHold: (task): ReturnType<BudgetService["holdFor"]> =>
-			budgets.holdFor(task),
+		spending: budgets,
+		// Late-bound: the brain runtime is built below.
+		ownerPaused: async (taskId): Promise<boolean> =>
+			(await brainRuntime.executor.holds())[taskId]?.some(
+				(h) => h.by === "human",
+			) ?? false,
+		dispatchStopped: () => scheduler.blockedReason(),
 		outcomePriors: async () => {
 			const rows = await handle.db
 				.select()
@@ -1278,7 +1346,6 @@ export async function attachProject(
 			},
 		},
 		projectRoot: root,
-		checkPrefix: cfg.checkPrefix,
 		verification,
 		providerHolds,
 		projectName: cfg.name,
@@ -1286,7 +1353,6 @@ export async function attachProject(
 		config: {
 			draftExpandMaxAttempts:
 				cfg.draftExpandMaxAttempts ?? DEFAULTS.draftExpandMaxAttempts,
-			mergeChecks: configuredMergeChecks ?? FALLBACK_MERGE_CHECKS,
 		},
 		eventTail: engine.eventTail,
 		// The supervisor holds the live watchdog policy (settings apply it there).
@@ -1353,7 +1419,7 @@ export async function attachProject(
 		projectRoot: root,
 		mfwHome: opts.mfwHome,
 		integrationBranch,
-		checkPrefix: cfg.checkPrefix,
+		selfRepair: () => scheduler.selfRepairMainRed,
 		leaseMs: cfg.leaseMs ?? DEFAULTS.leaseMs,
 		// `scheduler` is built later; safe because this is only called from the maintenance loop.
 		dispatching: () => scheduler.status().then((s) => s.playing),
@@ -1404,12 +1470,16 @@ export async function attachProject(
 			refusesTransport: chatTransportRefused,
 			budget: new ChatBudget(chatBudgetPath(opts.mfwHome)),
 			inbox: () => inbox.list(),
+			integrationBranch,
 		},
+		spending: budgets,
 		exec: {
 			projectRoot: root,
 			integrationBranch,
 			engine: {
 				startGroupRun: (spec) => engine.startGroupRun(spec),
+				assertContinueAllowed: (runId, who) =>
+					engine.assertContinueAllowed(runId, who),
 				stop: (runId) => engine.stop(runId),
 				steer: (runId, message) => engine.steer(runId, message),
 				startImport: (o) =>
@@ -1445,11 +1515,11 @@ export async function attachProject(
 				}
 				await clarify.answer(runId, answers, { by: "brain" });
 			},
-			notifyHuman: async ({ kind, title, body, taskIds }) => {
+			notifyHuman: async ({ kind, title, body, message, taskIds }) => {
 				await notifier.notify("brain_escalation", {
 					project: cfg.name,
 					...(taskIds[0] ? { taskId: taskIds[0] } : {}),
-					message: `[${kind}] ${title}: ${body}`,
+					message,
 				});
 				for (const id of taskIds) {
 					await tasks
@@ -1543,7 +1613,9 @@ export async function attachProject(
 		notifyStuck: (detail) =>
 			notifier.notify("brain_stuck", {
 				project: cfg.name,
-				message: `the project brain failed ${detail.failures} turns in a row and is paused: ${detail.error ?? "no error recorded"}`,
+				message: detail.error
+					? hostLine`the project brain failed ${detail.failures} turns in a row and is paused: ${said(detail.error)}`
+					: hostLine`the project brain failed ${detail.failures} turns in a row and is paused: no error recorded`,
 			}),
 	});
 
@@ -1614,10 +1686,11 @@ export async function attachProject(
 				plog.debug("maintenance deferred behind foreground verification");
 			}
 		},
-		maintenanceEveryNPasses: 150, // ~5 min at the 2s pass interval
+		maintenanceEveryNPasses: opts.maintenanceEveryNPasses ?? 150, // ~5 min at the 2s pass interval
 	});
 
 	scheduler = new Scheduler({
+		integrationBranch,
 		handle,
 		bus,
 		tasks,
@@ -1658,6 +1731,7 @@ export async function attachProject(
 	const inbox = new InboxService({
 		handle,
 		project: cfg.name,
+		integrationBranch,
 		tasks,
 		triggers,
 		// Read live off the scheduler, not `cfg`, so settings changes apply immediately.
@@ -1666,14 +1740,16 @@ export async function attachProject(
 		admission,
 		budgets,
 		authHolds: async () =>
-			Object.entries(await providerHolds.active())
+			Object.entries(await providerHolds.activeAll())
 				.filter(
-					([key, h]) =>
-						h.reason === AUTH_HOLD_REASON &&
-						(!key.includes("#project:") ||
-							key.endsWith(`#project:${cfg.name}`)),
+					([key]) =>
+						!key.includes("#project:") || key.endsWith(`#project:${cfg.name}`),
 				)
-				.map(([key, h]) => ({ key, since: h.since ?? 0, until: h.until })),
+				.flatMap(([key, all]) => {
+					// A longer hold on the same account does not hide the login's.
+					const h = all.find((x) => x.reason === AUTH_HOLD_REASON);
+					return h ? [{ key, since: h.since ?? 0, until: h.until }] : [];
+				}),
 	});
 	// Agents write in the project, so a host tool is never taken from it.
 	addAgentWritableRoots([root]);
@@ -1696,6 +1772,7 @@ export async function attachProject(
 		log: plog,
 	});
 	tasks.closeGuard = lifecycle;
+	tasks.mergeGuard = mergeQueue;
 	const workspace = new WorkspaceService({ root: root, registry });
 	const repoView = new RepoViewService({
 		root,
@@ -1790,7 +1867,7 @@ export async function attachProject(
 	}
 	await resources.syncPools();
 	await admission.reconcile();
-	new OutcomeRecorder({ handle, bus, tasks, log: plog }).start();
+	outcomes.start();
 	const releaseHostWake = opts.hostResources.subscribe(projectIdentity.id, () =>
 		scheduler.wake(),
 	);
@@ -2025,8 +2102,9 @@ export function buildPrompts(
 		const taskVerification = t.verification
 			? JSON.stringify(t.verification, null, 2)
 			: "(none; project merge checks still apply)";
-		const mergeChecks = tasks.projectMergeChecks()
-			? JSON.stringify(tasks.projectMergeChecks(), null, 2)
+		const project = (await tasks.savedProjectChecks()).mergeChecks;
+		const mergeChecks = project
+			? JSON.stringify(project, null, 2)
 			: "(none configured)";
 		const spec = await tasks.getSpec(taskId);
 		const feedback = tasks.pendingFeedback(taskId);
@@ -2591,6 +2669,7 @@ export async function boot(opts: BootOptions): Promise<Orchestrator> {
 			}
 			const svc = await attachProject(cfg, log, bootId, {
 				schedulerIntervalMs: opts.schedulerIntervalMs,
+				maintenanceEveryNPasses: opts.maintenanceEveryNPasses,
 				globalPaused: globalDispatch.gate,
 				hostResources,
 				budgetWindows,
@@ -2638,16 +2717,25 @@ export async function boot(opts: BootOptions): Promise<Orchestrator> {
 
 	/** Reconcile and start the loops for one freshly-attached project. */
 	const spinUp = async (svc: ProjectServices): Promise<void> => {
+		await eachIsolated(
+			[
+				() => svc.supervisor.reconcile(),
+				// What a crash left half done in the brain's outbox: adopt the spawns
+				// whose runs exist, replay the other effects.
+				() => svc.brainRuntime.executor.recover(),
+				() => svc.brainRuntime.chat.recover(),
+				() => svc.brain.reconcileOrphans(),
+			],
+			(step) => step(),
+			svc.log,
+			"boot reconciliation failed",
+		);
+		// On its own: what landed is recorded, and its task closed, before anyone
+		// can act on it, whatever else failed to recover.
 		try {
-			await svc.supervisor.reconcile();
-			// What a crash left half done in the brain's outbox: adopt the spawns
-			// whose runs exist, replay the other effects.
-			await svc.brainRuntime.executor.recover();
-			await svc.brainRuntime.chat.recover();
-			await svc.brain.reconcileOrphans();
 			await svc.mergeQueue.resetInFlight();
 		} catch (e) {
-			svc.log.error({ err: e }, "boot reconciliation failed");
+			svc.log.error({ err: e }, "merge queue recovery failed");
 		}
 
 		if (opts.autostart !== false) {
@@ -2804,6 +2892,7 @@ export async function boot(opts: BootOptions): Promise<Orchestrator> {
 					bootId,
 					{
 						schedulerIntervalMs: opts.schedulerIntervalMs,
+						maintenanceEveryNPasses: opts.maintenanceEveryNPasses,
 						globalPaused: globalDispatch.gate,
 						hostResources,
 						budgetWindows,

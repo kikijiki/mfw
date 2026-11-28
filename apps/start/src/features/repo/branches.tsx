@@ -11,6 +11,7 @@ import { LoadingRows } from "../../components/Loading";
 import { Chip, Field, Panel } from "../../components/Page";
 import { useNow } from "../../components/RelativeTime";
 import { useGo } from "../../lib/nav";
+import { shown } from "../../lib/shownData";
 import type { RouterOutputs } from "../../lib/trpc";
 import { useTRPC } from "../../lib/trpc";
 import { href } from "../../routes";
@@ -94,7 +95,7 @@ export function BranchesPage({
 	const active = parseBranchKind(kind);
 	const all = data.data?.branches ?? [];
 	const counts = useMemo(() => kindCounts(all, now), [all, now]);
-	const shown = useMemo(
+	const listed = useMemo(
 		() => filterBranches(all, { q, kind: active, nowMs: now }),
 		[all, q, active, now],
 	);
@@ -154,7 +155,7 @@ export function BranchesPage({
 
 			<Panel
 				pad={false}
-				title={`${shown.length} of ${all.length} branches, against ${data.data?.integrationBranch ?? "the integration branch"}`}
+				title={`${listed.length} of ${all.length} branches, against ${shown(data.data?.integrationBranch) ?? "the integration branch"}`}
 			>
 				{data.isLoading ? (
 					<div className="p-3">
@@ -168,7 +169,7 @@ export function BranchesPage({
 							onRetry={() => void data.refetch()}
 						/>
 					</div>
-				) : shown.length === 0 ? (
+				) : listed.length === 0 ? (
 					<Empty
 						title="No branches match."
 						reason="filtered"
@@ -180,7 +181,7 @@ export function BranchesPage({
 					/>
 				) : (
 					<ul>
-						{shown.map((b) => (
+						{listed.map((b) => (
 							<li
 								key={`${b.kind}:${b.name}`}
 								className="flex flex-col gap-1 border-b px-3 py-2"
@@ -280,7 +281,9 @@ export function BranchPage({
 			<Panel pad>
 				<div className="flex flex-col gap-2">
 					<div className="flex flex-wrap items-center gap-2">
-						<h2 className="mfw-num min-w-0 break-all font-semibold">{name}</h2>
+						<h2 className="mfw-num min-w-0 break-all font-semibold">
+							{shown(name)}
+						</h2>
 						{branch ? (
 							<Badges badges={branchBadges(branch, now)} />
 						) : (
@@ -344,7 +347,7 @@ export function BranchPage({
 											{branch.mergeJob.state}
 										</Chip>
 										<span style={FAINT}>
-											into {branch.mergeJob.targetBranch}
+											into {shown(branch.mergeJob.targetBranch)}
 										</span>
 										{branch.mergeJob.mergedSha ? (
 											<>
@@ -357,7 +360,7 @@ export function BranchPage({
 										) : null}
 										{branch.mergeJob.error ? (
 											<span style={{ color: "var(--mfw-critical)" }}>
-												{branch.mergeJob.error}
+												{shown(branch.mergeJob.error)}
 											</span>
 										) : null}
 									</span>
@@ -366,7 +369,7 @@ export function BranchPage({
 							{branch.worktreeId ? (
 								<Field label="Worktree">
 									<AppLink to={href.repoWorktree(project, branch.worktreeId)}>
-										{branch.worktreeId}
+										{shown(branch.worktreeId)}
 									</AppLink>
 								</Field>
 							) : null}

@@ -5,6 +5,7 @@ import {
 	type PasskeyNotice,
 	signOutEverywhere,
 } from "../lib/auth-client";
+import { shown } from "../lib/shownData";
 import { Button } from "./ui/button";
 
 const RECHECK_MS = 60_000;
@@ -42,15 +43,15 @@ export function PasskeyNotices() {
 					<p>
 						{n.kind === "added" ? (
 							<>
-								A passkey, <span className="font-medium">{n.name}</span>, was
-								added for {n.rpId} from {n.source ?? "an unknown address"} on{" "}
-								{new Date(n.at).toLocaleString()}. Not you? Sign out everywhere:
-								that also deletes every passkey.
+								A passkey, <span className="font-medium">{shown(n.name)}</span>,
+								was added for {n.rpId} from {n.source ?? "an unknown address"}{" "}
+								on {new Date(n.at).toLocaleString()}. Not you? Sign out
+								everywhere: that also deletes every passkey.
 							</>
 						) : (
 							<>
-								The passkey <span className="font-medium">{n.name}</span> was
-								revoked{n.source ? ` from ${n.source}` : ""} on{" "}
+								The passkey <span className="font-medium">{shown(n.name)}</span>{" "}
+								was revoked{n.source ? ` from ${n.source}` : ""} on{" "}
 								{new Date(n.at).toLocaleString()}.
 							</>
 						)}

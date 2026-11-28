@@ -10,6 +10,7 @@ import { LoadingRows } from "../../components/Loading";
 import { Chip, Panel } from "../../components/Page";
 import { RelativeTime } from "../../components/RelativeTime";
 import { useGo } from "../../lib/nav";
+import { shown } from "../../lib/shownData";
 import type { RouterOutputs } from "../../lib/trpc";
 import { useTRPC } from "../../lib/trpc";
 import { href } from "../../routes";
@@ -290,7 +291,7 @@ export function CommitsPage({
 				</form>
 				{path ? (
 					<Chip title="History limited to this path">
-						{path}{" "}
+						{shown(path)}{" "}
 						<AppLink to={to({ path: undefined })} aria-label="Clear path">
 							clear
 						</AppLink>

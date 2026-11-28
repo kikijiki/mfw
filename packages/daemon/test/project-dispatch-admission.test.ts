@@ -20,6 +20,7 @@ import type { ProjectServices } from "../src/services.ts";
 import { TaskOwnershipHeldError } from "../src/tasks/index.ts";
 import { brainSpawn, STUB_BRAIN } from "./support/brain-spawn.ts";
 import { useHostSnapshots } from "./support/host-snapshot.ts";
+import { OWNER } from "./support/owner.ts";
 import { onRunTree } from "./support/scripted-driver.ts";
 
 const roots: string[] = [];
@@ -544,7 +545,7 @@ describe("project-to-host task admission", () => {
 		await service.scheduler.setEnabled(false, "operator pause");
 
 		const { runId } = await service.engine.startTask(task.id, {
-			actor: "human",
+			by: OWNER,
 		});
 		expect(await heldSlots(service, runId)).toHaveLength(1);
 		expect(
@@ -571,8 +572,8 @@ describe("project-to-host task admission", () => {
 			requiresResources: [{ scope: "host", id: "gpu" }],
 		});
 		const results = await Promise.allSettled([
-			service.engine.startTask(first.id, { actor: "human" }),
-			service.engine.startTask(second.id, { actor: "human" }),
+			service.engine.startTask(first.id, { by: OWNER }),
+			service.engine.startTask(second.id, { by: OWNER }),
 		]);
 		expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
 		const failure = results.find((r) => r.status === "rejected");

@@ -23,7 +23,9 @@ import { silentLogger } from "../../src/log.ts";
 import type { RoutingDecision } from "../../src/routing.ts";
 import type { GroupRunSpec } from "../../src/run-engine.ts";
 import { RunRegistry, type RunRow } from "../../src/run-registry.ts";
+import type { StartedBy } from "../../src/spend-gate.ts";
 import { makeTasks } from "../fixtures/board.ts";
+import { noSpendingLimit } from "./no-spending-limit.ts";
 
 /**
  * The brain runtime over a real DB, registry and board, with a fake launcher
@@ -127,8 +129,14 @@ export async function brainUnit(
 	const hooks: {
 		crashAt?: (point: ExecutorCrashPoint) => void;
 		failLaunch?: string;
+		/** What the spending chokepoint answers the owner's override with. */
+		refuseContinue?: (who: StartedBy) => Error | null;
 	} = {};
 	const groupEngine = {
+		async assertContinueAllowed(_runId: string, who: StartedBy) {
+			const refusal = hooks.refuseContinue?.(who);
+			if (refusal) throw refusal;
+		},
 		async startGroupRun(spec: GroupRunSpec) {
 			effects.push({ tool: "startGroupRun", args: [spec] });
 			if (hooks.failLaunch) throw new Error(hooks.failLaunch);
@@ -233,6 +241,8 @@ export async function brainUnit(
 		registry,
 		tasks,
 		engine,
+		// No budget here: tests of the caps wire the budget service in.
+		spending: noSpendingLimit(),
 		exec: {
 			projectRoot: root,
 			integrationBranch: "main",
@@ -248,6 +258,7 @@ export async function brainUnit(
 						enqueuedAt: new Date(),
 						updatedAt: new Date(),
 					});
+					return { queued: true };
 				},
 			},
 			crashAt: (point) => hooks.crashAt?.(point),

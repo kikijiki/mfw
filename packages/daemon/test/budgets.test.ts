@@ -1,10 +1,11 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdir } from "node:fs/promises";
+import { mkdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { openProjectDb } from "@mfw/db/client";
 import { dispatchAdmissions, events } from "@mfw/db/schema";
 import { recordSpend } from "@mfw/db/spend";
 import { eq } from "drizzle-orm";
+import { parseAgentEvents } from "../src/agents/events.ts";
 import {
 	BudgetService,
 	keyMatches,
@@ -13,6 +14,7 @@ import {
 	windowBounds,
 } from "../src/budgets.ts";
 import { type StoredBudgets, saveConfig } from "../src/config.ts";
+import { runEventsPath } from "../src/containment/run-dir.ts";
 import { InboxService } from "../src/inbox.ts";
 import { silentLogger } from "../src/log.ts";
 import { type RoutingSettings, routeRun } from "../src/routing.ts";
@@ -20,6 +22,7 @@ import { type BrainFixture, brainFixture } from "./support/brain-fixture.ts";
 import { brainSpawn, STUB_BRAIN } from "./support/brain-spawn.ts";
 import { type BrainUnit, brainUnit } from "./support/brain-unit.ts";
 import { openTestBudgetStores } from "./support/host-ledger.ts";
+import { OWNER } from "./support/owner.ts";
 
 let u: BrainUnit | undefined;
 afterEach(async () => {
@@ -45,6 +48,7 @@ async function harness(
 		() => u?.clock.t ?? 0,
 	);
 	const stops: string[] = [];
+	const held: string[] = [];
 	const svc = new BudgetService({
 		handle: u.handle,
 		bus: u.bus,
@@ -57,6 +61,9 @@ async function harness(
 		registry: u.registry,
 		stopRun: async (id) => {
 			stops.push(id);
+		},
+		holdRun: async (id, hold) => {
+			held.push(`${hold ? "hold" : "release"}:${id}`);
 		},
 		now: () => u?.clock.t ?? 0,
 		minIntervalMs: 0,
@@ -74,6 +81,7 @@ async function harness(
 		holds,
 		windows,
 		stops,
+		held,
 		svc,
 		inbox,
 		spend: (accountKey: string, usd: number, kind = "resource" as const) =>
@@ -114,7 +122,6 @@ const RUNPOD: StoredBudgets = {
 			window: "month",
 			limitUsd: 100,
 			warnAt: 0.8,
-			liveRunPolicy: "stop",
 		},
 	},
 };
@@ -176,7 +183,7 @@ describe("pure helpers", () => {
 });
 
 describe("resource budgets (P5a)", () => {
-	test("crossing the RunPod monthly limit holds runpod:* admissions, stops live pods, raises exactly one inbox item", async () => {
+	test("crossing the RunPod monthly limit holds runpod:* admissions, pauses live pods without stopping them, raises exactly one inbox item", async () => {
 		const h = await harness(RUNPOD);
 		await h.liveRun("POD-1", { executionTarget: "runpod" });
 		await h.liveRun("LOCAL-1");
@@ -184,7 +191,7 @@ describe("resource budgets (P5a)", () => {
 		await h.svc.evaluate();
 		// Under the limit: nothing held, nothing stopped, no item.
 		expect(await h.svc.holdFor({ executionTarget: "runpod" })).toBeNull();
-		expect(h.stops).toEqual([]);
+		expect(h.held).toEqual([]);
 		expect(await h.budgetItems()).toHaveLength(0);
 
 		await h.spend("runpod:main", 50);
@@ -204,8 +211,9 @@ describe("resource budgets (P5a)", () => {
 		expect(await h.svc.holdFor({ executionTarget: "local" })).toBeNull();
 		expect(await h.svc.holdFor({ requiresResources: ["other"] })).toBeNull();
 
-		// The live pod stops; the local run does not.
-		expect(h.stops).toEqual(["POD-1"]);
+		// The live pod is told to hold; the local run is not. Nothing is stopped.
+		expect(h.held).toEqual(["hold:POD-1"]);
+		expect(h.stops).toEqual([]);
 
 		// Re-evaluating (ticks, restarts) repeats nothing.
 		await h.svc.evaluate();
@@ -216,10 +224,11 @@ describe("resource budgets (P5a)", () => {
 		expect(item).toMatchObject({
 			kind: "budget",
 			severity: "attention",
-			title: "budget exhausted: runpod:main",
+			title: "paused at a spending limit",
 		});
-		// The stop is sent once, however often the budget is re-evaluated.
-		expect(h.stops).toEqual(["POD-1"]);
+		// The hold is sent once, however often the budget is re-evaluated.
+		expect(h.held).toEqual(["hold:POD-1"]);
+		expect(h.stops).toEqual([]);
 	});
 
 	test("warnAt fires budget.threshold once per window", async () => {
@@ -288,30 +297,6 @@ describe("resource budgets (P5a)", () => {
 		expect(await h.svc.holdFor({ executionTarget: "runpod" })).toBeNull();
 	});
 
-	test("finish_turn stops a live run only at a turn boundary", async () => {
-		const h = await harness({
-			resources: {
-				"host:box": {
-					window: "day",
-					limitUsd: 1,
-					liveRunPolicy: "finish_turn",
-				},
-			},
-		});
-		await h.liveRun("SSH-1", { executionTarget: "ssh", hostId: "box" });
-		await h.u.registry.setActivity("SSH-1", "working", {
-			pendingApprovals: [],
-		} as never);
-		await h.spend("host:box", 2);
-		await h.svc.evaluate();
-		expect(h.stops).toEqual([]);
-		await h.u.registry.setActivity("SSH-1", "idle", {
-			pendingApprovals: [],
-		} as never);
-		await h.svc.evaluate();
-		expect(h.stops).toEqual(["SSH-1"]);
-	});
-
 	test("a machine budget sums every project ledger", async () => {
 		const h = await harness(
 			{},
@@ -333,6 +318,7 @@ describe("resource budgets (P5a)", () => {
 			windows: h.windows,
 			registry: h.u.registry,
 			stopRun: async () => {},
+			holdRun: async () => {},
 			ledgers: () => [h.u.handle, other],
 			now: () => h.u.clock.t,
 			minIntervalMs: 0,
@@ -383,8 +369,8 @@ describe("agent budgets (P5b)", () => {
 			reason: "budget",
 			until: Date.UTC(2027, 0, 21),
 		});
-		// An agent budget raises no resource hold and no inbox item.
-		expect(await h.budgetItems()).toHaveLength(0);
+		// An agent budget asks too: a crossing is never silent.
+		expect(await h.budgetItems()).toHaveLength(1);
 		expect(await h.eventsOf("budget.exhausted")).toHaveLength(1);
 
 		h.u.clock.t = Date.UTC(2027, 0, 21, 0, 5);
@@ -497,7 +483,7 @@ describe("agent budgets (P5b)", () => {
 });
 
 describe("brain budget", () => {
-	test("exhaustion pauses the brain once and the window reset resumes it", async () => {
+	test("exhaustion pauses the brain with one note, and the window reset resumes it", async () => {
 		const h = await harness({
 			brain: { window: "day", limitUsd: 1 },
 		});
@@ -513,6 +499,7 @@ describe("brain budget", () => {
 			windows: h.windows,
 			registry: h.u.registry,
 			stopRun: async () => {},
+			holdRun: async () => {},
 			pauseBrain: async (p) => {
 				calls.push(p);
 			},
@@ -529,14 +516,16 @@ describe("brain budget", () => {
 		});
 		await svc.evaluate();
 		await svc.evaluate();
-		expect(calls).toEqual([true]);
-		// an exhausted brain budget is visible to a person, not just a paused session
-		expect(await svc.exhaustedForInbox()).toMatchObject([
-			{ key: "brain", kind: "brain" },
+		// Re-asserted each pass (a new session must start paused too), never resumed.
+		expect(calls).toEqual([true, true]);
+		// A paused lead is visible to a person, once, not just a paused session.
+		expect(await svc.pausesForInbox()).toMatchObject([
+			{ key: "brain", kind: "brain", target: "shared" },
 		]);
 		h.u.clock.t = Date.UTC(2027, 0, 21, 0, 1);
 		await svc.evaluate();
-		expect(calls).toEqual([true, false]);
+		await svc.evaluate();
+		expect(calls).toEqual([true, true, false]);
 	});
 
 	test("removing an exhausted brain budget resumes the brain", async () => {
@@ -553,6 +542,7 @@ describe("brain budget", () => {
 			windows: h.windows,
 			registry: h.u.registry,
 			stopRun: async () => {},
+			holdRun: async () => {},
 			pauseBrain: async (p) => {
 				calls.push(p);
 			},
@@ -581,6 +571,7 @@ describe("config and API surface", () => {
 		await saveConfig({ projects: [{ name: "unit", root: h.u.root }] }, h.home);
 		await h.spend("runpod:main", 25);
 		const after = await h.svc.set({
+			by: OWNER,
 			scope: "project",
 			kind: "resource",
 			key: "runpod:main",
@@ -601,6 +592,7 @@ describe("config and API surface", () => {
 			limit: 100,
 		});
 		const removed = await h.svc.set({
+			by: OWNER,
 			scope: "project",
 			kind: "resource",
 			key: "runpod:main",
@@ -614,6 +606,7 @@ describe("config and API surface", () => {
 		await saveConfig({ projects: [{ name: "unit", root: h.u.root }] }, h.home);
 		await expect(
 			h.svc.set({
+				by: OWNER,
 				scope: "project",
 				kind: "agent",
 				key: "claude-cli",
@@ -695,7 +688,10 @@ describe("through the daemon", () => {
 
 		// A human pressing Run does not get around a spent budget.
 		await expect(
-			svc.admission.startTask(pod.id, { actor: "human" }),
+			svc.admission.startTask(pod.id, {
+				actor: "human",
+				who: { by: OWNER },
+			}),
 		).rejects.toMatchObject({ code: "budget_exhausted" });
 
 		// Held again next tick, not announced again.
@@ -706,7 +702,7 @@ describe("through the daemon", () => {
 
 		const items = (await svc.inbox.list()).filter((i) => i.kind === "budget");
 		expect(items).toHaveLength(1);
-		expect(items[0]?.fix).toContain("Settings");
+		expect(items[0]?.fix).toContain("raise the limit");
 	});
 
 	test("the brain's spawn for a budget-held resource is rejected with a typed fix, others pass", async () => {
@@ -811,20 +807,18 @@ describe("through the daemon", () => {
 		).toMatchObject({ ok: true, ceiling: 100 });
 	});
 
-	test("a live run on an exhausted resource is stopped for real", async () => {
+	/** A real run on a budgeted resource, held mid-turn by its fake CLI. */
+	async function runOnGpu() {
 		fx = await brainFixture({
 			brain: STUB_BRAIN,
 			project: {
-				budgets: {
-					resources: {
-						gpu: { window: "day", limitUsd: 1, liveRunPolicy: "stop" },
-					},
-				},
+				budgets: { resources: { gpu: { window: "day", limitUsd: 1 } } },
 			},
 		});
-		const { svc } = fx;
+		const f = fx;
+		const { svc } = f;
 		await svc.resources.register({ id: "gpu", maxConcurrent: 1 });
-		await fx.plan("hold");
+		await f.plan("hold");
 		const t = await svc.tasks.create({
 			title: "uses the gpu",
 			body: "x",
@@ -836,6 +830,9 @@ describe("through the daemon", () => {
 		expect(stats.started).toContain(t.id);
 		const [run] = await svc.registry.list({ taskId: t.id });
 		const runId = run?.id as string;
+		await f.until(async () => (await f.argv()).length > 0, {
+			what: "the agent to start",
+		});
 		await recordSpend(svc.handle.db, {
 			kind: "resource",
 			accountKey: "gpu",
@@ -843,13 +840,68 @@ describe("through the daemon", () => {
 			usd: 5,
 		});
 		await svc.budgets.evaluate();
-		await fx.until(
-			async () => {
-				const r = await svc.registry.get(runId);
-				return !!r && !["starting", "running"].includes(r.state);
-			},
-			{ what: "the run to be stopped" },
+		const [pause] = await svc.budgets.pausesForInbox();
+		expect(pause).toMatchObject({ target: "shared", runIds: [runId] });
+		const eventsOfRun = async () =>
+			parseAgentEvents(
+				await readFile(runEventsPath(svc.registry.runDir(runId)), "utf8").catch(
+					() => "",
+				),
+			);
+		// The turn finishes on its own; then the real driver waits.
+		await f.release();
+		await f.until(
+			async () =>
+				(await eventsOfRun()).some((e) => e.type === "hold" && e.waiting),
+			{ what: "the run to wait at its turn boundary" },
 		);
-		await fx.release();
-	});
+		return { f, svc, runId, pauseId: pause?.id as string, eventsOfRun };
+	}
+
+	const live = async (f: BrainFixture, runId: string) =>
+		["starting", "running"].includes(
+			(await f.svc.registry.get(runId))?.state ?? "",
+		);
+
+	test("a real run pauses at its turn boundary, survives a daemon restart, and resumes", async () => {
+		const r = await runOnGpu();
+		// Well past the driver's own grace: it is waiting, not finishing.
+		for (let i = 0; i < 20; i++) {
+			await r.svc.supervisor.pass();
+			await Bun.sleep(100);
+		}
+		expect(await live(r.f, r.runId)).toBe(true);
+		expect((await r.eventsOfRun()).some((e) => e.type === "done")).toBe(false);
+
+		const svc = await r.f.restart();
+		await svc.supervisor.pass();
+		await svc.budgets.evaluate();
+		expect(await live(r.f, r.runId)).toBe(true);
+		expect((await svc.budgets.pausesForInbox()).map((p) => p.id)).toEqual([
+			r.pauseId,
+		]);
+
+		await svc.budgets.resolvePause({
+			by: OWNER,
+			pauseId: r.pauseId,
+			action: "continue_once",
+		});
+		await r.f.until(async () => !(await live(r.f, r.runId)), {
+			what: "the resumed run to end",
+		});
+		const events = await r.eventsOfRun();
+		expect(events.at(-1)).toMatchObject({ type: "done", reason: "complete" });
+	}, 90_000);
+
+	test("the owner's stop ends a really paused run", async () => {
+		const r = await runOnGpu();
+		await r.svc.budgets.resolvePause({
+			by: OWNER,
+			pauseId: r.pauseId,
+			action: "stop",
+		});
+		await r.f.until(async () => !(await live(r.f, r.runId)), {
+			what: "the run to be stopped",
+		});
+	}, 90_000);
 });

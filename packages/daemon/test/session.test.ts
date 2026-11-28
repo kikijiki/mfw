@@ -10,6 +10,7 @@ import { RunRegistry } from "../src/run-registry.ts";
 import { NotFoundError, SessionService } from "../src/session.ts";
 import type { TaskService } from "../src/task-service.ts";
 import { makeTasks } from "./fixtures/board.ts";
+import { OWNER } from "./support/owner.ts";
 
 /**
  * MFW-59: `SessionService` composes and stores the pre-loaded brief the
@@ -258,9 +259,9 @@ describe("SessionService.open: the run that actually costs something", () => {
 			whatWasTried: [],
 			environment: "an isolated workspace",
 		});
-		expect(env.sessions.open(raised?.id as string)).rejects.toThrow(
-			"no run engine wired",
-		);
+		expect(
+			env.sessions.open(raised?.id as string, { by: OWNER }),
+		).rejects.toThrow("no run engine wired");
 	});
 
 	test("reuses the linked run's workspace and branch", async () => {
@@ -291,7 +292,9 @@ describe("SessionService.open: the run that actually costs something", () => {
 			environment: "an isolated workspace",
 		});
 
-		const { runId } = await env.sessions.open(raised?.id as string);
+		const { runId } = await env.sessions.open(raised?.id as string, {
+			by: OWNER,
+		});
 		expect(runId).toBe("session-run-1");
 		expect(seen).toEqual([
 			{
@@ -304,6 +307,8 @@ describe("SessionService.open: the run that actually costs something", () => {
 					},
 					// the run records which session opened it (`runs.origin_ref`)
 					sessionId: raised?.id,
+					// only a person opens a session
+					by: OWNER,
 				},
 			},
 		]);
@@ -329,8 +334,10 @@ describe("SessionService.open: the run that actually costs something", () => {
 			whatWasTried: [],
 			environment: "an ephemeral sweep workspace",
 		});
-		await env.sessions.open(raised?.id as string);
-		expect(seen).toEqual([{ reuse: undefined, sessionId: raised?.id }]);
+		await env.sessions.open(raised?.id as string, { by: OWNER });
+		expect(seen).toEqual([
+			{ reuse: undefined, sessionId: raised?.id, by: OWNER },
+		]);
 	});
 
 	test("opening an already-opened session is idempotent, no second run", async () => {
@@ -349,8 +356,8 @@ describe("SessionService.open: the run that actually costs something", () => {
 			whatWasTried: [],
 			environment: "an isolated workspace",
 		});
-		const first = await env.sessions.open(raised?.id as string);
-		const second = await env.sessions.open(raised?.id as string);
+		const first = await env.sessions.open(raised?.id as string, { by: OWNER });
+		const second = await env.sessions.open(raised?.id as string, { by: OWNER });
 		expect(first.runId).toBe("run-1");
 		expect(second.runId).toBe("run-1");
 		expect(calls).toBe(1);
@@ -358,7 +365,9 @@ describe("SessionService.open: the run that actually costs something", () => {
 
 	test("an unknown session id is rejected as NOT_FOUND", async () => {
 		const env = await freshEnv();
-		expect(env.sessions.open("nope")).rejects.toThrow(NotFoundError);
+		expect(env.sessions.open("nope", { by: OWNER })).rejects.toThrow(
+			NotFoundError,
+		);
 	});
 });
 

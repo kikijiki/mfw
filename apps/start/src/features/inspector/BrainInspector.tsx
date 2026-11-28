@@ -13,7 +13,9 @@ import { LoadingRows } from "../../components/Loading";
 import { Chip } from "../../components/Page";
 import { RelativeTime } from "../../components/RelativeTime";
 import { formatCost, formatDuration, formatTokens } from "../../lib/format";
+import { ownerHolds } from "../../lib/holds";
 import { md } from "../../lib/markdown";
+import { shown } from "../../lib/shownData";
 import { useTRPC } from "../../lib/trpc";
 import { href } from "../../routes";
 import {
@@ -126,6 +128,8 @@ function BrainHeader({
 	const pause = useMutation(
 		trpc.brain.setPaused.mutationOptions({ onSuccess: invalidate }),
 	);
+	const mine = ownerHolds(view.holds);
+	const atLimit = view.holds.includes("budget");
 	const decisions = useQuery(
 		trpc.brain.decisions.queryOptions({ project, limit: 100 }),
 	);
@@ -172,7 +176,7 @@ function BrainHeader({
 							<RotateCcw aria-hidden /> Retry
 						</Button>
 					) : null}
-					{state === "idle" || state === "turn" ? (
+					{!mine && state !== "off" && state !== "failed" ? (
 						<Button
 							size="xs"
 							variant="ghost"
@@ -182,7 +186,7 @@ function BrainHeader({
 							<Pause aria-hidden /> Pause
 						</Button>
 					) : null}
-					{state === "paused" ? (
+					{mine && state !== "off" ? (
 						<Button
 							size="xs"
 							variant="ghost"
@@ -194,6 +198,13 @@ function BrainHeader({
 					) : null}
 				</span>
 			</div>
+
+			{atLimit ? (
+				<p role="status" style={{ ...muted, ...small }}>
+					Paused at a spending limit until you answer its note.
+					{mine ? " Resume lifts your own pause only." : ""}
+				</p>
+			) : null}
 
 			{state === "failed" && s ? (
 				<div
@@ -569,7 +580,7 @@ function PlanTab({ project }: { project: string }) {
 			) : (
 				<div data-testid="plan-body">
 					<ReactMarkdown remarkPlugins={[remarkGfm]} components={md}>
-						{body}
+						{shown(body)}
 					</ReactMarkdown>
 				</div>
 			)}

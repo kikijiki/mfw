@@ -365,24 +365,35 @@ function BudgetForm({
 						}
 					/>
 				</Setting>
-				{draft.kind === "resource" ? (
-					<Setting
-						label="live runs at the limit"
-						hint="stop: interrupt then kill now. finish_turn: let the current turn end first."
-					>
-						<Segmented
-							label="Live run policy"
-							value={draft.liveRunPolicy}
-							options={["stop", "finish_turn"]}
-							onChange={(p) =>
-								onChange({
-									...draft,
-									liveRunPolicy: p as BudgetDraft["liveRunPolicy"],
-								})
-							}
-						/>
-					</Setting>
-				) : null}
+				<Setting
+					label="one run's share (%)"
+					hint="How much of the limit one run's own reported spend may fill. A run that reaches it pauses and asks. Empty = 50% (a desk's own lead budget: 100%)."
+				>
+					<Input
+						type="number"
+						min={1}
+						max={100}
+						aria-label="Budget one run's share percent"
+						className="max-w-32"
+						value={draft.runSharePercent}
+						onChange={(e) =>
+							onChange({ ...draft, runSharePercent: e.target.value })
+						}
+					/>
+				</Setting>
+				<Setting
+					label="each run's own cap"
+					hint="In the budget's unit. When set, it is used instead of the share."
+				>
+					<Input
+						type="number"
+						min={0}
+						aria-label="Budget each run's cap"
+						className="max-w-32"
+						value={draft.runLimit}
+						onChange={(e) => onChange({ ...draft, runLimit: e.target.value })}
+					/>
+				</Setting>
 			</div>
 			{error ? (
 				<p role="alert" style={{ color: "var(--mfw-critical)" }}>

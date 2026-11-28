@@ -21,7 +21,8 @@ import {
 } from "../containment/exec-pin.ts";
 import type { QuarantinedDefinition } from "../definitions.ts";
 import type { Logger } from "../log.ts";
-import type { NotificationType } from "../notify.ts";
+import type { NotificationType, NotifyDetail } from "../notify.ts";
+import { hostLine, said } from "../outward.ts";
 import type {
 	TriggerActionRegistry,
 	TriggerActionResult,
@@ -225,10 +226,7 @@ export interface TriggerServiceDeps {
 	now?: () => number;
 	/** Failure escalation (§9.1) via the project's `Notifier`. */
 	notifier?: {
-		notify(
-			kind: NotificationType,
-			detail: Record<string, unknown>,
-		): Promise<unknown>;
+		notify(kind: NotificationType, detail: NotifyDetail): Promise<unknown>;
 	};
 	/** `on_failure: hold_dispatch` (§9.2) via `scheduler.hold`. Late-bound: `boot.ts` builds the scheduler after triggers. */
 	holdDispatch?: (untilMs: number, reason: string) => Promise<void>;
@@ -1149,7 +1147,7 @@ export class TriggerService {
 		await this.arming.markFailing(def.id, detail, holdDispatch);
 		await this.deps.notifier?.notify("trigger_failed", {
 			project: this.deps.projectName,
-			message: `trigger "${def.id}" failed: ${detail}`,
+			message: hostLine`trigger ${said(def.id)} failed: ${said(detail)}`,
 		});
 		if (holdDispatch) {
 			await this.deps.holdDispatch?.(

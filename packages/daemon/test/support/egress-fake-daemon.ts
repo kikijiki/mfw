@@ -1,4 +1,4 @@
-import { AgentHost, type LaunchSpec } from "../../src/agent-host.ts";
+import { PermittedAgentHost, type UnpermittedSpec } from "./launch-permit.ts";
 import { runShTmux } from "./run-sh-tmux.ts";
 
 /**
@@ -7,9 +7,9 @@ import { runShTmux } from "./run-sh-tmux.ts";
  * the stand-in runner leaves the run alive when this process dies.
  */
 const [specJson, controlRoot] = process.argv.slice(2);
-const spec = JSON.parse(specJson as string) as LaunchSpec;
+const spec = JSON.parse(specJson as string) as UnpermittedSpec;
 const { runner, procs } = runShTmux();
-await new AgentHost(undefined, {
+await new PermittedAgentHost(undefined, {
 	tmuxRunner: runner,
 	controlRoot: controlRoot as string,
 }).launch(spec);

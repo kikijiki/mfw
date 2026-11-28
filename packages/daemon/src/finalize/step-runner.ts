@@ -14,6 +14,7 @@ import {
 	type RunState,
 	runs,
 } from "@mfw/db/schema";
+import { MAX_SPEND_TOKENS, MAX_SPEND_USD, spendAmount } from "@mfw/db/spend";
 import { eq, sql } from "drizzle-orm";
 import type { RunExit } from "../agent-host.ts";
 import { finalActivity } from "../agents/activity.ts";
@@ -26,6 +27,7 @@ import {
 } from "../auth-failure.ts";
 import { runDirLayout } from "../containment/run-dir.ts";
 import { readRegularFile } from "../containment/safe-file.ts";
+import type { LandingChecks } from "../landing-checks.ts";
 import {
 	type CleanupResult,
 	findLeftoverProcesses,
@@ -34,7 +36,9 @@ import {
 } from "../leftover-processes.ts";
 import type { Logger } from "../log.ts";
 import { updateInfraState } from "../maintenance.ts";
-import type { NotificationType } from "../notify.ts";
+import type { Enqueued } from "../merge-queue.ts";
+import type { NotificationType, NotifyDetail } from "../notify.ts";
+import { hostLine, said } from "../outward.ts";
 import { MAX_REPORTED_HOLD_MS } from "../provider-holds.ts";
 import { detectRateLimit } from "../rate-limit.ts";
 import type {
@@ -226,20 +230,16 @@ export interface StepRunnerDeps {
 			branch: string;
 			targetBranch: string;
 			requireVerified?: boolean;
-		}): Promise<void>;
+		}): Promise<Enqueued>;
+		/** The checks a passing verify step ran, kept with the run. */
+		recordVerifiedChecks(runId: string, ran: LandingChecks): Promise<void>;
 	};
 	host: { readExit(runDir: string): Promise<RunExit> };
 	brain: BrainPort;
 	notifier: {
-		notify(
-			kind: NotificationType,
-			detail: Record<string, unknown>,
-		): Promise<void>;
+		notify(kind: NotificationType, detail: NotifyDetail): Promise<void>;
 	};
 	projectRoot: string;
-	/** Wrapper command for DoD checks (e.g. a sandbox entrypoint, or the
-	 *  project's own dev-environment entrypoint). */
-	checkPrefix?: string;
 	verification?: {
 		foreground<T>(work: () => Promise<T>): Promise<T>;
 	};
@@ -266,11 +266,8 @@ export interface StepRunnerDeps {
 	log: Logger;
 	config: {
 		/** Failed expansion runs a `draft` task tolerates before the
-		 *  bounded retry gives up and files it on `mergeChecks`. */
+		 *  bounded retry gives up. */
 		draftExpandMaxAttempts: number;
-		/** The DoD an expanded (or expansion-exhausted) draft gets when
-		 *  nothing else supplied one. */
-		mergeChecks: VerificationPlan;
 	};
 	/** Leftover-process scan and stop for `reap_leftovers`; defaults to the real /proc ones. */
 	leftovers?: {
@@ -819,6 +816,10 @@ export class StepRunner {
 			run.role === "attempt" && run.groupId
 				? await this.deps.registry.getGroup(run.groupId)
 				: null;
+		const hasChecks =
+			(run.kind === "task" || run.kind === "repair") &&
+			(await this.deps.tasks.savedChecks(task?.verification ?? null)).plan !==
+				null;
 		const ctx: FinalizeCtx = {
 			kind: run.kind,
 			outcome: classify?.outcome ?? run.outcome ?? null,
@@ -832,10 +833,7 @@ export class StepRunner {
 							// Project merge checks always apply; focused task checks augment
 							// them. This boolean means "has mechanical verification", not
 							// "the task is semantically done".
-							hasDod:
-								this.deps.tasks.effectiveVerification(
-									task?.verification ?? null,
-								) != null,
+							hasDod: hasChecks,
 							escalation: report?.escalation ?? null,
 							attempt: run.attempt,
 							workspaceDirty,
@@ -1056,7 +1054,6 @@ export class StepRunner {
 		const result = await this.deps.tasks.recordDraftExpandFailure(
 			run.taskId,
 			this.deps.config.draftExpandMaxAttempts,
-			this.deps.config.mergeChecks,
 		);
 		if (!result) return { noop: true };
 		await this.deps.tasks.release(
@@ -1091,6 +1088,8 @@ export class StepRunner {
 		// cumulative totals in its final result).
 		let usage: Record<string, number> | null = null;
 		let nativeSessionId: string | null = null;
+		/** The highest cost any usage line reported; -1 while none has. */
+		let highestCost = -1;
 		for (const e of parseAgentEvents(eventsTail)) {
 			if (e.type === "session") {
 				nativeSessionId = e.sessionId;
@@ -1099,10 +1098,19 @@ export class StepRunner {
 			if (e.type === "usage") {
 				const u: Record<string, number> = {};
 				for (const key of USAGE_KEYS) {
-					const v = e[key];
-					if (typeof v === "number") u[key] = v;
+					const v = spendAmount(
+						e[key],
+						key === "costUsd" ? MAX_SPEND_USD : MAX_SPEND_TOKENS,
+					);
+					if (v !== null) u[key] = v;
 				}
-				if (Object.keys(u).length > 0) usage = u;
+				// A run's cost is a running total: a later, lower figure never takes it back.
+				if (u.costUsd !== undefined)
+					highestCost = Math.max(highestCost, u.costUsd);
+				if (Object.keys(u).length > 0) {
+					usage = u;
+					if (highestCost >= 0) usage.costUsd = highestCost;
+				}
 				continue;
 			}
 			if (e.type !== "rate_limit") continue;
@@ -1352,9 +1360,9 @@ export class StepRunner {
 	/** Run project merge checks plus focused task checks on the run's imported result. */
 	private async verifyStep(built: Built): Promise<unknown> {
 		const { run, task } = built;
-		const dod = this.deps.tasks.effectiveVerification(
-			task?.verification ?? null,
-		);
+		// One reading: what runs, and what is recorded as having run.
+		const saved = await this.deps.tasks.savedChecks(task?.verification ?? null);
+		const dod = saved.plan;
 		if (!run.workspacePath || !dod) {
 			return {
 				passed: false,
@@ -1370,7 +1378,7 @@ export class StepRunner {
 		// Hardened verifier: per-check timeouts, the declared checkPrefix, no
 		// guessing at the project (see verifier.ts).
 		const verifyOpts = {
-			checkPrefix: this.deps.checkPrefix,
+			...(saved.prefix ? { checkPrefix: saved.prefix } : {}),
 			gate: {
 				primaryRoot: this.deps.projectRoot,
 				baseRev: run.baseSha || "HEAD",
@@ -1425,6 +1433,8 @@ export class StepRunner {
 			? await this.deps.verification.foreground(runVerification)
 			: await runVerification();
 		const verifiedSha = result.passed ? candidate : null;
+		if (result.passed)
+			await this.deps.mergeQueue.recordVerifiedChecks(run.id, saved);
 		await this.deps.registry.recordVerifiedSha(run.id, verifiedSha);
 		if (run.taskId) {
 			const taskId = run.taskId;
@@ -1537,7 +1547,7 @@ export class StepRunner {
 				await this.deps.tasks.editCriteria(
 					taskId,
 					{ op: "set", selector: item.id ?? item.text, checked: true },
-					{ source: "brain" },
+					{ source: "brain", by: "reviewer" },
 				);
 			} catch (e) {
 				this.log.warn(
@@ -1929,7 +1939,7 @@ export class StepRunner {
 		// finish the run first and this would drag a terminal run back to
 		// `merging`, where nothing revisits it and it holds a slot forever.
 		await this.deps.registry.transition(run.id, "merging");
-		await this.deps.mergeQueue.enqueue({
+		const sent = await this.deps.mergeQueue.enqueue({
 			runId: run.id,
 			taskId: run.taskId,
 			branch: run.branch,
@@ -1937,7 +1947,9 @@ export class StepRunner {
 			// A run that went through the verify step lands only what it verified.
 			requireVerified: built.results.has("verify"),
 		});
-		return { enqueued: true, targetBranch };
+		return sent.queued
+			? { enqueued: true, targetBranch }
+			: { enqueued: false, heldForOwner: true };
 	}
 
 	private async releaseTask(built: Built, d: Directive): Promise<unknown> {
@@ -2127,7 +2139,9 @@ export class StepRunner {
 			await this.deps.notifier.notify(reason, {
 				runId: built.run.id,
 				...(built.run.taskId ? { taskId: built.run.taskId } : {}),
-				...(scopeNote ? { message: scopeNote } : {}),
+				...(scopeNote
+					? { message: hostLine`scope check: ${said(scopeNote)}` }
+					: {}),
 			});
 		} catch (e) {
 			// best-effort: notify is re-send-acceptable; losing a ping must not

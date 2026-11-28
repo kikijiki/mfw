@@ -636,6 +636,24 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 			: loadEphemeralRunPodSshKey(opts);
 	}
 
+	/**
+	 * What the store already knows a lease costs, for the spend ledger. Reads
+	 * the account store only; never calls the provider.
+	 */
+	async leaseCost(ref: string): Promise<{
+		hourlyUsd: number;
+		startMs: number;
+		endMs: number | null;
+	} | null> {
+		const lease = await (await this.accountStore()).getLease(ref);
+		if (!lease || lease.observedHourlyPrice === null) return null;
+		return {
+			hourlyUsd: lease.observedHourlyPrice,
+			startMs: lease.createdAt,
+			endMs: lease.phase === "absent" ? lease.lastObservedAt : null,
+		};
+	}
+
 	/** Create is legal only before a durable lease exists; retries always load. */
 	private async ensurePreSubmissionBootstrap(
 		ref: string,

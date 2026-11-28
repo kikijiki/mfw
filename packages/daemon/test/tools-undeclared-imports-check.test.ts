@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import {
 	importedPackages,
+	isTestFile,
 	undeclared,
 } from "../../../tools/undeclared-imports-check.ts";
 
@@ -44,4 +45,22 @@ test("flags an import the package.json does not declare", () => {
 		}),
 	).toEqual([]);
 	expect(undeclared(text, pkg, new Set(["mdast"]))).toEqual([]);
+});
+
+test("only a test file may use the root's development dependencies", () => {
+	expect(
+		[
+			"packages/daemon/test/landing-inputs.test.ts",
+			"packages/daemon/test/support/brain-unit.ts",
+			"apps/start/src/lib/live.test.ts",
+			"apps/start/src/desk/plan/hostile.test.tsx",
+		].filter((f) => !isTestFile(f)),
+	).toEqual([]);
+	expect(
+		[
+			"packages/daemon/src/merge-queue.ts",
+			"packages/daemon/src/latest/contest.ts",
+			"tools/compile.ts",
+		].filter(isTestFile),
+	).toEqual([]);
 });

@@ -8,6 +8,7 @@ import { cn } from "~/lib/utils";
 import { RelativeTime } from "../../components/RelativeTime";
 import { ShortcutKbd } from "../../components/ShortcutKbd";
 import { useKeyBindings } from "../../lib/keyboard";
+import { shown } from "../../lib/shownData";
 import type { RouterOutputs } from "../../lib/trpc";
 import type { DiffRow } from "./diff";
 import { collapse, countChanges, diffLines } from "./diff";
@@ -131,8 +132,8 @@ export function DiffView({
 					fontSize: "var(--mfw-text-xs)",
 				}}
 			>
-				<TipSpan className="mfw-num truncate" tip={file.path} clipped>
-					{file.path}
+				<TipSpan className="mfw-num truncate" tip={shown(file.path)} clipped>
+					{shown(file.path)}
 				</TipSpan>
 				<span className="mfw-num" style={{ color: "var(--mfw-ok)" }}>
 					+{stats.added}

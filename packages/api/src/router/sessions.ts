@@ -1,3 +1,4 @@
+import { actorOf } from "@mfw/daemon/auth/actor";
 import { z } from "zod";
 import {
 	createTRPCRouter,
@@ -33,8 +34,13 @@ export const sessionsRouter = createTRPCRouter({
 
 	/** Start the run (this is when a session begins costing). Idempotent: returns the existing run. Not named `open`, which is the cross-project list. */
 	start: projectProcedure
-		.input(z.object({ id: z.string() }))
-		.mutation(({ ctx, input }) => ctx.svc.sessions.open(input.id)),
+		.input(z.object({ id: z.string(), overBudget: z.literal(true).optional() }))
+		.mutation(({ ctx, input }) =>
+			ctx.svc.sessions.open(input.id, {
+				by: actorOf(ctx.principal),
+				...(input.overBudget ? { overBudget: true } : {}),
+			}),
+		),
 
 	/** Close with a disposition. `dismissed` requires `reason` (also enforced in `SessionService.resolve`). */
 	resolve: projectProcedure

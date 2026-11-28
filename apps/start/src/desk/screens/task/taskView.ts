@@ -1,4 +1,6 @@
+import { PLAIN } from "@mfw/daemon/lead/plain-errors";
 import type { DeskTask } from "@mfw/daemon/lead/types";
+import { cancelSentence } from "@mfw/daemon/merge-approval";
 import { dataLabel, dataTitle } from "../../plan/data";
 import { STATE_LOOK } from "../../plan/planView";
 
@@ -87,6 +89,19 @@ export function historyLine(h: DeskTask["history"]["rows"][number]): {
 	reason: string | null;
 } {
 	const reason = h.reason ? dataLabel(h.reason, 240) || null : null;
+	if (h.kind === "landing_cancelled") {
+		return {
+			text: h.cause ? cancelSentence(h.cause) : PLAIN.cancelledUnknown,
+			reason: null,
+		};
+	}
+	if (h.kind === "moved_while_landing") {
+		const at = h.to ? statusPhrase(h.to) : null;
+		return {
+			text: `It was moved${at ? ` to ${at}` : ""} while its work was landing, so the host closed it.`,
+			reason: null,
+		};
+	}
 	if (h.kind === "created") {
 		return {
 			text: h.by === "owner" ? "You created it." : `${MOVER[h.by]} created it.`,
@@ -160,6 +175,8 @@ export const TASK_EVENTS: ReadonlySet<string> = new Set([
 	"run.activity_changed",
 	"verify.check",
 	"merge.completed",
+	"merge.cancelled",
+	"merge.moved_while_landing",
 	"human.override",
 	"brain.action",
 ]);

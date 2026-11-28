@@ -44,7 +44,6 @@ type Lease = Model["leases"][number];
 type ApiError = TRPCClientErrorLike<AppRouter>;
 type Detection = RouterOutputs["hostResources"]["detect"];
 
-const AUDIT_ACTOR = "local-operator";
 export const HOST_RESOURCES_REFETCH_MS = 5_000;
 
 export function ResourcesPage() {
@@ -234,7 +233,6 @@ export function ResourcesPage() {
 										resourceId: definition.id,
 										expectedVersion: definition.version,
 										draining,
-										actor: AUDIT_ACTOR,
 									})
 								}
 								onEnabled={(definition, enabled) =>
@@ -242,7 +240,6 @@ export function ResourcesPage() {
 										resourceId: definition.id,
 										expectedVersion: definition.version,
 										enabled,
-										actor: AUDIT_ACTOR,
 										reason: enabled
 											? "operator enabled host resource"
 											: "operator disabled drained host resource",
@@ -296,7 +293,6 @@ export function ResourcesPage() {
 					forceRelease.mutate({
 						leaseId: force.id,
 						expectedFence: force.fence,
-						actor: AUDIT_ACTOR,
 						reason: forceReason,
 						confirmed: true,
 					});

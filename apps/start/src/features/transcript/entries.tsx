@@ -29,6 +29,7 @@ import { TipSpan, TipTime } from "~/components/ui/tooltip";
 import { cn } from "~/lib/utils";
 import { Glyph } from "../../components/icons";
 import { Chip } from "../../components/Page";
+import { shown } from "../../lib/shownData";
 
 /**
  * Transcript entries as typed blocks. Turns the server-parsed `AgentEvent`
@@ -1170,7 +1171,7 @@ function ToolBlock({
 	const ok = item.result?.ok;
 	const summary = (
 		<span className="flex min-w-0 flex-1 items-center gap-2">
-			<span className="shrink-0 font-medium">{item.name}</span>
+			<span className="shrink-0 font-medium">{shown(item.name)}</span>
 			<TipSpan
 				className="mfw-num min-w-0 flex-1 truncate"
 				style={{ color: "var(--mfw-fg-muted)" }}

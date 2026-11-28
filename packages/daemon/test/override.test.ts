@@ -1,8 +1,11 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { brainActions, brainSessions, decisions, events } from "@mfw/db/schema";
 import { eq } from "drizzle-orm";
+import { isOwner } from "../src/auth/actor.ts";
 import { OverrideError } from "../src/human-override.ts";
+import { OverBudgetError } from "../src/spend-gate.ts";
 import { type BrainUnit, brainUnit } from "./support/brain-unit.ts";
+import { OWNER } from "./support/owner.ts";
 
 /**
  * P6: a person's levers on the brain. An override applies the inverse of what
@@ -24,6 +27,14 @@ beforeEach(async () => {
 });
 afterEach(async () => {
 	await u.cleanup();
+});
+
+/** The owner's levers, as a signed-in session pulls them. */
+const owners = () => ({
+	override: (id: number, reason: string, opts: { overBudget?: boolean } = {}) =>
+		u.runtime.human.override(id, reason, { by: OWNER, ...opts }),
+	message: (input: { text: string; about?: string }) =>
+		u.runtime.human.message({ by: OWNER, ...input }),
 });
 
 const act = (tool: string, args: Record<string, unknown>) =>
@@ -57,7 +68,7 @@ describe("override", () => {
 		expect(preview.summary).toContain(`move ${t.id} back to backlog`);
 		expect((await u.tasks.get(t.id))?.status).toBe("archived");
 
-		const done = await u.runtime.human.override(
+		const done = await owners().override(
 			archived.decisionId ?? 0,
 			"that was the migration spike, keep it",
 		);
@@ -103,12 +114,12 @@ describe("override", () => {
 			reason: "x",
 		});
 		const id = r.decisionId ?? 0;
-		await expect(u.runtime.human.override(id, "   ")).rejects.toMatchObject({
+		await expect(owners().override(id, "   ")).rejects.toMatchObject({
 			code: "reason_required",
 		});
 		expect((await u.tasks.get(t.id))?.status).toBe("archived");
-		await u.runtime.human.override(id, "no");
-		const again = u.runtime.human.override(id, "no again");
+		await owners().override(id, "no");
+		const again = owners().override(id, "no again");
 		await expect(again).rejects.toBeInstanceOf(OverrideError);
 		await expect(again).rejects.toMatchObject({ code: "already_overridden" });
 		expect(await eventsOf("human.override")).toHaveLength(1);
@@ -122,7 +133,7 @@ describe("override", () => {
 		});
 		expect(bad.status).toBe("rejected");
 		await expect(
-			u.runtime.human.override(bad.decisionId ?? 0, "undo"),
+			owners().override(bad.decisionId ?? 0, "undo"),
 		).rejects.toMatchObject({ code: "not_overridable" });
 		const plan = await act("set_plan", { markdown: "# plan" });
 		const p = await u.runtime.human.preview(plan.decisionId ?? 0);
@@ -135,7 +146,7 @@ describe("override", () => {
 		const r = await act("reparent", { id: child.id, parent: parent.id });
 		expect(r.status).toBe("applied");
 		expect((await u.tasks.get(child.id))?.parentId).toBe(parent.id);
-		await u.runtime.human.override(r.decisionId ?? 0, "wrong epic");
+		await owners().override(r.decisionId ?? 0, "wrong epic");
 		expect((await u.tasks.get(child.id))?.parentId).toBeNull();
 	});
 
@@ -148,7 +159,7 @@ describe("override", () => {
 		});
 		const ids = (r.result?.ids ?? []) as string[];
 		expect(ids).toHaveLength(2);
-		const done = await u.runtime.human.override(r.decisionId ?? 0, "no need");
+		const done = await owners().override(r.decisionId ?? 0, "no need");
 		expect(done.applied).toHaveLength(2);
 		for (const id of ids) {
 			expect((await u.tasks.get(id))?.status).toBe("archived");
@@ -159,7 +170,7 @@ describe("override", () => {
 		const a = await u.tasks.create({ title: "A", status: "ready" });
 		const pending = await act("spawn", { taskId: a.id, role: "implement" });
 		expect(pending.status).toBe("accepted");
-		await u.runtime.human.override(pending.decisionId ?? 0, "not now");
+		await owners().override(pending.decisionId ?? 0, "not now");
 		const [row] = await u.handle.db
 			.select()
 			.from(brainActions)
@@ -175,7 +186,7 @@ describe("override", () => {
 		const runId = (await u.registry.list({ taskId: b.id }))[0]?.id ?? "";
 		expect(runId).not.toBe("");
 		u.effects.length = 0;
-		await u.runtime.human.override(spawn.decisionId ?? 0, "wrong model");
+		await owners().override(spawn.decisionId ?? 0, "wrong model");
 		expect(u.effects.find((e) => e.tool === "stop")?.args).toEqual([runId]);
 	});
 
@@ -203,10 +214,31 @@ describe("override", () => {
 		);
 
 		u.effects.length = 0;
-		const done = await u.runtime.human.override(
+		// Over a spending limit the owner is asked first: nothing is started,
+		// recorded or moved, and the same override with the confirmation goes on.
+		u.hooks.refuseContinue = (who) =>
+			isOwner(who.by) && who.overBudget ? null : new OverBudgetError();
+		const recorded = async () =>
+			(await u.handle.db.select().from(decisions)).length;
+		const before = await recorded();
+		await expect(
+			owners().override(stopped.decisionId ?? 0, "close to done"),
+		).rejects.toBeInstanceOf(OverBudgetError);
+		expect(await recorded()).toBe(before);
+		expect(u.effects).toEqual([]);
+
+		const done = await owners().override(
 			stopped.decisionId ?? 0,
 			"it was close to done",
+			{ overBudget: true },
 		);
+		expect(
+			(
+				u.effects.find((e) => e.tool === "startGroupRun")?.args[0] as {
+					who: unknown;
+				}
+			).who,
+		).toEqual({ by: OWNER, overBudget: true });
 		const start = u.effects.find((e) => e.tool === "startGroupRun")
 			?.args[0] as {
 			taskId: string;
@@ -226,7 +258,7 @@ describe("override", () => {
 		const a = await u.tasks.create({ title: "A", status: "ready" });
 		const paused = await act("pause", { taskIds: [a.id] });
 		expect(Object.keys(await u.runtime.executor.holds())).toContain(a.id);
-		await u.runtime.human.override(paused.decisionId ?? 0, "let it run");
+		await owners().override(paused.decisionId ?? 0, "let it run");
 		expect(Object.keys(await u.runtime.executor.holds())).not.toContain(a.id);
 	});
 });
@@ -234,7 +266,7 @@ describe("override", () => {
 describe("message the brain", () => {
 	test("is durable, carries what it is about, and wakes the brain", async () => {
 		const t = await u.tasks.create({ title: "Parked", status: "backlog" });
-		const sent = await u.runtime.human.message({
+		const sent = await owners().message({
 			text: "Please leave this one for after the release.",
 			about: `task:${t.id}`,
 		});
@@ -263,7 +295,7 @@ describe("message the brain", () => {
 
 	test("the digest carries a long message whole, under its own heading", async () => {
 		const text = `${"Hold the auth work until legal answers. ".repeat(8)}END`;
-		await u.runtime.human.message({ text, about: "task:MFW-1" });
+		await owners().message({ text, about: "task:MFW-1" });
 		await u.endRun(turnRunId);
 		u.advance(1_000);
 		await u.runtime.tick();
@@ -273,9 +305,9 @@ describe("message the brain", () => {
 	});
 
 	test("refuses empty text and a malformed ref", async () => {
-		await expect(u.runtime.human.message({ text: "  " })).rejects.toThrow();
+		await expect(owners().message({ text: "  " })).rejects.toThrow();
 		await expect(
-			u.runtime.human.message({ text: "hi", about: "banana" }),
+			owners().message({ text: "hi", about: "banana" }),
 		).rejects.toThrow(/about must be/);
 	});
 });

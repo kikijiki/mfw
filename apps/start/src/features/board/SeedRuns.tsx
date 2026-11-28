@@ -12,6 +12,7 @@ import {
 	DialogTitle,
 } from "~/components/ui/dialog";
 import { Textarea } from "~/components/ui/textarea";
+import { OverBudgetConfirm } from "../../components/OverBudgetConfirm";
 import { useGo } from "../../lib/nav";
 import { useToast } from "../../lib/toast";
 import { useTRPC } from "../../lib/trpc";
@@ -139,6 +140,7 @@ function ImportDialog({
 						{start.isPending ? "Starting…" : "Start import"}
 					</Button>
 				</DialogFooter>
+				<OverBudgetConfirm start={start} />
 			</DialogContent>
 		</Dialog>
 	);
@@ -162,7 +164,7 @@ function PlanDialog({
 
 	const start = useMutation(
 		trpc.runs.startPlan.mutationOptions({
-			meta: { label: "Plan" },
+			meta: { label: "Plan", asksOverBudget: true },
 			onSuccess: (started) => {
 				onOpenChange(false);
 				setGoal("");
@@ -251,6 +253,7 @@ function PlanDialog({
 						{start.isPending ? "Starting…" : "Start planning"}
 					</Button>
 				</DialogFooter>
+				<OverBudgetConfirm start={start} />
 			</DialogContent>
 		</Dialog>
 	);
@@ -268,7 +271,7 @@ function useStartImport(
 
 	return useMutation(
 		trpc.runs.startImport.mutationOptions({
-			meta: { label },
+			meta: { label, asksOverBudget: true },
 			onSuccess: (started) => {
 				onOpenChange(false);
 				const docs = started.docSources.length;

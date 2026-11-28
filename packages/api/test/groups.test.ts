@@ -1,6 +1,6 @@
 import "../../daemon/test/support/tmux-test-socket.ts";
 import { afterEach, describe, expect, test } from "bun:test";
-import { decisions } from "@mfw/db/schema";
+import { decisions, engineKv } from "@mfw/db/schema";
 import { eq } from "drizzle-orm";
 import {
 	type GroupFixture,
@@ -20,8 +20,29 @@ afterEach(async () => {
 	fx = undefined;
 });
 
-async function settledPair(f: GroupFixture, fail: number[]) {
-	const taskId = await f.task("compete");
+/** What the owner accepted for the task can no longer be told: the one
+ *  question about a single task that holds work without a click on it. */
+const loseAcceptedChecks = (f: GroupFixture, taskId: string) =>
+	f.svc.handle.withTx((tx) =>
+		tx
+			.insert(engineKv)
+			.values({
+				key: `checks_baseline:task:${taskId}`,
+				value: { lost: true },
+				updatedAt: new Date(),
+			})
+			.onConflictDoUpdate({
+				target: engineKv.key,
+				set: { value: { lost: true } },
+			}),
+	);
+
+async function settledPair(
+	f: GroupFixture,
+	fail: number[],
+	over: Record<string, unknown> = {},
+) {
+	const taskId = await f.task("compete", over);
 	const proposed = await f.act("spawn_attempts", {
 		taskId,
 		variants: [{ model: "sonnet" }, { model: "opus" }],
@@ -100,6 +121,74 @@ describe("groups router", () => {
 		const after = await api.groups.get({ project, groupId });
 		expect(after.status).toBe("selecting");
 		expect(after.winnerRunId).toBe(runIds[0] ?? null);
+		// The owner's own task, its checks as they wrote them: queued to land.
+		expect(await f.svc.mergeQueue.byRun(runIds[0] as string)).not.toBeNull();
+	}, 120_000);
+
+	test("a pick the owner has to answer about is recorded and waits in review", async () => {
+		fx = await groupFixture();
+		const f = fx;
+		const api = createCaller({ orchestrator: f.orchestrator });
+		const project = f.svc.name;
+		const { taskId, runIds, groupId } = await settledPair(f, [1], {
+			createdBy: "brain:seed",
+		});
+		await loseAcceptedChecks(f, taskId);
+
+		const started = Date.now();
+		// The pick screen does not show the checks, so the pick accepts none. It
+		// must still answer, with nothing waiting on a locked database.
+		const out = await api.groups.selectWinner({
+			project,
+			groupId,
+			runId: runIds[0] as string,
+		});
+		expect(Date.now() - started).toBeLessThan(4_000);
+		expect(out).toMatchObject({ ok: true });
+		expect((await f.svc.tasks.get(taskId))?.status).toBe("review");
+		expect(await f.svc.mergeQueue.byRun(runIds[0] as string)).toBeNull();
+		const [settled] = await f.svc.handle.db
+			.select()
+			.from(decisions)
+			.where(eq(decisions.id, out.decisionId));
+		expect((settled?.output as { status?: string }).status).toBe("applied");
+	}, 120_000);
+
+	test("finalization of work held for its checks journals every step the first time", async () => {
+		fx = await groupFixture();
+		const f = fx;
+		const taskId = await f.task("held at finalize", {
+			createdBy: "brain:seed",
+		});
+		await loseAcceptedChecks(f, taskId);
+		const spawned = await f.spawn(taskId);
+		const runId = (spawned.result?.runIds as string[])[0] as string;
+		await f.svc.scheduler.tick();
+		await f.until(
+			async () => (await f.svc.tasks.get(taskId))?.status === "review",
+			{ what: "the work to wait in review", timeoutMs: 60_000 },
+		);
+		// The hold closes the run from inside the step: wait for the step itself.
+		await f.until(
+			async () =>
+				(await f.svc.registry.get(runId))?.state === "completed" &&
+				(await f.svc.registry.steps(runId)).every(
+					(s) => s.status !== "running",
+				),
+			{ what: "finalization to end", timeoutMs: 30_000 },
+		);
+		const steps = await f.svc.registry.steps(runId);
+		expect(steps.filter((s) => s.status !== "done")).toEqual([]);
+		expect(steps.find((s) => s.step === "enqueue_merge")?.result).toEqual({
+			enqueued: false,
+			heldForOwner: true,
+		});
+		// A step that failed once and was run again leaves its error behind.
+		expect(steps.filter((s) => s.error !== null)).toEqual([]);
+		expect((await f.svc.registry.get(runId))?.note ?? "").not.toContain(
+			"SQLITE",
+		);
+		expect(await f.svc.mergeQueue.byRun(runId)).toBeNull();
 	}, 120_000);
 
 	test("get on an unknown group is NOT_FOUND", async () => {

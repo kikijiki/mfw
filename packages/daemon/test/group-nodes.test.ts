@@ -7,6 +7,7 @@ import { groupView } from "../src/group-view.ts";
 import { RerouteError, rerouteRun } from "../src/reroute.ts";
 import { taskStory } from "../src/story.ts";
 import { type GroupFixture, groupFixture } from "./support/group-fixture.ts";
+import { OWNER } from "./support/owner.ts";
 
 /**
  * Real `run_groups` in the flow tree and the Story, the compare view's group
@@ -111,6 +112,7 @@ describe("attempt groups as nodes", () => {
 
 		// a winner is marked on the group, the run and the story
 		const out = await f.svc.brainRuntime.actions.selectWinnerAsHuman({
+			by: OWNER,
 			runId: runIds[0] as string,
 			groupId,
 		});
@@ -174,6 +176,7 @@ describe("groups.get and a person's select_winner", () => {
 
 		// the server refuses the unverified one with its fix text
 		const refused = await f.svc.brainRuntime.actions.selectWinnerAsHuman({
+			by: OWNER,
 			runId: runIds[1] as string,
 			groupId,
 		});
@@ -192,6 +195,7 @@ describe("groups.get and a person's select_winner", () => {
 		).toEqual([]);
 
 		const picked = await f.svc.brainRuntime.actions.selectWinnerAsHuman({
+			by: OWNER,
 			runId: runIds[0] as string,
 			groupId,
 			reason: "cleaner diff",
@@ -218,6 +222,7 @@ describe("groups.get and a person's select_winner", () => {
 
 		// decided: the same call is now refused as a closed group
 		const again = await f.svc.brainRuntime.actions.selectWinnerAsHuman({
+			by: OWNER,
 			runId: runIds[0] as string,
 			groupId,
 		});
@@ -257,10 +262,19 @@ describe("reroute", () => {
 				bus: f.svc.bus,
 				registry: f.svc.registry,
 				engine: f.svc.engine,
+				holds: {
+					executor: f.svc.brainRuntime.executor,
+					budgets: f.svc.budgets,
+				},
 				wake: () => {},
 				settleMs: 50_000,
 			},
-			{ runId: oldId, model: "opus", reason: "needs a stronger model" },
+			{
+				by: OWNER,
+				runId: oldId,
+				model: "opus",
+				reason: "needs a stronger model",
+			},
 		).finally(() => {
 			done = true;
 		});
@@ -318,8 +332,12 @@ describe("reroute", () => {
 				bus: f.svc.bus,
 				registry: f.svc.registry,
 				engine: f.svc.engine,
+				holds: {
+					executor: f.svc.brainRuntime.executor,
+					budgets: f.svc.budgets,
+				},
 			},
-			{ runId: oldId, model: "opus" },
+			{ by: OWNER, runId: oldId, model: "opus" },
 		).then(
 			() => null,
 			(e: unknown) => e,
@@ -362,7 +380,11 @@ describe("reroute", () => {
 					handle: {} as never,
 					bus: {} as never,
 					registry: registry as never,
+					holds: {} as never,
 					engine: {
+						// No spending limit here.
+						resolveTaskExecutionTarget: async () => ({}),
+						assertSpendAllows: async () => {},
 						stop: async () => {},
 						startGroupRun: async () => {
 							started = true;
@@ -371,7 +393,7 @@ describe("reroute", () => {
 					} as never,
 					pollMs: 1,
 				},
-				{ runId: "r1", model: "opus" },
+				{ by: OWNER, runId: "r1", model: "opus" },
 			),
 		).rejects.toMatchObject({ code: "already_finished" });
 		expect(started).toBe(false);
@@ -391,8 +413,12 @@ describe("reroute", () => {
 					bus: f.svc.bus,
 					registry: f.svc.registry,
 					engine: f.svc.engine,
+					holds: {
+						executor: f.svc.brainRuntime.executor,
+						budgets: f.svc.budgets,
+					},
 				},
-				{ runId: id },
+				{ by: OWNER, runId: id },
 			),
 		).rejects.toMatchObject({ code: "nothing_to_change" });
 		expect(
@@ -410,6 +436,7 @@ describe("add attempt, resume and holds by a person", () => {
 		const f = fx;
 		const { runIds, groupId, taskId } = await twoAttempts(f);
 		const out = await f.svc.brainRuntime.actions.addAttemptAsHuman({
+			by: OWNER,
 			groupId,
 			model: "haiku",
 			reason: "try a cheaper model too",
@@ -440,6 +467,7 @@ describe("add attempt, resume and holds by a person", () => {
 
 		// three is the cap: the fourth is refused with the validator's fix text
 		const again = await f.svc.brainRuntime.actions.addAttemptAsHuman({
+			by: OWNER,
 			groupId,
 		});
 		expect(again).toMatchObject({
@@ -462,8 +490,12 @@ describe("add attempt, resume and holds by a person", () => {
 				bus: f.svc.bus,
 				registry: f.svc.registry,
 				engine: f.svc.engine,
+				holds: {
+					executor: f.svc.brainRuntime.executor,
+					budgets: f.svc.budgets,
+				},
 			},
-			{ runId: runIds[1] as string, keepRoute: true },
+			{ by: OWNER, runId: runIds[1] as string, keepRoute: true },
 		);
 		expect(out.groupId).toBe(groupId);
 		const next = await f.svc.registry.get(out.runId);
@@ -486,17 +518,20 @@ describe("add attempt, resume and holds by a person", () => {
 		const f = fx;
 		const taskId = await f.task("held");
 		const paused = await f.svc.brainRuntime.actions.holdAsHuman({
+			by: OWNER,
 			taskIds: [taskId],
 			paused: true,
 			reason: "waiting for the design call",
 		});
 		expect(paused.taskIds).toEqual([taskId]);
 		const holds = await f.svc.brainRuntime.executor.holds();
-		expect(holds[taskId]).toMatchObject({
-			by: "human",
-			reason: "waiting for the design call",
-			actionId: `human:${paused.decisionId}`,
-		});
+		expect(holds[taskId]).toMatchObject([
+			{
+				by: "human",
+				reason: "waiting for the design call",
+				actionId: `human:${paused.decisionId}`,
+			},
+		]);
 		const refused = await f.svc.brainRuntime.actions.check("spawn", {
 			taskId,
 			role: "implement",
@@ -513,6 +548,7 @@ describe("add attempt, resume and holds by a person", () => {
 		expect(d).toMatchObject({ role: "human", action: "pause", taskId });
 
 		await f.svc.brainRuntime.actions.holdAsHuman({
+			by: OWNER,
 			taskIds: [taskId],
 			paused: false,
 		});

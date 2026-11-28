@@ -15,6 +15,8 @@ const facts = (owner: boolean): RightsFacts => ({
 	ownerAuthored: () => owner,
 	knownCommands: new Set(["bun test"]),
 	changedFiles: [],
+	hasRunToLand: () => false,
+	dropsAccepted: () => false,
 });
 
 const classes = (patch: Record<string, unknown>, owner = false) =>

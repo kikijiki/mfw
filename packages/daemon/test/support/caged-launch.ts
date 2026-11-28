@@ -7,7 +7,6 @@ import { recordAttestation } from "../../src/containment/attestation-store.ts";
 import type { CompileHost } from "../../src/containment/compile-bwrap.ts";
 import type { Check } from "../../src/containment/host-caps.ts";
 import type { PinIdentity } from "../../src/containment/pinned-binds.ts";
-import { collectProbe } from "../../src/containment/probe-collect.ts";
 import { probeOutcome } from "../../src/containment/probe-evaluate.ts";
 import {
 	buildProbePlan,
@@ -22,6 +21,7 @@ import {
 	parseSandboxProfile,
 } from "../../src/containment/profile.ts";
 import { discoverToolchain } from "../../src/containment/toolchain.ts";
+import { collectProbeWith as collectProbe } from "./probe-collect.test-only.ts";
 
 /**
  * The launch path as far as a host without a user manager can run it: real

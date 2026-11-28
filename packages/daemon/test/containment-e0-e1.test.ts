@@ -2,7 +2,8 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { AgentHost } from "../src/agent-host.ts";
+import type { AgentHost } from "../src/agent-host.ts";
+import { PermittedAgentHost } from "./support/launch-permit.ts";
 import { sandboxedSpec } from "./support/sandboxed-launch.ts";
 
 /**
@@ -34,7 +35,7 @@ describe("E0/E1 reproductions", () => {
 		await mkdir(cwd, { recursive: true });
 		const canary = `canary-${Math.random().toString(36).slice(2)}`;
 		process.env.MFW_G2A_CANARY = canary;
-		const host = new AgentHost();
+		const host = new PermittedAgentHost();
 		const runId = `f${Date.now().toString(36)}${Math.floor(Math.random() * 1e6).toString(36)}`;
 		const spec = await sandboxedSpec(base, runId, cwd);
 		const runDir = spec.runDir;

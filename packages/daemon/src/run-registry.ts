@@ -13,6 +13,7 @@ import { CHAIN_RELATIONS, relationOf } from "@mfw/db/lineage";
 import type { FactProvenance, RunFactSource } from "@mfw/db/provenance";
 import { type ExitFactValue, recordRunFact } from "@mfw/db/run-facts";
 import {
+	engineKv,
 	type KillReason,
 	type RunGroupKind,
 	type RunGroupSelection,
@@ -31,7 +32,13 @@ import {
 	type TargetLifecycleState,
 } from "@mfw/db/schema";
 import { isTerminalRunState } from "@mfw/db/spans";
-import { recordBrainUsage, recordRunUsage } from "@mfw/db/spend";
+import {
+	MAX_SPEND_TOKENS,
+	MAX_SPEND_USD,
+	recordBrainUsage,
+	recordRunUsage,
+	spendAmount,
+} from "@mfw/db/spend";
 import {
 	and,
 	asc,
@@ -47,6 +54,7 @@ import type { SubagentFold } from "./agents/activity.ts";
 import { isBrainTurnRun } from "./brain-runtime/turn-run.ts";
 import { runEventsPath } from "./containment/run-dir.ts";
 import { readRegularFile } from "./containment/safe-file.ts";
+import { type RunChecks, runChecksKey } from "./run-checks.ts";
 import {
 	type RunProvenanceView,
 	runProvenanceView,
@@ -328,6 +336,9 @@ export class RunRegistry {
 
 	/** Mint a ULID, create the run dir + write-once meta.json, insert the row
 	 *  in state "starting", and append `run.started` in the same tx. */
+	/** The checks a new run of a task starts with (`run-checks.ts`). */
+	startingChecks?: (taskId: string) => Promise<RunChecks | null>;
+
 	async create(spec: NewRunSpec): Promise<RunRow> {
 		const id = spec.id ?? ulid();
 		const now = Date.now();
@@ -392,7 +403,25 @@ export class RunRegistry {
 			`${JSON.stringify({ ...values, startedAt: now }, null, "\t")}\n`,
 		);
 
+		// What this run's work will be judged by, taken before anything of it
+		// runs. A task whose card cannot be read starts with no record, which
+		// approves nothing by itself.
+		const checks =
+			(spec.kind === "task" || spec.kind === "repair") && spec.taskId
+				? ((await this.startingChecks?.(spec.taskId).catch(() => null)) ?? null)
+				: null;
+
 		return this.withEvents(async (tx, events) => {
+			if (checks) {
+				await tx
+					.insert(engineKv)
+					.values({
+						key: runChecksKey(id),
+						value: checks,
+						updatedAt: new Date(now),
+					})
+					.onConflictDoNothing();
+			}
 			// A chain-extending run joins its parent's chain; everything else roots its own.
 			let chainRootId = values.chainRootId;
 			if (!chainRootId && CHAIN_RELATIONS.has(relation) && spec.parentRunId) {
@@ -814,21 +843,28 @@ export class RunRegistry {
 		step: string,
 		result: unknown,
 	): Promise<void> {
-		const res = await this.handle.db
-			.update(runSteps)
-			.set({ status: "done", result, finishedAt: new Date() })
-			.where(and(eq(runSteps.runId, runId), eq(runSteps.step, step)))
-			.returning({ step: runSteps.step });
+		// Through the one writer: the step's effect may have started writes of
+		// others, and a write beside their open transaction blocks and fails. A
+		// run the effect already closed is never finalized again to repair it.
+		const res = await this.handle.withTx((tx) =>
+			tx
+				.update(runSteps)
+				.set({ status: "done", result, finishedAt: new Date() })
+				.where(and(eq(runSteps.runId, runId), eq(runSteps.step, step)))
+				.returning({ step: runSteps.step }),
+		);
 		if (res.length === 0)
 			throw new Error(`finishStep without beginStep: ${runId}/${step}`);
 	}
 
 	async failStep(runId: string, step: string, error: string): Promise<void> {
-		const res = await this.handle.db
-			.update(runSteps)
-			.set({ status: "failed", error, finishedAt: new Date() })
-			.where(and(eq(runSteps.runId, runId), eq(runSteps.step, step)))
-			.returning({ step: runSteps.step });
+		const res = await this.handle.withTx((tx) =>
+			tx
+				.update(runSteps)
+				.set({ status: "failed", error, finishedAt: new Date() })
+				.where(and(eq(runSteps.runId, runId), eq(runSteps.step, step)))
+				.returning({ step: runSteps.step }),
+		);
 		if (res.length === 0)
 			throw new Error(`failStep without beginStep: ${runId}/${step}`);
 	}
@@ -1108,9 +1144,12 @@ export class RunRegistry {
 
 	/**
 	 * Persist a live run's sampled usage totals (`runs.usage_live`) and announce
-	 * `run.usage_sampled`. Display only: the final `usage` and the ledger are
-	 * written by finalize and are not touched. Returns false for a run that is
-	 * gone or no longer live.
+	 * `run.usage_sampled`. The final `usage` and the ledger are written by
+	 * finalize and are not touched. The figures are the run's cumulative totals
+	 * as its tool reports them, and they count against spending caps while the
+	 * run has booked nothing: so a stored total only ever rises, and a figure
+	 * that is not one is dropped (`spendAmount`). Returns false for a run that
+	 * is gone or no longer live.
 	 */
 	async recordUsageSample(
 		runId: string,
@@ -1118,19 +1157,38 @@ export class RunRegistry {
 	): Promise<boolean> {
 		return this.withEvents(async (tx, events) => {
 			const [prev] = await tx
-				.select({ taskId: runs.taskId, state: runs.state })
+				.select({
+					taskId: runs.taskId,
+					state: runs.state,
+					usageLive: runs.usageLive,
+				})
 				.from(runs)
 				.where(eq(runs.id, runId));
 			if (!prev || isTerminalRunState(prev.state)) return false;
+			const highest = (
+				before: number | undefined,
+				now: number | undefined,
+				max: number,
+			): number | undefined => {
+				const a = spendAmount(before, max);
+				const b = spendAmount(now, max);
+				return a === null && b === null ? undefined : Math.max(a ?? 0, b ?? 0);
+			};
+			const was = prev.usageLive ?? {};
+			const tokensIn =
+				highest(was.inputTokens, sample.tokensIn, MAX_SPEND_TOKENS) ?? 0;
+			const tokensOut =
+				highest(was.outputTokens, sample.tokensOut, MAX_SPEND_TOKENS) ?? 0;
+			const costUsd = highest(was.costUsd, sample.costUsd, MAX_SPEND_USD);
+			const cost: { costUsd?: number } =
+				costUsd !== undefined ? { costUsd } : {};
 			await tx
 				.update(runs)
 				.set({
 					usageLive: {
-						inputTokens: sample.tokensIn,
-						outputTokens: sample.tokensOut,
-						...(sample.costUsd !== undefined
-							? { costUsd: sample.costUsd }
-							: {}),
+						inputTokens: tokensIn,
+						outputTokens: tokensOut,
+						...(cost as Record<string, number>),
 					},
 				})
 				.where(eq(runs.id, runId));
@@ -1146,13 +1204,7 @@ export class RunRegistry {
 					type: "run.usage_sampled",
 					runId,
 					...(prev.taskId ? { taskId: prev.taskId } : {}),
-					payload: {
-						tokensIn: sample.tokensIn,
-						tokensOut: sample.tokensOut,
-						...(sample.costUsd !== undefined
-							? { costUsd: sample.costUsd }
-							: {}),
-					},
+					payload: { tokensIn, tokensOut, ...cost },
 				}),
 			);
 			return true;

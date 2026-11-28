@@ -1,11 +1,13 @@
 import { normalizeOwnsPattern, validateOwnsPattern } from "@mfw/board";
-import type {
-	Priority,
-	TaskSize,
-	TaskSource,
-	TaskStatus,
-	TaskType,
-	VerifierKind,
+import type { BoardConfig } from "@mfw/board-core";
+import {
+	type Priority,
+	TASK_SOURCES,
+	type TaskSize,
+	type TaskSource,
+	type TaskStatus,
+	type TaskType,
+	type VerifierKind,
 } from "@mfw/core/types";
 import { z } from "zod";
 import type { StatusMap } from "../board-status-map.ts";
@@ -301,6 +303,14 @@ export interface TaskFrontmatter {
 	verification: VerificationPlan | null;
 }
 
+/** A field of a card whose YAML reads but whose value is not a valid one. */
+export class InvalidCardError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "InvalidCardError";
+	}
+}
+
 /** Fields `@mfw/board-core` validates only as "valid YAML" (`type: json` in
  * `board.yaml`), plus two string-list fields with extra validation of
  * their own — these are the only fields this function does real work on. */
@@ -312,7 +322,7 @@ function reparse<T>(
 ): T {
 	const result = schema.safeParse(value);
 	if (!result.success) {
-		throw new Error(
+		throw new InvalidCardError(
 			`task ${id}: field '${field}' is invalid: ${result.error.issues.map((i) => i.message).join("; ")}`,
 		);
 	}
@@ -376,7 +386,7 @@ export function materializeTaskFrontmatter(
 		),
 		require_review: (fields.require_review as boolean | undefined) ?? false,
 		created: (fields.created as string | null) ?? null,
-		source: (fields.source as TaskSource | undefined) ?? "human",
+		source: storedSource(fields.source),
 		split_from: (fields.split_from as string | null) ?? null,
 		lifetime_def: (fields.lifetime_def as string | null) ?? null,
 		blocked_reason: (fields.blocked_reason as string | null) ?? null,
@@ -433,6 +443,42 @@ export function materializeTaskFrontmatter(
  * `status` goes back through `statusMap`: the record carries the canonical
  * status, the board document its own.
  */
+/**
+ * Who a card says put it there. One that says nothing, or something mfw does
+ * not know, is nobody's: never the owner's by omission. A card can be written
+ * by hand or arrive through git.
+ */
+export const storedSource = (value: unknown): TaskSource =>
+	TASK_SOURCES.includes(value as TaskSource)
+		? (value as TaskSource)
+		: "unattributed";
+
+/**
+ * The project's board as the daemon reads and writes it: its `source` field
+ * with no default, whatever `board.yaml` gives it. With one, a card that names
+ * no source would read as naming the default (`human`), and the owner's own
+ * card, equal to the default, would be written naming none.
+ */
+export function readsNoSource(config: BoardConfig): BoardConfig {
+	const task = config.types.task;
+	const spec = task?.fields.source;
+	if (!task || (spec?.kind !== "enum" && spec?.kind !== "scalar"))
+		return config;
+	return {
+		...config,
+		types: {
+			...config.types,
+			task: {
+				...task,
+				fields: {
+					...task.fields,
+					source: { ...spec, default: undefined, optional: true },
+				},
+			},
+		},
+	};
+}
+
 export function dematerializeTaskFields(
 	fm: Partial<Omit<TaskFrontmatter, "id" | "rev">>,
 	statusMap: StatusMap,
@@ -445,6 +491,8 @@ export function dematerializeTaskFields(
 	for (const [key, value] of Object.entries(fm)) {
 		if (value !== undefined) out[key] = value;
 	}
+	// What a card does not say, it is not made to say.
+	if (out.source === "unattributed") delete out.source;
 	if (typeof out.status === "string") {
 		out.status = statusMap.toBoard(out.status as TaskStatus);
 	}

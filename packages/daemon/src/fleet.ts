@@ -936,7 +936,8 @@ export async function spendByAccount(
 		.select({
 			key: spendLedger.accountKey,
 			usd: sql<number>`COALESCE(SUM(${spendLedger.usd}), 0)`,
-			tokens: sql<number>`COALESCE(SUM(COALESCE(${spendLedger.tokensIn}, 0) + COALESCE(${spendLedger.tokensOut}, 0)), 0)`,
+			// A slot-time row keeps slot-seconds in `tokens_in`: not tokens.
+			tokens: sql<number>`COALESCE(SUM(CASE WHEN ${spendLedger.source} = 'host_slot_time' THEN 0 ELSE COALESCE(${spendLedger.tokensIn}, 0) + COALESCE(${spendLedger.tokensOut}, 0) END), 0)`,
 		})
 		.from(spendLedger)
 		.where(gte(spendLedger.ts, new Date(since)))

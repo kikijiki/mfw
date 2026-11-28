@@ -19,6 +19,7 @@ import { Chip, Page, PageHeader, Panel } from "../../components/Page";
 import { RelativeTime } from "../../components/RelativeTime";
 import { useKeyBindings } from "../../lib/keyboard";
 import { useGo } from "../../lib/nav";
+import { shown } from "../../lib/shownData";
 import { useAllTasks } from "../../lib/tasks";
 import { useTRPC } from "../../lib/trpc";
 import { href } from "../../routes";
@@ -482,7 +483,7 @@ function SearchResults({
 								) : null}
 							</span>
 							<span className="truncate mfw-num" style={{ ...muted, ...small }}>
-								{hit.type ? `${hit.type} ${hit.key}` : hit.path}
+								{hit.type ? `${hit.type} ${hit.key}` : shown(hit.path)}
 							</span>
 							<Snippet text={hit.snippet} match={hit.match} />
 						</AppLink>
@@ -586,7 +587,7 @@ function DocsHome({
 										className="truncate mfw-num"
 										style={{ ...muted, ...small }}
 									>
-										{e.type ? e.key : e.path}
+										{shown(e.type ? e.key : e.path)}
 									</span>
 									<RelativeTime value={e.modifiedAt} />
 								</AppLink>
@@ -651,7 +652,7 @@ function SourceOverview({
 			title={source.label}
 			description={
 				source.missing
-					? `${source.path} does not exist in this checkout.`
+					? `${shown(source.path ?? "")} does not exist in this checkout.`
 					: `${source.count} document${source.count === 1 ? "" : "s"}. Pick one from the list.`
 			}
 			action={

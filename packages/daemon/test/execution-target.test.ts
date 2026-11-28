@@ -14,6 +14,7 @@ import {
 	LocalExecutionTarget,
 	type LocalWorkspacePort,
 } from "../src/local-execution-target.ts";
+import { launchPermit } from "./support/launch-permit.ts";
 
 describe("execution target resolution", () => {
 	test("separates execution-host, project semaphore, and local staging requirements", () => {
@@ -189,7 +190,9 @@ describe("LocalExecutionTarget", () => {
 			baseSha: "abc123",
 		});
 
+		// The fake host here starts nothing and redeems nothing.
 		const launch = {
+			permit: await launchPermit(owner.runId),
 			owner,
 			runDir: "/runs/run-1",
 			projectRoot: "/project",

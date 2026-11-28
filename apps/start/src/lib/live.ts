@@ -203,6 +203,13 @@ export function applyEvent(
 		invalidate(trpc.runs.steps.queryFilter({ project, runId }));
 	};
 	const inbox = () => invalidate(trpc.inbox.list.queryFilter());
+	/** The review screen: what can still be decided follows the merge job and
+	 *  the task. With the merges in flight, which the editor's hint reads. */
+	const review = (taskId?: string) => {
+		invalidate(trpc.review.activeMerges.queryFilter({ project }));
+		if (taskId) invalidate(trpc.review.bundle.queryFilter({ project, taskId }));
+		else invalidate(trpc.review.bundle.queryFilter({ project }));
+	};
 	const health = () => invalidate(trpc.system.health.queryFilter());
 	const resources = (p: string) =>
 		invalidate(trpc.resources.list.queryFilter({ project: p }));
@@ -251,6 +258,7 @@ export function applyEvent(
 			// Entering or leaving review/blocked/done changes the attention queue.
 			inbox();
 			health();
+			review(event.taskId);
 			break;
 		}
 
@@ -260,6 +268,7 @@ export function applyEvent(
 			inbox();
 			flowTree();
 			flowLive();
+			review(event.taskId);
 			break;
 
 		case "task.reopen_check":
@@ -273,6 +282,7 @@ export function applyEvent(
 			health();
 			flowTree();
 			flowLive();
+			review(event.taskId);
 			break;
 
 		case "task.claimed":
@@ -282,6 +292,7 @@ export function applyEvent(
 			}));
 			tasksList();
 			runsActive();
+			review(event.taskId);
 			break;
 
 		case "task.claim_released":
@@ -293,6 +304,7 @@ export function applyEvent(
 			taskGet(event.taskId);
 			runsActive();
 			health();
+			review(event.taskId);
 			break;
 
 		case "task.lease_expired":
@@ -303,6 +315,7 @@ export function applyEvent(
 			tasksList();
 			runsActive();
 			health();
+			review(event.taskId);
 			break;
 
 		case "task.held_for_resource":
@@ -363,6 +376,7 @@ export function applyEvent(
 			// A run reaching a terminal failure state creates an inbox item.
 			inbox();
 			health();
+			review(event.taskId);
 			break;
 
 		case "run.activity_changed":
@@ -395,6 +409,13 @@ export function applyEvent(
 			runsActive();
 			runsList();
 			runGet(event.runId);
+			break;
+
+		case "budget.paused":
+		case "budget.pause_resolved":
+			// A spending pause is a note: the desk's notes and its meter move with it.
+			inbox();
+			invalidate(trpc.lead.glance.queryFilter({ project }));
 			break;
 
 		case "run.egress_budget_exceeded":
@@ -473,6 +494,21 @@ export function applyEvent(
 			runGet(event.runId);
 			inbox();
 			health();
+			review(event.taskId);
+			break;
+
+		case "merge.cancelled":
+			runsList();
+			runGet(event.runId);
+			flowSpans();
+			if (event.taskId) {
+				taskGet(event.taskId);
+				trace(event.taskId);
+			}
+			tasksList();
+			inbox();
+			health();
+			review(event.taskId);
 			break;
 
 		case "merge.deferred":
@@ -481,6 +517,32 @@ export function applyEvent(
 			tasksList();
 			inbox();
 			health();
+			review(event.taskId);
+			break;
+
+		case "merge.progress":
+			review(event.taskId);
+			// The task's header and the decision bar are read again together.
+			if (event.taskId) taskGet(event.taskId);
+			tasksList();
+			break;
+
+		case "merge.parked":
+		case "merge.retried":
+		case "merge.abandoned":
+		case "merge.push_failed":
+		case "merge.moved_while_landing":
+		case "merge.board_reverted":
+		case "merge.unblock_started":
+			flowSpans();
+			if (event.taskId) {
+				taskGet(event.taskId);
+				trace(event.taskId);
+			}
+			tasksList();
+			inbox();
+			health();
+			review(event.taskId);
 			break;
 
 		case "main.red":
@@ -490,6 +552,8 @@ export function applyEvent(
 			scheduler();
 			inbox();
 			health();
+			// A waiting job reads as paused, or no longer does.
+			review();
 			break;
 
 		// The board index froze or thawed; dispatch is gated on it either way, and
@@ -577,7 +641,11 @@ export function applyEvent(
 				runsActive();
 				runsList();
 			}
-			if (event.type === "brain.action" && event.taskId) trace(event.taskId);
+			if (event.type === "brain.action" && event.taskId) {
+				trace(event.taskId);
+				// A merge held on a card is one of these.
+				review(event.taskId);
+			}
 			break;
 		}
 

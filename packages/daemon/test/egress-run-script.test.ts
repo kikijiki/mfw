@@ -9,8 +9,9 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { AgentHost, type AgentTmuxRunner } from "../src/agent-host.ts";
+import type { AgentTmuxRunner } from "../src/agent-host.ts";
 import { processStartTicks } from "../src/containment/egress-run.ts";
+import { PermittedAgentHost } from "./support/launch-permit.ts";
 
 /** What the generated `run.sh` does around the proxy, run in plain bash. */
 
@@ -46,7 +47,7 @@ afterEach(() => {
 async function runScript(
 	over: { providerId?: string; env?: Record<string, string> } = {},
 ): Promise<string> {
-	await new AgentHost(undefined, {
+	await new PermittedAgentHost(undefined, {
 		tmuxRunner: noTmux,
 		controlRoot: control,
 	}).launch({

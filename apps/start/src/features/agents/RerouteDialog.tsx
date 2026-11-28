@@ -12,6 +12,7 @@ import {
 } from "~/components/ui/dialog";
 import { Input } from "~/components/ui/input";
 import { Label } from "~/components/ui/label";
+import { shown } from "../../lib/shownData";
 import { useTRPC } from "../../lib/trpc";
 import {
 	buildPick,
@@ -132,7 +133,7 @@ function RoutePickDialog({
 							<option value="">Keep the current one</option>
 							{harnesses.map((h) => (
 								<option key={h.id} value={h.id}>
-									{h.name}
+									{shown(h.name)}
 									{h.id === current.harness ? " (current)" : ""}
 								</option>
 							))}

@@ -1,4 +1,10 @@
-import { type ClaimClass, guardText, type HostEvidence } from "../claims.ts";
+import {
+	type ClaimClass,
+	type GuardedWord,
+	guardText,
+	type HostEvidence,
+} from "../claims.ts";
+import { withoutLine } from "../outward.ts";
 import { knownProviderName } from "./provider-names.ts";
 import { fitGuarded, sanitizeData } from "./quote-data.ts";
 import {
@@ -23,11 +29,15 @@ import {
  *    quiet tones. They cannot be softened.
  *  - Every span goes through `guardText`; a span the guard had to mark can no
  *    longer be host-observed.
- *  - The template wording has no strong status word: "landed", "finished" and
- *    "at work", never the words the claim guard reserves.
+ *  - A template says a word the claim guard reserves only through
+ *    `Builder.recorded`: in a span of template words alone, built from the
+ *    host's records of that very thing ("landed", counted from merge records).
+ *    The word is vouched there and nowhere else.
  */
 
 export interface NarrationFacts {
+	/** The branch the project's work lands on (settings), quoted where named. */
+	branch?: string;
 	/** The facts that override. `authHold` is the provider key, `brainFailed` the failed-turn count. */
 	mainRed: boolean;
 	authHold: string | null;
@@ -62,6 +72,8 @@ export interface NarrationFacts {
 		title: string;
 		ref: string | null;
 		critical: boolean;
+		/** A spending pause: it holds work, so it is never called a small thing. */
+		pause?: boolean;
 		/** The note is the item an override sentence already states. */
 		duplicatesOverride: boolean;
 	} | null;
@@ -96,7 +108,7 @@ const cap = (s: string): string => s.charAt(0).toUpperCase() + s.slice(1);
 
 /** Titles are data: one line, no control characters, bounded. */
 /** The longest a title may be in a sentence, marks included. */
-const LABEL_MAX = 80;
+export const LABEL_MAX = 80;
 
 export function cleanTitle(raw: string): string {
 	// The shared sanitizer (`quote-data.ts`): a title is set inside “…”, so it carries no quote mark, no bidi or control character, and is capped.
@@ -118,7 +130,8 @@ const TITLED_KINDS = new Set([
 export function noteTitle(kind: string, title: string): string {
 	if (!TITLED_KINDS.has(kind)) return title;
 	const m = /^[a-z][a-z ]{2,30}:\s+(\S.*)$/s.exec(title);
-	return m?.[1] ?? title;
+	const rest = m?.[1] ?? title;
+	return kind === "brain_notice" ? withoutLine(rest) : rest;
 }
 
 /** Highest first; the first one is the override sentence. */
@@ -149,7 +162,8 @@ export function toneOf(
 ): Tone {
 	if (overrides.length > 0) return "trouble";
 	// A failed run nobody has since got through is not a calm day.
-	if (f.note?.critical || f.failedSince > 0) return "attention";
+	if (f.note?.critical || f.note?.pause || f.failedSince > 0)
+		return "attention";
 	if (f.empty && f.working === 0 && f.landed.count === 0 && f.needsYou === 0)
 		return "empty";
 	if (f.working >= 4) return "busy";
@@ -161,8 +175,16 @@ export class Builder {
 	constructor(private readonly evidence: HostEvidence) {}
 
 	/** A span whose text is guarded; the guard can only weaken its class. */
-	span(claim: ClaimClass | null, text: string, ref?: string | null): Span {
-		const g = guardText(text, this.evidence, { author: "records" });
+	span(
+		claim: ClaimClass | null,
+		text: string,
+		ref?: string | null,
+		vouched?: readonly GuardedWord[],
+	): Span {
+		const g = guardText(text, this.evidence, {
+			author: "records",
+			...(vouched ? { vouched } : {}),
+		});
 		const out: Span = {
 			text: g.text,
 			claim: g.changed && claim === "host-observed" ? "inference" : claim,
@@ -173,6 +195,9 @@ export class Builder {
 	/** What the host recorded or counted. */
 	host = (text: string, ref?: string | null) =>
 		this.span("host-observed", text, ref);
+	/** What the host recorded, in a reserved word: template words only, never a title. */
+	recorded = (text: string, ...words: GuardedWord[]) =>
+		this.span("host-observed", text, null, words);
 	/** The lead's judgment or a promise: never solid. */
 	say = (text: string, ref?: string | null) =>
 		this.span("inference", text, ref);
@@ -217,8 +242,15 @@ function overrideSpans(
 	kind: OverrideKind,
 ): Span[] {
 	switch (kind) {
-		case "main_red":
-			return [b.host("Main is red"), b.plain(", so merges are on hold.")];
+		case "main_red": {
+			const name = sanitizeData(f.branch, 60);
+			return [
+				...(name
+					? [b.host("“"), b.label(name), b.host("” is red")]
+					: [b.host("The target branch is red")]),
+				b.plain(", so merges are on hold."),
+			];
+		}
 		case "auth_hold":
 			return [
 				b.host(`${providerName(f.authHold ?? "")} needs you to sign in again`),
@@ -310,14 +342,14 @@ function landedSpans(b: Builder, f: NarrationFacts): Span[] | null {
 	const when = overnight ? " overnight" : anchored ? "" : " this week";
 	if (count === 1 && first) {
 		return [
-			b.host(`Landed${when}: `),
+			b.recorded(`Landed${when}: `, "landed"),
 			...b.quoted(first.title, `task:${first.taskId}`),
 			b.plain("."),
 		];
 	}
 	const since = overnight || !anchored ? when : " since you last looked";
 	return [
-		b.host(`${cap(numberWord(count))} tasks landed`),
+		b.recorded(`${cap(numberWord(count))} tasks landed`, "landed"),
 		b.plain(`${since}.`),
 	];
 }
@@ -337,6 +369,12 @@ function askSpans(b: Builder, f: NarrationFacts): Span[] | null {
 			b.host("One thing needs you now", f.note.ref),
 			b.plain(": "),
 			...b.quoted(f.note.title, f.note.ref, false),
+			b.say(`${more}.`),
+		];
+	}
+	if (f.note?.pause) {
+		return [
+			b.host("A spending limit is holding work until you answer", f.note.ref),
 			b.say(`${more}.`),
 		];
 	}
@@ -417,9 +455,10 @@ function sentencesOf(b: Builder, f: NarrationFacts, tone: Tone): Sentence[] {
 	const ask = askSpans(b, f);
 	if (ask) {
 		const entry = { priority: 5, spans: ask };
-		// A critical note leads: it is the one thing that cannot wait.
-		if (f.note?.critical && !f.paused && !f.note.duplicatesOverride)
-			out.unshift(entry);
+		// A critical note leads: it is the one thing that cannot wait. So does a
+		// spending pause, even on a desk whose lead it put on hold.
+		const first = f.note?.pause || (f.note?.critical && !f.paused);
+		if (first && !f.note?.duplicatesOverride) out.unshift(entry);
 		else out.push(entry);
 	}
 	return out;
@@ -482,7 +521,9 @@ function meetingSpans(
 		]);
 	else if (tone !== "quiet")
 		parts.push([b.host("nobody is working right now")]);
-	if ((f.note && !f.note.critical) || (!f.note && f.folded > 0))
+	if (f.note?.pause)
+		parts.unshift([b.host("a spending limit is holding work", f.note.ref)]);
+	else if ((f.note && !f.note.critical) || (!f.note && f.folded > 0))
 		parts.push([b.say("one question, when you're free")]);
 	const word =
 		tone === "busy"

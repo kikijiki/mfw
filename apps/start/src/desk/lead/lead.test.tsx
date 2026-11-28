@@ -52,6 +52,7 @@ const brain = {
 	liveTurnRunId: null,
 	failures: 0,
 	error: null,
+	holds: [],
 };
 
 function glance(over: Partial<Glance> = {}): Glance {

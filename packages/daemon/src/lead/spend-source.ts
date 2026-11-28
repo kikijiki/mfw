@@ -6,9 +6,11 @@ import {
 	type AccountAgg,
 	type BudgetIn,
 	buildSpend,
+	type CountedBudget,
 	countedUsd,
 	DAY_MS,
 	type DayAgg,
+	holdsOf,
 	localDays,
 	type RunningRun,
 	SPEND_TOP_DEFAULT,
@@ -62,20 +64,14 @@ export interface SpendSource {
 	};
 	budgets: {
 		list(): Promise<
-			{
+			({
 				id: string;
 				scope: string;
 				unit: string;
 				window: string;
-				limit: number;
-				/** What the host measured (the enforcement's own basis). */
-				used: number;
-				/** What the agents' tools reported for runs that ended in the window. */
-				reported?: { value: number };
-				fraction: number;
 				windowStart: number;
 				windowResetsAt: number;
-			}[]
+			} & CountedBudget)[]
 		>;
 	};
 }
@@ -134,7 +130,8 @@ export async function readLedger(
 			accountKey: spendLedger.accountKey,
 			usd: sql<number>`COALESCE(SUM(${spendLedger.usd}), 0)`,
 			rows: sql<number>`count(*)`,
-			unpriced: sql<number>`SUM(CASE WHEN ${spendLedger.usd} IS NULL AND (COALESCE(${spendLedger.tokensIn}, 0) + COALESCE(${spendLedger.tokensOut}, 0)) > 0 THEN 1 ELSE 0 END)`,
+			// Slot time has no price and is not tokens: not an "unpriced" row.
+			unpriced: sql<number>`SUM(CASE WHEN ${spendLedger.source} != 'host_slot_time' AND ${spendLedger.usd} IS NULL AND (COALESCE(${spendLedger.tokensIn}, 0) + COALESCE(${spendLedger.tokensOut}, 0)) > 0 THEN 1 ELSE 0 END)`,
 		})
 		.from(spendLedger)
 		.where(where)
@@ -250,12 +247,10 @@ export async function collectSpend(
 				unit: b.unit,
 				window: b.window,
 				limitUsd: b.limit,
-				...(({ hostUsd, reportedUsd, totalUsd, fraction }) => ({
-					hostUsd,
-					reportedUsd,
-					usedUsd: totalUsd,
-					fraction,
-				}))(countedUsd(b)),
+				...(({ totalUsd, ...parts }) => ({ ...parts, usedUsd: totalUsd }))(
+					countedUsd(b),
+				),
+				pauses: b.pauses ?? 0,
 				windowStart: b.windowStart,
 				resetsAt: b.windowResetsAt,
 			});
@@ -287,6 +282,12 @@ export async function collectSpend(
 		titles,
 		running,
 		budgets,
+		// A machine budget's pause is each desk's own, so every desk's are counted.
+		pauses: parts.reduce(
+			(n, p) => n + p.budgetRows.reduce((m, b) => m + (b.pauses ?? 0), 0),
+			0,
+		),
+		holds: holdsOf(parts.flatMap((p) => p.budgetRows)),
 		top,
 		projects:
 			scope === "room"

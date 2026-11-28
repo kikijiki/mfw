@@ -11,7 +11,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { AgentHost, type AgentTmuxRunner } from "../src/agent-host.ts";
+import type { AgentTmuxRunner } from "../src/agent-host.ts";
 import { ensureRunDirLayout } from "../src/containment/run-dir.ts";
 import { git } from "../src/git.ts";
 import {
@@ -23,6 +23,7 @@ import {
 	createRoleClone,
 	sweepRoleClones,
 } from "../src/run-workspace/role-clone.ts";
+import { PermittedAgentHost } from "./support/launch-permit.ts";
 
 /**
  * Security review P7, m5: `ro-*` role clones were never swept after a crash, or
@@ -222,7 +223,7 @@ describe("a launch that throws after creating its clone", () => {
 			}) as never;
 		const control = join(root, "control");
 		mkdirSync(control, { mode: 0o700 });
-		const host = new AgentHost(undefined, {
+		const host = new PermittedAgentHost(undefined, {
 			tmuxRunner: failing,
 			controlRoot: control,
 			sandbox: { bwrapAvailable: async () => true },

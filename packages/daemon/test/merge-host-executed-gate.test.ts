@@ -23,6 +23,11 @@ import {
 } from "../src/merge-gate.ts";
 import { type MergeJobView, MergeQueue } from "../src/merge-queue.ts";
 import { MFW_EXCLUDE, makeTasks } from "./fixtures/board.ts";
+import {
+	claimedByTheMergingRun,
+	noProjectChecks,
+	ONE_CHECK,
+} from "./fixtures/merge-approval.ts";
 
 interface Gate {
 	root: string;
@@ -32,8 +37,8 @@ interface Gate {
 	parked: MergeJobView[];
 	bare: string;
 	branchRun(name: string, files: Record<string, string>): Promise<string>;
-	enqueue(runId: string, branch: string): Promise<void>;
-	enqueueApproved(runId: string, branch: string): Promise<void>;
+	enqueue(runId: string, branch: string): Promise<unknown>;
+	enqueueApproved(runId: string, branch: string): Promise<unknown>;
 	cards(): Promise<(typeof brainActions.$inferSelect)[]>;
 	card(): Promise<typeof brainActions.$inferSelect | undefined>;
 	decide(actionId: string, approved: boolean): Promise<boolean>;
@@ -64,6 +69,8 @@ async function gate(
 	const parked: MergeJobView[] = [];
 	const queue = new MergeQueue({
 		handle,
+		approvalTask: claimedByTheMergingRun(handle, () => ONE_CHECK),
+		checkPolicy: noProjectChecks,
 		bus: new EventBus(),
 		projectRoot: root,
 		log: silentLogger(),
@@ -71,7 +78,6 @@ async function gate(
 			? { envProtectedPaths: () => opts.envProtected ?? [] }
 			: {}),
 		reverify: async () => ({ passed: true }),
-		hasChecks: async () => true,
 		onMerged: async (_job, sha) => {
 			merged.push(sha);
 		},

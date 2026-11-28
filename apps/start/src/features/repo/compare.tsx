@@ -8,6 +8,7 @@ import { ErrorState } from "../../components/ErrorState";
 import { LoadingRows } from "../../components/Loading";
 import { Chip, Panel } from "../../components/Page";
 import { useGo } from "../../lib/nav";
+import { shown } from "../../lib/shownData";
 import { useTRPC } from "../../lib/trpc";
 import { href } from "../../routes";
 import { CommitList, CompareSummary } from "./commits";
@@ -79,12 +80,12 @@ export function CompareResult({
 			) : null}
 			<Panel
 				pad={false}
-				title={`${c.commits.length}${c.commitsTruncated ? "+" : ""} commit${c.commits.length === 1 ? "" : "s"} on ${b} not on ${a}`}
+				title={`${c.commits.length}${c.commitsTruncated ? "+" : ""} commit${c.commits.length === 1 ? "" : "s"} on ${shown(b)} not on ${shown(a)}`}
 			>
 				{c.commits.length === 0 ? (
 					<Empty
 						title="Nothing to merge."
-						description={`Every commit of ${b} is already on ${a}.`}
+						description={`Every commit of ${shown(b)} is already on ${shown(a)}.`}
 					/>
 				) : (
 					<CommitList

@@ -1,4 +1,5 @@
 import { ABOUT_MAX_CHARS, isAboutRef, parseAboutRef } from "@mfw/core/node-ref";
+import { actorOf } from "@mfw/daemon/auth/actor";
 import { HeldCardError } from "@mfw/daemon/brain-runtime/actions";
 import type { ChatErrorCode } from "@mfw/daemon/brain-runtime/chat-thread";
 import type { DirectionErrorCode } from "@mfw/daemon/brain-runtime/directions";
@@ -168,10 +169,15 @@ export const brainRouter = createTRPCRouter({
 			z.object({
 				decisionId: z.number().int().positive(),
 				reason: z.string().trim().min(1).max(2000),
+				/** The owner's "Run anyway", when the override starts a run. */
+				overBudget: z.literal(true).optional(),
 			}),
 		)
 		.mutation(({ ctx, input }) =>
-			ctx.svc.brainRuntime.human.override(input.decisionId, input.reason),
+			ctx.svc.brainRuntime.human.override(input.decisionId, input.reason, {
+				by: actorOf(ctx.principal),
+				...(input.overBudget ? { overBudget: true } : {}),
+			}),
 		),
 
 	/**
@@ -195,6 +201,7 @@ export const brainRouter = createTRPCRouter({
 		)
 		.mutation(({ ctx, input }) =>
 			ctx.svc.brainRuntime.human.message({
+				by: actorOf(ctx.principal),
 				text: input.text,
 				...(input.about ? { about: input.about } : {}),
 			}),
@@ -306,6 +313,7 @@ export const brainRouter = createTRPCRouter({
 		.mutation(async ({ ctx, input }) => {
 			try {
 				return await ctx.svc.brainRuntime.actions.resolveHeld({
+					by: actorOf(ctx.principal),
 					actionId: input.actionId,
 					approve: input.approve,
 					...(input.reason ? { reason: input.reason } : {}),

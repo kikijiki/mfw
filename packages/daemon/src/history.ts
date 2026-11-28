@@ -1,4 +1,6 @@
 import type { StoredEvent } from "@mfw/db/eventlog";
+import { branchPhrase } from "./lead/plain-errors.ts";
+import { cancelSentence, isCancelCause } from "./merge-approval.ts";
 
 /** HISTORY digest ("what happened while I was away"): folds the audit stream into a few sentences and drops routine churn. */
 
@@ -8,6 +10,8 @@ export const NOISE: ReadonlySet<string> = new Set([
 	"task.claimed",
 	"task.claim_released",
 	"task.edited",
+	// A waiting merge job changing state: its end is told, its steps are not.
+	"merge.progress",
 	"resource.locked",
 	"resource.released",
 	// Sampled every 30 s per live run (U2-05): a heartbeat, not an event.
@@ -24,7 +28,9 @@ interface DigestEntry {
 		| "created"
 		| "clarify"
 		| "main_red"
-		| "rate_limited";
+		| "rate_limited"
+		| "landing_cancelled"
+		| "moved_while_landing";
 	count: number;
 	taskIds: string[];
 	detail?: string;
@@ -96,12 +102,24 @@ export function classifyEvent(e: {
 		to?: string;
 		reason?: string;
 		note?: string;
+		cause?: unknown;
 	};
 	switch (e.type) {
 		case "task.created":
 			return { kind: "created", ...(taskId ? { taskId } : {}) };
 		case "merge.completed":
 			return { kind: "merged", ...(taskId ? { taskId } : {}) };
+		case "merge.cancelled":
+			return {
+				kind: "landing_cancelled",
+				...(taskId ? { taskId } : {}),
+				// From the cause code: the recorded sentence is never read back.
+				...(isCancelCause(payload.cause)
+					? { detail: cancelSentence(payload.cause) }
+					: {}),
+			};
+		case "merge.moved_while_landing":
+			return { kind: "moved_while_landing", ...(taskId ? { taskId } : {}) };
 		case "main.red":
 			return { kind: "main_red", detail: "merges are paused" };
 		case "rate_limit.hit":
@@ -140,7 +158,7 @@ export function buildDigest(
 	/** Each task's current board status, or undefined if deleted. Optional to keep this pure; omitted means history only. */
 	currentStatus?: (taskId: string) => string | undefined,
 	/** `now` extends the histogram to the present, so a bucket click past the last event is live. */
-	opts: { now?: number; buckets?: number } = {},
+	opts: { now?: number; buckets?: number; branch?: string } = {},
 ): Digest {
 	const buckets = new Map<DigestEntry["kind"], DigestEntry>();
 	const add = (kind: DigestEntry["kind"], taskId?: string, detail?: string) => {
@@ -168,7 +186,7 @@ export function buildDigest(
 		project,
 		sinceSeq,
 		latestSeq,
-		summary: summarize(entries),
+		summary: summarize(entries, opts.branch),
 		entries,
 		needsAttention,
 		histogram: histogramOf(events, opts.now, opts.buckets ?? HISTOGRAM_BUCKETS),
@@ -240,13 +258,20 @@ const PHRASE: Record<DigestEntry["kind"], (n: number) => string> = {
 	failed: (n) => `${n} run${n === 1 ? "" : "s"} failed`,
 	created: (n) => `${n} task${n === 1 ? "" : "s"} created`,
 	clarify: (n) => `${n} question${n === 1 ? "" : "s"} raised`,
-	main_red: () => "main went red",
+	// The branch is named in front of it.
+	main_red: () => " went red",
 	rate_limited: () => "dispatch was rate-limited",
+	landing_cancelled: (n) => `${n} landing${n === 1 ? "" : "s"} cancelled`,
+	moved_while_landing: (n) =>
+		`${n} task${n === 1 ? "" : "s"} moved while landing`,
 };
 
-function summarize(entries: DigestEntry[]): string {
+function summarize(entries: DigestEntry[], branch: unknown): string {
 	if (entries.length === 0) return "Nothing happened.";
-	const parts = entries.slice(0, 4).map((e) => PHRASE[e.kind](e.count));
+	const parts = entries.slice(0, 4).map((e) => {
+		const phrase = PHRASE[e.kind](e.count);
+		return e.kind === "main_red" ? `${branchPhrase(branch)}${phrase}` : phrase;
+	});
 	const rest = entries.length - parts.length;
 	const tail =
 		rest > 0

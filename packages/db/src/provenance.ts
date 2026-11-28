@@ -42,8 +42,9 @@ export const RUN_FACT_PROVENANCE = {
 } as const satisfies Record<string, readonly FactProvenance[]>;
 
 /**
- * Where each spend source comes from. Figures a run reports about itself are
- * shown, and never count toward a hard budget stop.
+ * Where each spend source comes from. Figures a run reports about itself count
+ * toward a spending cap only up to that run's share, never lower what the host
+ * measured, and reaching a cap pauses and asks (`daemon/src/spend-count.ts`).
  */
 export const SPEND_SOURCE_PROVENANCE = {
 	run_usage: "sandbox-reported",

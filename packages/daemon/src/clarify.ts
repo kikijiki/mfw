@@ -3,7 +3,13 @@ import { appendEvent, type EventBus } from "@mfw/db/eventlog";
 import { ulid } from "@mfw/db/ids";
 import { clarifications } from "@mfw/db/schema";
 import { and, desc, eq, isNull } from "drizzle-orm";
+import { type Actor, requireOwner } from "./auth/actor.ts";
 import type { Logger } from "./log.ts";
+import {
+	isSpendRefusal,
+	OverBudgetError,
+	type StartedBy,
+} from "./spend-gate.ts";
 
 /**
  * The clarify gate: questions a planner, an importer or a task run raised,
@@ -47,8 +53,19 @@ export interface AnswerResult {
 	continuation:
 		| { status: "not_requested" }
 		| { status: "started"; runId: string }
-		| { status: "failed"; message: string };
+		| {
+				status: "failed";
+				/**
+				 * `over_budget`: the owner's re-plan needs their confirmation (the
+				 * same answer with `overBudget` starts it). `spending_limit`: a limit
+				 * a confirmation cannot pass.
+				 */
+				reason: ContinuationFailure;
+				message: string;
+		  };
 }
+
+type ContinuationFailure = "over_budget" | "spending_limit" | "launch";
 
 /** Start a fresh plan run informed by what the human just answered. */
 export type ReplanFn = (input: {
@@ -56,6 +73,8 @@ export type ReplanFn = (input: {
 	answers: { question: string; answer: string }[];
 	sourceRunId: string;
 	continuationRunId: string;
+	/** Who asked: the owner's answer starts as the owner's run. */
+	who: StartedBy;
 }) => Promise<{ runId: string }>;
 
 /** The clarification kind a task run's own question is recorded under. */
@@ -132,8 +151,20 @@ export class ClarifyService {
 	async answer(
 		runId: string,
 		answers: AnswerInput[],
-		opts: { continuePlanning?: boolean; by?: "brain" | "human" } = {},
+		opts: {
+			continuePlanning?: boolean;
+			/**
+			 * The caller's actor (`actorOf`), or `brain` for the lead's
+			 * `answer_question`. Only the owner's answer re-plans as the owner's
+			 * start; there is no default.
+			 */
+			by: Actor | "brain";
+			/** The owner's "Run anyway". */
+			overBudget?: boolean;
+		},
 	): Promise<AnswerResult> {
+		// A person's answer is the owner's alone; refused before it is stored.
+		const owner = opts.by === "brain" ? null : requireOwner(opts.by);
 		const current = await this.get(runId);
 		if (!current) throw new NotFoundError(`unknown clarification ${runId}`);
 		if (current.resolvedAt) {
@@ -214,6 +245,12 @@ export class ClarifyService {
 				current.goal,
 				answered,
 				continuationRunId,
+				owner
+					? {
+							by: owner,
+							...(opts.overBudget ? { overBudget: true } : {}),
+						}
+					: {},
 			);
 		} else {
 			if (current.continuationRunId && !sameItems(items, current.items)) {
@@ -247,7 +284,7 @@ export class ClarifyService {
 					runId,
 					payload: {
 						answered: true,
-						...(opts.by ? { by: opts.by } : {}),
+						by: owner ? "human" : "brain",
 					},
 				});
 			}
@@ -262,6 +299,7 @@ export class ClarifyService {
 		goal: string | null,
 		answers: { question: string; answer: string }[],
 		continuationRunId: string,
+		who: StartedBy,
 	): Promise<AnswerResult["continuation"]> {
 		const active = this.continuationFlights.get(runId);
 		if (active) return active;
@@ -271,6 +309,7 @@ export class ClarifyService {
 			goal,
 			answers,
 			continuationRunId,
+			who,
 		);
 		this.continuationFlights.set(runId, flight);
 		try {
@@ -287,6 +326,7 @@ export class ClarifyService {
 		goal: string | null,
 		answers: { question: string; answer: string }[],
 		continuationRunId: string,
+		who: StartedBy,
 		allowTerminalRetry = true,
 	): Promise<AnswerResult["continuation"]> {
 		const start =
@@ -297,6 +337,7 @@ export class ClarifyService {
 							answers,
 							sourceRunId: runId,
 							continuationRunId: id,
+							who,
 						})
 				: null;
 		if (!start) return { status: "not_requested" };
@@ -366,6 +407,7 @@ export class ClarifyService {
 							goal,
 							answers,
 							claimed.continuationRunId,
+							who,
 							false,
 						);
 					}
@@ -373,6 +415,12 @@ export class ClarifyService {
 			}
 			return {
 				status: "failed",
+				reason:
+					e instanceof OverBudgetError
+						? "over_budget"
+						: isSpendRefusal(e)
+							? "spending_limit"
+							: "launch",
 				message: e instanceof Error ? e.message : String(e),
 			};
 		}

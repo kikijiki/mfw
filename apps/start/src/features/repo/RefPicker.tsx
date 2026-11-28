@@ -1,4 +1,5 @@
 import { TipSelect } from "~/components/ui/tooltip";
+import { shown } from "../../lib/shownData";
 import type { RouterOutputs } from "../../lib/trpc";
 import { shortRef } from "./repoModel";
 
@@ -45,25 +46,31 @@ export function RefPicker({
 				color: "var(--mfw-fg)",
 				fontSize: "var(--mfw-text-xs)",
 			}}
-			value={value ?? ""}
-			onChange={(e) => onChange(e.target.value || undefined)}
+			// A ref is a key: it travels encoded, so its exact bytes come back
+			// and nothing unseen reaches the page.
+			value={encodeURIComponent(value ?? "")}
+			onChange={(e) =>
+				onChange(decodeURIComponent(e.target.value) || undefined)
+			}
 		>
 			{emptyLabel ? <option value="">{emptyLabel}</option> : null}
 			{value && !known.has(value) ? (
-				<option value={value}>{shortRef(value)}</option>
+				<option value={encodeURIComponent(value)}>
+					{shown(shortRef(value))}
+				</option>
 			) : null}
 			<optgroup label="Local branches">
 				{locals.map((b) => (
-					<option key={`l:${b.name}`} value={b.name}>
-						{shortRef(b.name)}
+					<option key={`l:${b.name}`} value={encodeURIComponent(b.name)}>
+						{shown(shortRef(b.name))}
 					</option>
 				))}
 			</optgroup>
 			{includeRemotes && remotes.length > 0 ? (
 				<optgroup label="Remote branches">
 					{remotes.map((b) => (
-						<option key={`r:${b.name}`} value={b.name}>
-							{b.name}
+						<option key={`r:${b.name}`} value={encodeURIComponent(b.name)}>
+							{shown(b.name)}
 						</option>
 					))}
 				</optgroup>
@@ -71,8 +78,8 @@ export function RefPicker({
 			{includeTags && refs && refs.tags.length > 0 ? (
 				<optgroup label="Tags">
 					{refs.tags.map((t) => (
-						<option key={`t:${t.name}`} value={t.name}>
-							{t.name}
+						<option key={`t:${t.name}`} value={encodeURIComponent(t.name)}>
+							{shown(t.name)}
 						</option>
 					))}
 				</optgroup>

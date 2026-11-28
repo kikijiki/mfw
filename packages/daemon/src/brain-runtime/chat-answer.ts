@@ -24,8 +24,7 @@ import { isEveryday } from "./everyday-words.ts";
  *      - a title under six letters, or of up to five everyday words
  *        (`everyday-words.ts`), only when it comes back whole: anything looser
  *        would frame the lead's ordinary talk about the work. Capitals,
- *        spacing and punctuation make no difference, except to an everyday
- *        title of one or two words, which must keep its own capitals;
+ *        spacing and punctuation make no difference;
  *      - any other title, whole or in part: six letters or more in one unbroken
  *        piece, in any case, spacing or punctuation, holding a word that is not
  *        everyday, or four words;
@@ -33,9 +32,10 @@ import { isEveryday } from "./everyday-words.ts";
  *    the longest one that fits.
  *
  * What this cannot see: a title the model reworded or translated, or spelled
- * with look-alike letters; an everyday title of one or two words in other
- * capitals; a short run of everyday words out of a longer title. Those words are the model's, marked as
- * its read, with no quote mark around them.
+ * with look-alike letters; a short run of everyday words out of a longer title;
+ * the label of a run the answer does not cite (only cited runs' labels are
+ * looked for: `chat.ts` `shape`).
+ * Those words are the model's, marked as its read, with no quote mark around them.
  */
 
 /** Words someone else wrote that an answer might repeat. */
@@ -55,8 +55,6 @@ export const MIN_WORDS_ECHO = 12;
 const MIN_SHORT_TITLE = 2;
 /** The most words an everyday title has. */
 const EVERYDAY_WORDS = 5;
-/** From so many words an everyday title is found in any capitals: it is no longer a passing phrase. */
-const ANY_CASE_WORDS = 3;
 /** So many words in one piece say something, everyday or not. */
 const TELLING_WORDS = 4;
 /** This much of a title from its start names it, short of the whole. */
@@ -115,10 +113,8 @@ function formsOf(raw: string): {
 interface Sought {
 	/** Its letters, as the host holds it and as a clipped read showed it. */
 	forms: string[][];
-	/** An everyday or very short title, as its words in their own capitals: looked for whole, and no other way. */
+	/** An everyday or very short title, as its words: looked for whole, and no other way. */
 	exact: string[] | null;
-	/** Whether that whole title counts in any capitals, spacing and punctuation. */
-	anyCase: boolean;
 	/** The fewest letters of a stretch of it that count. */
 	need: number;
 	ref?: string;
@@ -136,7 +132,6 @@ function sought(source: Echoable): Sought {
 	return {
 		forms,
 		exact: everyday && letters >= MIN_SHORT_TITLE ? words : null,
-		anyCase: letters < MIN_TITLE_ECHO || words.length >= ANY_CASE_WORDS,
 		// A sentence long enough on the screen but short of letters (mostly marks) counts as a whole.
 		need: drawn >= min ? Math.min(min, Math.max(MIN_TITLE_ECHO, letters)) : min,
 		...(source.ref ? { ref: source.ref } : {}),
@@ -174,16 +169,17 @@ interface Match {
 
 /**
  * Everyday and short titles, whole, from the start of a word of the answer to
- * the end of one: the same words in the same capitals, or, where capitals make
- * no difference, the same letters however they are spaced and punctuated.
+ * the end of one: the same letters, in any capitals, however they are spaced and
+ * punctuated.
  */
 function wholeTitles(
 	plain: string,
 	words: readonly Range[],
 	list: readonly Sought[],
 ): Match[] {
-	const said = words.map((w) => plain.slice(w.start, w.end));
-	const folded = said.map((w) => lettersOf(w).chars.join(""));
+	const folded = words.map((w) =>
+		lettersOf(plain.slice(w.start, w.end)).chars.join(""),
+	);
 	const out: Match[] = [];
 	for (const source of list) {
 		const title = source.exact;
@@ -191,10 +187,6 @@ function wholeTitles(
 		const letters = lettersOf(title.join(" ")).chars.join("");
 		/** The last word of the answer the title reaches from word `i`, or -1. */
 		const endsAt = (i: number): number => {
-			if (!source.anyCase)
-				return title.every((w, n) => said[i + n] === w)
-					? i + title.length - 1
-					: -1;
 			let read = "";
 			for (let j = i; j < folded.length; j++) {
 				read += folded[j];
@@ -203,7 +195,7 @@ function wholeTitles(
 			}
 			return -1;
 		};
-		for (let i = 0; i < said.length; i++) {
+		for (let i = 0; i < folded.length; i++) {
 			const last = endsAt(i);
 			if (last < 0) continue;
 			out.push({

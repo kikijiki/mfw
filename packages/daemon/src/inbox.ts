@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { basename } from "node:path";
 import type { ProjectDbHandle } from "@mfw/db/client";
 import {
 	brainActions,
@@ -15,11 +16,14 @@ import { and, desc, eq, gte, inArray, isNull, like, ne } from "drizzle-orm";
 import { readActBreaker } from "./brain-runtime/act-breaker.ts";
 import { readAwaiting } from "./brain-runtime/awaiting.ts";
 import { decisionCardId } from "./brain-runtime/decision-rights.ts";
-import { guardText, HostEvidence } from "./claims.ts";
+import { holdsSomething, type SpendPause } from "./budgets.ts";
+import { planOf } from "./checks-baseline.ts";
+import { HostEvidence } from "./claims.ts";
 import { loadHostEvidence } from "./claims-evidence.ts";
 import { TASK_QUESTION_KIND } from "./clarify.ts";
 import { describeEnvCard, ENV_ALLOW_TOOL } from "./containment/dev-env-card.ts";
 import { EGRESS_BREACH_KEY_PREFIX } from "./egress-ledger.ts";
+import { revealHidden } from "./landing-checks.ts";
 import {
 	type CardFacts,
 	DEFERRABLE_KINDS,
@@ -27,14 +31,24 @@ import {
 	describeCard,
 	type HeldCall,
 } from "./lead/cards.ts";
+import type { HostTemplate } from "./lead/host-text.ts";
 import { isWaiting } from "./lead/note-order.ts";
-import { ESCALATE_AFTER_SWEEPS } from "./maintenance.ts";
+import { branchPhrase } from "./lead/plain-errors.ts";
+import { cap, sanitizeData, sanitizeLabel } from "./lead/quote-data.ts";
+import { spendPauseDetail } from "./lead/spend-pause-card.ts";
+import { ESCALATE_AFTER_SWEEPS, readUnmet } from "./maintenance.ts";
 import {
 	DEPENDENCY_CHANGES_KEY,
 	HOST_MERGE_TOOL,
 	readDependencyChanges,
 } from "./merge-gate.ts";
-import { PUSH_REFUSED_KEY } from "./merge-queue.ts";
+import {
+	CHECKS_KEPT_KEY,
+	type ProjectChecksView,
+	PUSH_REFUSED_KEY,
+} from "./merge-queue.ts";
+import { introduced, leadMessage, said } from "./outward.ts";
+import { checkLines, projectChecksSentence } from "./run-checks.ts";
 import type { TaskRow, TaskService } from "./task-service.ts";
 
 /**
@@ -63,7 +77,7 @@ export type InboxKind =
 	| "needs_answer"
 	| "approval_pending"
 	| "stalled"
-	/** A resource budget is exhausted: tasks that depend on it are held (`budgets.ts`). */
+	/** A spending pause waits for the owner (`budgets.ts`): runs or new work are held on it. */
 	| "budget"
 	/** A provider login failed (`auth-failure.ts`): that provider is held fleet-wide until a person logs in again. */
 	| "auth_hold"
@@ -77,6 +91,19 @@ export type InboxKind =
 	| "brain_breaker"
 	/** The egress proxy stopped a run at its upload budget: possible exfiltration. */
 	| "egress_budget"
+	/** The project's saved checks are not accepted, or merges wait on the
+	 *  owner's one answer about them. */
+	| "project_checks"
+	/** A landing ran a task's accepted check that someone had taken off it, and
+	 *  it passed: nothing waits. */
+	| "checks_kept"
+	/** A check the integration branch has never passed fails there. No landed
+	 *  task is responsible, and nothing is paused. */
+	| "new_check_failing"
+	/** The project checks only that something changed: said once, to read. */
+	| "default_check"
+	/** A task's card is there and cannot be read: it is on no list. */
+	| "unreadable_card"
 	/** A merge changed dependency files without a card: notify-after, nothing to do. */
 	| "dependency_change";
 
@@ -134,7 +161,17 @@ export interface InboxItem {
 	heldRank?: number;
 	/** The plain-language form of this note, built from host facts (`lead/cards.ts`). */
 	card?: DecisionCard;
+	/** The branch a note about landing is about, from the job or the project's settings: data. */
+	onBranch?: string;
+	/** Set on the fields mfw's own template wrote: only the data in them is guarded. */
+	hostText?: HostTemplate;
 }
+
+type KeptNote = {
+	taskId: string;
+	at: number;
+	lines: { value: string }[];
+};
 
 /** What a collector builds: the item before `ref`, `attention` and `card` are derived, plus the facts its card reads. */
 type Collected = Omit<InboxItem, "ref" | "attention" | "card"> & {
@@ -221,10 +258,21 @@ const SEVERITY: Record<InboxKind, InboxSeverity> = {
 	brain_decision: "attention",
 	// The brain can read but not act until this closes.
 	brain_breaker: "critical",
+	project_checks: "attention",
+	unreadable_card: "attention",
+	checks_kept: "info",
+	new_check_failing: "attention",
+	default_check: "info",
 };
 
 /** Only an answer clears this: a dismissal changes nothing about it. */
-const UNDISMISSABLE: ReadonlySet<InboxKind> = new Set(["brain_breaker"]);
+const UNDISMISSABLE: ReadonlySet<InboxKind> = new Set([
+	"brain_breaker",
+	"project_checks",
+	"unreadable_card",
+	// Only an answer ends a spending pause: what it covers stays held.
+	"budget",
+]);
 
 /**
  * The row a "Not now" leaves. It names the note AND what the note was asking,
@@ -250,6 +298,8 @@ export class InboxService {
 		private readonly deps: {
 			handle: ProjectDbHandle;
 			project: string;
+			/** The branch the project's work lands on, for the notes that name it. */
+			integrationBranch?: string;
 			tasks: TaskService;
 			/** Triggers that disarmed themselves. Narrow read, not the whole `TriggerService`, to avoid a definition scan. */
 			triggers?: {
@@ -272,21 +322,14 @@ export class InboxService {
 			/** Tasks already queued or mid-merge; not re-offered for review. Scan-free like `triggers`. */
 			mergeQueue?: {
 				activeByTask(): Promise<{ taskId: string }[]>;
+				/** The sentence of a review held because its checks changed. */
+				changedChecksNotice?(taskId: string): Promise<string | null>;
+				/** The project's checks against what the owner accepted. */
+				projectChecks?(): Promise<ProjectChecksView>;
 			};
-			/** Exhausted budgets (agent, resource, brain), one item per (key, window). */
+			/** Spending pauses that wait for the owner, one item each (`budgets.ts`). */
 			budgets?: {
-				exhaustedForInbox(): Promise<
-					{
-						id: string;
-						key: string;
-						kind: "resource" | "brain";
-						used: number;
-						limit: number;
-						unit: "usd" | "tokens" | "slot_hours";
-						resetsAt: number;
-						ts: number;
-					}[]
-				>;
+				pausesForInbox(): Promise<SpendPause[]>;
 			};
 			/** Providers held for a failed login (`ProviderHoldStore` entries with reason `auth`). */
 			authHolds?: () => Promise<
@@ -306,6 +349,24 @@ export class InboxService {
 			};
 		},
 	) {}
+
+	/** Landings that ran a task check no longer on its card, in the last week. */
+	private async keptChecks(): Promise<KeptNote[]> {
+		const rows = await this.deps.handle.db
+			.select()
+			.from(engineKv)
+			.where(like(engineKv.key, `${CHECKS_KEPT_KEY}%`));
+		const since = Date.now() - BRAIN_NOTICE_DAYS * 86_400_000;
+		return rows.flatMap((row) => {
+			const v = row.value as Partial<KeptNote> | null;
+			return typeof v?.taskId === "string" &&
+				typeof v.at === "number" &&
+				v.at >= since &&
+				Array.isArray(v.lines)
+				? [v as KeptNote]
+				: [];
+		});
+	}
 
 	/** Everything needing attention in this project, newest-and-worst first. */
 	async list(): Promise<InboxItem[]> {
@@ -416,34 +477,27 @@ export class InboxService {
 			});
 		}
 
-		for (const b of (await this.deps.budgets?.exhaustedForInbox()) ?? []) {
-			const amount = (n: number) =>
-				b.unit === "usd"
-					? `$${n.toFixed(2)}`
-					: b.unit === "slot_hours"
-						? `${n.toFixed(1)} slot-hours`
-						: `${Math.round(n)} tokens`;
+		for (const pause of (await this.deps.budgets?.pausesForInbox()) ?? []) {
+			const task = pause.taskId
+				? await this.deps.tasks.get(pause.taskId).catch(() => null)
+				: null;
 			items.push({
-				id: b.id,
+				id: pause.id,
 				project,
 				kind: "budget",
-				severity: "attention",
-				title: `budget exhausted: ${b.key}`,
-				detail: `${amount(b.used)} of ${amount(b.limit)} spent; ${
-					b.kind === "brain"
-						? "the project brain is paused (no turns)"
-						: `tasks that depend on ${b.key} are held`
-				} until ${new Date(b.resetsAt).toISOString()} or the limit is raised`,
-				fix: "Raise the budget in Settings → Budgets, or wait for the window to reset.",
+				// A finished run with nothing left to hold is only for reading.
+				severity: holdsSomething(pause) ? "attention" : "info",
+				title: "paused at a spending limit",
+				detail: spendPauseDetail(pause),
+				fix: "Answer on the note: raise the limit, continue once, or stop.",
+				...(pause.taskId ? { taskId: pause.taskId } : {}),
+				...(pause.runId ? { runId: pause.runId } : {}),
 				cardFacts: {
-					kind: "budget",
-					scope: b.kind,
-					used: b.used,
-					limit: b.limit,
-					unit: b.unit,
-					resetsAt: b.resetsAt,
+					kind: "spend_pause",
+					pause,
+					taskTitle: task?.title ?? null,
 				},
-				ts: b.ts,
+				ts: pause.at,
 			});
 		}
 
@@ -500,7 +554,8 @@ export class InboxService {
 				project,
 				kind: "main_red",
 				severity: main.severity,
-				title: v.escalated ? "main is red: repair has stalled" : "main is red",
+				title: `${branchPhrase(this.deps.integrationBranch)} is red${v.escalated ? ": repair has stalled" : ""}`,
+				onBranch: this.deps.integrationBranch,
 				detail: main.detail,
 				taskId: v.causeTaskId,
 				cardFacts: { kind: "main_red", escalated: v.escalated === true },
@@ -526,6 +581,96 @@ export class InboxService {
 				title: `push refused: ${v.branch ?? "integration branch"}`,
 				detail: v.reason ?? "the push was refused",
 				ts: v.at ?? Date.now(),
+			});
+		}
+
+		const checks = await this.deps.mergeQueue?.projectChecks?.();
+		// Unaccepted checks, or merges waiting on the project: one answer covers
+		// every task, so it is one note.
+		if (checks && (checks.state !== "accepted" || checks.waiting > 0)) {
+			items.push({
+				id: `project_checks:${project}`,
+				project,
+				kind: "project_checks",
+				// With nothing waiting, the fleet moves on: the accepted checks run
+				// beside the saved ones.
+				severity: checks.waiting > 0 ? "critical" : SEVERITY.project_checks,
+				title:
+					checks.state === "accepted"
+						? `merges wait on the project checks of ${project}`
+						: `Project checks changed: this affects every task in ${project}`,
+				detail: projectChecksSentence(checks),
+				cardFacts: {
+					kind: "project_checks",
+					state: checks.state,
+					waiting: checks.waiting,
+				},
+				// Stable while the same checks are saved.
+				ts: 0,
+			});
+		}
+
+		// Said once for the project: its id never changes, so one dismissal stays.
+		if (checks?.onlyDefault) {
+			items.push({
+				id: `default_check:${project}`,
+				project,
+				kind: "default_check",
+				severity: SEVERITY.default_check,
+				title: "Only “something changed” is checked",
+				detail: "",
+				ts: 0,
+			});
+		}
+
+		// Checks the branch has never passed: one note, whatever their number.
+		const unmet = await readUnmet(db);
+		if (unmet) {
+			items.push({
+				id: `new_check_failing:${project}:${createHash("sha256").update(unmet.keys.join("\n")).digest("hex").slice(0, 16)}`,
+				project,
+				kind: "new_check_failing",
+				severity: SEVERITY.new_check_failing,
+				title: `a new check does not pass on ${branchPhrase(this.deps.integrationBranch)}`,
+				onBranch: this.deps.integrationBranch,
+				detail: checkLines({
+					plan: planOf(unmet.checks.map((c) => c.check)),
+					prefix: null,
+				})
+					.map((l) => sanitizeData(revealHidden(l.value), 200))
+					.join("\n"),
+				cardFacts: {
+					kind: "new_check_failing",
+					fixFiled: unmet.fixTaskId !== undefined,
+				},
+				ts: unmet.since,
+			});
+		}
+
+		for (const kept of await this.keptChecks()) {
+			items.push({
+				id: `checks_kept:${kept.taskId}:${kept.at}`,
+				project,
+				kind: "checks_kept",
+				severity: SEVERITY.checks_kept,
+				title: "a check you accepted was taken off a task, and still ran",
+				detail: kept.lines
+					.map((l) => sanitizeData(revealHidden(l.value), 200))
+					.join("\n"),
+				taskId: kept.taskId,
+				ts: kept.at,
+			});
+		}
+
+		for (const card of this.deps.tasks.unreadableCards?.() ?? []) {
+			items.push({
+				id: `unreadable_card:${project}:${card.id}`,
+				project,
+				kind: "unreadable_card",
+				severity: SEVERITY.unreadable_card,
+				title: "a task card cannot be read",
+				detail: basename(card.file),
+				ts: 0,
 			});
 		}
 
@@ -694,6 +839,7 @@ export class InboxService {
 				taskId: j.taskId ?? undefined,
 				runId: j.runId,
 				mergeJobId: j.id,
+				onBranch: j.targetBranch,
 				ts: j.updatedAt.getTime(),
 			});
 		}
@@ -706,14 +852,7 @@ export class InboxService {
 				kind: "trigger_disarmed",
 				severity: SEVERITY.trigger_disarmed,
 				title: `trigger disarmed: ${d.defId}`,
-				detail:
-					d.reason === "hash-drift"
-						? `its definition changed after ${d.armedBy} armed it; it will not fire until it is armed again`
-						: d.reason === "exec-pin-drift"
-							? `a file it executes no longer matches what ${d.armedBy} approved (${d.found ?? "unknown"}); nothing was run. Review the change and arm it again`
-							: d.reason === "re-arm-needed"
-								? `a merge or upgrade touched what it executes (${d.found ?? "unknown"}); it will not fire until it is reviewed and armed again`
-								: `disarmed automatically (${d.reason})`,
+				detail: disarmedDetail(d),
 				defId: d.defId,
 				ts: d.at,
 			});
@@ -745,6 +884,12 @@ export class InboxService {
 			// Blocked on its own run's question: the needs_answer item says so.
 			if (t.status === "blocked" && questionTasks.has(t.id)) continue;
 			const kind: InboxKind = t.status === "review" ? "review" : "blocked";
+			const changed =
+				kind === "review"
+					? await this.deps.mergeQueue
+							?.changedChecksNotice?.(t.id)
+							.catch(() => null)
+					: null;
 			items.push({
 				id: `${kind}:${t.id}`,
 				project,
@@ -754,7 +899,7 @@ export class InboxService {
 					kind === "review"
 						? `review ready: ${t.title}`
 						: `blocked: ${t.title}`,
-				detail: t.blockedReason ?? "",
+				detail: changed ?? t.blockedReason ?? "",
 				taskId: t.id,
 				ts: t.statusChangedAt.getTime(),
 			});
@@ -861,6 +1006,14 @@ export class InboxService {
 				project,
 				kind,
 				severity: SEVERITY[kind],
+				...(approval
+					? {
+							hostText: {
+								title: [r.label],
+								...(detail.approvalSummary === undefined ? { detail: [] } : {}),
+							},
+						}
+					: {}),
 				title: approval
 					? `approval needed: ${r.label}`
 					: detail.stallCause === "background"
@@ -935,6 +1088,9 @@ export class InboxService {
 					: r.state === "needs_review"
 						? `import needs approval: ${r.label}`
 						: `run failed: ${r.label}`,
+				...(r.state === "needs_review" && !pendingCleanup
+					? { hostText: { title: [r.label] } }
+					: {}),
 				detail: r.note ?? r.state,
 				cardFacts: {
 					kind: "failed_run",
@@ -983,7 +1139,7 @@ export class InboxService {
 				severity: SEVERITY.brain_stuck,
 				title: "the project brain is stuck",
 				detail: `${failed.consecutiveFailures} failed turns in a row${
-					lastTurn?.error ? `: ${lastTurn.error}` : ""
+					lastTurn?.error ? `: ${said(lastTurn.error)}` : ""
 				}. Retry it from the brain inspector. ${waiting} task${waiting === 1 ? "" : "s"} wait${waiting === 1 ? "s" : ""} on it (awaiting_brain); verified work keeps merging.`,
 				ts: (lastTurn?.endedAt ?? failed.createdAt).getTime(),
 			});
@@ -1018,9 +1174,14 @@ export class InboxService {
 				kind: "dependency_change",
 				severity: SEVERITY.dependency_change,
 				title: `dependencies changed: ${c.branch}`,
+				hostText: {
+					title: [c.branch],
+					detail: [c.target, c.paths.join(", ")],
+				},
 				detail: `Merged into ${c.target} (commit ${c.sha.slice(0, 12)}) without asking, because no install script or command changed: ${c.paths.join(", ")}.`,
 				...(c.taskId ? { taskId: c.taskId } : {}),
 				runId: c.runId,
+				onBranch: c.target,
 				ts: c.at,
 			});
 		}
@@ -1089,16 +1250,18 @@ export class InboxService {
 			const about = args.blocking?.[0]
 				? ({ kind: "task", id: args.blocking[0] } as const)
 				: null;
-			const guard = (text: string) =>
-				guardText(text, noticeEvidence, { author: "brain", subject: about })
-					.text;
+			const written = leadMessage(
+				{ title: args.title ?? "needs you", body: args.body ?? "" },
+				noticeEvidence,
+				about,
+			);
 			out.push({
 				id: `brain_notice:${n.id}`,
 				project,
 				kind: "brain_notice",
 				severity: SEVERITY.brain_notice,
-				title: `brain: ${guard(args.title ?? "needs you")}`,
-				detail: guard(args.body ?? ""),
+				title: `brain: ${introduced(written.title)}`,
+				detail: written.body,
 				...(args.blocking?.[0] ? { taskId: args.blocking[0] } : {}),
 				ts: n.createdAt.getTime(),
 			});
@@ -1162,6 +1325,29 @@ export class InboxService {
 }
 
 /**
+ * Why a trigger switched itself off. mfw's own words, but the note is guarded
+ * whole (it carries who armed it and what was found), so these words say what
+ * happened without a word the claim guard marks.
+ */
+export function disarmedDetail(d: {
+	reason: string;
+	armedBy?: string;
+	found?: string;
+}): string {
+	const found = d.found ?? "unknown";
+	switch (d.reason) {
+		case "hash-drift":
+			return `its definition changed after ${d.armedBy} armed it; it will not fire until it is armed again`;
+		case "exec-pin-drift":
+			return `a file it executes has changed since ${d.armedBy} armed it (${found}); nothing was run. Review the change and arm it again`;
+		case "re-arm-needed":
+			return `a merge or upgrade touched what it executes (${found}); it will not fire until it is reviewed and armed again`;
+		default:
+			return `disarmed automatically (${d.reason})`;
+	}
+}
+
+/**
  * A decision card's text. It shows the exact arguments, because they are what
  * will run, and labels the rationale as the brain's words: it may repeat
  * untrusted text.
@@ -1190,10 +1376,10 @@ export function describeHeld(row: {
 			: "This class of action is reserved for you.";
 	const publishes =
 		rights?.actionClass === "host_executed_merge"
-			? " Approving also lets this merge be pushed if push after merge is on."
+			? " A yes also lets this merge be pushed if push after merge is on."
 			: "";
 	const json = JSON.stringify(call);
-	const args = json.length > 1200 ? `${json.slice(0, 1200)}…` : json;
+	const args = cap(sanitizeLabel(json), 1200);
 	const taskId =
 		typeof call.taskId === "string"
 			? call.taskId
@@ -1202,9 +1388,10 @@ export function describeHeld(row: {
 				: undefined;
 	return {
 		title: `decide: ${row.tool} (${what})`,
-		detail: `${why}${publishes} Would run: ${args}${
+		// The call and the reason are the lead's own words, so they follow its line.
+		detail: `${why}${publishes} ${introduced(`Would run: ${args}`)}${
 			typeof rationale === "string" && rationale
-				? ` The brain's stated reason (unverified): ${rationale.slice(0, 400)}`
+				? ` The brain's stated reason (unverified): ${said(cap(rationale, 400), "lead")}`
 				: ""
 		}`,
 		...(taskId ? { taskId } : {}),
@@ -1223,10 +1410,10 @@ function describeHostMerge(args: Record<string, unknown>): {
 	const more = count > paths.length ? ` and ${count - paths.length} more` : "";
 	const commit = String(args.commit ?? "").slice(0, 12);
 	return {
-		title: `approve merge of host-executed files: ${String(args.branch)}`,
+		title: `your call: merge of host-executed files: ${String(args.branch)}`,
 		detail:
 			`Merging into ${String(args.target)} (commit ${commit}) changes files this machine later runs or loads: ${paths.join(", ")}${more}. ` +
-			`Nothing has landed. Approving lands exactly this content${
+			`Nothing has landed. A yes lands exactly this content${
 				args.pushes === true ? " and pushes it to the remote" : ""
 			}; if it changes, you are asked again. Declining hands the task back.`,
 		...(typeof args.taskId === "string" ? { taskId: args.taskId } : {}),
@@ -1260,6 +1447,11 @@ export const ATTENTION_BY_KIND: Record<InboxKind, AttentionClass> = {
 	brain_decision: "act",
 	brain_breaker: "act",
 	egress_budget: "act",
+	project_checks: "act",
+	unreadable_card: "act",
+	checks_kept: "know",
+	new_check_failing: "act",
+	default_check: "know",
 	// A run failed and was handled; read it, nothing to answer.
 	failed_run: "know",
 	followups: "know",

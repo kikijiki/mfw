@@ -27,6 +27,7 @@ import { StatusPill } from "../../components/StatusPill";
 import type { VirtualListHandle } from "../../desk/ui/VirtualList";
 import { VirtualList } from "../../desk/ui/VirtualList";
 import { useKeyBindings } from "../../lib/keyboard";
+import { shown } from "../../lib/shownData";
 import { humanizeError } from "../../lib/toast";
 import { useTRPC } from "../../lib/trpc";
 import { href } from "../../routes";
@@ -428,7 +429,7 @@ export function RunPage({
 									to={href.repoBranch(project, run.branch)}
 									title="Open this branch in the repo view"
 								>
-									<Mono value={run.branch} />
+									<Mono value={shown(run.branch)} />
 								</AppLink>
 							) : null}
 							<ScopeMeter sample={run.scopeSample} />

@@ -13,6 +13,7 @@ import {
 	sessionProvenance,
 } from "../src/brain-runtime/provenance.ts";
 import { type BrainUnit, brainUnit } from "./support/brain-unit.ts";
+import { OWNER } from "./support/owner.ts";
 
 let u: BrainUnit;
 afterEach(async () => {
@@ -197,6 +198,7 @@ describe("direction status", () => {
 		await finish(turn.runId);
 		expect((await list())[0]?.status).toBe("held");
 		await u.runtime.actions.resolveHeld({
+			by: OWNER,
 			actionId: held.actionId,
 			approve: false,
 		});

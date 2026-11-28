@@ -1,15 +1,61 @@
-import type { ProjectDbHandle } from "@mfw/db/client";
+import type { ProjectDbHandle, ProjectDbTx } from "@mfw/db/client";
 import { appendEvent, type EventBus } from "@mfw/db/eventlog";
 import { ulid } from "@mfw/db/ids";
 import {
 	brainActions,
 	engineKv,
+	groupIdOf,
 	type MergeJobState,
 	mergeJobs,
 	runs,
 } from "@mfw/db/schema";
-import { and, asc, eq, inArray, lt } from "drizzle-orm";
+import {
+	and,
+	asc,
+	desc,
+	eq,
+	gt,
+	inArray,
+	isNotNull,
+	like,
+	lt,
+	ne,
+	notInArray,
+	or,
+	type SQL,
+} from "drizzle-orm";
+import { type Actor, requireOwner } from "./auth/actor.ts";
+import { automaticLanding, type LandingDecision } from "./automatic-landing.ts";
 import { readProtectedBoardPaths } from "./board-layout.ts";
+import { CardLedger } from "./card-ledger.ts";
+import { type CheckPolicy, combinedWith, stableJson } from "./check-policy.ts";
+import {
+	acceptedProject,
+	approvedBaseline,
+	type Check,
+	changedBaseline,
+	checkKey,
+	checksOf,
+	createdBaseline,
+	type Inherited,
+	missing,
+	noTaskBaseline,
+	ownerSetProject,
+	PROJECT_BASELINE_KEY,
+	type ProjectBaseline,
+	planOf,
+	projectAccepted,
+	readProjectBaseline,
+	readTaskBaseline,
+	seenBaseline,
+	type TaskBaseline,
+	taskBaselineKey,
+} from "./checks-baseline.ts";
+import {
+	forgetRetiredProofs,
+	projectCheckSet,
+	recordLandedChecks,
+} from "./checks-on-main.ts";
 import { git } from "./git.ts";
 import { quarantineRef } from "./host-git/fetch.ts";
 import {
@@ -21,8 +67,29 @@ import {
 } from "./host-git/landing.ts";
 import { hardenedPush } from "./host-git/push.ts";
 import { repoConfigRefusal } from "./host-git/repo-config.ts";
+import { combinedPlan, type LandingChecks } from "./landing-checks.ts";
+import { LandingGate } from "./landing-gate.ts";
+import { alreadyLandedSentence, PLAIN } from "./lead/plain-errors.ts";
 import type { Logger } from "./log.ts";
 import { ESCALATE_AFTER_SWEEPS } from "./maintenance.ts";
+import {
+	type ApprovalTask,
+	type ApprovalVerdict,
+	type ApprovedBy,
+	approvalStillHolds,
+	type CancelActor,
+	type CancelCause,
+	CHANGE_CAUSE,
+	type ContentAuthor,
+	cancelSentence,
+	causeOfSentence,
+	isTerminalJob,
+	keepsApproval,
+	type MergeApproval,
+	mergeApprovalKey,
+	readMergeApproval,
+	TERMINAL_JOB_STATES,
+} from "./merge-approval.ts";
 import {
 	HOST_MERGE_TOOL,
 	type HostExecutedChange,
@@ -33,6 +100,24 @@ import {
 	recordDependencyChange,
 	recordHostMergeApproval,
 } from "./merge-gate.ts";
+import {
+	type ChangedBy,
+	type CheckLine,
+	type CheckPlanView,
+	type CheckStanding,
+	checkLines,
+	checkPlanView,
+	checksChangedSentence,
+	planHash,
+	type RunChecks,
+	readRunChecks,
+	runChecksKey,
+	startingRunChecks,
+	TASK_CHECK_KEPT_FAILED,
+	WAITS,
+} from "./run-checks.ts";
+import type { VerificationPlan } from "./tasks/types.ts";
+import { UnreadableCardError } from "./unreadable-card.ts";
 
 /**
  * One FIFO worker per project, one in-flight job, merging into the recorded
@@ -59,6 +144,19 @@ import {
  * ask-first card (`merge-gate.ts`), on both the first and the rebased attempt.
  * Approval requeues it; the retry lands only the content that was approved.
  *
+ * An approval can be withdrawn while its job waits (`merge-approval.ts`).
+ * A job in any state that is not terminal then ends in `cancelled`: at once
+ * through `cancelForTask`/`cancelForRun`, and in any case at the checks before
+ * a job is worked on, before a parked job is retried, and last inside the
+ * landing section (`landing-gate.ts`), where the branch moves. No write moves
+ * a job out of a terminal state.
+ *
+ * Git says what landed. A job whose pinned commit is on its target is recorded
+ * `merged` before anything may cancel, requeue or judge it (`settle`), whatever
+ * failed after the ref moved and whether or not the queue is paused. The record
+ * is written first and leaves a `landing_open:<runId>` row until the task is
+ * closed; `reconcile` (every tick, every board scan, boot) finishes the rest.
+ *
  * Red-main pauses the queue: jobs stay queued instead of bouncing to review.
  * Each state change commits before the next action, so a crash resumes
  * deterministically (reconcile resets in-flight jobs to queued).
@@ -76,6 +174,11 @@ import {
 
 /** Parks a job survives before `park()` stops retrying and escalates. */
 const MAX_PARK_RETRIES = ESCALATE_AFTER_SWEEPS;
+/** Unexpected errors in a row before a job is set aside. */
+const MAX_UNEXPECTED_ERRORS = 3;
+/** The park reason of such a job: the host's words; the error is in the log. */
+const SET_ASIDE =
+	"mfw hit an unexpected error several times in a row while landing this, and set it aside";
 
 export interface MergeJobView {
 	id: number;
@@ -93,14 +196,54 @@ export interface MergeQueueDeps {
 	bus: EventBus;
 	projectRoot: string;
 	log: Logger;
+	/** Shared with the board's writer, so an approval follows the daemon's own
+	 *  card writes. Absent (no real board) = a ledger of the queue's own. */
+	ledger?: CardLedger;
 	/**
 	 * The paths this project's approved dev environment covers, read when a
 	 * merge is judged: changing one is ask-first, and invalidates the approval.
 	 */
 	envProtectedPaths?: () => readonly string[] | ((path: string) => boolean);
 	/**
-	 * Re-run the task's DoD on the rebased branch (a disposable clone on clone
-	 * projects, the run workspace otherwise). `crashed`
+	 * The task's status, claim and card seal as the board holds them now, or
+	 * null when it has no such task. What an approval is sealed to and
+	 * re-checked against. It must not write the board.
+	 */
+	approvalTask: (taskId: string) => Promise<ApprovalTask | null>;
+	/**
+	 * Whether the files `approvalTask` reads are the board the daemon believes.
+	 * False (a suspended board, another branch checked out) means a card that
+	 * reads as moved or gone proves nothing, so the scan's sweep cancels
+	 * nothing. Absent = the board is always believed.
+	 */
+	boardTrusted?: () => Promise<boolean>;
+	/**
+	 * The project's part of the checks: which policies are in force now, for
+	 * the re-check of an approval, and what a job with no task carries.
+	 */
+	checkPolicy: Pick<CheckPolicy, "inForce" | "change" | "standing">;
+	/**
+	 * An approval that needed no person was not given: the run's checks are no
+	 * longer the ones it may be approved under (`run-checks.ts`). Puts the
+	 * work in front of the owner. Nothing was queued.
+	 */
+	onChecksHeld?: (
+		held: { runId: string; taskId: string },
+		sentence: string,
+	) => Promise<void>;
+	/**
+	 * After a job is cancelled: close its run and release what only the job
+	 * held. Failures only log; the job is already cancelled.
+	 */
+	onCancelled?: (
+		job: CancelledJob,
+		cause: CancelCause,
+		actor: CancelActor,
+	) => Promise<void>;
+	/**
+	 * Run the approved checks on the rebased branch. `checks` is the snapshot
+	 * the approval carries and all there is to run (`landing-verify.ts`): the
+	 * queue never asks what the task or the project requires now. `crashed`
 	 * mirrors `VerificationResult.crashed`: a check process died to a signal,
 	 * so `!passed` alone does not mean the rebase broke anything.
 	 */
@@ -110,20 +253,18 @@ export interface MergeQueueDeps {
 		baseSha: string,
 		/** The exact rebased commit to check; a pass pins the job to it. */
 		tipSha: string,
+		checks: LandingChecks,
 	) => Promise<{ passed: boolean; detail?: string; crashed?: boolean }>;
 	/**
-	 * Whether `reverify` would run any check for this job. Absent or failing
-	 * counts as no: a moved tip with nothing to check it is never landed.
-	 */
-	hasChecks?: (job: MergeJobView) => Promise<boolean>;
-	/**
-	 * Verify the merge commit itself (after the board restore) before it lands, in a disposable host-owned clone.
-	 * Absent (workspace projects) means no pre-landing verification. A failure
-	 * parks the job as `reverify`.
+	 * Run the approved checks on the merge commit itself (after the board
+	 * restore) before it lands, in a disposable host-owned clone. Absent
+	 * (workspace projects) means no pre-landing verification. A failure parks
+	 * the job as `reverify`.
 	 */
 	verifyMerge?: (
 		job: MergeJobView,
 		mergeSha: string,
+		checks: LandingChecks,
 	) => Promise<{ passed: boolean; detail?: string; crashed?: boolean }>;
 	/**
 	 * Rebase a clone run's quarantine ref onto `onto` in a host-owned scratch
@@ -171,7 +312,116 @@ export interface MergeQueueDeps {
 	 * before a run is recorded); other jobs stay queued.
 	 */
 	selfRepairMainRed?: () => boolean;
+	/** Told after the project's checks changed through the daemon, so that what
+	 *  rested on a check that is gone can be let go at once. */
+	onProjectChecksMoved?: () => Promise<void>;
 }
+
+/** The checks saved now that `ran` does not hold. */
+const addedSince = (ran: LandingChecks, saved: LandingChecks) =>
+	missing(checksOf(saved.plan), checksOf(ran.plan));
+
+interface CancelledJob {
+	id: number;
+	runId: string;
+	taskId: string | null;
+	targetBranch: string;
+}
+
+/** A refused withdrawal of work that is already on the integration branch. */
+export class AlreadyLandedError extends Error {
+	constructor(
+		readonly taskId: string,
+		targetBranch: string,
+	) {
+		super(alreadyLandedSentence(targetBranch));
+		this.name = "AlreadyLandedError";
+	}
+}
+
+/** A refused stop of a run that has nothing left to run: its work waits to land. */
+export class RunAwaitingLandingError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "RunAwaitingLandingError";
+	}
+}
+
+/** The row that says a recorded landing still has its task to close. */
+const landingKey = (runId: string): string => `landing_open:${runId}`;
+
+type OpenLanding = {
+	jobId: number;
+	sha: string;
+	/** Whether `merge.completed` is recorded. */
+	announced: boolean;
+};
+
+/** A repeat approval of a job whose task no longer reads as it was approved. */
+class ApprovalOutdatedError extends Error {
+	constructor() {
+		super(PLAIN.approvalOutdated);
+		this.name = "ApprovalOutdatedError";
+	}
+}
+
+/** The checks a person was shown are not the ones their approval would run. */
+export class ChecksMovedError extends Error {
+	constructor() {
+		super(PLAIN.checksMoved);
+		this.name = "ChecksMovedError";
+	}
+}
+
+/** An approval that names no checks, for checks nobody has accepted. */
+export class ChecksUnreadError extends Error {
+	constructor() {
+		super(PLAIN.checksUnread);
+		this.name = "ChecksUnreadError";
+	}
+}
+
+/** The project's checks as the owner is shown them, to accept or not. */
+export interface ProjectChecksView {
+	/** The saved checks look for nothing but a difference, or for nothing. */
+	onlyDefault: boolean;
+	/** `changed` / `never`: the saved checks are not accepted. */
+	state: "accepted" | "changed" | "never";
+	/** Names the saved checks shown: accepting takes it back. */
+	hash: string;
+	now: CheckLine[];
+	/** The accepted ones, when they are not the saved ones. */
+	was: CheckLine[] | null;
+	/** Who changed them; empty when nothing changed. */
+	changes: { by: ChangedBy; at: number | null }[];
+	/** Merges waiting for the owner's one answer about the project. */
+	waiting: number;
+}
+
+/** What became of a request to queue a run's work. */
+export type Enqueued =
+	| { queued: true }
+	/** Held for the owner, who is told `why`: nothing was queued. */
+	| { queued: false; why: string };
+
+/** Why a job waits, and the standing it was judged on: once that changes, it
+ *  is judged again. */
+type LandingWait = { key: string; why: keyof typeof WAITS };
+
+const waitKeyOf = (runId: string): string => `landing_wait:${runId}`;
+
+/** The row behind the note that a landing ran checks no longer saved. */
+export const CHECKS_KEPT_KEY = "checks_kept:";
+
+/** What a pass runs beyond what is saved, and so what a failure may mean. */
+type Kept = Extract<LandingDecision, { ask: null }>["kept"];
+const NOTHING_KEPT: Kept = { project: [], task: [] };
+
+/** The job was cancelled (or ended) under the worker: it stops where it is. */
+class JobEndedError extends Error {}
+
+/** The filter of every state write: a job that has ended is never written. */
+const stillOpen = () => notInArray(mergeJobs.state, [...TERMINAL_JOB_STATES]);
 
 export interface PushSettings {
 	enabled: boolean;
@@ -183,16 +433,70 @@ export interface PushSettings {
 }
 
 const IN_FLIGHT = ["merging", "rebasing", "reverifying"] as const;
+/** Say that a waiting job's state changed, in the transaction that changed it. */
+const progress = (
+	tx: ProjectDbTx,
+	job: { runId: string; taskId?: string | null },
+	state: "queued" | "merging" | "rebasing" | "reverifying" | "closed",
+) =>
+	appendEvent(tx, {
+		type: "merge.progress",
+		taskId: job.taskId ?? undefined,
+		runId: job.runId,
+		payload: { state },
+	});
+
+/** Waiting, with nothing but its approval between it and the branch. */
+const WAITING = ["queued", "held"] as const;
+
+async function writeApproval(
+	tx: ProjectDbTx,
+	record: MergeApproval,
+): Promise<void> {
+	await tx
+		.insert(engineKv)
+		.values({
+			key: mergeApprovalKey(record.runId),
+			value: record,
+			updatedAt: new Date(),
+		})
+		.onConflictDoUpdate({
+			target: engineKv.key,
+			set: { value: record, updatedAt: new Date() },
+		});
+}
+
+/** How the landing section ended. */
+type LandResult = "merged" | "deferred" | "cancelled" | "paused";
+
+/** How a pass over one job ended. */
+type Outcome = LandResult | "parked" | "held" | "waiting";
 
 /** `engine_kv` row behind the `push_refused` inbox item; gone once a push succeeds. */
 export const PUSH_REFUSED_KEY = "push_refused";
 
 export class MergeQueue {
+	/** Shared with everything that withdraws work (`TaskService`, lifecycle). */
+	readonly gate = new LandingGate();
+
+	private readonly ledger: CardLedger;
+
+	/** Errors in a row, by job, that nothing expected. */
+	private readonly unexpected = new Map<number, number>();
+	/** When a job was last put back without landing, in turns of this counter. */
+	private readonly putBackAt = new Map<number, number>();
+	private turn = 0;
+	/** Jobs this process is working on now; any other in-flight one is orphaned. */
+	private readonly working = new Set<number>();
+	/** Landings being closed now: closing one can scan the board, which reconciles. */
+	private readonly finishing = new Set<number>();
+
 	/** Mutable so settings can flip publishing without a restart; affects only
 	 *  what happens after a merge. */
 	private push: PushSettings;
 
 	constructor(private readonly deps: MergeQueueDeps) {
+		this.ledger = deps.ledger ?? new CardLedger(deps.handle);
 		this.push = deps.push ?? { enabled: false, remote: "origin" };
 	}
 
@@ -221,7 +525,13 @@ export class MergeQueue {
 		requireVerified?: boolean;
 		/** A person's decision on this run (never the brain's): see `ownerApproval`. */
 		ownerApproved?: "review" | "select_winner";
-	}): Promise<void> {
+		/**
+		 * With a review: the hash of the checks the person was shown
+		 * (`CheckPlanView.hash`). Required once they are not the ones the run
+		 * was verified under.
+		 */
+		seenChecks?: string;
+	}): Promise<Enqueued> {
 		const [run] = await this.deps.handle.db
 			.select({ verifiedSha: runs.verifiedSha })
 			.from(runs)
@@ -237,31 +547,652 @@ export class MergeQueue {
 			job.ownerApproved && pinned
 				? await this.ownerApproval(job.runId, pinned)
 				: null;
-		await this.deps.handle.withTx(async (tx) => {
-			const inserted = await tx
-				.insert(mergeJobs)
-				.values({
+		const by: ApprovedBy = job.ownerApproved
+			? `owner:${job.ownerApproved}`
+			: "auto";
+		const queued: Awaited<ReturnType<typeof progress>>[] = [];
+		let policies: string[] = [];
+		const insert = async (task: ApprovalTask | null, run?: LandingChecks) => {
+			const checks = run ?? task?.checks ?? (await this.projectOnlyChecks());
+			return this.deps.handle.withTx(async (tx) => {
+				const [existing] = await tx
+					.select()
+					.from(mergeJobs)
+					.where(eq(mergeJobs.runId, job.runId));
+				if (
+					existing &&
+					(existing.state === "cancelled" || existing.state === "abandoned")
+				) {
+					// A replay of the host's own enqueue never revives a withdrawn
+					// job; a person's new approval replaces it with a new job.
+					if (!job.ownerApproved) {
+						return existing.state === "cancelled" ? existing : null;
+					}
+					await tx.delete(mergeJobs).where(eq(mergeJobs.id, existing.id));
+				}
+				const inserted = await tx
+					.insert(mergeJobs)
+					.values({
+						runId: job.runId,
+						taskId: job.taskId ?? null,
+						branch: job.branch,
+						targetBranch: job.targetBranch,
+						verifiedSha: pinned,
+						enqueuedAt: new Date(),
+						updatedAt: new Date(),
+					})
+					.onConflictDoNothing()
+					.returning({ id: mergeJobs.id });
+				// Only with a new job: one already waiting on a card needs that card's answer.
+				if (inserted.length === 0) return null;
+				queued.push(await progress(tx, job, "queued"));
+				const record: MergeApproval = {
+					by,
 					runId: job.runId,
-					taskId: job.taskId ?? null,
-					branch: job.branch,
-					targetBranch: job.targetBranch,
-					verifiedSha: pinned,
-					enqueuedAt: new Date(),
-					updatedAt: new Date(),
-				})
-				.onConflictDoNothing()
-				.returning({ id: mergeJobs.id });
-			// Only with a new job: one already waiting on a card needs that card's answer.
-			if (inserted.length > 0 && approved && pinned) {
-				await recordHostMergeApproval(
-					tx,
+					commit: pinned,
+					verified: verified !== null,
+					at: Date.now(),
+					card: task?.card ?? null,
+					substance: task?.substance ?? null,
+					checks,
+					policies,
+					ownerReviewed: reviewed,
+				};
+				await writeApproval(tx, record);
+				if (approved && pinned) {
+					await recordHostMergeApproval(
+						tx,
+						job.runId,
+						approved.fingerprint,
+						by,
+						pinned,
+					);
+				}
+				return null;
+			});
+		};
+		// A review is a person looking at the checks; every other approval,
+		// the pick of a winner included, rests on nobody having changed them.
+		const reviewed = job.ownerApproved === "review";
+		let held: string | null = null;
+		const record = async () => {
+			if (reviewed && job.taskId) {
+				await this.ledger.exclusive(async () => {
+					const task = await this.readTask(job.taskId as string);
+					if (task)
+						await this.assertSeen(
+							job.runId,
+							job.taskId as string,
+							task,
+							job.seenChecks,
+						);
+				});
+			}
+			if (job.ownerApproved) {
+				await this.renewApproval(
 					job.runId,
-					approved.fingerprint,
 					`owner:${job.ownerApproved}`,
-					pinned,
+					reviewed ? job.seenChecks : undefined,
 				);
 			}
+			// No daemon write may fall between reading the card and keeping its seal.
+			const dead = await this.ledger.exclusive(async () => {
+				policies = await this.deps.checkPolicy.inForce();
+				const task = job.taskId ? await this.readTask(job.taskId) : null;
+				// What an unattended landing would run now.
+				let unattended: LandingDecision | null = null;
+				// A task that is gone is not judged: its job cannot land.
+				const judged = task !== null || !job.taskId;
+				if (judged && !(await this.alreadyQueued(job))) {
+					// Judged on the reading the approval is sealed to.
+					if (reviewed) {
+						if (task)
+							await this.assertSeen(
+								job.runId,
+								job.taskId as string,
+								task,
+								job.seenChecks,
+								policies,
+							);
+					} else {
+						unattended = await this.decide(job.taskId, task);
+						// A question about this task alone goes to the owner now; one
+						// about the project waits in the queue for their one answer.
+						if (unattended.ask?.scope === "task" && task) {
+							held = checksChangedSentence(
+								checkPlanView(
+									await this.standing(job.runId, job.taskId as string, task),
+									policies,
+								),
+							);
+							return null;
+						}
+					}
+				}
+				const withdrawn = await insert(
+					task,
+					unattended?.ask === null ? unattended.run : undefined,
+				);
+				// The owner named the checks on their screen: these ones.
+				if (
+					reviewed &&
+					task &&
+					job.seenChecks === planHash(task.checks, policies)
+				)
+					await this.acceptShown(job.taskId as string, task);
+				return withdrawn;
+			});
+			this.deps.bus.publish(queued.splice(0));
+			// The replayed step marked its run `merging` again: close it again.
+			if (dead) await this.afterCancel(dead, "run_gone", "host");
+		};
+		// Nor a change to what the task asks for: it waits its turn.
+		await (job.taskId ? this.gate.serial(job.taskId, record) : record());
+		if (held === null) return { queued: true };
+		this.deps.log.warn(
+			{ runId: job.runId, taskId: job.taskId },
+			"the run's checks changed: held for the owner",
+		);
+		// Outside the task's gate: putting it in review writes the card.
+		await this.deps.onChecksHeld?.(
+			{ runId: job.runId, taskId: job.taskId as string },
+			held,
+		);
+		return { queued: false, why: held };
+	}
+
+	/** A replay of an enqueue that already queued, or already ended, its job. */
+	private async alreadyQueued(job: {
+		runId: string;
+		ownerApproved?: unknown;
+	}): Promise<boolean> {
+		const row = await this.jobByRun(job.runId);
+		if (!row) return false;
+		return !(
+			job.ownerApproved &&
+			(row.state === "cancelled" || row.state === "abandoned")
+		);
+	}
+
+	/**
+	 * A person approves the checks they were shown and no others. With none
+	 * named, only the checks the run was verified under, unchanged, pass.
+	 */
+	private async assertSeen(
+		runId: string,
+		taskId: string,
+		task: ApprovalTask,
+		seen: string | undefined,
+		policies?: string[],
+	): Promise<void> {
+		const inForce = policies ?? (await this.deps.checkPolicy.inForce());
+		if (seen !== undefined) {
+			if (seen !== planHash(task.checks, inForce)) throw new ChecksMovedError();
+			return;
+		}
+		const now = await this.standing(runId, taskId, task);
+		if (checkPlanView(now, inForce).changed) throw new ChecksUnreadError();
+	}
+
+	// ---------- the checks a run is judged by (`run-checks.ts`) and the
+	// owner's baseline for them (`checks-baseline.ts`) ----------
+
+	/** The record a new run of `taskId` starts with; null when it has none. */
+	async startingChecks(taskId: string): Promise<RunChecks | null> {
+		const at = Date.now();
+		const task = await this.readTask(taskId);
+		return task ? startingRunChecks(task, at) : null;
+	}
+
+	async runChecks(runId: string): Promise<RunChecks | null> {
+		const [row] = await this.deps.handle.db
+			.select()
+			.from(engineKv)
+			.where(eq(engineKv.key, runChecksKey(runId)));
+		return readRunChecks(row?.value);
+	}
+
+	/** The task's floor; a task with no row has none yet. */
+	async taskBaseline(taskId: string): Promise<TaskBaseline> {
+		return (await this.storedBaseline(taskId)) ?? noTaskBaseline();
+	}
+
+	private async storedBaseline(taskId: string): Promise<TaskBaseline | null> {
+		const [row] = await this.deps.handle.db
+			.select()
+			.from(engineKv)
+			.where(eq(engineKv.key, taskBaselineKey(taskId)));
+		return row ? readTaskBaseline(row.value) : null;
+	}
+
+	/**
+	 * The task as the board holds it now, with the checks an approval given now
+	 * would carry: the project's as the config file holds them, which a landing
+	 * runs whatever this daemon booted with.
+	 */
+	private async readTask(taskId: string): Promise<ApprovalTask | null> {
+		const task = await this.deps.approvalTask(taskId);
+		if (!task) return null;
+		const { fileChecks } = await this.deps.checkPolicy.standing();
+		return { ...task, checks: combinedWith(fileChecks, task.taskPlan) };
+	}
+
+	/** The rule for a landing without a click (`automatic-landing.ts`), now. */
+	private async decide(
+		taskId: string | null | undefined,
+		task: ApprovalTask | null,
+	): Promise<LandingDecision> {
+		return automaticLanding({
+			projectBaseline: await this.projectBaseline(),
+			saved: (await this.deps.checkPolicy.standing()).fileChecks,
+			task:
+				taskId && task
+					? {
+							plan: task.taskPlan,
+							baseline:
+								(await this.storedBaseline(taskId)) ??
+								seenBaseline(task.taskPlan),
+						}
+					: null,
 		});
+	}
+
+	async projectBaseline(): Promise<ProjectBaseline | null> {
+		const [row] = await this.deps.handle.db
+			.select()
+			.from(engineKv)
+			.where(eq(engineKv.key, PROJECT_BASELINE_KEY));
+		return readProjectBaseline(row?.value);
+	}
+
+	/** Read and rewrite one stored value in one transaction. */
+	private async updateStored<T extends object>(
+		key: string,
+		next: (stored: unknown) => T | null,
+	): Promise<void> {
+		await this.deps.handle.withTx(async (tx) => {
+			const [row] = await tx
+				.select()
+				.from(engineKv)
+				.where(eq(engineKv.key, key));
+			const made = next(row?.value);
+			if (made === null || stableJson(made) === stableJson(row?.value)) return;
+			const value = made as Record<string, unknown>;
+			await tx
+				.insert(engineKv)
+				.values({ key, value, updatedAt: new Date() })
+				.onConflictDoUpdate({
+					target: engineKv.key,
+					set: { value, updatedAt: new Date() },
+				});
+		});
+	}
+
+	/** `unseen`: what a task with no row starts from. */
+	private updateTaskBaseline(
+		taskId: string,
+		unseen: () => TaskBaseline,
+		next: (baseline: TaskBaseline) => TaskBaseline,
+	): Promise<void> {
+		return this.updateStored(taskBaselineKey(taskId), (stored) =>
+			next(stored === undefined ? unseen() : readTaskBaseline(stored)),
+		);
+	}
+
+	private updateProjectBaseline(
+		next: (baseline: ProjectBaseline | null) => ProjectBaseline | null,
+	): Promise<void> {
+		return this.updateStored(PROJECT_BASELINE_KEY, (stored) =>
+			next(readProjectBaseline(stored)),
+		);
+	}
+
+	/**
+	 * The owner added the project, or otherwise stands behind the checks this
+	 * daemon runs. Nothing is accepted while the config file asks for others.
+	 */
+	async ownerAcceptsProjectChecks(): Promise<void> {
+		const { fileChecks } = await this.deps.checkPolicy.standing();
+		await this.updateProjectBaseline(() => acceptedProject(fileChecks));
+	}
+
+	/**
+	 * The daemon created a task: it starts with a baseline of its own.
+	 * `inherited`: the checks the owner had accepted on the tasks it was made
+	 * from.
+	 */
+	async taskCreated(
+		taskId: string,
+		by: ContentAuthor,
+		plan: VerificationPlan | null,
+		inherited?: Inherited,
+	): Promise<void> {
+		const created = createdBaseline(by, plan, Date.now(), inherited);
+		await this.updateStored(taskBaselineKey(taskId), () => created);
+	}
+
+	/** A card with no row of its own was read: what it holds is its floor. */
+	async taskChecksSeen(
+		taskId: string,
+		plan: VerificationPlan | null,
+	): Promise<void> {
+		// Asked of every card at every load: a transaction only with news.
+		if (await this.storedBaseline(taskId)) return;
+		await this.updateStored(taskBaselineKey(taskId), (stored) =>
+			stored === undefined ? seenBaseline(plan) : null,
+		);
+	}
+
+	/** A task is gone: its floor passes to no card that takes its number. */
+	async taskRemoved(taskId: string): Promise<void> {
+		await this.deps.handle.withTx((tx) =>
+			tx.delete(engineKv).where(eq(engineKv.key, taskBaselineKey(taskId))),
+		);
+	}
+
+	/** The owner retired a check from this task: it leaves the floor, whether
+	 *  or not the card still held it (`TaskService.retireCheck`). */
+	async retireTaskCheck(taskId: string, check: Check): Promise<void> {
+		const key = checkKey(check);
+		await this.updateStored(taskBaselineKey(taskId), (stored) => {
+			if (stored === undefined) return null;
+			const baseline = readTaskBaseline(stored);
+			if (baseline.unreadable) return null;
+			return {
+				...baseline,
+				required: baseline.required.filter((c) => checkKey(c) !== key),
+				unvouched: baseline.unvouched.filter((k) => k !== key),
+			};
+		});
+	}
+
+	/** A write through the daemon changed a task's own checks. */
+	async taskChecksChanged(
+		taskId: string,
+		by: ContentAuthor,
+		from: VerificationPlan | null,
+		to: VerificationPlan | null,
+	): Promise<void> {
+		const at = Date.now();
+		await this.updateTaskBaseline(
+			taskId,
+			() => seenBaseline(from),
+			(baseline) => changedBaseline(baseline, { at, by, from, to }),
+		);
+	}
+
+	/**
+	 * The owner approved the plan they were shown: it is the TASK's floor now.
+	 * Never the project's, which has its own action.
+	 */
+	private async acceptShown(taskId: string, task: ApprovalTask): Promise<void> {
+		await this.updateTaskBaseline(taskId, noTaskBaseline, (baseline) =>
+			approvedBaseline(baseline, task.taskPlan),
+		);
+	}
+
+	/** Everything a person's view of a run's checks is built from, read now. */
+	private async standing(
+		runId: string,
+		taskId: string,
+		task: ApprovalTask,
+	): Promise<CheckStanding> {
+		return {
+			record: await this.runChecks(runId),
+			taskPlan: task.taskPlan,
+			taskBaseline:
+				(await this.storedBaseline(taskId)) ?? seenBaseline(task.taskPlan),
+			projectBaseline: await this.projectBaseline(),
+			policy: await this.deps.checkPolicy.standing(),
+		};
+	}
+
+	// ---------- the project's checks, accepted only by their own action ----------
+
+	async projectChecks(): Promise<ProjectChecksView> {
+		const now = await this.deps.checkPolicy.standing();
+		const baseline = await this.projectBaseline();
+		const accepted = projectAccepted(baseline, now.file);
+		const lines = (checks: typeof now.fileChecks) =>
+			checkLines({
+				plan: combinedPlan(checks.mergeChecks, null),
+				prefix: checks.checkPrefix,
+			});
+		const queued = await this.deps.handle.db
+			.select({ runId: mergeJobs.runId, taskId: mergeJobs.taskId })
+			.from(mergeJobs)
+			.where(eq(mergeJobs.state, "queued"));
+		let waiting = 0;
+		for (const job of queued) if (await this.stillWaits(job)) waiting++;
+		return {
+			onlyDefault: checksOf(now.fileChecks.mergeChecks).every(
+				(c) => "diff_against_base" in c,
+			),
+			state: accepted ? "accepted" : baseline ? "changed" : "never",
+			hash: now.file,
+			now: lines(now.fileChecks),
+			was: !accepted && baseline ? lines(baseline.checks) : null,
+			// With nothing accepted before, nothing was changed from anything.
+			changes:
+				accepted || !baseline
+					? []
+					: baseline.changes.length
+						? baseline.changes.map((c) => ({ by: c.by, at: c.at }))
+						: [{ by: "outside", at: null }],
+			waiting,
+		};
+	}
+
+	/**
+	 * The owner accepts the project's saved checks, naming the ones shown. This
+	 * covers every task of the project, so nothing else calls it; every merge
+	 * waiting for it is judged again.
+	 */
+	async acceptProjectChecks(by: Actor, seen: string): Promise<void> {
+		// The one thing that moves what is accepted without a settings save.
+		requireOwner(by);
+		const now = await this.deps.checkPolicy.standing();
+		if (seen !== now.file) throw new ChecksMovedError();
+		await this.updateProjectBaseline(() => acceptedProject(now.fileChecks));
+		await this.projectChecksMoved();
+	}
+
+	/**
+	 * The project's checks, saved or accepted, may be others now. What was known
+	 * of one that is gone is forgotten at once, and so is a red main that only
+	 * such a check was holding.
+	 */
+	private async projectChecksMoved(): Promise<void> {
+		try {
+			const { fileChecks } = await this.deps.checkPolicy.standing();
+			const project = await projectCheckSet(this.deps.handle.db, fileChecks);
+			await forgetRetiredProofs(this.deps.handle, project);
+			await this.deps.onProjectChecksMoved?.();
+		} catch (err) {
+			// The next sweep does the same.
+			this.deps.log.warn({ err }, "could not follow the new project checks");
+		}
+	}
+
+	/** A verification of this run passed, having run exactly `ran`. */
+	async recordVerifiedChecks(runId: string, ran: LandingChecks): Promise<void> {
+		await this.updateStored(runChecksKey(runId), (stored) => {
+			const record = readRunChecks(stored);
+			return record ? { ...record, verified: ran } : null;
+		});
+	}
+
+	/** What a person is shown before approving this run; null with no such task. */
+	async checkPlan(
+		runId: string,
+		taskId: string,
+	): Promise<CheckPlanView | null> {
+		let task: ApprovalTask | null;
+		try {
+			task = await this.readTask(taskId);
+		} catch (e) {
+			if (!(e instanceof UnreadableCardError)) throw e;
+			return null;
+		}
+		if (!task) return null;
+		return checkPlanView(
+			await this.standing(runId, taskId, task),
+			await this.deps.checkPolicy.inForce(),
+		);
+	}
+
+	/**
+	 * The sentence a task waiting for the owner is described by when the checks
+	 * of its newest run's work are why, or its approval was withdrawn; null
+	 * when neither.
+	 */
+	async changedChecksNotice(taskId: string): Promise<string | null> {
+		const [newest] = await this.deps.handle.db
+			.select({ id: runs.id })
+			.from(runs)
+			.where(and(eq(runs.taskId, taskId), isNotNull(runs.branch)))
+			.orderBy(desc(runs.startedAt))
+			.limit(1);
+		if (!newest) return null;
+		const job = await this.jobByRun(newest.id);
+		const cause =
+			job?.state === "cancelled" ? causeOfSentence(job.error) : null;
+		const withdrawn = cause ? cancelSentence(cause) : null;
+		// A run from before records: the withdrawal is all there is to report.
+		const view = (await this.runChecks(newest.id))
+			? await this.checkPlan(newest.id, taskId)
+			: null;
+		const checks = view?.changed ? checksChangedSentence(view) : null;
+		return [withdrawn, checks].filter(Boolean).join(" ") || null;
+	}
+
+	/** What a job with no task carries: the project's saved checks alone. */
+	private async projectOnlyChecks(): Promise<LandingChecks> {
+		const { fileChecks } = await this.deps.checkPolicy.standing();
+		return combinedWith(fileChecks, null);
+	}
+
+	/** The checks the approval of this run carries; null when it carries none. */
+	private async approvedChecks(runId: string): Promise<LandingChecks | null> {
+		const [record] = await this.deps.handle.db
+			.select()
+			.from(engineKv)
+			.where(eq(engineKv.key, mergeApprovalKey(runId)));
+		return readMergeApproval(record?.value)?.checks ?? null;
+	}
+
+	/**
+	 * The daemon is changing the project's checks. Only the owner's change can
+	 * move what is accepted. An approval a person gave under a set this replaces
+	 * with one the owner has not accepted is withdrawn.
+	 */
+	async projectSettingsChange<T>(
+		by: ContentAuthor,
+		write: () => Promise<T>,
+		/** Which of the project's checks this change writes. */
+		wrote = { mergeChecks: false, checkPrefix: false },
+	): Promise<T> {
+		const out = await this.deps.checkPolicy.change(
+			write,
+			async (_before, _now, standing) => {
+				const at = Date.now();
+				const { fileChecks } = standing.now;
+				await this.updateProjectBaseline((baseline) => {
+					if (by === "owner")
+						return ownerSetProject(baseline, {
+							before: standing.before.file,
+							fileChecks,
+							wroteAll:
+								wrote.mergeChecks &&
+								(fileChecks.checkPrefix === null || wrote.checkPrefix),
+						});
+					return baseline && standing.before.file !== standing.now.file
+						? { ...baseline, changes: [...baseline.changes, { at, by }] }
+						: baseline;
+				});
+			},
+		);
+		await this.projectChecksMoved();
+		await this.cancelWithdrawn();
+		return out;
+	}
+
+	/**
+	 * A person approving a job that is still waiting approves it anew: the
+	 * seal and the checks are taken as they are now, provided everything else the
+	 * first approval rested on still holds, what the task asks for included.
+	 * Otherwise that approval is withdrawn and this one is refused
+	 * (`ApprovalOutdatedError`): the person may not have seen the change.
+	 */
+	private async renewApproval(
+		runId: string,
+		by: ApprovedBy,
+		seen?: string,
+	): Promise<void> {
+		const row = await this.jobByRun(runId);
+		if (!row || isTerminalJob(row.state)) return;
+		const stale = await this.ledger.exclusive(async () => {
+			const facts = await this.approvalFacts(row);
+			const { approval, task, run } = facts;
+			if (seen !== undefined && task && row.taskId)
+				await this.assertSeen(runId, row.taskId, task, seen, [
+					...facts.evidence.policies,
+				]);
+			// An approval recorded before the substance was kept can only be
+			// matched on the card's content.
+			const sameContent =
+				!approval ||
+				approval.substance !== null ||
+				(approval.card !== null && approval.card.hash === task?.card?.hash);
+			const renewed: MergeApproval = {
+				// The same approval renewed: how it travels with the task stays.
+				by: approval?.by ?? by,
+				runId,
+				commit: approval ? approval.commit : row.verifiedSha,
+				verified: approval
+					? approval.verified
+					: run !== null && run.verifiedSha === row.verifiedSha,
+				at: Date.now(),
+				card: task?.card ?? null,
+				substance: approval?.substance ?? task?.substance ?? null,
+				// The person approves what is in force now: that is what runs.
+				checks: task?.checks ?? (await this.projectOnlyChecks()),
+				policies: [...facts.evidence.policies],
+				ownerReviewed:
+					approval?.ownerReviewed === true || by === "owner:review",
+			};
+			const verdict = approvalStillHolds(row, task, {
+				...facts.evidence,
+				// Judged where the branch moves, against what is renewed here.
+				automatic: null,
+				// A policy changed behind the first approval's back is not taken in
+				// unseen. One recorded with no checks accepted none.
+				approval: approval?.checks
+					? { ...renewed, policies: approval.policies }
+					: renewed,
+			});
+			if (!sameContent) return "card_changed" as const;
+			if (!verdict.holds) return verdict.cause;
+			await this.deps.handle.withTx((tx) =>
+				writeApproval(tx, {
+					...renewed,
+					substance: task?.substance ?? null,
+				}),
+			);
+			return null;
+		});
+		if (stale === null) return;
+		// Outside the ledger: closing the run writes the card.
+		await this.cancel(row, stale, "human");
+		throw new ApprovalOutdatedError();
+	}
+
+	private async jobByRun(runId: string) {
+		const [row] = await this.deps.handle.db
+			.select()
+			.from(mergeJobs)
+			.where(eq(mergeJobs.runId, runId));
+		return row ?? null;
 	}
 
 	/**
@@ -330,14 +1261,25 @@ export class MergeQueue {
 	 * The job for one run in any state (including `parked`); callers decide
 	 * whether it is actionable.
 	 */
-	async byRun(
-		runId: string,
-	): Promise<{ state: MergeJobState; error: string | null } | null> {
+	async byRun(runId: string): Promise<{
+		state: MergeJobState;
+		error: string | null;
+		targetBranch: string;
+	} | null> {
 		const [row] = await this.deps.handle.db
-			.select({ state: mergeJobs.state, error: mergeJobs.error })
+			.select({
+				state: mergeJobs.state,
+				error: mergeJobs.error,
+				targetBranch: mergeJobs.targetBranch,
+			})
 			.from(mergeJobs)
 			.where(eq(mergeJobs.runId, runId));
 		return row ?? null;
+	}
+
+	/** Whether the run's landing is recorded and its task still to be closed. */
+	async closing(runId: string): Promise<boolean> {
+		return (await this.openLanding(runId)) !== null;
 	}
 
 	/**
@@ -354,12 +1296,850 @@ export class MergeQueue {
 		);
 	}
 
+	// ---------- approval: re-check and cancellation ----------
+
+	/** Whether this job may still land, from facts read now. */
+	async approvalOf(jobId: number): Promise<ApprovalVerdict> {
+		const [job] = await this.deps.handle.db
+			.select()
+			.from(mergeJobs)
+			.where(eq(mergeJobs.id, jobId));
+		if (!job) return { holds: false, cause: "run_gone" };
+		// The seal kept and the card as it is, read with no daemon write between.
+		const { task, evidence } = await this.ledger.exclusive(() =>
+			this.approvalFacts(job),
+		);
+		return approvalStillHolds(job, task, evidence);
+	}
+
+	/** Call it holding the ledger. */
+	private async approvalFacts(job: {
+		runId: string;
+		taskId: string | null;
+		enqueuedAt: Date;
+	}) {
+		// Before the record: a settings change that lands in between leaves the
+		// record accepting more than was read, never less.
+		const policies = await this.deps.checkPolicy.inForce();
+		const [run] = await this.deps.handle.db
+			.select()
+			.from(runs)
+			.where(eq(runs.id, job.runId));
+		// A task run started after the approval replaces what was approved.
+		const newerRunId = job.taskId
+			? await this.newerRun(job.taskId, job.runId, job.enqueuedAt)
+			: null;
+		const [record] = await this.deps.handle.db
+			.select()
+			.from(engineKv)
+			.where(eq(engineKv.key, mergeApprovalKey(job.runId)));
+		const approval = readMergeApproval(record?.value);
+		let cardUnreadable = false;
+		let task: ApprovalTask | null = null;
+		try {
+			if (job.taskId) task = await this.readTask(job.taskId);
+		} catch (e) {
+			if (!(e instanceof UnreadableCardError)) throw e;
+			this.deps.log.warn(
+				{ taskId: job.taskId, reason: e.reason },
+				"a task card cannot be read",
+			);
+			cardUnreadable = true;
+		}
+		// What the rule asks about this task alone. A question about the project
+		// withdraws nothing: the job waits for its answer (`process`).
+		const asked =
+			approval?.checks && !cardUnreadable && task
+				? (await this.decide(job.taskId, task)).ask
+				: null;
+		return {
+			approval,
+			task,
+			run: run ?? null,
+			evidence: {
+				approval,
+				policies,
+				cardUnreadable,
+				automatic: asked?.scope === "task" ? asked.why : null,
+				acceptedPolicy: (await this.projectBaseline())?.digest ?? null,
+				run: run
+					? {
+							kind: run.kind,
+							verifiedSha: run.verifiedSha,
+							holder: groupIdOf(run),
+						}
+					: null,
+				newerRunId,
+			},
+		};
+	}
+
+	/** A task run with a branch, started after `since`, other than `runId`. */
+	private async newerRun(
+		taskId: string,
+		runId: string,
+		since: Date,
+	): Promise<string | null> {
+		const [newer] = await this.deps.handle.db
+			.select({ id: runs.id })
+			.from(runs)
+			.where(
+				and(
+					eq(runs.taskId, taskId),
+					eq(runs.kind, "task"),
+					isNotNull(runs.branch),
+					ne(runs.id, runId),
+					gt(runs.startedAt, since),
+				),
+			)
+			.limit(1);
+		return newer?.id ?? null;
+	}
+
+	/**
+	 * Tasks whose landing is not over: a job that could still land, held or
+	 * parked ones included, or one that landed and has its task still to close.
+	 */
+	async openTaskIds(): Promise<string[]> {
+		const unclosed = (await this.openLandings()).map((open) => open.jobId);
+		const rows = await this.deps.handle.db
+			.selectDistinct({ taskId: mergeJobs.taskId })
+			.from(mergeJobs)
+			.where(or(stillOpen(), inArray(mergeJobs.id, unclosed)));
+		return rows.flatMap((r) => (r.taskId ? [r.taskId] : []));
+	}
+
+	private async openLandings(): Promise<OpenLanding[]> {
+		const rows = await this.deps.handle.db
+			.select()
+			.from(engineKv)
+			.where(like(engineKv.key, `${landingKey("")}%`));
+		return rows.flatMap((row) => {
+			const open = row.value as Partial<OpenLanding> | null;
+			return typeof open?.jobId === "number" ? [open as OpenLanding] : [];
+		});
+	}
+
+	/**
+	 * Cancel every job of this task that could still land. A repair run's job is
+	 * the host's own fix, not the task's approved work, so it is left alone.
+	 * `keepHolder` spares the jobs of the group now claiming the task.
+	 */
+	async cancelForTask(
+		taskId: string,
+		cause: CancelCause,
+		actor: CancelActor,
+		opts: { keepHolder?: string } = {},
+	): Promise<number> {
+		const rows = await this.deps.handle.db
+			.select({
+				id: mergeJobs.id,
+				runId: mergeJobs.runId,
+				taskId: mergeJobs.taskId,
+				targetBranch: mergeJobs.targetBranch,
+				kind: runs.kind,
+				groupId: runs.groupId,
+			})
+			.from(mergeJobs)
+			.leftJoin(runs, eq(runs.id, mergeJobs.runId))
+			.where(and(eq(mergeJobs.taskId, taskId), stillOpen()));
+		let cancelled = 0;
+		await this.forEachJob(rows, async (row) => {
+			if (row.kind === "repair") return;
+			if (
+				opts.keepHolder !== undefined &&
+				opts.keepHolder === groupIdOf({ id: row.runId, groupId: row.groupId })
+			)
+				return;
+			if (await this.cancel(row, cause, actor)) cancelled++;
+		});
+		return cancelled;
+	}
+
+	/**
+	 * `each` for every job, whatever one of them throws; the first error is
+	 * thrown once all have had their turn, so no caller takes it for success.
+	 */
+	private async forEachJob<T>(
+		jobs: readonly T[],
+		each: (job: T) => Promise<void>,
+	): Promise<void> {
+		let failed: { error: unknown } | null = null;
+		for (const job of jobs) {
+			try {
+				await each(job);
+			} catch (error) {
+				this.deps.log.error({ err: error }, "a merge job's turn failed");
+				failed ??= { error };
+			}
+		}
+		if (failed) throw failed.error;
+	}
+
+	/**
+	 * A write changed what a task asks for, from `before` to `after`. By the
+	 * owner, an approval that matched `before` now covers `after`; one that did
+	 * not stays as it was, so a change made unseen is never blessed. By anyone
+	 * else, the approval is withdrawn. A write that never gets here (a crash)
+	 * leaves the approval on `before`, which no longer matches. Call it
+	 * holding the task's gate.
+	 */
+	async contentChanged(
+		taskId: string,
+		author: ContentAuthor,
+		before: string | null,
+		after: string | null,
+	): Promise<void> {
+		if (before === after) return;
+		if (!keepsApproval(author)) {
+			await this.cancelForTask(
+				taskId,
+				CHANGE_CAUSE[author as keyof typeof CHANGE_CAUSE],
+				author === "token" ? "human" : author === "lead" ? "brain" : "host",
+			);
+			return;
+		}
+		const rows = await this.deps.handle.db
+			.select({ runId: mergeJobs.runId })
+			.from(mergeJobs)
+			.where(and(eq(mergeJobs.taskId, taskId), stillOpen()));
+		await this.forEachJob(rows, async ({ runId }) => {
+			await this.ledger.exclusive(() =>
+				this.deps.handle.withTx(async (tx) => {
+					const [row] = await tx
+						.select()
+						.from(engineKv)
+						.where(eq(engineKv.key, mergeApprovalKey(runId)));
+					const approval = readMergeApproval(row?.value);
+					if (!approval || approval.substance === null) return;
+					if (approval.substance !== before) return;
+					await writeApproval(tx, { ...approval, substance: after });
+				}),
+			);
+		});
+	}
+
+	/**
+	 * Cancel the job of one run, if it could still land: its work discarded.
+	 * Refused (`AlreadyLandedError`) when git shows it landed unrecorded.
+	 */
+	async cancelForRun(
+		runId: string,
+		cause: CancelCause,
+		actor: CancelActor,
+	): Promise<boolean> {
+		const [row] = await this.deps.handle.db
+			.select()
+			.from(mergeJobs)
+			.where(eq(mergeJobs.runId, runId));
+		if (!row) return false;
+		const run = async () => {
+			const landed = await this.settle(row.id);
+			if (landed !== null)
+				throw new AlreadyLandedError(row.taskId ?? runId, landed);
+			return this.cancel(row, cause, actor);
+		};
+		return row.taskId ? this.gate.change(row.taskId, run) : run();
+	}
+
+	/**
+	 * The scan's second look at a card edited outside the daemon: cancel what no
+	 * longer holds, waiting out a landing in progress.
+	 */
+	async recheckTask(taskId: string): Promise<void> {
+		const rows = await this.deps.handle.db
+			.select()
+			.from(mergeJobs)
+			.where(and(eq(mergeJobs.taskId, taskId), stillOpen()));
+		await this.forEachJob(rows, async (row) => {
+			await this.gate.serial(taskId, () =>
+				this.cancelIfWithdrawn(row, "human"),
+			);
+		});
+	}
+
+	/**
+	 * Record whatever of this task's work git shows on its target, and close it.
+	 * Resolves with that branch when this call found something not yet recorded
+	 * or closed, for the caller to refuse the withdrawal it was about to make.
+	 */
+	async settleLanded(taskId: string): Promise<string | null> {
+		const rows = await this.deps.handle.db
+			.select({ id: mergeJobs.id })
+			.from(mergeJobs)
+			.where(eq(mergeJobs.taskId, taskId));
+		let landed: string | null = null;
+		await this.forEachJob(rows, async (row) => {
+			landed = (await this.settle(row.id)) ?? landed;
+		});
+		return landed;
+	}
+
+	/**
+	 * Refuse a rejection of work that already landed: no change to the task can
+	 * take it off the branch. Git is asked first, then the record of the task's
+	 * newest run with a branch, the one the review screen shows.
+	 */
+	async assertNotLanded(taskId: string): Promise<void> {
+		const found = await this.settleLanded(taskId);
+		if (found !== null) throw new AlreadyLandedError(taskId, found);
+		const [newest] = await this.deps.handle.db
+			.select({ id: runs.id })
+			.from(runs)
+			.where(and(eq(runs.taskId, taskId), isNotNull(runs.branch)))
+			.orderBy(desc(runs.startedAt))
+			.limit(1);
+		if (!newest) return;
+		const [job] = await this.deps.handle.db
+			.select()
+			.from(mergeJobs)
+			.where(eq(mergeJobs.runId, newest.id));
+		if (job?.state === "merged")
+			throw new AlreadyLandedError(taskId, job.targetBranch);
+	}
+
+	/** Refuse to stop a run whose finished work is approved and waiting to land. */
+	async assertStoppable(runId: string): Promise<void> {
+		const [job] = await this.deps.handle.db
+			.select()
+			.from(mergeJobs)
+			.where(eq(mergeJobs.runId, runId));
+		if (!job || isTerminalJob(job.state)) return;
+		if (job.taskId) this.gate.assertNotLanding(job.taskId);
+		const landed = await this.settle(job.id);
+		if (landed !== null)
+			throw new AlreadyLandedError(job.taskId ?? runId, landed);
+		const [record] = await this.deps.handle.db
+			.select()
+			.from(engineKv)
+			.where(eq(engineKv.key, mergeApprovalKey(runId)));
+		throw new RunAwaitingLandingError(
+			readMergeApproval(record?.value)?.by === "owner:review"
+				? PLAIN.awaitingLanding
+				: PLAIN.awaitingLandingClaimed,
+		);
+	}
+
+	/**
+	 * The one writer of `cancelled`: the state, the end of its approvals and of
+	 * any card it waits on, and the event, in one transaction. It waits out a
+	 * landing of the task, and writes nothing for a job that has ended or whose
+	 * commit git shows on the target (that one is recorded `merged` instead).
+	 */
+	private async cancel(
+		job: CancelledJob,
+		cause: CancelCause,
+		actor: CancelActor,
+	): Promise<boolean> {
+		const run = () => this.cancelHeld(job, cause, actor);
+		return job.taskId ? this.gate.serial(job.taskId, run) : run();
+	}
+
+	private async cancelHeld(
+		job: CancelledJob,
+		cause: CancelCause,
+		actor: CancelActor,
+	): Promise<boolean> {
+		const row = await this.jobRow(job.id);
+		if (!row || isTerminalJob(row.state)) return false;
+		if ((await this.landedAs(row)) !== null) {
+			await this.settle(job.id);
+			return false;
+		}
+		const reason = cancelSentence(cause);
+		const stored = await this.deps.handle.withTx(async (tx) => {
+			const ended = await tx
+				.update(mergeJobs)
+				.set({ state: "cancelled", error: reason, updatedAt: new Date() })
+				.where(and(eq(mergeJobs.id, job.id), stillOpen()))
+				.returning({ id: mergeJobs.id });
+			if (ended.length === 0) return null;
+			const out = await this.dropApprovals(tx, job, {
+				code: "merge_cancelled",
+				message: reason,
+			});
+			out.push(
+				await appendEvent(tx, {
+					type: "merge.cancelled",
+					taskId: job.taskId ?? undefined,
+					runId: job.runId,
+					payload: { target: job.targetBranch, cause, by: actor, reason },
+				}),
+			);
+			return out;
+		});
+		if (!stored) return false;
+		this.deps.bus.publish(stored);
+		this.deps.log.warn(
+			{ job: job.id, runId: job.runId, cause, actor },
+			"merge job cancelled",
+		);
+		await this.afterCancel(job, cause, actor);
+		return true;
+	}
+
+	/** A job that has ended keeps no approval, and no card still asks about it. */
+	private async dropApprovals(
+		tx: ProjectDbTx,
+		job: CancelledJob,
+		rejection: { code: string; message: string },
+	) {
+		await tx
+			.delete(engineKv)
+			.where(
+				inArray(engineKv.key, [
+					hostMergeApprovalKey(job.runId),
+					mergeApprovalKey(job.runId),
+				]),
+			);
+		const out = [];
+		const cards = await tx
+			.select()
+			.from(brainActions)
+			.where(
+				and(
+					eq(brainActions.tool, HOST_MERGE_TOOL),
+					eq(brainActions.status, "held"),
+				),
+			);
+		for (const card of cards) {
+			const hold = (card.effects as { hostMerge?: HostMergeHold } | null)
+				?.hostMerge;
+			if (hold?.jobId !== job.id) continue;
+			await tx
+				.update(brainActions)
+				.set({ status: "rejected", rejection })
+				.where(eq(brainActions.id, card.id));
+			out.push(
+				await appendEvent(tx, {
+					type: "brain.action",
+					runId: job.runId,
+					...(job.taskId ? { taskId: job.taskId } : {}),
+					payload: {
+						actionId: card.id,
+						tool: HOST_MERGE_TOOL,
+						status: "rejected",
+						sessionId: card.sessionId,
+					},
+				}),
+			);
+		}
+		return out;
+	}
+
+	// ---------- what git says landed ----------
+
+	private async jobRow(jobId: number) {
+		const [row] = await this.deps.handle.db
+			.select({
+				id: mergeJobs.id,
+				runId: mergeJobs.runId,
+				taskId: mergeJobs.taskId,
+				branch: mergeJobs.branch,
+				targetBranch: mergeJobs.targetBranch,
+				attempt: mergeJobs.attempt,
+				parkRetries: mergeJobs.parkRetries,
+				state: mergeJobs.state,
+				verifiedSha: mergeJobs.verifiedSha,
+				workspacePath: runs.workspacePath,
+				baseSha: runs.baseSha,
+			})
+			.from(mergeJobs)
+			.leftJoin(runs, eq(runs.id, mergeJobs.runId))
+			.where(eq(mergeJobs.id, jobId));
+		return row ?? null;
+	}
+
+	/** The commit `rev` names, or null when there is none. */
+	private async commitAt(rev: string): Promise<string | null> {
+		const r = await git(
+			["rev-parse", "--verify", "-q", `${rev}^{commit}`],
+			this.deps.projectRoot,
+		);
+		if (r.exitCode === 0) return r.stdout.trim();
+		if (r.exitCode === 1) return null;
+		throw new Error(`git rev-parse failed: ${r.stderr}`);
+	}
+
+	/** Throws when git cannot say: an unknown answer must never read as "no". */
+	private async isAncestor(commit: string, of: string): Promise<boolean> {
+		const r = await git(
+			["merge-base", "--is-ancestor", commit, of],
+			this.deps.projectRoot,
+		);
+		if (r.exitCode === 0) return true;
+		if (r.exitCode === 1) return false;
+		throw new Error(`git merge-base failed: ${r.stderr}`);
+	}
+
+	/**
+	 * The commit on the target that took the job's pinned commit in, or null
+	 * when it is not there. A pin the run started from (it committed nothing)
+	 * was there all along and is not a landing.
+	 */
+	private async landedAs(job: {
+		targetBranch: string;
+		verifiedSha: string | null;
+		baseSha: string | null;
+	}): Promise<string | null> {
+		const pin = job.verifiedSha;
+		if (!pin || !(await this.commitAt(pin))) return null;
+		const tip = await this.commitAt(`refs/heads/${job.targetBranch}`);
+		if (!tip || !(await this.isAncestor(pin, tip))) return null;
+		if (
+			job.baseSha &&
+			(await this.commitAt(job.baseSha)) &&
+			(await this.isAncestor(pin, job.baseSha))
+		)
+			return null;
+		const since = await git(
+			[
+				"rev-list",
+				"--parents",
+				"--ancestry-path",
+				"--topo-order",
+				"--reverse",
+				`${pin}..${tip}`,
+			],
+			this.deps.projectRoot,
+		);
+		const merge = since.stdout
+			.split("\n")
+			.map((line) => line.split(" "))
+			.find(([, ...parents]) => parents.includes(pin));
+		return merge?.[0] ?? pin;
+	}
+
+	private async openLanding(runId: string): Promise<OpenLanding | null> {
+		const [row] = await this.deps.handle.db
+			.select()
+			.from(engineKv)
+			.where(eq(engineKv.key, landingKey(runId)));
+		return (row?.value as OpenLanding | undefined) ?? null;
+	}
+
+	/**
+	 * Bring one job's record up to what git says. Cheap, and takes no lock, when
+	 * there is nothing to do. Resolves with the target branch when this call
+	 * recorded a landing or had its task still to close, else null.
+	 */
+	private async settle(jobId: number): Promise<string | null> {
+		const seen = await this.jobRow(jobId);
+		if (!seen) return null;
+		const unsettled =
+			seen.state === "merged"
+				? (await this.openLanding(seen.runId)) !== null
+				: !isTerminalJob(seen.state) && (await this.landedAs(seen)) !== null;
+		if (!unsettled) return null;
+		const run = () => this.settleHeld(jobId);
+		return seen.taskId ? this.gate.land(seen.taskId, run) : run();
+	}
+
+	private async settleHeld(jobId: number): Promise<string | null> {
+		// Read again: the landing this waited for may have settled it.
+		const row = await this.jobRow(jobId);
+		if (!row || this.finishing.has(jobId)) return null;
+		let recorded = false;
+		if (!isTerminalJob(row.state)) {
+			const sha = await this.landedAs(row);
+			if (sha === null) return null;
+			recorded = await this.recordLanded(row, sha);
+		}
+		if (!(await this.openLanding(row.runId))) return null;
+		// A card that cannot be read says nothing about the status.
+		const status = async () =>
+			row.taskId
+				? ((await this.deps.approvalTask(row.taskId).catch(() => null))
+						?.status ?? null)
+				: null;
+		const before = await status();
+		try {
+			await this.finishLanding(row);
+		} catch (err) {
+			this.deps.log.error(
+				{ err, job: jobId },
+				"merge landed; closing it failed and will be tried again",
+			);
+			return row.targetBranch;
+		}
+		return recorded || (before !== "done" && (await status()) === "done")
+			? row.targetBranch
+			: null;
+	}
+
+	/**
+	 * Write that the job landed: the first thing done once the branch has moved,
+	 * in one transaction that also leaves the landing open. False for a job that
+	 * had already ended.
+	 */
+	private async recordLanded(job: CancelledJob, sha: string): Promise<boolean> {
+		const stored = await this.deps.handle.withTx(async (tx) => {
+			const ended = await tx
+				.update(mergeJobs)
+				.set({ state: "merged", error: null, updatedAt: new Date() })
+				.where(and(eq(mergeJobs.id, job.id), stillOpen()))
+				.returning({ id: mergeJobs.id });
+			if (ended.length === 0) return null;
+			// An approval covers one landing.
+			const out = await this.dropApprovals(tx, job, {
+				code: "merge_landed",
+				message: "The work is already on the target branch.",
+			});
+			const value: OpenLanding = { jobId: job.id, sha, announced: false };
+			await tx
+				.insert(engineKv)
+				.values({ key: landingKey(job.runId), value, updatedAt: new Date() })
+				.onConflictDoUpdate({
+					target: engineKv.key,
+					set: { value, updatedAt: new Date() },
+				});
+			return out;
+		});
+		if (!stored) return false;
+		this.deps.bus.publish(stored);
+		return true;
+	}
+
+	/**
+	 * Everything after the record: say so once, close the task, then drop the
+	 * open-landing row. A failure leaves the row, and `reconcile` repeats it.
+	 * Call it holding the task's gate.
+	 */
+	private async finishLanding(
+		job: MergeJobView,
+		baseSha?: string,
+	): Promise<void> {
+		const open = await this.openLanding(job.runId);
+		if (!open || this.finishing.has(job.id)) return;
+		this.finishing.add(job.id);
+		try {
+			if (!open.announced) await this.announce(job, open, baseSha);
+			// `onMerged` runs before the push: it moves the task to `done`, itself a
+			// board commit, and pushing first left the remote one commit behind. If
+			// it throws, the next merge or `publishBranch` sweep carries both.
+			await this.deps.onMerged(job, open.sha);
+			const closed = await this.deps.handle.withTx(async (tx) => {
+				await tx
+					.delete(engineKv)
+					.where(eq(engineKv.key, landingKey(job.runId)));
+				return progress(tx, job, "closed");
+			});
+			// An open screen reads the job and the task again, together.
+			this.deps.bus.publish([closed]);
+		} finally {
+			this.finishing.delete(job.id);
+		}
+	}
+
+	private async announce(
+		job: MergeJobView,
+		open: OpenLanding,
+		baseSha?: string,
+	): Promise<void> {
+		const { sha } = open;
+		const base = baseSha ?? (await this.commitAt(`${sha}^1`)) ?? sha;
+		await this.reportLandedPaths(job, base, sha);
+		const dependencyPaths = await this.landedDependencies(job, base, sha);
+		const stored = await this.deps.handle.withTx(async (tx) => {
+			if (dependencyPaths.length > 0) {
+				await recordDependencyChange(tx, {
+					sha,
+					runId: job.runId,
+					taskId: job.taskId,
+					branch: job.branch,
+					target: job.targetBranch,
+					paths: dependencyPaths,
+					at: Date.now(),
+				});
+			}
+			await tx
+				.update(engineKv)
+				.set({ value: { ...open, announced: true }, updatedAt: new Date() })
+				.where(eq(engineKv.key, landingKey(job.runId)));
+			return appendEvent(tx, {
+				type: "merge.completed",
+				taskId: job.taskId ?? undefined,
+				runId: job.runId,
+				payload: { sha, target: job.targetBranch },
+			});
+		});
+		this.deps.bus.publish([stored]);
+	}
+
+	/**
+	 * Make the records follow git, whether or not the queue is paused: finish
+	 * every open landing, record every waiting job whose commit is on its
+	 * target, and requeue in-flight jobs nothing is working on.
+	 */
+	async reconcile(): Promise<void> {
+		await this.followGit();
+		await this.cancelWithdrawn();
+	}
+
+	/** The part of `reconcile` every tick needs: it judges its own job itself. */
+	private async followGit(): Promise<void> {
+		await this.settleAll();
+		await this.requeueOrphans();
+	}
+
+	private async settleAll(): Promise<void> {
+		const waiting = await this.deps.handle.db
+			.select({ id: mergeJobs.id })
+			.from(mergeJobs)
+			.where(stillOpen());
+		const ids = new Set([
+			...(await this.openLandings()).map((open) => open.jobId),
+			...waiting.map((row) => row.id),
+		]);
+		for (const id of ids) {
+			try {
+				await this.settle(id);
+			} catch (err) {
+				this.deps.log.error({ err, job: id }, "could not reconcile merge job");
+			}
+		}
+	}
+
+	/** An in-flight job may be redone only when git shows nothing of it landed. */
+	private async mayRequeue(jobId: number): Promise<boolean> {
+		try {
+			const row = await this.jobRow(jobId);
+			return (
+				row !== null &&
+				(IN_FLIGHT as readonly string[]).includes(row.state) &&
+				(await this.landedAs(row)) === null
+			);
+		} catch (err) {
+			this.deps.log.error({ err, job: jobId }, "cannot tell if a job landed");
+			return false;
+		}
+	}
+
+	private async requeue(jobId: number, error?: string): Promise<boolean> {
+		return this.backToQueue(
+			and(eq(mergeJobs.id, jobId), inArray(mergeJobs.state, [...IN_FLIGHT])),
+			error === undefined ? {} : { error },
+		);
+	}
+
+	/** Queue the one job `where` selects, if it does; true when it did. */
+	private async backToQueue(
+		where: SQL | undefined,
+		patch: { error?: string | null },
+	): Promise<boolean> {
+		const said = await this.deps.handle.withTx(async (tx) => {
+			const [written] = await tx
+				.update(mergeJobs)
+				.set({ state: "queued", updatedAt: new Date(), ...patch })
+				.where(where)
+				.returning({ runId: mergeJobs.runId, taskId: mergeJobs.taskId });
+			return written ? progress(tx, written, "queued") : null;
+		});
+		if (!said) return false;
+		this.deps.bus.publish([said]);
+		return true;
+	}
+
+	private async requeueOrphans(): Promise<number> {
+		const rows = await this.deps.handle.db
+			.select({ id: mergeJobs.id })
+			.from(mergeJobs)
+			.where(inArray(mergeJobs.state, [...IN_FLIGHT]));
+		let count = 0;
+		for (const { id } of rows) {
+			try {
+				if (this.working.has(id) || !(await this.mayRequeue(id))) continue;
+				if (this.working.has(id)) continue;
+				if (await this.requeue(id)) count++;
+			} catch (err) {
+				this.deps.log.error({ err, job: id }, "could not requeue a merge job");
+			}
+		}
+		return count;
+	}
+
+	private async afterCancel(
+		job: CancelledJob,
+		cause: CancelCause,
+		actor: CancelActor,
+	): Promise<void> {
+		try {
+			await this.deps.onCancelled?.(
+				{
+					id: job.id,
+					runId: job.runId,
+					taskId: job.taskId,
+					targetBranch: job.targetBranch,
+				},
+				cause,
+				actor,
+			);
+		} catch (err) {
+			this.deps.log.error(
+				{ err, job: job.id },
+				"cancelled merge job: closing its run failed",
+			);
+		}
+	}
+
+	/** Cancels the job when its approval no longer holds; true when it did. */
+	private async cancelIfWithdrawn(
+		job: CancelledJob,
+		actor: CancelActor = "host",
+	): Promise<boolean> {
+		// Judged and cancelled in one turn: an owner's edit half written, with
+		// the approval not yet following it, is never what is judged.
+		const judge = async () => {
+			const verdict = await this.approvalOf(job.id);
+			if (verdict.holds) return false;
+			return this.cancel(job, verdict.cause, actor);
+		};
+		return job.taskId ? this.gate.serial(job.taskId, judge) : judge();
+	}
+
+	/**
+	 * Cancel the waiting jobs whose approval no longer holds. Needs no green
+	 * main: a task moved or edited while the daemon was down shows no queued
+	 * merge for as long as the queue stays paused. Parked jobs are judged by
+	 * their retry (`retryParked`).
+	 */
+	private async cancelWithdrawn(): Promise<void> {
+		if (this.deps.boardTrusted && !(await this.deps.boardTrusted())) return;
+		const rows = await this.deps.handle.db
+			.select({
+				id: mergeJobs.id,
+				runId: mergeJobs.runId,
+				taskId: mergeJobs.taskId,
+				targetBranch: mergeJobs.targetBranch,
+			})
+			.from(mergeJobs)
+			.where(inArray(mergeJobs.state, [...WAITING]));
+		for (const row of rows) {
+			const sweep = async () => {
+				const state = (await this.jobRow(row.id))?.state;
+				if (this.working.has(row.id)) return;
+				if (!(WAITING as readonly unknown[]).includes(state)) return;
+				await this.cancelIfWithdrawn(row);
+			};
+			try {
+				await (row.taskId ? this.gate.serial(row.taskId, sweep) : sweep());
+			} catch (err) {
+				this.deps.log.error(
+					{ err, job: row.id },
+					"could not re-check a waiting merge job",
+				);
+			}
+		}
+	}
+
 	/**
 	 * Process at most one queued job to completion; callers loop until "idle".
 	 */
 	async tick(): Promise<
-		"idle" | "paused" | "merged" | "parked" | "deferred" | "held"
+		"idle" | "paused" | "merged" | "parked" | "deferred" | "held" | "cancelled"
 	> {
+		// First, and also while paused: what landed is recorded whatever main is.
+		await this.followGit();
 		const red = await this.mainRed();
 		const repairAllowed =
 			red.red && !red.escalated && this.deps.selfRepairMainRed?.();
@@ -369,31 +2149,134 @@ export class MergeQueue {
 		if (red.red && !repairRunId && !repairTaskId) return "paused";
 		// The repair job is picked out of FIFO order so an older job cannot
 		// deadlock main_red.
-		const job = await this.nextJob(repairTaskId, repairRunId);
-		// Red with no repair job ready is paused, not drained.
-		if (red.red && !job) return "paused";
-		if (!job) return "idle";
-		try {
-			return await this.process(job);
-		} catch (e) {
-			// Requeue so an in-flight job is not stuck until restart; a merge holds no
-			// state until its ref moves, so this is safe mid-merge.
-			const detail = e instanceof Error ? e.message : String(e);
-			await this.deps.handle.db
-				.update(mergeJobs)
-				.set({ state: "queued", error: detail, updatedAt: new Date() })
-				.where(
-					and(
-						eq(mergeJobs.id, job.id),
-						inArray(mergeJobs.state, [...IN_FLIGHT]),
-					),
-				);
-			this.deps.log.error(
-				{ err: e, job: job.id, runId: job.runId },
-				"merge job failed unexpectedly; requeued",
-			);
-			return "deferred";
+		// A job found waiting for the owner's answer is passed over in the same
+		// pass: it never keeps another from landing.
+		for (;;) {
+			const job = await this.nextJob(repairTaskId, repairRunId);
+			// Red with no repair job ready is paused, not drained.
+			if (red.red && !job) return "paused";
+			if (!job) return "idle";
+			this.working.add(job.id);
+			try {
+				const outcome = await this.process(job);
+				this.unexpected.delete(job.id);
+				if (outcome === "waiting") continue;
+				if (outcome === "deferred") this.putBack(job.id);
+				else this.putBackAt.delete(job.id);
+				return outcome;
+			} catch (e) {
+				if (e instanceof JobEndedError) return "cancelled";
+				return await this.failedUnexpectedly(job, e);
+			} finally {
+				this.working.delete(job.id);
+			}
 		}
+	}
+
+	/** Where the owner's answer would change things, as one value. */
+	private async waitStanding(taskId: string | null): Promise<string> {
+		return stableJson([
+			(await this.deps.checkPolicy.standing()).file,
+			(await this.projectBaseline())?.digest ?? null,
+			taskId ? (await this.storedBaseline(taskId))?.required : null,
+		]);
+	}
+
+	/** Leave the job queued until what it waits on changes, and say why. */
+	private async wait(
+		job: MergeJobView,
+		why: LandingWait["why"],
+	): Promise<void> {
+		const value: LandingWait = {
+			key: await this.waitStanding(job.taskId),
+			why,
+		};
+		await this.updateStored(waitKeyOf(job.runId), () => value);
+		await this.setState(job.id, "queued", { error: WAITS[why] });
+		this.deps.log.warn(
+			{ job: job.id, runId: job.runId, why },
+			"merge waits for the owner's answer about the project",
+		);
+	}
+
+	/** Whether the job waits and nothing it waits on has changed. */
+	private async stillWaits(job: {
+		runId: string;
+		taskId: string | null;
+	}): Promise<boolean> {
+		const [row] = await this.deps.handle.db
+			.select()
+			.from(engineKv)
+			.where(eq(engineKv.key, waitKeyOf(job.runId)));
+		const held = row?.value as Partial<LandingWait> | undefined;
+		if (!held?.key) return false;
+		return held.key === (await this.waitStanding(job.taskId));
+	}
+
+	/** Behind every job that has not been put back, and those put back before. */
+	private putBack(jobId: number): void {
+		this.putBackAt.set(jobId, ++this.turn);
+	}
+
+	/**
+	 * An error nothing expected, in one job's own work. It goes to the back of
+	 * the queue, so it never keeps another from landing, and after
+	 * `MAX_UNEXPECTED_ERRORS` in a row it is parked with a note.
+	 */
+	private async failedUnexpectedly(
+		job: MergeJobView,
+		error: unknown,
+	): Promise<"deferred" | "parked"> {
+		const inARow = (this.unexpected.get(job.id) ?? 0) + 1;
+		this.unexpected.set(job.id, inARow);
+		this.putBack(job.id);
+		this.deps.log.error(
+			{ err: error, job: job.id, runId: job.runId, inARow },
+			"merge job failed unexpectedly",
+		);
+		try {
+			if (
+				inARow >= MAX_UNEXPECTED_ERRORS &&
+				(await this.showsNothingLanded(job.id))
+			) {
+				this.unexpected.delete(job.id);
+				const [row] = await this.deps.handle.db
+					.select({ parkRetries: mergeJobs.parkRetries })
+					.from(mergeJobs)
+					.where(eq(mergeJobs.id, job.id));
+				await this.park(
+					{ ...job, parkRetries: row?.parkRetries ?? job.parkRetries },
+					SET_ASIDE,
+					"reverify",
+				);
+				return "parked";
+			}
+			// Requeue so an in-flight job is not stuck until restart: a merge holds
+			// no state until its ref moves. Once it has moved nothing requeues, and
+			// the next `reconcile` records what git shows.
+			if (await this.mayRequeue(job.id))
+				await this.requeue(
+					job.id,
+					error instanceof Error ? error.message : String(error),
+				);
+		} catch (e) {
+			if (!(e instanceof JobEndedError))
+				this.deps.log.error(
+					{ err: e, job: job.id },
+					"could not set a failing merge job aside",
+				);
+		}
+		return "deferred";
+	}
+
+	/** True only when git says so: an unknown answer is not a "no". */
+	private async showsNothingLanded(jobId: number): Promise<boolean> {
+		const row = await this.jobRow(jobId);
+		return (
+			row !== null &&
+			!isTerminalJob(row.state) &&
+			(await this.landedAs(row)) === null
+		);
 	}
 
 	private async nextJob(
@@ -423,20 +2306,126 @@ export class MergeQueue {
 							)
 						: eq(mergeJobs.state, "queued"),
 			)
-			.orderBy(asc(mergeJobs.enqueuedAt))
-			.limit(1);
-		return rows[0] ?? null;
+			.orderBy(asc(mergeJobs.enqueuedAt));
+		// First in, first out, except that a job put back waits for the others.
+		const at = (job: { id: number }) => this.putBackAt.get(job.id) ?? 0;
+		for (const job of rows.sort((a, b) => at(a) - at(b)))
+			if (!(await this.stillWaits(job))) return job;
+		return null;
+	}
+
+	/** Whether no person approved this job on the review screen. */
+	private async unattended(runId: string): Promise<boolean> {
+		const approval = await this.approvalRecord(runId);
+		return (
+			approval !== null &&
+			approval.by !== "owner:review" &&
+			!approval.ownerReviewed
+		);
+	}
+
+	private async approvalRecord(runId: string): Promise<MergeApproval | null> {
+		const [record] = await this.deps.handle.db
+			.select()
+			.from(engineKv)
+			.where(eq(engineKv.key, mergeApprovalKey(runId)));
+		return readMergeApproval(record?.value);
+	}
+
+	/**
+	 * A person's approval runs what they approved. When the owner has since
+	 * replaced the project's checks (any other replacement withdraws it), the
+	 * saved ones run instead: a replaced set never lands anything. And a check
+	 * added since, by the owner (anyone else's edit of a task withdraws the
+	 * approval), runs too: it can only make the landing stricter. One taken off
+	 * the task still runs for this merge.
+	 */
+	private async followSavedChecks(job: MergeJobView): Promise<void> {
+		await this.ledger.exclusive(async () => {
+			const approval = await this.approvalRecord(job.runId);
+			if (!approval?.checks) return;
+			const inForce = await this.deps.checkPolicy.inForce();
+			const saved = await this.savedFor(job.taskId);
+			const replaced = !inForce.every((p) => approval.policies.includes(p));
+			const added = addedSince(approval.checks, saved);
+			if (!replaced && added.length === 0) return;
+			const checks = replaced
+				? saved
+				: {
+						...approval.checks,
+						plan: planOf([...checksOf(approval.checks.plan), ...added]),
+					};
+			await this.deps.handle.withTx((tx) =>
+				writeApproval(tx, {
+					...approval,
+					checks,
+					policies: replaced ? inForce : approval.policies,
+				}),
+			);
+		});
+	}
+
+	/** The checks saved now for a job: its task's, or the project's alone. */
+	private async savedFor(taskId: string | null): Promise<LandingChecks> {
+		const task = taskId ? await this.readTask(taskId) : null;
+		return task?.checks ?? (await this.projectOnlyChecks());
+	}
+
+	/**
+	 * For a job nobody approved by hand: what this pass runs, taken into its
+	 * approval, or that it has to wait for the owner's answer.
+	 */
+	private async unattendedPass(
+		job: MergeJobView,
+	): Promise<Kept | "waiting" | "cancelled"> {
+		if (!(await this.unattended(job.runId))) {
+			await this.followSavedChecks(job);
+			return NOTHING_KEPT;
+		}
+		const decision = await this.ledger.exclusive(async () => {
+			const task = job.taskId ? await this.readTask(job.taskId) : null;
+			const now = await this.decide(job.taskId, task);
+			if (now.ask === null)
+				await this.deps.handle.withTx(async (tx) => {
+					const [row] = await tx
+						.select()
+						.from(engineKv)
+						.where(eq(engineKv.key, mergeApprovalKey(job.runId)));
+					const approval = readMergeApproval(row?.value);
+					if (approval && stableJson(approval.checks) !== stableJson(now.run))
+						await writeApproval(tx, { ...approval, checks: now.run });
+				});
+			return now;
+		});
+		if (decision.ask?.scope === "task") {
+			await this.cancel(job, "needs_owner", "host");
+			return "cancelled";
+		}
+		if (decision.ask) {
+			await this.wait(job, decision.ask.why);
+			return "waiting";
+		}
+		await this.deps.handle.withTx((tx) =>
+			tx.delete(engineKv).where(eq(engineKv.key, waitKeyOf(job.runId))),
+		);
+		return decision.kept;
 	}
 
 	private async setState(
 		id: number,
-		state: (typeof IN_FLIGHT)[number] | "queued" | "merged" | "parked",
+		state: (typeof IN_FLIGHT)[number] | "queued",
 		patch: Partial<{ attempt: number; error: string | null }> = {},
 	): Promise<void> {
-		await this.deps.handle.db
-			.update(mergeJobs)
-			.set({ state, updatedAt: new Date(), ...patch })
-			.where(eq(mergeJobs.id, id));
+		const said = await this.deps.handle.withTx(async (tx) => {
+			const [written] = await tx
+				.update(mergeJobs)
+				.set({ state, updatedAt: new Date(), ...patch })
+				.where(and(eq(mergeJobs.id, id), stillOpen()))
+				.returning({ runId: mergeJobs.runId, taskId: mergeJobs.taskId });
+			return written ? progress(tx, written, state) : null;
+		});
+		if (!said) throw new JobEndedError();
+		this.deps.bus.publish([said]);
 	}
 
 	/** The target's tip. `finishMerged` moves the ref by compare-and-swap from it. */
@@ -450,9 +2439,7 @@ export class MergeQueue {
 		return base.stdout.trim();
 	}
 
-	private async process(
-		job: MergeJobView,
-	): Promise<"merged" | "parked" | "deferred" | "held"> {
+	private async process(job: MergeJobView): Promise<Outcome> {
 		const log = this.deps.log.child({ job: job.id, branch: job.branch });
 		let baseSha: string;
 		try {
@@ -464,19 +2451,40 @@ export class MergeQueue {
 			return "parked";
 		}
 
+		// Landed since the pass began: recorded, not judged and not merged again.
+		if ((await this.settle(job.id)) !== null) return "merged";
+
+		// A withdrawn job is ended before any of its work is merged or rebased.
+		const { verifiedSha } = await this.pinOf(job.id);
+		if (await this.cancelIfWithdrawn(job)) return "cancelled";
+		const kept = await this.unattendedPass(job);
+		if (typeof kept === "string") return kept;
+		// What this pass checks with, and what the landing section holds it to.
+		const checks = await this.approvedChecks(job.runId);
+		if (!checks) {
+			await this.cancel(job, "checks_unrecorded", "host");
+			return "cancelled";
+		}
+
 		// Before anything else touches the branch: a rebase must not launder a
 		// commit nobody verified. A tip the queue's own rebase produced is the one
 		// exception, and it is verified again before it can land.
 		const tip = await this.sourceTip(job);
+		// The commit was approved and its refs are gone (discarded): no retry
+		// can bring them back.
+		if (!tip && verifiedSha) {
+			await this.cancel(job, "run_gone", "host");
+			return "cancelled";
+		}
 		if (tip) {
 			const pin = await this.pinOf(job.id);
 			if (tip !== pin.verifiedSha) {
 				if (tip === pin.rebasedSha) {
-					return this.verifyRebasedAndLand(job, baseSha, tip);
+					return this.verifyRebasedAndLand(job, baseSha, tip, checks, kept);
 				}
 				await this.park(
 					job,
-					pin.verifiedSha && !(await this.runsChecks(job))
+					pin.verifiedSha && checks.plan === null
 						? MOVED_TIP_REFUSAL
 						: pinRefusal(tip, pin.verifiedSha),
 					"reverify",
@@ -488,10 +2496,18 @@ export class MergeQueue {
 		await this.setState(job.id, "merging");
 		const first = await this.tryMerge(job, baseSha);
 		if (first) {
-			const sha = await this.restoreBoard(job, baseSha, first);
+			const sha = await this.restoreBoard(job, baseSha, first.sha);
 			if (!(await this.ownerAllows(job, baseSha, sha))) return "held";
-			if (!(await this.mergeCommitPasses(job, sha))) return "parked";
-			return this.finishMerged(job, baseSha, sha);
+			const failed = await this.mergeCommitFails(job, sha, checks, kept);
+			if (failed) return failed;
+			return this.finishMerged(
+				job,
+				baseSha,
+				sha,
+				first.candidate,
+				checks,
+				kept,
+			);
 		}
 
 		// Conflict: rebase the run onto the target, re-verify, retry once. A
@@ -558,7 +2574,7 @@ export class MergeQueue {
 			.update(mergeJobs)
 			.set({ rebasedSha: rebased, updatedAt: new Date() })
 			.where(eq(mergeJobs.id, job.id));
-		return this.verifyRebasedAndLand(job, baseSha, rebased);
+		return this.verifyRebasedAndLand(job, baseSha, rebased, checks, kept);
 	}
 
 	/** The commit a job may land, and the tip its own rebase left to verify. */
@@ -573,11 +2589,6 @@ export class MergeQueue {
 			.from(mergeJobs)
 			.where(eq(mergeJobs.id, jobId));
 		return row ?? { verifiedSha: null, rebasedSha: null };
-	}
-
-	private async runsChecks(job: MergeJobView): Promise<boolean> {
-		if (!this.deps.hasChecks) return false;
-		return this.deps.hasChecks(job).catch(() => false);
 	}
 
 	/** The commit the job's source points at now; null when it cannot be read. */
@@ -601,10 +2612,18 @@ export class MergeQueue {
 		job: MergeJobView,
 		baseSha: string,
 		rebased: string,
-	): Promise<"merged" | "parked" | "deferred" | "held"> {
+		checks: LandingChecks,
+		kept: Kept,
+	): Promise<Outcome> {
 		await this.setState(job.id, "reverifying");
-		const verdict = await this.deps.reverify(job, baseSha, rebased);
+		const verdict = await this.deps.reverify(job, baseSha, rebased, checks);
 		if (!verdict.passed) {
+			const asked = verdict.crashed
+				? null
+				: await this.keptFailed(job, kept, checks, (saved) =>
+						this.deps.reverify(job, baseSha, rebased, saved),
+					);
+			if (asked) return asked;
 			// A crashed re-verify says nothing about the rebase; word it so a human
 			// is not told the rebase broke something.
 			await this.park(
@@ -627,24 +2646,50 @@ export class MergeQueue {
 			return "parked";
 		}
 		await this.deps.handle.withTx(async (tx) => {
-			await tx
+			const moved = await tx
 				.update(mergeJobs)
 				.set({ verifiedSha: rebased, rebasedSha: null, updatedAt: new Date() })
-				.where(eq(mergeJobs.id, job.id));
+				.where(and(eq(mergeJobs.id, job.id), stillOpen()))
+				.returning({ id: mergeJobs.id });
+			if (moved.length === 0) throw new JobEndedError();
 			await tx
 				.update(runs)
 				.set({ verifiedSha: rebased })
 				.where(eq(runs.id, job.runId));
+			// The approval follows the queue's own re-verified rebase.
+			const key = mergeApprovalKey(job.runId);
+			const [row] = await tx
+				.select()
+				.from(engineKv)
+				.where(eq(engineKv.key, key));
+			const approval = readMergeApproval(row?.value);
+			if (approval) {
+				await tx
+					.update(engineKv)
+					.set({
+						value: { ...approval, commit: rebased, verified: true },
+						updatedAt: new Date(),
+					})
+					.where(eq(engineKv.key, key));
+			}
 		});
 
 		await this.setState(job.id, "merging", { attempt: job.attempt + 1 });
 		// The queue is the only mover of the target ref, so baseSha is still current.
 		const retried = await this.tryMerge(job, baseSha);
 		if (retried) {
-			const sha = await this.restoreBoard(job, baseSha, retried);
+			const sha = await this.restoreBoard(job, baseSha, retried.sha);
 			if (!(await this.ownerAllows(job, baseSha, sha))) return "held";
-			if (!(await this.mergeCommitPasses(job, sha))) return "parked";
-			return this.finishMerged(job, baseSha, sha);
+			const failed = await this.mergeCommitFails(job, sha, checks, kept);
+			if (failed) return failed;
+			return this.finishMerged(
+				job,
+				baseSha,
+				sha,
+				retried.candidate,
+				checks,
+				kept,
+			);
 		}
 		await this.park(job, "merge conflict persisted after rebase", "conflict");
 		return "parked";
@@ -774,10 +2819,13 @@ export class MergeQueue {
 			await tx
 				.delete(engineKv)
 				.where(eq(engineKv.key, hostMergeApprovalKey(job.runId)));
-			await tx
+			const held = await tx
 				.update(mergeJobs)
 				.set({ state: "held", error: reason, updatedAt: new Date() })
-				.where(eq(mergeJobs.id, job.id));
+				.where(and(eq(mergeJobs.id, job.id), stillOpen()))
+				.returning({ id: mergeJobs.id });
+			// A withdrawn job asks the owner nothing.
+			if (held.length === 0) throw new JobEndedError();
 			await tx.insert(brainActions).values({
 				id: actionId,
 				idemKey: `host_merge:${actionId}`,
@@ -853,20 +2901,29 @@ export class MergeQueue {
 	}
 
 	/**
-	 * Verify the merge commit before it lands (clone projects). Returns true
-	 * when the job may land; otherwise the job is parked.
+	 * Verify the merge commit before it lands (clone projects). Null when the
+	 * job may land; otherwise what became of it.
 	 */
-	private async mergeCommitPasses(
+	private async mergeCommitFails(
 		job: MergeJobView,
 		sha: string,
-	): Promise<boolean> {
-		if (!this.deps.verifyMerge) return true;
+		checks: LandingChecks,
+		kept: Kept,
+	): Promise<Outcome | null> {
+		if (!this.deps.verifyMerge) return null;
 		await this.setState(job.id, "reverifying");
-		const verdict = await this.deps.verifyMerge(job, sha);
+		const verdict = await this.deps.verifyMerge(job, sha, checks);
 		if (verdict.passed) {
 			await this.setState(job.id, "merging");
-			return true;
+			return null;
 		}
+		const verify = this.deps.verifyMerge;
+		const asked = verdict.crashed
+			? null
+			: await this.keptFailed(job, kept, checks, (saved) =>
+					verify(job, sha, saved),
+				);
+		if (asked) return asked;
 		await this.park(
 			job,
 			verdict.crashed
@@ -875,17 +2932,45 @@ export class MergeQueue {
 			"reverify",
 			verdict.crashed === true,
 		);
-		return false;
+		return "parked";
+	}
+
+	/**
+	 * The checks failed and some of what ran is accepted but no longer saved.
+	 * The saved ones are run alone on the same commit: when they fail too, this
+	 * is an ordinary failure. When they pass, an old check is what stops it,
+	 * and only the owner can say it no longer counts: for a project's, the job
+	 * waits for their one answer; for the task's own, the task goes to them.
+	 */
+	private async keptFailed(
+		job: MergeJobView,
+		kept: Kept,
+		ran: LandingChecks,
+		runAlone: (
+			checks: LandingChecks,
+		) => Promise<{ passed: boolean; crashed?: boolean }>,
+	): Promise<"waiting" | "cancelled" | null> {
+		const old = [...kept.project, ...kept.task];
+		if (old.length === 0) return null;
+		const saved = planOf(missing(checksOf(ran.plan), old));
+		if (!(await runAlone({ ...ran, plan: saved })).passed) return null;
+		if (kept.project.length > 0) {
+			await this.wait(job, "kept_failed");
+			return "waiting";
+		}
+		this.deps.log.warn({ job: job.id }, TASK_CHECK_KEPT_FAILED);
+		await this.cancel(job, "needs_owner", "host");
+		return "cancelled";
 	}
 
 	/**
 	 * Merge in the host-owned landing repository, under an empty config.
-	 * Returns the merge commit, or null on a conflict.
+	 * Returns the merge commit and the commit it merged, or null on a conflict.
 	 */
 	private async tryMerge(
 		job: MergeJobView,
 		baseSha: string,
-	): Promise<string | null> {
+	): Promise<{ sha: string; candidate: string } | null> {
 		const source = await this.mergeSource(job);
 		const sourceSha = await git(
 			["rev-parse", "--verify", `${source}^{commit}`],
@@ -901,13 +2986,14 @@ export class MergeQueue {
 		if (candidate !== verifiedSha) {
 			throw new Error(pinRefusal(candidate, verifiedSha));
 		}
-		return landingMerge(
+		const sha = await landingMerge(
 			await this.landing(),
 			baseSha,
 			candidate,
 			`Merge branch '${job.branch}' into ${job.targetBranch}`,
 			await this.identity(),
 		);
+		return sha === null ? null : { sha, candidate };
 	}
 
 	/** Unmerged paths in `dir`. Read before the `--abort` of a failed merge or
@@ -930,7 +3016,79 @@ export class MergeQueue {
 		job: MergeJobView,
 		baseSha: string,
 		sha: string,
-	): Promise<"merged" | "deferred"> {
+		candidate: string,
+		checked: LandingChecks,
+		kept: Kept,
+	): Promise<LandResult> {
+		const land = () => this.land(job, baseSha, sha, candidate, checked);
+		// Held until the task is closed: no withdrawal fits between the ref
+		// moving and the board saying so.
+		const result = job.taskId
+			? await this.gate.land(job.taskId, land)
+			: await land();
+		if (result === "merged") {
+			await this.noteLanded(job, sha, checked);
+			await this.noteKept(job, kept);
+			await this.publish(job);
+		}
+		return result;
+	}
+
+	/**
+	 * What the regression sweep may later hold this landing to: the checks that
+	 * passed on its merge commit (`checks-on-main.ts`). Without a verification
+	 * of that commit nothing passed there.
+	 */
+	private async noteLanded(
+		job: MergeJobView,
+		sha: string,
+		checked: LandingChecks,
+	): Promise<void> {
+		if (!this.deps.verifyMerge) return;
+		try {
+			const { fileChecks } = await this.deps.checkPolicy.standing();
+			await recordLandedChecks(this.deps.handle, {
+				taskId: job.taskId,
+				sha,
+				checks: checksOf(checked.plan),
+				project: await projectCheckSet(this.deps.handle.db, fileChecks),
+			});
+		} catch (err) {
+			this.deps.log.warn({ err, job: job.id }, "could not note what passed");
+		}
+	}
+
+	/**
+	 * A task's accepted check had been taken off it, and the work passed it all
+	 * the same: nothing waits, and the owner is told once.
+	 */
+	private async noteKept(job: MergeJobView, kept: Kept): Promise<void> {
+		const taskId = job.taskId;
+		if (!taskId || kept.task.length === 0) return;
+		try {
+			await this.updateStored(`${CHECKS_KEPT_KEY}${taskId}`, () => ({
+				taskId,
+				at: Date.now(),
+				lines: checkLines({ plan: planOf(kept.task), prefix: null }),
+			}));
+		} catch (err) {
+			this.deps.log.warn({ err, job: job.id }, "could not note kept checks");
+		}
+	}
+
+	/**
+	 * The critical section. The last thing read before the branch moves is
+	 * whether the approval still holds.
+	 */
+	private async land(
+		job: MergeJobView,
+		baseSha: string,
+		sha: string,
+		candidate: string,
+		checked: LandingChecks,
+	): Promise<LandResult> {
+		const refused = await this.refusalAtLanding(job, candidate, checked);
+		if (refused) return refused;
 		// Not checked out in the primary: compare-and-swap the ref.
 		// Checked out: `merge --ff-only` in the primary, which moves ref, index
 		// and workspace together and refuses rather than clobbering. A refusal
@@ -954,42 +3112,83 @@ export class MergeQueue {
 				return "deferred";
 			}
 		}
-		await this.reportLandedPaths(job, baseSha, sha);
-		const dependencyPaths = await this.landedDependencies(job, baseSha, sha);
-		const stored = await this.deps.handle.withTx(async (tx) => {
-			await tx
-				.update(mergeJobs)
-				.set({ state: "merged", updatedAt: new Date() })
-				.where(eq(mergeJobs.id, job.id));
-			if (dependencyPaths.length > 0) {
-				await recordDependencyChange(tx, {
-					sha,
-					runId: job.runId,
-					taskId: job.taskId,
-					branch: job.branch,
-					target: job.targetBranch,
-					paths: dependencyPaths,
-					at: Date.now(),
-				});
-			}
-			// An approval covers one landing.
-			await tx
-				.delete(engineKv)
-				.where(eq(engineKv.key, hostMergeApprovalKey(job.runId)));
-			return appendEvent(tx, {
-				type: "merge.completed",
-				taskId: job.taskId ?? undefined,
-				runId: job.runId,
-				payload: { sha, target: job.targetBranch },
-			});
-		});
-		this.deps.bus.publish([stored]);
-		// `onMerged` runs before the push: it moves the task to `done`, itself a
-		// board commit, and pushing first left the remote one commit behind. If it
-		// throws, the next merge or `publishBranch` sweep carries both commits.
-		await this.deps.onMerged(job, sha);
-		await this.publish(job);
+		// The branch has moved. The record comes before anything else that can
+		// fail; from here on a failure is finished by `reconcile`, never redone.
+		if (!(await this.recordLanded(job, sha))) {
+			this.deps.log.error(
+				{ job: job.id, runId: job.runId, sha },
+				"the branch moved for a job that had already ended",
+			);
+		}
+		await this.finishLanding(job, baseSha);
 		return "merged";
+	}
+
+	/** Why the branch must not move now, after acting on it; null to move it. */
+	private async refusalAtLanding(
+		job: MergeJobView,
+		candidate: string,
+		checked: LandingChecks,
+	): Promise<LandResult | null> {
+		const [row] = await this.deps.handle.db
+			.select({ state: mergeJobs.state, verifiedSha: mergeJobs.verifiedSha })
+			.from(mergeJobs)
+			.where(eq(mergeJobs.id, job.id));
+		if (!row || !(IN_FLIGHT as readonly string[]).includes(row.state))
+			return "cancelled";
+		if (candidate !== row.verifiedSha) {
+			await this.cancel(job, "commit_changed", "host");
+			return "cancelled";
+		}
+		// Someone else put it there since the pass began: nothing is left to move.
+		if ((await this.settle(job.id)) !== null) return "merged";
+		if (await this.cancelIfWithdrawn(job)) return "cancelled";
+		// Approved again while the old approval's checks ran: the new ones run.
+		const now = await this.approvedChecks(job.runId);
+		if (
+			stableJson(now) !== stableJson(checked) ||
+			(await this.runSetMoved(job, checked))
+		) {
+			await this.setState(job.id, "queued");
+			return "deferred";
+		}
+		// Red main pauses; it withdraws nothing, so the job waits its turn.
+		const red = await this.mainRed();
+		if (red.red && !(await this.redAdmits(red, job))) {
+			await this.setState(job.id, "queued");
+			return "paused";
+		}
+		return null;
+	}
+
+	/** Whether what the job has to run changed while it ran: it goes round
+	 *  again, and waits there if the owner has to answer. */
+	private async runSetMoved(
+		job: MergeJobView,
+		checked: LandingChecks,
+	): Promise<boolean> {
+		if (!(await this.unattended(job.runId))) {
+			const approval = await this.approvalRecord(job.runId);
+			const inForce = await this.deps.checkPolicy.inForce();
+			return (
+				!inForce.every((x) => approval?.policies.includes(x)) ||
+				addedSince(checked, await this.savedFor(job.taskId)).length > 0
+			);
+		}
+		const task = job.taskId ? await this.readTask(job.taskId) : null;
+		const now = await this.decide(job.taskId, task);
+		return now.ask !== null || stableJson(now.run) !== stableJson(checked);
+	}
+
+	/** The one job a red main lets through: its own repair. */
+	private async redAdmits(
+		red: Awaited<ReturnType<MergeQueue["mainRed"]>>,
+		job: MergeJobView,
+	): Promise<boolean> {
+		if (red.escalated || !this.deps.selfRepairMainRed?.()) return false;
+		return red.repairRunId
+			? red.repairRunId === job.runId
+			: red.causeTaskId !== undefined && red.causeTaskId === job.taskId;
 	}
 
 	/**
@@ -1222,7 +3421,7 @@ export class MergeQueue {
 			? `${reason}; mfw retried this automatically ${retries} time${retries === 1 ? "" : "s"} and could not resolve it; the brain decides`
 			: reason;
 		const stored = await this.deps.handle.withTx(async (tx) => {
-			await tx
+			const parked = await tx
 				.update(mergeJobs)
 				.set({
 					state: "parked",
@@ -1230,7 +3429,9 @@ export class MergeQueue {
 					error: finalReason,
 					parkRetries: retries,
 				})
-				.where(eq(mergeJobs.id, job.id));
+				.where(and(eq(mergeJobs.id, job.id), stillOpen()))
+				.returning({ id: mergeJobs.id });
+			if (parked.length === 0) throw new JobEndedError();
 			return appendEvent(tx, {
 				type: "merge.parked",
 				taskId: job.taskId ?? undefined,
@@ -1263,11 +3464,12 @@ export class MergeQueue {
 	/**
 	 * Requeue parked jobs still within their retry budget; the next `tick()`
 	 * re-reads the current target tip, which turns a stale conflict into a
-	 * clean merge. Driven from the maintenance loop.
+	 * clean merge. Driven from the maintenance loop. A job whose approval no
+	 * longer holds is cancelled, never retried.
 	 */
 	async retryParked(): Promise<number> {
 		const rows = await this.deps.handle.db
-			.select({ id: mergeJobs.id })
+			.select()
 			.from(mergeJobs)
 			.where(
 				and(
@@ -1275,18 +3477,30 @@ export class MergeQueue {
 					lt(mergeJobs.parkRetries, MAX_PARK_RETRIES),
 				),
 			);
-		if (rows.length === 0) return 0;
+		let requeued = 0;
 		for (const row of rows) {
-			await this.deps.handle.db
-				.update(mergeJobs)
-				.set({ state: "queued", updatedAt: new Date(), error: null })
-				.where(eq(mergeJobs.id, row.id));
+			try {
+				if ((await this.settle(row.id)) !== null) continue;
+				if (await this.cancelIfWithdrawn(row)) continue;
+				const written = await this.backToQueue(
+					and(eq(mergeJobs.id, row.id), eq(mergeJobs.state, "parked")),
+					{ error: null },
+				);
+				if (written) requeued++;
+			} catch (err) {
+				this.deps.log.error(
+					{ err, job: row.id },
+					"could not retry a merge job",
+				);
+			}
 		}
-		this.deps.log.info(
-			{ count: rows.length },
-			"requeued parked merge jobs for automatic retry",
-		);
-		return rows.length;
+		if (requeued > 0) {
+			this.deps.log.info(
+				{ count: requeued },
+				"requeued parked merge jobs for automatic retry",
+			);
+		}
+		return requeued;
 	}
 
 	/*
@@ -1296,6 +3510,7 @@ export class MergeQueue {
 
 	/** Re-queue a parked job; reuses the same run workspace and branch. */
 	async retry(jobId: number): Promise<void> {
+		await this.refuseLanded(jobId);
 		const job = await this.requireParked(jobId);
 		const tip = await this.sourceTip(job);
 		const pin = await this.pinOf(jobId);
@@ -1306,7 +3521,7 @@ export class MergeQueue {
 			tip !== pin.rebasedSha;
 		// Before the claim is touched: a refused retry changes nothing but the
 		// reason on the job, which stays parked.
-		if (moved && !(await this.runsChecks(job))) {
+		if (moved && !(await this.approvedChecks(job.runId))?.plan) {
 			await this.deps.handle.db
 				.update(mergeJobs)
 				.set({ error: MOVED_TIP_REFUSAL, updatedAt: new Date() })
@@ -1335,9 +3550,22 @@ export class MergeQueue {
 		this.deps.log.warn({ job: jobId }, "merge job retry requested");
 	}
 
-	/** End the job so the inbox row (derived from `state = "parked"`) clears.
-	 *  The task status is left where `onParked` put it. */
+	/**
+	 * End the job so its inbox row clears. A parked job becomes `abandoned`,
+	 * with the task left where `onParked` put it. A job that could still land
+	 * (queued, held, being prepared) is cancelled: the owner's own withdrawal.
+	 */
 	async abandon(jobId: number): Promise<void> {
+		await this.refuseLanded(jobId);
+		const [row] = await this.deps.handle.db
+			.select()
+			.from(mergeJobs)
+			.where(eq(mergeJobs.id, jobId));
+		if (row && row.state !== "parked" && !isTerminalJob(row.state)) {
+			const run = () => this.cancel(row, "abandoned", "human");
+			if (await (row.taskId ? this.gate.change(row.taskId, run) : run()))
+				return;
+		}
 		const job = await this.requireParked(jobId);
 		await this.markAbandoned(job);
 	}
@@ -1345,9 +3573,20 @@ export class MergeQueue {
 	/** Abandon the job, then send the task back to `ready` to redo the work
 	 *  from the current tip. */
 	async sendToReady(jobId: number): Promise<void> {
+		await this.refuseLanded(jobId);
 		const job = await this.requireParked(jobId);
 		await this.markAbandoned(job);
 		if (job.taskId) await this.deps.sendTaskToReady?.(job);
+	}
+
+	/** An operator's answer comes too late for a job git shows on its target. */
+	private async refuseLanded(jobId: number): Promise<void> {
+		const row = await this.jobRow(jobId);
+		// An answer during a landing is refused, not left waiting for it.
+		if (row?.taskId) this.gate.assertNotLanding(row.taskId);
+		const landed = row ? await this.settle(jobId) : null;
+		if (row && landed !== null)
+			throw new AlreadyLandedError(row.taskId ?? row.runId, landed);
 	}
 
 	/** Load a job by id; throws unless it is `parked`. */
@@ -1386,10 +3625,13 @@ export class MergeQueue {
 
 	private async markAbandoned(job: MergeJobView): Promise<void> {
 		const stored = await this.deps.handle.withTx(async (tx) => {
-			await tx
+			const ended = await tx
 				.update(mergeJobs)
 				.set({ state: "abandoned", updatedAt: new Date() })
-				.where(eq(mergeJobs.id, job.id));
+				.where(and(eq(mergeJobs.id, job.id), eq(mergeJobs.state, "parked")))
+				.returning({ id: mergeJobs.id });
+			if (ended.length === 0)
+				throw new Error(`merge job ${job.id} is not parked`);
 			return appendEvent(tx, {
 				type: "merge.abandoned",
 				taskId: job.taskId ?? undefined,
@@ -1401,18 +3643,10 @@ export class MergeQueue {
 		this.deps.log.warn({ job: job.id }, "merge job abandoned");
 	}
 
-	/** Boot reconciliation: requeue in-flight jobs. A merge holds no state until its ref moves. */
+	/** Boot reconciliation: record what landed, then requeue in-flight jobs. */
 	async resetInFlight(): Promise<number> {
-		const rows = await this.deps.handle.db
-			.select({ id: mergeJobs.id })
-			.from(mergeJobs)
-			.where(inArray(mergeJobs.state, [...IN_FLIGHT]));
-		if (rows.length === 0) return 0;
-		await this.deps.handle.db
-			.update(mergeJobs)
-			.set({ state: "queued", updatedAt: new Date() })
-			.where(and(inArray(mergeJobs.state, [...IN_FLIGHT])));
-		return rows.length;
+		await this.settleAll();
+		return this.requeueOrphans();
 	}
 }
 

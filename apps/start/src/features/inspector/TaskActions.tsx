@@ -31,7 +31,10 @@ export function TaskActions({
 		label: taskId,
 		liveRunIds: live,
 	});
-	const held = holds.data?.some((h) => h.taskId === taskId) ?? false;
+	// Resume lifts the owner's own pause, so it shows only for that one; over
+	// the lead's holds the owner can still add theirs.
+	const held =
+		holds.data?.some((h) => h.taskId === taskId && h.by === "human") ?? false;
 	return (
 		<>
 			{live.length > 0 ? (

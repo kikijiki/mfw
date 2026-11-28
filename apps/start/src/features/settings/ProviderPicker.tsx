@@ -16,6 +16,7 @@ import { Mono } from "../../components/Cost";
 import { ErrorState } from "../../components/ErrorState";
 import { LoadingRows } from "../../components/Loading";
 import { Chip } from "../../components/Page";
+import { shown } from "../../lib/shownData";
 import type { RouterOutputs } from "../../lib/trpc";
 import { useTRPC } from "../../lib/trpc";
 import { href } from "../../routes";
@@ -113,7 +114,7 @@ function ProviderChoice({
 				disabled={!selectable}
 				onChange={onChange}
 			/>
-			<span>{provider.name}</span>
+			<span>{shown(provider.name)}</span>
 			<Mono value={provider.id} />
 			{provider.installed ? (
 				<Chip tone="ok">

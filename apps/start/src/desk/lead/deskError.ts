@@ -1,4 +1,4 @@
-import { PLAIN_SENTENCES } from "@mfw/daemon/lead/plain-errors";
+import { isPlainSentence } from "@mfw/daemon/lead/plain-errors";
 
 /**
  * What the owner reads when anything on the desk fails: one plain sentence, in
@@ -46,9 +46,9 @@ export function noteError(error: unknown): string {
 		case "CONFLICT":
 		case "PRECONDITION_FAILED":
 			// Only a sentence the host itself wrote for this ("The branch moved since I looked.") is shown; anything else is the generic line.
-			return PLAIN_SENTENCES.has(message) ? message : REFRESHED;
+			return isPlainSentence(message) ? message : REFRESHED;
 		case "BAD_REQUEST":
-			return PLAIN_SENTENCES.has(message) ? message : COULD_NOT;
+			return isPlainSentence(message) ? message : COULD_NOT;
 		case "UNAUTHORIZED":
 		case "FORBIDDEN":
 			return "You\u2019re signed out, or this isn\u2019t allowed from here. Sign in again and try once more.";

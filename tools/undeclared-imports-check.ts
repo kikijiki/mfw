@@ -5,8 +5,11 @@
  *
  *   bun run tools/undeclared-imports-check.ts
  *
- * Names declared in the root package.json and workspace package names are
- * shared by design. Reads `git ls-files`. Type-only imports count: they need `@types/*` too.
+ * The root package.json's dependencies and workspace package names are shared
+ * by design, and for a test file its development dependencies too: a test is
+ * not shipped, and a package's own list changes what the packaged build
+ * installs. Reads `git ls-files`. Type-only imports count: they need
+ * `@types/*` too.
  */
 import { existsSync, readFileSync } from "node:fs";
 import { builtinModules } from "node:module";
@@ -54,6 +57,10 @@ export function declaredIn(pkg: Record<string, unknown>): Set<string> {
 	return names;
 }
 
+/** A file only the test run reads. */
+export const isTestFile = (path: string): boolean =>
+	/(^|\/)test\/|\.test\.[cm]?[jt]sx?$/.test(path);
+
 /**
  * `shared` holds names that resolve for every package by design: the root
  * package.json dependencies and the workspace package names.
@@ -78,10 +85,9 @@ if (import.meta.main) {
 		console.error("undeclared-imports-check: git ls-files failed");
 		process.exit(2);
 	}
-	const shared = declaredIn({
-		dependencies: JSON.parse(readFileSync(join(root, "package.json"), "utf8"))
-			.dependencies,
-	});
+	const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+	const shared = declaredIn({ dependencies: manifest.dependencies });
+	const forTests = declaredIn({ devDependencies: manifest.devDependencies });
 	for (const f of listed.stdout.toString().split("\0")) {
 		if (/^(?:apps|packages)\/[^/]+\/package\.json$/.test(f)) {
 			const name = JSON.parse(readFileSync(join(root, f), "utf8")).name;
@@ -116,7 +122,10 @@ if (import.meta.main) {
 		}
 		const pkg = nearest(file);
 		if (!pkg) continue;
-		for (const name of undeclared(text, pkg, shared)) {
+		const available = isTestFile(file)
+			? new Set([...shared, ...forTests])
+			: shared;
+		for (const name of undeclared(text, pkg, available)) {
 			problems.push(
 				`${file}: imports "${name}", not declared in its package.json`,
 			);

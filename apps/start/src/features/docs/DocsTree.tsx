@@ -14,6 +14,7 @@ import { useMemo, useState } from "react";
 import { AppLink } from "../../components/AppLink";
 import { LoadingRows } from "../../components/Loading";
 import { Chip } from "../../components/Page";
+import { shown } from "../../lib/shownData";
 import type { RouterOutputs } from "../../lib/trpc";
 import { useTRPC } from "../../lib/trpc";
 import { href } from "../../routes";
@@ -114,7 +115,10 @@ function SourceGroup({
 					{source.label}
 				</span>
 				{source.missing ? (
-					<Chip tone="warn" title={`${source.path} does not exist`}>
+					<Chip
+						tone="warn"
+						title={`${shown(source.path ?? "")} does not exist`}
+					>
 						missing
 					</Chip>
 				) : (
@@ -245,7 +249,9 @@ function DirTree({
 								style={pad}
 							>
 								<Icon aria-hidden className="size-3.5 shrink-0" style={muted} />
-								<span className="min-w-0 flex-1 truncate">{node.name}</span>
+								<span className="min-w-0 flex-1 truncate">
+									{shown(node.name)}
+								</span>
 								<span className="mfw-num" style={muted}>
 									{node.count}
 								</span>
@@ -260,7 +266,7 @@ function DirTree({
 						<AppLink
 							to={href.docs(project, { source: source.id, key: node.key })}
 							aria-current={active ? "page" : undefined}
-							title={node.entry.path}
+							title={shown(node.entry.path)}
 							clipped
 							className="flex min-w-0 items-center gap-1.5 py-0.5 pr-3"
 							style={{
@@ -277,7 +283,7 @@ function DirTree({
 									className="max-w-28 truncate"
 									style={{ ...muted, fontSize: "var(--mfw-text-2xs)" }}
 								>
-									{node.name}
+									{shown(node.name)}
 								</span>
 							) : null}
 						</AppLink>

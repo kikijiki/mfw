@@ -5,6 +5,7 @@ import type { Orchestrator, ProjectServices } from "@mfw/daemon/services";
 import { initTRPC, TRPCError } from "@trpc/server";
 import superjson from "superjson";
 import { ZodError, z } from "zod";
+import { invalidInputSentence } from "./invalid-input.ts";
 import { tokenRefusal } from "./token-access.ts";
 
 /**
@@ -61,6 +62,9 @@ const t = initTRPC.context<Context>().create({
 	errorFormatter({ shape, error }) {
 		return {
 			...shape,
+			...(error.cause instanceof ZodError
+				? { message: invalidInputSentence(error.cause) }
+				: {}),
 			data: {
 				...shape.data,
 				zodError:
@@ -91,7 +95,9 @@ const ERROR_CODES: Record<string, TRPCError["code"]> = {
 	SteerUnsupportedError: "PRECONDITION_FAILED",
 	// PRECONDITION_FAILED, not CONFLICT: not a stale-rev race, the live run must be dealt with first.
 	TaskClaimedError: "PRECONDITION_FAILED",
-	MalformedTaskFileError: "PRECONDITION_FAILED",
+	MalformedTaskFileError: "CONFLICT",
+	UnreadableCardError: "CONFLICT",
+	TaskGoneError: "CONFLICT",
 	HumanInProgressError: "PRECONDITION_FAILED",
 	DraftStatusError: "PRECONDITION_FAILED",
 	DraftAwaitingAnswersError: "PRECONDITION_FAILED",
@@ -99,6 +105,19 @@ const ERROR_CODES: Record<string, TRPCError["code"]> = {
 	ClarificationConflictError: "CONFLICT",
 	// Run reached the server despite the UI disabling it (e.g. master stop flipped mid-click).
 	GlobalStopError: "PRECONDITION_FAILED",
+	// The owner's start on a reached spending limit: asked again with `overBudget`.
+	OverBudgetError: "PRECONDITION_FAILED",
+	// A token's start on a task or project the owner stopped, or past a limit.
+	TaskPausedError: "PRECONDITION_FAILED",
+	ProviderHeldError: "PRECONDITION_FAILED",
+	DispatchStoppedError: "PRECONDITION_FAILED",
+	// Any other reason a run cannot start (a run's own cap, memory, the
+	// environment): a refusal with its fix in `data.fix`.
+	DispatchPreflightError: "PRECONDITION_FAILED",
+	// What task admission makes of such a refusal on a grouped start.
+	AdmissionHeldError: "PRECONDITION_FAILED",
+	// An action that is the owner's alone, asked for by anyone else.
+	OwnerOnlyError: "FORBIDDEN",
 	RunPodControlPlaneError: "PRECONDITION_FAILED",
 	TaskNotClaimableError: "PRECONDITION_FAILED",
 	TriggerReviewStaleError: "PRECONDITION_FAILED",
@@ -132,6 +151,15 @@ const ERROR_CODES: Record<string, TRPCError["code"]> = {
 	PathEscapeError: "FORBIDDEN",
 	// An API token's write that the task's current state does not allow.
 	TokenTaskStateError: "FORBIDDEN",
+	// A change to a task whose work is landing, or a rejection of work that
+	// already has: the message is the sentence the owner reads.
+	LandingNowError: "CONFLICT",
+	AlreadyLandedError: "CONFLICT",
+	RunAwaitingLandingError: "CONFLICT",
+	ApprovalOutdatedError: "CONFLICT",
+	ChecksMovedError: "CONFLICT",
+	ChecksUnreadError: "CONFLICT",
+	NotInReviewError: "CONFLICT",
 };
 
 const mapErrors = t.middleware(async ({ next }) => {
@@ -155,12 +183,20 @@ const mapErrors = t.middleware(async ({ next }) => {
 							? "BAD_REQUEST"
 							: undefined;
 	}
+	// A value that failed validation inside a procedure is the caller's, as one
+	// that failed on the way in is: never a server fault, never the schema's JSON.
+	if (!code && cause instanceof ZodError) code = "BAD_REQUEST";
 	if (!code) return result;
 	return {
 		ok: false as const,
 		error: new TRPCError({
 			code,
-			message: cause?.message ?? result.error.message,
+			message:
+				cause instanceof ZodError
+					? invalidInputSentence(cause)
+					: cause?.name === "MalformedTaskFileError"
+						? PLAIN.cardUnreadable
+						: (cause?.message ?? result.error.message),
 			cause,
 		}),
 		marker: result.marker,

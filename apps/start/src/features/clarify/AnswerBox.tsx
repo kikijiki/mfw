@@ -5,6 +5,7 @@ import { useId, useState } from "react";
 import { Button } from "~/components/ui/button";
 import { Textarea } from "~/components/ui/textarea";
 import { AppLink } from "../../components/AppLink";
+import { replanFailure } from "../../lib/holds";
 import { useGo } from "../../lib/nav";
 import { useToast } from "../../lib/toast";
 import type { RouterOutputs } from "../../lib/trpc";
@@ -146,7 +147,7 @@ function InlineAnswer({ project, set }: { project: string; set: OpenSet }) {
 					answer.send(text, {
 						onResult: (result) => {
 							if (result.continuation.status === "failed") {
-								setFailure(result.continuation.message);
+								setFailure(replanFailure(result.continuation.reason));
 								return;
 							}
 							if (result.continuation.status === "started") {
@@ -183,8 +184,7 @@ function InlineAnswer({ project, set }: { project: string; set: OpenSet }) {
 			</form>
 			{failure ? (
 				<p role="alert" style={{ color: "var(--mfw-warn)" }}>
-					<strong>Your answer is saved.</strong> The agent did not resume:{" "}
-					{failure}. Submit again to retry, or{" "}
+					{failure} Submit again to retry, or{" "}
 					<AppLink to={href.run(project, set.runId)}>see the run</AppLink>.
 				</p>
 			) : null}

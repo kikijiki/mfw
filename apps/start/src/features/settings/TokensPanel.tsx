@@ -12,6 +12,7 @@ import {
 	readApiTokenAudit,
 	revokeApiToken,
 } from "../../lib/auth-client";
+import { shown } from "../../lib/shownData";
 import {
 	TOKEN_EXPIRY_MAX_DAYS,
 	TOKEN_SCOPE_CHOICES,
@@ -190,7 +191,7 @@ export function TokensPanel() {
 							className="flex items-center justify-between gap-3 text-sm"
 						>
 							<span className="min-w-0">
-								<span className="font-medium">{t.name}</span>{" "}
+								<span className="font-medium">{shown(t.name)}</span>{" "}
 								<span className="text-muted-foreground">
 									{t.status} · {t.scopes.join(", ")} ·{" "}
 									{t.project ?? "all projects"}
@@ -224,8 +225,10 @@ export function TokensPanel() {
 				<div className="flex flex-col gap-2 text-sm">
 					{audit.counters.map((c) => (
 						<p key={c.tokenId} className="text-muted-foreground">
-							<span className="font-medium text-foreground">{c.name}</span>:{" "}
-							{c.refused} refused
+							<span className="font-medium text-foreground">
+								{shown(c.name)}
+							</span>
+							: {c.refused} refused
 							{c.lastRefusedPath ? ` (last ${c.lastRefusedPath})` : ""}
 							{c.dropped > 0 ? `, ${c.dropped} older actions dropped` : ""}
 						</p>
@@ -237,10 +240,10 @@ export function TokensPanel() {
 						<ul className="flex flex-col gap-1">
 							{audit.actions.map((a) => (
 								<li key={a.id} className="min-w-0 break-words">
-									<span className="font-medium">{a.name}</span>{" "}
+									<span className="font-medium">{shown(a.name)}</span>{" "}
 									<span className="text-muted-foreground">
-										{a.path} · {a.project ?? "no project"} · {a.outcome} ·{" "}
-										{new Date(a.at).toLocaleString()}
+										{shown(a.path)} · {a.project ?? "no project"} · {a.outcome}{" "}
+										· {new Date(a.at).toLocaleString()}
 									</span>
 								</li>
 							))}

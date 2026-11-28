@@ -101,6 +101,8 @@ describe("the offset the question carries", () => {
 
 	test("the events that make it be read again", () => {
 		expect([...SPEND_EVENTS].sort()).toEqual([
+			"budget.pause_resolved",
+			"budget.paused",
 			"merge.completed",
 			"run.started",
 			"run.state_changed",
@@ -142,9 +144,9 @@ describe("which state it is in", () => {
 			othersCount: 0,
 		};
 		expect(stateOf(spendData({ budget: budgetLine(40, 38) }))).toBe("near");
-		expect(stateOf(spendData({ budget: budgetLine(40, 38), running }))).toBe(
-			"over",
-		);
+		expect(
+			stateOf(spendData({ budget: budgetLine(40, 38, "week", 0, 2), running })),
+		).toBe("over");
 	});
 
 	test("only running agents is not empty", () => {
@@ -184,9 +186,37 @@ describe("the lead's line, in a level voice", () => {
 		);
 	});
 
-	test("the room says 'room', not 'desk'", () => {
+	// A machine-wide budget's figure holds every desk's spending. A desk must
+	// never be said to be at a cap that other desks filled.
+	const shared = (limit: number, used: number) => ({
+		...budgetLine(limit, used),
+		scope: "machine" as const,
+		project: null,
+	});
+
+	test("a machine-wide cap is never called this desk's, in any state", () => {
+		for (const used of [30, 85, 100, 4000]) {
+			const l = stateLine(spendData({ budget: shared(100, used) }), "week");
+			expect(l, l).not.toContain("This desk");
+			expect(l, l).toContain("all desks on this machine share");
+		}
+		expect(stateLine(spendData({ budget: shared(40, 40) }), "week")).toBe(
+			"The cap all desks on this machine share is reached, counting since Monday. The count starts again in about 4 days.",
+		);
+	});
+
+	test("in the room, one desk's own cap is not called the room's", () => {
 		const l = stateLine(
 			spendData({ scope: "room", budget: budgetLine(40, 40) }),
+			"week",
+		);
+		expect(l).toContain("One desk is at its own cap");
+		expect(l).not.toContain("This room");
+	});
+
+	test("the room says 'room', not 'desk'", () => {
+		const l = stateLine(
+			spendData({ scope: "room", budget: shared(40, 40) }),
 			"week",
 		);
 		expect(l).toContain("This room is at the cap");

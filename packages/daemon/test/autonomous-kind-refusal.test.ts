@@ -2,15 +2,15 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-	AgentHost,
-	type AgentTmuxRunner,
-	type LaunchSpec,
-} from "../src/agent-host.ts";
+import type { AgentTmuxRunner } from "../src/agent-host.ts";
 import { sandboxRoleOfKind } from "../src/containment/role-profiles.ts";
 import { DispatchPreflightError } from "../src/dispatch-preflight.ts";
 import { RunEngine } from "../src/run-engine.ts";
 import { SandboxUnavailableError } from "../src/sandbox.ts";
+import {
+	PermittedAgentHost,
+	type UnpermittedSpec,
+} from "./support/launch-permit.ts";
 
 /**
  * Security review P5b, M4, closed by P7: every kind launches in its own role
@@ -43,7 +43,10 @@ beforeEach(() => {
 });
 afterEach(() => rmSync(base, { recursive: true, force: true }));
 
-const spec = (runId: string, over: Partial<LaunchSpec>): LaunchSpec => ({
+const spec = (
+	runId: string,
+	over: Partial<UnpermittedSpec>,
+): UnpermittedSpec => ({
 	runId,
 	runDir: join(base, "run"),
 	cwd: join(base, "wt"),
@@ -57,7 +60,7 @@ const spec = (runId: string, over: Partial<LaunchSpec>): LaunchSpec => ({
 });
 
 const host = () =>
-	new AgentHost(undefined, {
+	new PermittedAgentHost(undefined, {
 		tmuxRunner: runner,
 		sandbox: { bwrapAvailable: async () => true },
 	});

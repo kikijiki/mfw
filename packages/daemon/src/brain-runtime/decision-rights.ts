@@ -13,7 +13,7 @@ import type { ActTool } from "./actions.ts";
  */
 
 /** Bump when a default changes, so a recorded decision says which table made it. */
-export const DECISION_RIGHTS_VERSION = 1;
+export const DECISION_RIGHTS_VERSION = 3;
 
 export const PROVENANCES = [
 	/** What the daemon itself observed: counters, states, ids. */
@@ -46,6 +46,8 @@ export const ACTION_CLASSES = [
 	"merge_select",
 	"goal_scope",
 	"verification_change",
+	"checks_after_run",
+	"checks_dropped",
 	"budget_lower",
 	"nonproduction_deploy",
 	"adr_proposal",
@@ -102,6 +104,14 @@ export const DEFAULT_RIGHTS: RightsTable = {
 	adr_acceptance: asks,
 	host_executed_merge: asks,
 	publish_outward: asks,
+	// Changing what work is judged by once there is work: told, not asked. A
+	// landing without the owner still runs every check they accepted
+	// (`automatic-landing.ts`), so nothing weaker can get through.
+	checks_after_run: tells,
+	// Putting away an open task that has checks the owner accepted: the one way
+	// to be rid of them without them, so it is theirs to say. A split or a
+	// merge is not this: the new tasks carry every check.
+	checks_dropped: asks,
 };
 
 /** What the classifier needs to know about the board and the run. */
@@ -110,6 +120,14 @@ export interface RightsFacts {
 	ownerAuthored(taskId: string): boolean;
 	/** `run` commands already trusted: on owner tasks, or on the edited task. */
 	knownCommands: ReadonlySet<string>;
+	/**
+	 * Whether the task has a run whose work could still land: one that is live,
+	 * or one that was verified and has not merged.
+	 */
+	hasRunToLand(taskId: string): boolean;
+	/** Whether an open task has checks the owner accepted for it or for what
+	 *  it was made from. */
+	dropsAccepted(taskId: string): boolean;
 	/** `select_winner`: the run's changed files; null when they cannot be listed. */
 	changedFiles: readonly string[] | null;
 }
@@ -369,14 +387,26 @@ export function classifyAction(
 			) {
 				out.push("verification_change");
 			}
+			if (
+				checks !== null &&
+				typeof args.id === "string" &&
+				facts.hasRunToLand(args.id)
+			)
+				out.push("checks_after_run");
 			return out;
 		}
 		case "reparent":
 			return owner(args.id) ? ["board_edit", "goal_scope"] : ["board_edit"];
-		case "set_status":
-			return args.to === "archived" && owner(args.id)
-				? ["board_edit", "goal_scope"]
-				: ["board_edit"];
+		case "set_status": {
+			if (args.to !== "archived") return ["board_edit"];
+			return [
+				"board_edit",
+				...(owner(args.id) ? (["goal_scope"] as const) : []),
+				...(facts.dropsAccepted(String(args.id))
+					? (["checks_dropped"] as const)
+					: []),
+			];
+		}
 		case "split_task":
 			return [
 				"board_edit",

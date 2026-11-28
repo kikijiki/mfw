@@ -5,7 +5,10 @@
 #
 # The server's pinned runtime is this derivation's `bun`, recorded at its store
 # path. Nothing is fetched at build time except `nodeModules`, a fixed-output
-# derivation of `bun install --frozen-lockfile --ignore-scripts`.
+# derivation of `bun install --frozen-lockfile --ignore-scripts`, followed by
+# `normalize-node-modules.ts`: bun alone does not make the same tree each time
+# (the hoisted slot of a name in several versions, `.bin` links in a dependency
+# cycle), so rebuilds gave different hashes.
 #
 # `nodeModulesHash` changes whenever bun.lock does. While it is `lib.fakeHash`
 # the build cannot succeed (a fixed-output derivation must match its hash), and
@@ -43,6 +46,9 @@
       runHook preBuild
       export HOME=$TMPDIR
       bun install --frozen-lockfile --ignore-scripts --no-progress
+      # Two things in bun's tree depend on which worker finishes first; a
+      # fixed-output derivation needs them to come from the lockfile alone.
+      bun packaging/nix/normalize-node-modules.ts .
       runHook postBuild
     '';
     # Every node_modules directory, with bun's relative links kept as they are.

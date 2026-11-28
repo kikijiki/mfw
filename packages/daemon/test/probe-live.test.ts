@@ -48,6 +48,7 @@ import {
 } from "../src/containment/profile.ts";
 import { discoverToolchain } from "../src/containment/toolchain.ts";
 import { liveGate } from "./support/live-gate.ts";
+import { collectProbeWith } from "./support/probe-collect.test-only.ts";
 
 /**
  * The probe under real bwrap, against throwaway fixtures. Each negative
@@ -311,6 +312,29 @@ describe.skipIf(skip !== null)("the probe in a real sandbox", () => {
 		expect(r.outcome).toBe("fail");
 	}, 45_000);
 
+	// The probe died now and then with "Segmentation fault at address 0x…"
+	// (exit 132), most often in large sandboxes: a Buffer wrapped round an
+	// mmap'd stub page was later freed by the collector. Collecting on purpose,
+	// just before the result is written, makes that certain.
+	test("the probe survives a collection after it has written its syscall stubs", async () => {
+		const collect = [
+			"const J = JSON.stringify;",
+			"JSON.stringify = (...a) => {",
+			"for (let i = 0; i < 20; i++) { Array.from({ length: 20000 }, (_, n) => ({ n })); Bun.gc(true); }",
+			"return J(...a); };",
+		].join(" ");
+		const { items } = await probeWeakened((c) => ({
+			...c,
+			argv: c.argv.map((x) =>
+				x.startsWith("(async function") ? `${collect}\n${x}` : x,
+			),
+		}));
+		expect(items.map((i) => i.detail ?? "").join(" ")).not.toContain(
+			"exited with",
+		);
+		expect(measured(items)).toBe(true);
+	});
+
 	test("with a host-observed scope, every item passes", async () => {
 		const profile = baseProfile();
 		const host = compileHost();
@@ -335,7 +359,7 @@ describe.skipIf(skip !== null)("the probe in a real sandbox", () => {
 				scope: "systemd",
 			},
 		);
-		const items = await collectProbe(compiled, plan, {
+		const items = await collectProbeWith(compiled, plan, {
 			scope: "none",
 			readCgroup: honestScope(),
 			timeoutMs: 40_000,
@@ -822,7 +846,7 @@ describe.skipIf(skip !== null)("forged results", () => {
 			},
 			{ nonce: "the-real-nonce", loopbackPort: 1, scope: "systemd" },
 		);
-		return collectProbe(compiled, plan, {
+		return collectProbeWith(compiled, plan, {
 			scope: "none",
 			readCgroup: honestScope(),
 			timeoutMs: 10_000,
@@ -907,6 +931,7 @@ describe.skipIf(skip !== null)("forged results", () => {
 			`#!${Bun.which("sh")}\nwhile [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n`,
 			{ mode: 0o755 },
 		);
+		let stoodIn = 0;
 		const r = await attestSandbox({
 			db: handle.db,
 			runId: "r1",
@@ -915,10 +940,19 @@ describe.skipIf(skip !== null)("forged results", () => {
 			targets: targets(),
 			scope: "systemd",
 			timeoutMs: 40_000,
-			readCgroup: honestScope(),
+			launch: () => {
+				stoodIn++;
+				throw new Error("a caller's child");
+			},
+			readCgroup: () => {
+				stoodIn++;
+				return honestScope()();
+			},
 			weaken: without("--new-session"),
 		} as never);
 		if (!r.ok) throw new Error(r.reason);
+		// Neither is ever called: the child and its limits are the host's own.
+		expect(stoodIn).toBe(0);
 		expect(measured(r.items)).toBe(true);
 		// The stubbed reading is ignored, so a fake scope proves nothing...
 		expect(failed(r.items)).toContain("cgroup_limits");
@@ -1043,7 +1077,7 @@ describe.skipIf(skip !== null)("forged results", () => {
 				scope: "systemd",
 			},
 		);
-		const items = await collectProbe(compiled, plan, {
+		const items = await collectProbeWith(compiled, plan, {
 			scope: "none",
 			readCgroup: honestScope(),
 			timeoutMs: 40_000,

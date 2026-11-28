@@ -10,6 +10,7 @@ import {
 	passkeysSupported,
 	revokePasskey,
 } from "../../lib/auth-client";
+import { shown } from "../../lib/shownData";
 
 const errorText = (e: unknown) =>
 	e instanceof AuthRequestError ? e.message : "Could not reach the server.";
@@ -86,7 +87,7 @@ export function PasskeysPanel() {
 							className="flex items-center justify-between gap-3 text-sm"
 						>
 							<span className="min-w-0">
-								<span className="font-medium">{p.name}</span>{" "}
+								<span className="font-medium">{shown(p.name)}</span>{" "}
 								<span className="text-muted-foreground">
 									{p.rpId} · added {when(p.createdAt)} from{" "}
 									{p.createdFrom ?? "unknown"} · last used {when(p.lastUsedAt)}

@@ -4,6 +4,7 @@ import type { ProjectDbHandle } from "@mfw/db/client";
 import { ulid } from "@mfw/db/ids";
 import type { RunReasoningEffort, RunRelation, RunRole } from "@mfw/db/schema";
 import type { AdapterRegistry } from "./agents/adapter.ts";
+import { type Actor, isOwner, statusActorOf } from "./auth/actor.ts";
 import {
 	BRAIN_TURN_LABEL,
 	type BrainTurnLaunch,
@@ -39,6 +40,7 @@ import {
 import type { Logger } from "./log.ts";
 import {
 	type ProviderHold,
+	parseRoutingRecord,
 	providerForRun,
 	type RouteInput,
 	type RoutingDecision,
@@ -50,6 +52,16 @@ import {
 import { RunEventTail } from "./run-event-tail.ts";
 import type { RunRegistry, RunRow } from "./run-registry.ts";
 import type { BwrapIsolation } from "./sandbox.ts";
+import {
+	admitStart,
+	type LaunchPermit,
+	OverBudgetError,
+	ProviderHeldError,
+	permitLaunch,
+	type SpendingGate,
+	type StartedBy,
+	type StartSubject,
+} from "./spend-gate.ts";
 import {
 	runHoldsClaim,
 	type StatusActor,
@@ -73,6 +85,8 @@ import {
  */
 
 export interface RunEngineDeps {
+	/** Throws for a run whose finished work is approved and waiting to land. */
+	assertStoppable?: (runId: string) => Promise<void>;
 	handle: ProjectDbHandle;
 	registry: RunRegistry;
 	tasks: TaskService;
@@ -113,13 +127,19 @@ export interface RunEngineDeps {
 		snapshot(): Promise<(key: string) => ProviderHold | null>;
 	};
 	/**
-	 * The exhausted resource budget a task depends on (`BudgetService.holdFor`).
-	 * A task start that depends on it is refused at preflight, human or not.
+	 * The chokepoint of spending limits (`spend-gate.ts`). Required: there is
+	 * no engine that starts a run without asking it.
 	 */
-	budgetHold?: (task: {
-		requiresResources?: readonly (string | { id: string })[] | null;
-		executionTarget?: string | null;
-	}) => Promise<{ key: string; until: number; reason: string } | null>;
+	spending: SpendingGate;
+	/** Whether the owner's own pause is on a task (`BrainActionExecutor.holds`). Required, like `spending`. */
+	ownerPaused: (taskId: string) => Promise<boolean>;
+	/**
+	 * Why the project is not starting work (`Scheduler.blockedReason`: the
+	 * owner's stop, red main, a suspended board), or null. A start someone other
+	 * than the owner asks for waits on it, as mfw's own does. Required, like
+	 * `ownerPaused`.
+	 */
+	dispatchStopped: () => Promise<{ reason: string } | null>;
 	/** Outcome priors, used only to order fallbacks. Absent = configured order. */
 	outcomePriors?: () => Promise<RouteInput["prior"] | undefined>;
 	defaults: {
@@ -174,6 +194,32 @@ export function noBackgroundAgents(run: {
 	return run.kind === "plan" && !!run.taskId;
 }
 
+/** A continuation keeps the parent's harness, model and effort. */
+function parentPick(parent: RunRow): GroupRunSpec["pick"] | undefined {
+	if (!parent.providerId) return undefined;
+	return {
+		provider: parent.providerId,
+		...(parent.model ? { model: parent.model } : {}),
+		...(parent.reasoningEffort ? { effort: parent.reasoningEffort } : {}),
+	};
+}
+
+/** A run that is no task attempt, as the spending chokepoint reads it. */
+function otherSubject(
+	runId: string,
+	kind: "plan" | "import" | "action",
+	route: RoutingDecision,
+	taskId: string | null,
+): StartSubject {
+	return {
+		runId,
+		kind,
+		accountKey: route.holdKey,
+		taskId,
+		executionTarget: "local",
+	};
+}
+
 /**
  * The placement a target resolver recorded in the requested shape
  * (`{ hostId, placement: { harnesses } }` for a registry SSH host), as
@@ -198,24 +244,7 @@ export interface PreparedTaskRun {
 	target: ResolvedExecutionTarget;
 }
 
-/**
- * A task start refused because its route is rate-limit held. A preflight
- * refusal (with its fix), so admission turns it into a hold and the
- * scheduler counts the task as held, not as an error.
- */
-export class ProviderHeldError extends DispatchPreflightError {
-	constructor(
-		readonly taskId: string,
-		readonly hold: ProviderHold & { key: string },
-	) {
-		super(
-			"provider_held",
-			[hold.key],
-			`task ${taskId} routes to ${hold.key}, which is held until ${new Date(hold.until).toISOString()}: ${hold.reason}`,
-		);
-		this.name = "ProviderHeldError";
-	}
-}
+export { OverBudgetError, ProviderHeldError, type StartedBy };
 
 export interface TaskDispatchAdmissionPort {
 	startTask(
@@ -223,6 +252,7 @@ export interface TaskDispatchAdmissionPort {
 		opts?: {
 			model?: string;
 			actor?: StatusActor;
+			who?: StartedBy;
 		},
 	): Promise<{ runId: string }>;
 	/**
@@ -235,6 +265,7 @@ export interface TaskDispatchAdmissionPort {
 		runId: string;
 		target: ResolvedExecutionTarget;
 		prepare: () => Promise<PreparedTaskRun>;
+		who?: StartedBy;
 	}): Promise<{ runId: string }>;
 	startContinuation?(input: {
 		taskId: string;
@@ -293,6 +324,8 @@ export interface GroupRunSpec {
 	/** Placement in `execution_target` syntax (`local`, `ssh:<host>`, `runpod`). */
 	target?: string;
 	workspace: { mode: "new" } | { mode: "continue"; runId: string };
+	/** Set when the owner asked for this run (a reroute, an override, an added attempt). */
+	who?: StartedBy;
 }
 
 /** A brain turn has no workspace; its row records this in place of a base commit. */
@@ -329,16 +362,123 @@ export class RunEngine {
 		}
 	}
 
+	/**
+	 * Start a task. `by` is the person's call behind it (`actorOf`); absent,
+	 * mfw starts it itself. Only the owner overrides pauses, holds and the
+	 * project's stop, and only the owner's `overBudget` counts.
+	 */
 	async startTask(
 		taskId: string,
 		opts: {
 			model?: string;
-			actor?: StatusActor;
+			by?: Actor;
+			overBudget?: boolean;
 		} = {},
 	): Promise<{ runId: string }> {
-		if (this.taskAdmission) return this.taskAdmission.startTask(taskId, opts);
-		const prepared = await this.prepareTaskRun(taskId, opts);
-		return this.launchPreparedRun(prepared);
+		const who: StartedBy = opts.by
+			? { by: opts.by, ...(opts.overBudget ? { overBudget: true } : {}) }
+			: {};
+		const start = {
+			...(opts.model ? { model: opts.model } : {}),
+			...(opts.by ? { actor: statusActorOf(opts.by) } : {}),
+			who,
+		};
+		if (opts.by) {
+			if (!isOwner(opts.by)) {
+				const stopped = await this.deps.dispatchStopped();
+				if (stopped) throw new DispatchStoppedError(stopped.reason);
+			}
+			// Asked before admission writes a row, so a refusal leaves nothing.
+			const target = await this.resolveTaskExecutionTarget(taskId);
+			await this.assertSpendAllows(taskId, { model: opts.model, target }, who);
+		}
+		if (this.taskAdmission) return this.taskAdmission.startTask(taskId, start);
+		const prepared = await this.prepareTaskRun(taskId, start);
+		return this.launchPreparedRun(prepared, who);
+	}
+
+	/**
+	 * Whether the spending limits would let a run of `taskId` start on the route
+	 * it would get now. Throws what the start would; writes nothing against any
+	 * run. For a caller about to do something it cannot take back before
+	 * starting (a reroute stops the old run first).
+	 */
+	async assertSpendAllows(
+		taskId: string,
+		opts: {
+			model?: string;
+			pick?: GroupRunSpec["pick"];
+			target: ResolvedExecutionTarget;
+		},
+		who: StartedBy,
+	): Promise<void> {
+		const task = await this.deps.tasks.get(taskId);
+		const route = await this.routeTask(task, {
+			...(opts.model ? { model: opts.model } : {}),
+			...(opts.pick ? { brain: opts.pick } : {}),
+			ignoreHolds: isOwner(who.by),
+			target: opts.target.kind,
+			placement: placementOf(opts.target),
+		});
+		await this.passSpending(
+			taskId,
+			this.taskSubject(null, "task", route, taskId, task, opts.target),
+			who,
+			false,
+		);
+	}
+
+	/** `assertSpendAllows` for carrying on a settled run on its own route. */
+	async assertContinueAllowed(
+		parentRunId: string,
+		who: StartedBy,
+	): Promise<void> {
+		const parent = await this.deps.registry.get(parentRunId);
+		if (!parent?.taskId) return;
+		const pick = parentPick(parent);
+		await this.assertSpendAllows(
+			parent.taskId,
+			{
+				...(pick ? { pick } : {}),
+				target: await this.resolveTaskExecutionTarget(parent.taskId),
+			},
+			who,
+		);
+	}
+
+	/** Throws what a stop of `runId` would refuse with, before anything is written. */
+	async assertStoppable(runId: string): Promise<void> {
+		await this.deps.assertStoppable?.(runId);
+	}
+
+	/** The one question every start asks (`admitStart`); it throws the refusal. */
+	private passSpending(
+		label: string,
+		subject: StartSubject,
+		who: StartedBy,
+		record: boolean,
+	): Promise<void> {
+		return admitStart(this.deps, label, subject, who, record);
+	}
+
+	private taskSubject(
+		runId: string | null,
+		kind: "task" | "repair",
+		route: RoutingDecision,
+		taskId: string,
+		task: TaskWithRefs | null,
+		target: Pick<ResolvedExecutionTarget, "kind"> &
+			Partial<Pick<ResolvedExecutionTarget, "requestedShape">>,
+	): StartSubject {
+		return {
+			runId,
+			kind,
+			accountKey: route.holdKey,
+			taskId,
+			executionTarget: target.kind,
+			hostId: placementOf(target)?.hostId ?? null,
+			requiresResources: task?.requiresResources ?? null,
+		};
 	}
 
 	/**
@@ -369,10 +509,13 @@ export class RunEngine {
 				runId: spec.runId,
 				target,
 				prepare,
+				// Asked again at the launch, so the owner's start stays the owner's.
+				...(spec.who ? { who: spec.who } : {}),
 			});
 		}
-		if (existing) return this.launchPreparedRun({ runId: existing.id });
-		return this.launchPreparedRun(await prepare());
+		if (existing)
+			return this.launchPreparedRun({ runId: existing.id }, spec.who);
+		return this.launchPreparedRun(await prepare(), spec.who);
 	}
 
 	private async prepareGroupRun(
@@ -406,13 +549,7 @@ export class RunEngine {
 				branch: parent.branch,
 				baseSha: parent.baseSha ?? undefined,
 			};
-			if (!pick && parent.providerId) {
-				pick = {
-					provider: parent.providerId,
-					...(parent.model ? { model: parent.model } : {}),
-					...(parent.reasoningEffort ? { effort: parent.reasoningEffort } : {}),
-				};
-			}
+			pick ??= parentPick(parent);
 			base = await this.deps.buildPrompt.continuation(spec.taskId, parent.id);
 			// The parent's question report is journaled on it; left in place the
 			// child's own finalize would ingest it and ask the same question again.
@@ -427,7 +564,17 @@ export class RunEngine {
 			target: target.kind,
 			placement: placementOf(target),
 			...(pick ? { brain: pick } : {}),
+			// The owner's pick overrides a rate-limit hold, as the Run button does.
+			ignoreHolds: isOwner(spec.who?.by),
 		});
+		// Every member, a later one of a claimed group too (it skips the hold
+		// check below, never this).
+		await this.passSpending(
+			spec.taskId,
+			this.taskSubject(spec.runId, "task", route, spec.taskId, task, target),
+			spec.who ?? {},
+			true,
+		);
 		const claimed = task.claimedByGroupId;
 		if (claimed !== spec.groupId) {
 			if (route.held) throw new ProviderHeldError(spec.taskId, route.held);
@@ -506,6 +653,7 @@ export class RunEngine {
 			actor?: StatusActor;
 			target?: TargetResolutionInput | ResolvedExecutionTarget;
 			runId?: string;
+			who?: StartedBy;
 		} = {},
 	): Promise<PreparedTaskRun> {
 		const halted = this.deps.globalPaused?.();
@@ -525,6 +673,14 @@ export class RunEngine {
 		});
 		if (current?.claimedByGroupId !== runId) {
 			if (route.held) throw new ProviderHeldError(taskId, route.held);
+		}
+		await this.passSpending(
+			taskId,
+			this.taskSubject(runId, "task", route, taskId, current, target),
+			opts.who ?? {},
+			true,
+		);
+		if (current?.claimedByGroupId !== runId) {
 			await this.preflightTask(runId, target);
 			const claimed = await this.deps.tasks.tryClaim(
 				taskId,
@@ -567,14 +723,16 @@ export class RunEngine {
 
 	/**
 	 * The route a fresh run of `task` would get now (no writes). The
-	 * scheduler asks this to skip a task whose route is held; a human start
-	 * (`actor: "human"`) or an explicit model overrides holds.
+	 * scheduler asks this to skip a task whose route is held; the owner's start
+	 * (`actor: "human"`, or `ignoreHolds`) or an explicit model overrides
+	 * holds.
 	 */
 	async routeTask(
 		task: Pick<TaskWithRefs, "provider" | "model" | "modelTier"> | null,
 		opts: {
 			model?: string;
 			actor?: StatusActor;
+			ignoreHolds?: boolean;
 			target?: string;
 			placement?: RouteInput["placement"];
 			brain?: RouteInput["brain"];
@@ -591,7 +749,7 @@ export class RunEngine {
 						modelTier: task.modelTier ?? null,
 					}
 				: null,
-			ignoreHolds: opts.actor === "human",
+			ignoreHolds: opts.ignoreHolds ?? opts.actor === "human",
 			target: opts.target ?? "local",
 			...(opts.placement ? { placement: opts.placement } : {}),
 		});
@@ -623,7 +781,8 @@ export class RunEngine {
 	 * Refuse a local task dispatch before the claim when it cannot succeed or
 	 * would hurt the host (`DispatchPreflightError`, with a fix). Admission
 	 * calls this before taking any lease; `prepareTaskRun` repeats it. With
-	 * `taskId`, a held route refuses too (`ProviderHeldError`).
+	 * `taskId`, a held route (`ProviderHeldError`) and a spending limit refuse
+	 * too.
 	 */
 	async preflightTask(
 		runId: string,
@@ -631,6 +790,7 @@ export class RunEngine {
 			Partial<Pick<ResolvedExecutionTarget, "requestedShape">>,
 		taskId?: string,
 		actor?: StatusActor,
+		who: StartedBy = {},
 	): Promise<void> {
 		preflightRemoteAutonomy(
 			target.kind,
@@ -644,21 +804,12 @@ export class RunEngine {
 				placement: placementOf(target),
 			});
 			if (route.held) throw new ProviderHeldError(taskId, route.held);
-			const spent = this.deps.budgetHold
-				? await this.deps.budgetHold({
-						requiresResources: task?.requiresResources,
-						executionTarget: placementOf(target)?.hostId
-							? `ssh:${placementOf(target)?.hostId}`
-							: target.kind,
-					})
-				: null;
-			if (spent) {
-				throw new DispatchPreflightError(
-					"budget_exhausted",
-					[spent.key],
-					`task ${taskId} depends on ${spent.key}: ${spent.reason}`,
-				);
-			}
+			await this.passSpending(
+				`task ${taskId}`,
+				this.taskSubject(runId, "task", route, taskId, task, target),
+				who,
+				false,
+			);
 		}
 		if (!this.deps.preflight || target.kind !== "local") return;
 		await preflightDispatch(
@@ -739,12 +890,21 @@ export class RunEngine {
 	): Promise<{ runId: string }> {
 		const taskPrompt = await this.deps.buildPrompt.task(taskId);
 		// A recovery is new work, not a continuation: routed fresh with the
-		// task's pins, and (like plan/action runs) never refused by a hold.
-		const routed = await this.routeTask(await this.deps.tasks.get(taskId), {
-			actor: "human",
-		});
+		// task's pins, and (like plan/action runs) never refused by a rate-limit
+		// hold. A spending limit, or a run pause on its task, does refuse it.
+		const current = await this.deps.tasks.get(taskId);
+		const routed = await this.routeTask(current, { ignoreHolds: true });
+		const runId = ulid();
+		await this.passSpending(
+			`recovery of ${taskId}`,
+			this.taskSubject(runId, "repair", routed, taskId, current, {
+				kind: "local",
+			}),
+			{},
+			true,
+		);
 		const spec: RunLaunchSpec = {
-			runId: ulid(),
+			runId,
 			kind: "repair",
 			taskId,
 			label: `recovery:${incidentId}`,
@@ -773,18 +933,37 @@ export class RunEngine {
 		return this.launch(spec);
 	}
 	async startImport(
-		opts: { runId?: string; model?: string; originRef?: string } = {},
+		opts: StartedBy & {
+			runId?: string;
+			model?: string;
+			originRef?: string;
+			/** Runs once the start is allowed, before the prompt is built. */
+			beforePrompt?: () => Promise<void>;
+		} = {},
 	): Promise<{ runId: string }> {
-		return this.launch({
-			runId: opts.runId ?? ulid(),
-			kind: "import",
-			label: "import",
-			relation: "fresh",
-			route: await this.routeOther("import", opts.model),
-			...(opts.originRef ? { originRef: opts.originRef } : {}),
-			steer: false,
-			prompt: await this.deps.buildPrompt.import(),
-		});
+		const runId = opts.runId ?? ulid();
+		const route = await this.routeOther("import", opts.model);
+		await this.passSpending(
+			"import",
+			otherSubject(runId, "import", route, null),
+			opts,
+			true,
+		);
+		await opts.beforePrompt?.();
+		return this.launch(
+			{
+				runId,
+				kind: "import",
+				label: "import",
+				relation: "fresh",
+				route,
+				...(opts.originRef ? { originRef: opts.originRef } : {}),
+				steer: false,
+				prompt: await this.deps.buildPrompt.import(),
+			},
+			undefined,
+			opts,
+		);
 	}
 
 	/** `answers` re-plans against a resolved clarify set; `goal` stays the original goal on the row.
@@ -794,7 +973,7 @@ export class RunEngine {
 	 *  `finalize/step-runner.ts` handles the different success/failure treatment. */
 	async startPlan(
 		goal: string,
-		opts: {
+		opts: StartedBy & {
 			runId?: string;
 			model?: string;
 			answers?: { question: string; answer: string }[];
@@ -804,6 +983,13 @@ export class RunEngine {
 		} = {},
 	): Promise<{ runId: string }> {
 		const runId = opts.runId ?? ulid();
+		const route = await this.routeOther("plan", opts.model);
+		await this.passSpending(
+			"plan",
+			otherSubject(runId, "plan", route, opts.taskId ?? null),
+			opts,
+			true,
+		);
 		if (opts.taskId) {
 			const claimed = await this.deps.tasks.tryClaimDraftExpansion(
 				opts.taskId,
@@ -817,30 +1003,34 @@ export class RunEngine {
 			const requireReview = opts.taskId
 				? ((await this.deps.tasks.get(opts.taskId))?.requireReview ?? false)
 				: false;
-			return await this.launch({
-				runId,
-				kind: "plan",
-				taskId: opts.taskId,
-				parentRunId: opts.parentRunId,
-				label: opts.taskId
-					? "plan#expand"
-					: opts.answers?.length
-						? "plan#replan"
-						: "plan",
-				relation: opts.parentRunId ? "replan" : "fresh",
-				// A re-plan consuming clarify answers is caused by the asking run's question.
-				...(opts.originRef
-					? { originRef: opts.originRef }
-					: opts.parentRunId && opts.answers?.length
-						? { originRef: `clarify:${opts.parentRunId}` }
-						: {}),
-				route: await this.routeOther("plan", opts.model),
-				steer: false,
-				prompt: await this.deps.buildPrompt.plan(goal, opts.answers, {
-					autonomous: !!opts.taskId && !requireReview,
-				}),
-				goal,
-			});
+			return await this.launch(
+				{
+					runId,
+					kind: "plan",
+					taskId: opts.taskId,
+					parentRunId: opts.parentRunId,
+					label: opts.taskId
+						? "plan#expand"
+						: opts.answers?.length
+							? "plan#replan"
+							: "plan",
+					relation: opts.parentRunId ? "replan" : "fresh",
+					// A re-plan consuming clarify answers is caused by the asking run's question.
+					...(opts.originRef
+						? { originRef: opts.originRef }
+						: opts.parentRunId && opts.answers?.length
+							? { originRef: `clarify:${opts.parentRunId}` }
+							: {}),
+					route,
+					steer: false,
+					prompt: await this.deps.buildPrompt.plan(goal, opts.answers, {
+						autonomous: !!opts.taskId && !requireReview,
+					}),
+					goal,
+				},
+				undefined,
+				opts,
+			);
 		} catch (error) {
 			if (opts.taskId) {
 				await this.deps.tasks
@@ -859,19 +1049,31 @@ export class RunEngine {
 
 	async startAction(
 		prompt: string,
-		opts: { model?: string; originRef?: string } = {},
+		opts: StartedBy & { model?: string; originRef?: string } = {},
 	): Promise<{ runId: string }> {
-		return this.launch({
-			runId: ulid(),
-			kind: "action",
-			label: "action",
-			// A trigger-launched action is `trigger`, a hand-started one `fresh`.
-			relation: opts.originRef?.startsWith("trigger:") ? "trigger" : "fresh",
-			...(opts.originRef ? { originRef: opts.originRef } : {}),
-			route: await this.routeOther("action", opts.model),
-			steer: true,
-			prompt,
-		});
+		const runId = ulid();
+		const route = await this.routeOther("action", opts.model);
+		await this.passSpending(
+			"action",
+			otherSubject(runId, "action", route, null),
+			opts,
+			true,
+		);
+		return this.launch(
+			{
+				runId,
+				kind: "action",
+				label: "action",
+				// A trigger-launched action is `trigger`, a hand-started one `fresh`.
+				relation: opts.originRef?.startsWith("trigger:") ? "trigger" : "fresh",
+				...(opts.originRef ? { originRef: opts.originRef } : {}),
+				route,
+				steer: true,
+				prompt,
+			},
+			undefined,
+			opts,
+		);
 	}
 
 	/**
@@ -881,24 +1083,36 @@ export class RunEngine {
 	 */
 	async startSession(
 		prompt: string,
-		opts: {
+		opts: StartedBy & {
 			model?: string;
 			reuse?: { workspacePath: string; branch: string; baseSha?: string };
 			/** The escalation session this run opens (`runs.origin_ref = session:<id>`). */
 			sessionId?: string;
 		} = {},
 	): Promise<{ runId: string }> {
-		return this.launch({
-			runId: ulid(),
-			kind: "action",
-			label: "session",
-			relation: "session",
-			...(opts.sessionId ? { originRef: `session:${opts.sessionId}` } : {}),
-			route: await this.routeOther("action", opts.model),
-			steer: true,
-			prompt,
-			reuse: opts.reuse,
-		});
+		const runId = ulid();
+		const route = await this.routeOther("action", opts.model);
+		await this.passSpending(
+			"session",
+			otherSubject(runId, "action", route, null),
+			opts,
+			true,
+		);
+		return this.launch(
+			{
+				runId,
+				kind: "action",
+				label: "session",
+				relation: "session",
+				...(opts.sessionId ? { originRef: `session:${opts.sessionId}` } : {}),
+				route,
+				steer: true,
+				prompt,
+				reuse: opts.reuse,
+			},
+			undefined,
+			opts,
+		);
 	}
 
 	/**
@@ -967,6 +1181,10 @@ export class RunEngine {
 	async stop(runId: string): Promise<void> {
 		const run = await this.deps.registry.get(runId);
 		if (!run) throw new Error(`unknown run ${runId}`);
+		// A run with a merge job waiting has finished its work, whatever its state
+		// says (`completed` after a review, `merging` when accepted by itself):
+		// only taking the approval back changes anything.
+		await this.deps.assertStoppable?.(runId);
 		const target = this.requireTarget(run.executionTarget);
 		const ref = await this.targetRefWithSecrets(run);
 		if (run.capabilities.verified && run.capabilities.interrupt) {
@@ -979,6 +1197,19 @@ export class RunEngine {
 			}
 		}
 		await target.control(ref, { type: "kill", reason: "manual" });
+	}
+
+	/**
+	 * Hold a live run at its next turn boundary, or let it go on. A spending
+	 * pause: the turn in progress finishes, nothing is interrupted or killed.
+	 */
+	async hold(runId: string, held: boolean): Promise<void> {
+		const run = await this.deps.registry.get(runId);
+		if (!run) throw new Error(`unknown run ${runId}`);
+		await this.requireTarget(run.executionTarget).control(
+			await this.targetRefWithSecrets(run),
+			{ type: held ? "hold" : "release" },
+		);
 	}
 
 	/** Observe through the selected target and sync remote evidence. */
@@ -1188,9 +1419,46 @@ export class RunEngine {
 	private async launch(
 		spec: RunLaunchSpec,
 		targetResolution = resolveExecutionTarget({ kind: "local" }),
+		who: StartedBy = {},
 	): Promise<{ runId: string }> {
 		const prepared = await this.prepareRun(spec, targetResolution);
-		return this.launchPreparedRun(prepared);
+		return this.launchPreparedRun(prepared, who);
+	}
+
+	/**
+	 * Asked again at the moment of launch: a run may have waited for capacity,
+	 * or across a restart, since it was allowed. What the owner confirmed then
+	 * is written against this run and passes; a limit reached since refuses,
+	 * and the owner is asked again. A refused run ends as never started.
+	 */
+	private async permitAtLaunch(
+		run: RunRow,
+		who: StartedBy,
+	): Promise<LaunchPermit> {
+		const task = run.taskId ? await this.deps.tasks.get(run.taskId) : null;
+		const holdKey = parseRoutingRecord(run.routing)?.holdKey;
+		try {
+			return await permitLaunch(
+				this.deps,
+				`run ${run.id}`,
+				{
+					runId: run.id,
+					kind: run.kind as StartSubject["kind"],
+					accountKey: holdKey ?? run.providerId ?? "unknown",
+					taskId: run.taskId,
+					executionTarget: run.executionTarget,
+					hostId: run.hostId,
+					requiresResources: task?.requiresResources ?? null,
+				},
+				who,
+			);
+		} catch (error) {
+			await this.deps.registry.recordExit(run.id, {
+				outcome: "start_failed",
+				evidence: { provenance: "host-observed", source: "finalize" },
+			});
+			throw error;
+		}
 	}
 
 	/** Every local kind has a sandbox role; a kind without one cannot start. */
@@ -1381,6 +1649,7 @@ export class RunEngine {
 	/** Idempotently launch a durably prepared run, including after restart. */
 	async launchPreparedRun(
 		prepared: PreparedTaskRun | { runId: string },
+		who: StartedBy = {},
 	): Promise<{ runId: string }> {
 		const run = await this.deps.registry.get(prepared.runId);
 		if (!run) throw new Error(`unknown prepared run ${prepared.runId}`);
@@ -1394,6 +1663,8 @@ export class RunEngine {
 		const target = this.requireTarget(run.executionTarget);
 		const owner = this.owner(run);
 		const ref = this.targetRef(run);
+		// No process starts without this permit; every target asks for it.
+		const permit = await this.permitAtLaunch(run, who);
 		await this.deps.registry.recordTargetLifecycle({
 			runId: run.id,
 			operationId: targetOperationId(owner, "launch/intent"),
@@ -1446,6 +1717,7 @@ export class RunEngine {
 				await this.deps.registry.markRunDirSplit(run.id);
 			}
 			await target.launch({
+				permit,
 				owner,
 				runDir: ref.runDir,
 				projectRoot: this.deps.projectRoot,
@@ -1655,6 +1927,14 @@ export class GlobalStopError extends Error {
 	constructor(reason: string) {
 		super(`mfw is stopped everywhere: ${reason}`);
 		this.name = "GlobalStopError";
+	}
+}
+
+/** A start someone other than the owner asked for while the project starts nothing. */
+export class DispatchStoppedError extends Error {
+	constructor(reason: string) {
+		super(`this project is not starting work: ${reason}`);
+		this.name = "DispatchStoppedError";
 	}
 }
 

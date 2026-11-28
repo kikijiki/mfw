@@ -3,10 +3,10 @@ import { existsSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { openProjectDb } from "@mfw/db/client";
 import { EventBus } from "@mfw/db/eventlog";
-import { AgentHost } from "../src/agent-host.ts";
 import { ensureRunDirLayout } from "../src/containment/run-dir.ts";
 import { RunRegistry } from "../src/run-registry.ts";
 import { controlRootPath } from "../src/sandbox.ts";
+import { PermittedAgentHost } from "./support/launch-permit.ts";
 import {
 	fakeHome,
 	installCleanup,
@@ -26,7 +26,9 @@ describe("X9: the host does not trust or follow files in the writable run dir", 
 		const { mk } = await fakeHome();
 		const runDir = mk(`xrun-fifo-${uid}`);
 		mkfifoSync(join(runDir, "exit"), 0o600);
-		const host = new AgentHost(undefined, { tmuxRunner: runShTmux().runner });
+		const host = new PermittedAgentHost(undefined, {
+			tmuxRunner: runShTmux().runner,
+		});
 		const t0 = Date.now();
 		expect((await host.readExit(runDir)).kind).toBe("running");
 		await host.kill(runDir, `xrun-fifo-${uid}`, "test");
@@ -38,7 +40,9 @@ describe("X9: the host does not trust or follow files in the writable run dir", 
 		const runDir = mk(`xrun-link-${uid}`);
 		const target = join(base, "created-through-link");
 		symlinkSync(target, join(runDir, "exit"));
-		const host = new AgentHost(undefined, { tmuxRunner: runShTmux().runner });
+		const host = new PermittedAgentHost(undefined, {
+			tmuxRunner: runShTmux().runner,
+		});
 		await host.kill(runDir, `xrun-link-${uid}`, "test");
 		expect(existsSync(target)).toBe(false);
 		expect((await host.readExit(runDir)).kind).toBe("killed");
@@ -62,7 +66,7 @@ process.exit(3);
 `,
 		);
 		const { runner, procs } = runShTmux();
-		const host = new AgentHost(undefined, { tmuxRunner: runner });
+		const host = new PermittedAgentHost(undefined, { tmuxRunner: runner });
 		await host.launch({
 			...spec,
 			driverScript: driver,
@@ -120,7 +124,7 @@ describe("X15: housekeeping", () => {
 		const driver = join(base, "d.ts");
 		writeFileSync(driver, "process.exit(0);");
 		const { runner, procs } = runShTmux();
-		const host = new AgentHost(undefined, { tmuxRunner: runner });
+		const host = new PermittedAgentHost(undefined, { tmuxRunner: runner });
 		await host.launch({
 			...spec,
 			driverScript: driver,

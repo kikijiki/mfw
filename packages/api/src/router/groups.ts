@@ -1,4 +1,5 @@
 import { ModelId } from "@mfw/core/model-id";
+import { actorOf } from "@mfw/daemon/auth/actor";
 import { GroupActionRefusedError, groupView } from "@mfw/daemon/group-view";
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
@@ -48,11 +49,15 @@ export const groupsRouter = createTRPCRouter({
 				target: z.string().min(1).optional(),
 				brief: z.string().max(4000).optional(),
 				reason: z.string().max(1000).optional(),
+				overBudget: z.literal(true).optional(),
 			}),
 		)
 		.mutation(async ({ ctx, input }) => {
 			const { project: _project, ...rest } = input;
-			const out = await ctx.svc.brainRuntime.actions.addAttemptAsHuman(rest);
+			const out = await ctx.svc.brainRuntime.actions.addAttemptAsHuman({
+				...rest,
+				by: actorOf(ctx.principal),
+			});
 			if (!out.ok) {
 				throw new GroupActionRefusedError(
 					out.rejection.code,
@@ -84,6 +89,7 @@ export const groupsRouter = createTRPCRouter({
 		)
 		.mutation(async ({ ctx, input }) => {
 			const out = await ctx.svc.brainRuntime.actions.selectWinnerAsHuman({
+				by: actorOf(ctx.principal),
 				runId: input.runId,
 				groupId: input.groupId,
 				...(input.reason ? { reason: input.reason } : {}),

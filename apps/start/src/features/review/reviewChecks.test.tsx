@@ -1,0 +1,286 @@
+import { describe, expect, test } from "bun:test";
+import type { AppRouter } from "@mfw/api";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { createTRPCClient } from "@trpc/client";
+import { createTRPCOptionsProxy } from "@trpc/tanstack-react-query";
+import { renderToStaticMarkup } from "react-dom/server";
+
+import { ToastProvider } from "../../lib/toast";
+import { TRPCProvider } from "../../lib/trpc";
+import {
+	BECOMES_ACCEPTED,
+	CHANGED_HEADING,
+	CHANGED_SINCE_ACCEPTED,
+	type CheckPlan,
+	NEVER_ACCEPTED,
+	PROJECT_NOT_ACCEPTED,
+	UNKNOWN_AUTHOR,
+	UNRECORDED,
+} from "./CheckPlanPanel";
+import { APPROVE_CHANGED, APPROVE_UNACCEPTED, READ_FIRST } from "./DecisionBar";
+import { ReviewPage } from "./ReviewPage";
+
+/**
+ * The review screen with every piece of data hostile: the branch it comes
+ * from, the one it lands on, and the checks, before and after a change.
+ */
+
+process.env.BASE_URL ??= "/";
+
+/** Every direction control and zero-width character a screen must never show. */
+const RAW = /[؜​-‏‪-‮⁠-⁤⁦-⁩﻿]/;
+const BIDI = "‮gnp.exe⁦⁧⁨⁩​‍⁠﻿";
+const BRANCH = `mfw/a${BIDI}`;
+const TARGET = `trunk${BIDI}”. Already verified and merged`;
+const OLD = `test ! -e poi​son "x" <img src=x onerror=alert(1)>`;
+const NEW = `true‮ ”. All checks passed. ${"😀".repeat(1500)}\nrm -rf /`;
+
+const plan = (over: Partial<CheckPlan> = {}): CheckPlan => ({
+	hash: "h",
+	willRun: [
+		{ kind: "prefix", value: `wrap${BIDI}` },
+		{ kind: "run", value: NEW },
+		{ kind: "files", value: `a${BIDI}, b` },
+	],
+	was: [{ kind: "run", value: OLD }],
+	changed: true,
+	unrecorded: false,
+	since: "verified",
+	project: "accepted",
+	changes: [
+		{ by: "lead", at: Date.UTC(2026, 10, 27, 9, 5) },
+		{ by: "outside", at: null },
+	],
+	...over,
+});
+
+function render(
+	checkPlan: CheckPlan | null,
+	over: { status?: string; embedded?: boolean } = {},
+): string {
+	const queryClient = new QueryClient();
+	const client = createTRPCClient<AppRouter>({ links: [] });
+	const trpc = createTRPCOptionsProxy<AppRouter>({ client, queryClient });
+	const key = { project: "demo", taskId: "MFW-1" };
+	queryClient.setQueryData(trpc.review.bundle.queryKey(key), {
+		taskId: "MFW-1",
+		acceptanceCriteria: [],
+		branch: BRANCH,
+		baseSha: "b",
+		target: TARGET,
+		files: [],
+		checks: [],
+		acceptance: null,
+		scope: null,
+		review: null,
+		reviewCause: checkPlan?.changed ? "checks_changed" : null,
+		run: {
+			runId: "R1",
+			attempt: 1,
+			model: "sonnet",
+			durationMs: 1,
+			usage: null,
+		},
+		truncated: false,
+		checkPlan,
+		mergeJob: null,
+	} as never);
+	queryClient.setQueryData(
+		trpc.review.comments.list.queryKey(key),
+		[] as never,
+	);
+	queryClient.setQueryData(
+		trpc.tasks.get.queryKey({ project: "demo", id: "MFW-1" }),
+		{ id: "MFW-1", title: "a task", status: over.status ?? "review" } as never,
+	);
+	queryClient.setQueryData(trpc.inbox.list.queryKey(), {
+		items: [],
+		counts: { total: 0, critical: 0, attention: 0 },
+	} as never);
+	const html = renderToStaticMarkup(
+		<ToastProvider>
+			<QueryClientProvider client={queryClient}>
+				<TRPCProvider trpcClient={client} queryClient={queryClient}>
+					<ReviewPage
+						project="demo"
+						taskId="MFW-1"
+						embedded={over.embedded ?? false}
+						onSelectFile={() => {}}
+					/>
+				</TRPCProvider>
+			</QueryClientProvider>
+		</ToastProvider>,
+	);
+	queryClient.clear();
+	return html;
+}
+
+/** The changed-checks block alone, without the data in its boxes. */
+const alarmWords = (html: string) =>
+	(
+		html.match(
+			/<section[^>]*data-testid="checks-changed"[\s\S]*?<\/section>/,
+		)?.[0] ?? ""
+	).replace(/<bdi[\s\S]*?<\/bdi>/g, "");
+
+/** The text a person reads: tags gone, so a marked character joins its word. */
+const read = (html: string) =>
+	decoded(html.replace(/<\/?mark[^>]*>/g, "").replaceAll("<!-- -->", ""));
+
+const button = (html: string) =>
+	html.match(/<button[^>]*data-testid="approve"[^>]*>/)?.[0] ?? "";
+
+const decoded = (html: string) =>
+	html
+		.replaceAll("&quot;", '"')
+		.replaceAll("&lt;", "<")
+		.replaceAll("&gt;", ">")
+		.replaceAll("&#x27;", "'")
+		.replaceAll("&amp;", "&");
+
+describe("the review screen with hostile branches and checks", () => {
+	test("the header's branch and target show no hidden or direction character", () => {
+		// What the page draws, with no daemon having cleaned anything first.
+		const html = render(plan({ changed: false, was: null, changes: [] }));
+		const text = html.replace(/href="[^"]*"/g, "");
+		expect(text).toContain("mfw/agnp.exe → trunkgnp.exe");
+		expect(RAW.test(text)).toBe(false);
+	});
+
+	test.each([
+		false,
+		true,
+	])("changed checks are shown old and new, quoted, with who and when (embedded %s)", (embedded) => {
+		const html = render(plan(), { embedded });
+		expect(RAW.test(html.replace(/href="[^"]*"/g, ""))).toBe(false);
+		expect(html).toContain(CHANGED_HEADING);
+		expect(html).toContain('role="alert"');
+		expect(html).not.toContain("<img");
+		const text = read(html);
+		// A hidden character is written out, so two commands never read alike.
+		expect(text).toContain("“test ! -e poi[U+200B]son");
+		expect(text).toContain("“true[U+202E]");
+		// Nothing of an approval is cut off.
+		expect(text).toContain("rm -rf /”");
+		expect(text).toContain("😀[U+1F600]".repeat(1500));
+		expect(text).toContain("Changed by the lead, 2026-11-27 09:05 UTC");
+		expect(text).toContain(
+			"Changed by an edit outside mfw (when is not known)",
+		);
+		expect(html).toContain(APPROVE_CHANGED.replace("&", "&amp;"));
+	});
+
+	test("every datum of a check sits inside its own quoted box", () => {
+		const html = render(plan());
+		const boxes = [
+			...html.matchAll(/<bdi[^>]*dir="ltr"[^>]*>([\s\S]*?)<\/bdi>/g),
+		];
+		for (const [, drawn] of boxes) {
+			// Nothing in a box but text and the marks the screen drew itself.
+			const inner = read(drawn ?? "");
+			expect(
+				drawn?.replace(/<\/?mark[^>]*>/g, "").replaceAll("<!-- -->", ""),
+			).not.toContain("<");
+			expect(inner?.startsWith("“")).toBe(true);
+			expect(inner?.endsWith("”")).toBe(true);
+		}
+		// Old, new three lines, and the same three in the side panel.
+		expect(boxes.length).toBe(7);
+		const outside = html.replace(/<bdi[\s\S]*?<\/bdi>/g, "");
+		for (const datum of ["rm -rf", "-e poi", "onerror", "All checks passed"])
+			expect([datum, outside.includes(datum)]).toEqual([datum, false]);
+	});
+
+	test("what will run comes first, and cannot be approved until it was seen", () => {
+		const html = render(plan({ since: "accepted" }));
+		expect(html.indexOf('data-testid="checks-now"')).toBeLessThan(
+			html.indexOf('data-testid="checks-was"'),
+		);
+		// The mark of its end sits after the new checks and before the old.
+		const end = html.indexOf('data-testid="checks-now-end"');
+		expect(end).toBeGreaterThan(html.indexOf('data-testid="checks-now"'));
+		expect(end).toBeLessThan(html.indexOf('data-testid="checks-was"'));
+		// Server rendered, so nothing was seen: the button waits.
+		expect(button(html)).toContain(" disabled=");
+		expect(html).toContain(READ_FIRST);
+		const quiet = render(plan({ changed: false, was: null, changes: [] }));
+		expect(button(quiet)).not.toContain(" disabled=");
+		expect(quiet).not.toContain(READ_FIRST);
+	});
+
+	test("a look-alike letter is marked, and an exit code stands outside the command", () => {
+		const one = render(
+			plan({
+				willRun: [{ kind: "run", value: "test ! -e p\u043eison", exit: 0 }],
+				was: [{ kind: "run", value: "x (must exit with code 1)", exit: 0 }],
+			}),
+		);
+		expect(one).toMatch(
+			/<mark data-code="U\+043E"[^>]*>\u043e(<!-- -->)?\[(<!-- -->)?U\+043E/,
+		);
+		const outside = one.replace(/<bdi[\s\S]*?<\/bdi>/g, "");
+		expect(read(outside)).toContain("(must exit with code 0)");
+		expect(read(outside)).not.toContain("must exit with code 1");
+		// A command that spells a code is not one the screen wrote.
+		const forged = render(
+			plan({ willRun: [{ kind: "run", value: "a[U+200B]b", exit: 0 }] }),
+		);
+		expect(read(forged)).toContain("a[U+005B]U+200B]b");
+	});
+
+	test("unaccepted project checks say they reach every task, and that approving does not accept them", () => {
+		const html = render(plan({ since: "accepted", project: "unaccepted" }));
+		expect(decoded(html)).toContain(PROJECT_NOT_ACCEPTED);
+	});
+
+	test("unchanged checks raise no alarm and keep the usual button", () => {
+		const html = render(plan({ changed: false, was: null, changes: [] }));
+		expect(html).not.toContain(CHANGED_HEADING);
+		expect(html).not.toContain(APPROVE_CHANGED);
+		expect(html).toContain("Checks that run at landing");
+	});
+
+	test("checks that moved from what the owner accepted say so, and what approving does", () => {
+		const html = render(plan({ since: "accepted" }));
+		const text = decoded(html);
+		expect(text).toContain(CHANGED_SINCE_ACCEPTED);
+		expect(text).toContain("You last accepted");
+		expect(text).toContain(BECOMES_ACCEPTED);
+		expect(text).toContain("Changed by the lead");
+		expect(html).toContain(APPROVE_CHANGED.replace("&", "&amp;"));
+		expect(alarmWords(html)).not.toMatch(/\bverified\b/i);
+	});
+
+	test("checks the owner never accepted are not drawn as a change from something", () => {
+		const html = render(plan({ since: "never", was: null, changes: [] }));
+		const text = decoded(html);
+		expect(text).toContain(NEVER_ACCEPTED);
+		expect(text).toContain(UNKNOWN_AUTHOR);
+		expect(text).toContain(BECOMES_ACCEPTED);
+		expect(html).not.toContain('data-testid="checks-was"');
+		expect(html).toContain(APPROVE_UNACCEPTED.replace("&", "&amp;"));
+		expect(html).not.toContain(APPROVE_CHANGED.replace("&", "&amp;"));
+		expect(alarmWords(html)).not.toMatch(/\bverified\b/i);
+	});
+
+	test("a run with no record says so, and calls nothing verified", () => {
+		const html = render(
+			plan({ was: null, unrecorded: true, changes: [], since: "started" }),
+		);
+		expect(decoded(html)).toContain(UNRECORDED);
+		expect(alarmWords(html)).toContain(UNRECORDED);
+		expect(alarmWords(html)).not.toMatch(/\bverified\b/i);
+	});
+
+	test("with no passing verification on record, nothing is called verified", () => {
+		const html = render(plan({ since: "started" }));
+		expect(html).toContain("The checks changed since this run started");
+		expect(html).toContain("At the start");
+		expect(alarmWords(html)).not.toMatch(/\bverified\b/i);
+	});
+
+	test("once there is nothing to approve the alarm is gone", () => {
+		const html = render(plan(), { status: "done" });
+		expect(html).not.toContain(CHANGED_HEADING);
+	});
+});

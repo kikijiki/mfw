@@ -207,6 +207,7 @@ describe("decision rows as shown", () => {
 describe("headlines", () => {
 	const line = (kind = "review") =>
 		buildHeadline({
+			branch: "trunk",
 			project: "demo",
 			landedToday: 2,
 			inboxItems: [{ kind, attention: "act" } as never],
@@ -219,7 +220,9 @@ describe("headlines", () => {
 	test("every part carries a class and the sentence is unchanged", () => {
 		const h = line();
 		for (const p of h.parts) expect(p.claimClass).toBeDefined();
-		expect(h.text).toStartWith("Landed 2, needs you 1; main green; spend 50%");
+		expect(h.text).toStartWith(
+			"Landed 2, needs you 1; “trunk” green; spend 50%",
+		);
 	});
 
 	test("only a merge count and a red record are host-observed", () => {

@@ -115,7 +115,7 @@ describe("discard saves work to wip/ before removing it", () => {
 		const t = await f.tasks.create({ title: "throw away" });
 		const wt = await runWithWork(f, "run-a", t.id, { commit: false });
 
-		const result = await f.lifecycle.discardRun("run-a");
+		const result = await f.lifecycle.discardRun("run-a", "human");
 
 		expect(result.archive?.ref).toBe(`wip/${t.id}-run-a`);
 		expect(result.removed).toBe(true);
@@ -143,7 +143,9 @@ describe("discard saves work to wip/ before removing it", () => {
 		const t = await f.tasks.create({ title: "still running" });
 		const wt = await runWithWork(f, "run-live", t.id, { state: "running" });
 
-		const refused = await f.lifecycle.discardRun("run-live").catch((e) => e);
+		const refused = await f.lifecycle
+			.discardRun("run-live", "human")
+			.catch((e) => e);
 
 		expect(refused).toBeInstanceOf(RunLiveError);
 		expect((refused as RunLiveError).fix.text).toContain("Stop run run-live");
@@ -153,7 +155,7 @@ describe("discard saves work to wip/ before removing it", () => {
 		).toBe("");
 		// Task-level discard refuses before touching any run.
 		await runWithWork(f, "run-old", t.id);
-		await expect(f.lifecycle.discardTask(t.id)).rejects.toBeInstanceOf(
+		await expect(f.lifecycle.discardTask(t.id, "human")).rejects.toBeInstanceOf(
 			RunLiveError,
 		);
 		expect(
@@ -168,7 +170,7 @@ describe("discard saves work to wip/ before removing it", () => {
 		await runWithWork(f, "run-1", t.id);
 		await runWithWork(f, "run-2", t.id);
 
-		const results = await f.lifecycle.discardTask(t.id);
+		const results = await f.lifecycle.discardTask(t.id, "human");
 
 		expect(results.map((r) => r.archive?.ref).sort()).toEqual([
 			`wip/${t.id}-run-1`,
@@ -253,7 +255,7 @@ describe("a human close refuses while the task branch is unmerged", () => {
 		f.tasks.closeGuard = {
 			unmergedBranch: async (id) =>
 				calls++ === 0 ? null : f.lifecycle.unmergedBranch(id),
-			discardRun: (runId) => f.lifecycle.discardRun(runId),
+			discardRun: (runId, actor) => f.lifecycle.discardRun(runId, actor),
 		};
 
 		await expect(f.tasks.move(t.id, "done", "human")).rejects.toBeInstanceOf(

@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { mkdir, readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { type Client, createClient, type Transaction } from "@libsql/client";
@@ -244,6 +245,111 @@ export function pooledTransactions(
 	});
 }
 
+/** What reads, and so never needs the writer's turn. Anything else may write. */
+const READS = /^\s*(select|pragma|explain)\b/i;
+
+const sqlOf = (statement: unknown): string =>
+	typeof statement === "string"
+		? statement
+		: Array.isArray(statement)
+			? String(statement[0])
+			: String((statement as { sql?: unknown })?.sql ?? "");
+
+/**
+ * The one writer of a project database. Every write and every write
+ * transaction takes its turn here, whether or not the caller asked for it:
+ * libSQL's local calls block the thread, so a write that met an open
+ * transaction would hold up the very code that has to end it, and fail with
+ * SQLITE_BUSY after the busy timeout. Reads go straight through.
+ */
+function singleWriter(raw: Client) {
+	let queue: Promise<unknown> = Promise.resolve();
+	/** Set in the code of a transaction while it is open: that code holds the
+	 *  turn already, and would wait for itself. */
+	const holding = new AsyncLocalStorage<{ open: boolean }>();
+	const holds = () => holding.getStore()?.open === true;
+
+	const turn = <T>(fn: () => Promise<T>): Promise<T> => {
+		const next = queue.then(fn, fn); // a failed predecessor never blocks it
+		// The caller still gets the rejection via `next`.
+		queue = next.catch(() => {});
+		return next;
+	};
+
+	const held = <T>(fn: () => Promise<T>): Promise<T> =>
+		turn(async () => {
+			const mine = { open: true };
+			try {
+				return await holding.run(mine, fn);
+			} finally {
+				mine.open = false;
+			}
+		});
+
+	/** A transaction asked for outside `held`: it keeps the turn until it ends. */
+	const ownTurn = (mode?: TxMode): Promise<Transaction> => {
+		const started = Promise.withResolvers<Transaction>();
+		const ended = Promise.withResolvers<void>();
+		void turn(async () => {
+			let tx: Transaction;
+			try {
+				tx = await raw.transaction(mode);
+			} catch (e) {
+				started.reject(e);
+				return;
+			}
+			const ending =
+				<A extends unknown[], R>(end: (...args: A) => R) =>
+				(...args: A): R => {
+					const out = end(...args);
+					void Promise.resolve(out).then(
+						() => ended.resolve(),
+						() => ended.resolve(),
+					);
+					return out;
+				};
+			started.resolve({
+				get closed() {
+					return tx.closed;
+				},
+				execute: (stmt) => tx.execute(stmt),
+				batch: (stmts) => tx.batch(stmts),
+				executeMultiple: (script) => tx.executeMultiple(script),
+				commit: ending(() => tx.commit()),
+				rollback: ending(() => tx.rollback()),
+				close: ending(() => tx.close()),
+			});
+			await ended.promise;
+		});
+		return started.promise;
+	};
+
+	const client = new Proxy(raw, {
+		get(target, prop) {
+			const value = Reflect.get(target, prop, target);
+			if (typeof value !== "function") return value;
+			if (prop === "transaction")
+				return (mode?: TxMode) =>
+					holds() || mode === "read" || mode === "deferred"
+						? value.call(target, mode)
+						: ownTurn(mode);
+			if (prop === "execute")
+				return (...args: unknown[]) =>
+					holds() || READS.test(sqlOf(args[0]))
+						? value.apply(target, args)
+						: turn(() => value.apply(target, args));
+			if (prop === "batch" || prop === "migrate" || prop === "executeMultiple")
+				return (...args: unknown[]) =>
+					holds()
+						? value.apply(target, args)
+						: turn(() => value.apply(target, args));
+			return value.bind(target);
+		},
+	});
+
+	return { client, held };
+}
+
 /**
  * There is no migration path between development versions: a database whose
  * recorded migrations are not all in this build's journal was written by
@@ -275,7 +381,10 @@ async function refuseOtherVersion(
 export async function openDbAt(dbPath: string): Promise<ProjectDbHandle> {
 	await mkdir(dirname(dbPath), { recursive: true });
 	const url = `file:${dbPath}`;
-	const client = withConnectionPragmas(createClient({ url }), url);
+	const writer = singleWriter(
+		withConnectionPragmas(createClient({ url }), url),
+	);
+	const { client } = writer;
 	await client.executeMultiple(
 		`PRAGMA journal_mode=WAL;\n${CONNECTION_PRAGMAS}`,
 	);
@@ -290,16 +399,8 @@ export async function openDbAt(dbPath: string): Promise<ProjectDbHandle> {
 		throw error;
 	}
 
-	let queue: Promise<unknown> = Promise.resolve();
-	const withTx = <T>(fn: (tx: ProjectDbTx) => Promise<T>): Promise<T> => {
-		const next = queue.then(
-			() => db.transaction(fn),
-			() => db.transaction(fn), // a failed predecessor never blocks the queue
-		);
-		// The caller still gets the rejection via `next`; this only keeps the chain settled.
-		queue = next.catch(() => {});
-		return next;
-	};
+	const withTx = <T>(fn: (tx: ProjectDbTx) => Promise<T>): Promise<T> =>
+		writer.held(() => db.transaction(fn));
 
 	return { db, client, close: () => client.close(), withTx };
 }

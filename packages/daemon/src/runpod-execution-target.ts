@@ -52,6 +52,7 @@ import {
 	MFW_RUNPOD_CPU_READY_PATH,
 	mfwRunPodCpuBootstrapCommand,
 } from "./runpod-runtime.ts";
+import { redeemLaunchPermit } from "./spend-gate.ts";
 
 export {
 	RemoteEvidenceSecretsUnavailableError,
@@ -207,6 +208,7 @@ export class RunPodExecutionTarget implements ExecutionTarget {
 	}
 
 	async launch(request: LaunchExecutionRequest): Promise<void> {
+		redeemLaunchPermit(request.permit, request.owner.runId);
 		assertRemoteNotAutonomous(this.kind, request.driver.approvalMode);
 		assertPublicEnvironmentHasNoCredentials(request.driver.env);
 		const ref = this.requireLease(request.globalLeaseRef);

@@ -118,7 +118,6 @@ export function RunPodSettingsPanel() {
 		updateSafety.mutate({
 			expectedVersion: binding.baseVersion,
 			safety: safetyReview.safety,
-			actor: "local-operator",
 		});
 	};
 	const credentialValidated = Boolean(

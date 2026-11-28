@@ -1,5 +1,7 @@
 import { z } from "zod";
 import { CLAIM_CLASSES } from "../claims.ts";
+import { CANCEL_CAUSES } from "../merge-approval.ts";
+import { spendHoldsSchema } from "./spend.ts";
 
 /**
  * Shapes the `lead` router serves (LEAD-PLAN 3.3). Every output is parsed by
@@ -63,6 +65,8 @@ export const brainSummarySchema = z.object({
 	liveTurnRunId: z.string().nullable(),
 	failures: z.number(),
 	error: z.string().nullable(),
+	/** Why the lead is on hold: each is lifted only by whoever placed it. */
+	holds: z.array(z.enum(["owner", "budget"])),
 });
 
 /** What the client's `presenceOf` reads, minus the live-connection state only the browser knows. */
@@ -74,6 +78,8 @@ export const presenceInputSchema = z.object({
 	directionsOpen: z.number().int().nonnegative(),
 	breakerOpen: z.boolean(),
 	stuckItem: z.boolean(),
+	/** A spending pause holds work until the owner answers. */
+	spendPause: z.boolean().optional(),
 });
 export type PresenceInput = z.infer<typeof presenceInputSchema>;
 
@@ -107,16 +113,25 @@ export const spendSchema = z.object({
 	budget: z
 		.object({
 			limitUsd: z.number(),
-			/** Everything counted against the cap: hostUsd + reportedUsd. Running agents are added by the screen. */
+			/** Everything counted against the cap, as enforcement counts it: hostUsd + reportedUsd + runningUsd. */
 			usedUsd: z.number(),
 			hostUsd: z.number().optional(),
 			reportedUsd: z.number().optional(),
+			runningUsd: z.number().optional(),
+			/** Reported past runs' shares: not counted against this cap. */
+			beyondUsd: z.number().optional(),
 			fraction: z.number(),
 			window: z.string(),
 			/** When the count began (ms): the screen says "since ...", from this. */
 			windowStart: z.number().optional(),
+			/** `machine`: the figure counts every desk on this machine, not this one alone. */
+			scope: z.enum(["project", "machine"]).optional(),
 		})
 		.nullable(),
+	/** Spending pauses waiting for the owner on this desk, over every budget. */
+	pauses: z.number().int().nonnegative().optional(),
+	/** What those pauses hold. */
+	holds: spendHoldsSchema.optional(),
 	claim: z.literal("agent-reported"),
 });
 export type GlanceSpend = z.infer<typeof spendSchema>;
@@ -303,6 +318,8 @@ export const MOMENT_KINDS = [
 	"clarify",
 	"main_red",
 	"rate_limited",
+	"landing_cancelled",
+	"moved_while_landing",
 	"brain_action",
 ] as const;
 export const momentKindSchema = z.enum(MOMENT_KINDS);
@@ -451,7 +468,14 @@ export const taskStepSchema = z.object({
 export const taskHistorySchema = z.object({
 	seq: z.number().int(),
 	at: z.number(),
-	kind: z.enum(["created", "moved"]),
+	kind: z.enum([
+		"created",
+		"moved",
+		"landing_cancelled",
+		"moved_while_landing",
+	]),
+	/** Why a landing was cancelled: a code, whose sentence the host writes. */
+	cause: z.enum(CANCEL_CAUSES).nullable(),
 	/** Board statuses (the card's own words), null for a creation. */
 	from: z.string().max(40).nullable(),
 	to: z.string().max(40).nullable(),

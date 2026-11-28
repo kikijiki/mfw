@@ -128,13 +128,15 @@ async function makeEnv(
 		mergeQueue: {
 			enqueue: async (job) => {
 				merges.push(job);
+				return { queued: true };
 			},
+			recordVerifiedChecks: async () => {},
 		},
 		host: new AgentHost(),
 		brain,
 		notifier: {
 			notify: async (kind, detail) => {
-				notifications.push({ kind, detail });
+				notifications.push({ kind, detail: { ...detail } });
 			},
 		},
 		projectRoot: root,

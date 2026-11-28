@@ -1,8 +1,11 @@
 import type { ActionClass, Right } from "../brain-runtime/decision-rights.ts";
+import type { SpendPause } from "../budgets.ts";
 import { envReachStatement } from "../containment/dev-env-card.ts";
 import type { InboxItem, InboxKind } from "../inbox.ts";
+import { branchPhrase } from "./plain-errors.ts";
 import { knownProviderName } from "./provider-names.ts";
 import { quoteBlock, quoteData, sliceCodePoints } from "./quote-data.ts";
+import { spendPauseBody } from "./spend-pause-card.ts";
 
 /**
  * Decision cards (LEAD-PLAN 3.4 and 3.5): the plain-language form of one inbox
@@ -33,6 +36,9 @@ export const CARD_ACTION_IDS = [
 	"abandon_merge",
 	"reset_breaker",
 	"reset_circuit",
+	"raise_cap",
+	"continue_once",
+	"stop_run",
 	"open",
 	"dismiss",
 	"later",
@@ -76,6 +82,17 @@ export interface CardOption {
 	hold?: boolean;
 	/** Discards something: asks once more before it goes. */
 	confirm?: boolean;
+	/** `raise_cap`: how much to add, which the owner may change before pressing. */
+	amount?: {
+		suggested: number;
+		unit: "usd" | "tokens" | "slot_hours";
+		/** A budget's limit: the figure in force, which the amount is added to. */
+		cap?: number;
+		/** The owner's own setting, which a raise never reduces. */
+		setting?: number;
+		/** The budget's looser limit in the other scope, which a raise does not change. */
+		other?: number | null;
+	};
 }
 
 /** Text someone else wrote. Always shown as a quotation, never as the lead's words. */
@@ -91,6 +108,8 @@ export interface CardFact {
 	value: string;
 	/** The value is a piece of data (a commit, a path), drawn small and in monospace, not a sentence. */
 	data?: boolean;
+	/** Read before the buttons are used: drawn first, above anything the note's foot can cover. */
+	first?: boolean;
 }
 
 /** How the note's paper looks: the kind changes the top rule and the buttons, never the shape. */
@@ -136,14 +155,7 @@ export type HeldCall =
 /** Structured facts the collector already holds, so the card never parses a sentence. */
 export type CardFacts =
 	| { kind: "held"; call: HeldCall }
-	| {
-			kind: "budget";
-			scope: "brain" | "resource";
-			used: number;
-			limit: number;
-			unit: "usd" | "tokens" | "slot_hours";
-			resetsAt: number;
-	  }
+	| { kind: "spend_pause"; pause: SpendPause; taskTitle: string | null }
 	| { kind: "auth_hold"; provider: string; until: number }
 	| {
 			kind: "egress";
@@ -157,7 +169,13 @@ export type CardFacts =
 	| { kind: "followups"; count: number }
 	| { kind: "clarify"; unanswered: number }
 	| { kind: "asked"; harness: string | null; taskTitle: string | null }
-	| { kind: "ambient_infra"; attempts: number };
+	| { kind: "ambient_infra"; attempts: number }
+	| { kind: "new_check_failing"; fixFiled: boolean }
+	| {
+			kind: "project_checks";
+			state: "accepted" | "changed" | "never";
+			waiting: number;
+	  };
 
 /** The inbox item without its card, as the collector has it. */
 export type CardSource = Omit<InboxItem, "card">;
@@ -277,7 +295,7 @@ export const CLASS_TEMPLATES: Readonly<Record<ActionClass, ClassTemplate>> = {
 	},
 	merge_select: {
 		question: "Choose which attempt lands?",
-		reserved: "This decides which finished work goes onto the main line.",
+		reserved: "This decides which finished work goes onto the target branch.",
 		hold: false,
 	},
 	goal_scope: {
@@ -288,6 +306,18 @@ export const CLASS_TEMPLATES: Readonly<Record<ActionClass, ClassTemplate>> = {
 	verification_change: {
 		question: "Change how a task is checked?",
 		reserved: "This changes what counts as finished.",
+		hold: false,
+	},
+	checks_after_run: {
+		question: "Change how finished work is checked?",
+		reserved:
+			"A run of this task has work that could land. This changes what it is judged by.",
+		hold: false,
+	},
+	checks_dropped: {
+		question: "Archive a task that has checks you accepted?",
+		reserved:
+			"Its work has not landed. Archiving it leaves its checks behind with it.",
 		hold: false,
 	},
 	budget_lower: {
@@ -471,7 +501,7 @@ export function describeCall(
 		}
 		case "select_winner":
 			return {
-				what: "choose one finished attempt and send it to land on the main line",
+				what: "choose one finished attempt and send it to land on the target branch",
 				quotes: [],
 			};
 		case "request_review":
@@ -596,7 +626,7 @@ function hostMergeCard(args: Record<string, unknown>): HeldBody {
 			{
 				id: "approve",
 				label: "Yes, go ahead",
-				consequence: `Lets the merge queue land exactly this content${target ? " on the main line" : ""}${pushes ? " and push it to the remote" : ""}. If the content changes before then, you are asked again.`,
+				consequence: `Lets the merge queue land exactly this content${target ? ` on ${branchPhrase(target)}` : ""}${pushes ? " and push it to the remote" : ""}. If the content changes before then, you are asked again.`,
 				done: `Done. It is approved and back in the merge queue${pushes ? ", and will be pushed once it lands" : ""}.`,
 				queued: "Approved. It is back in the merge queue.",
 				primary: true,
@@ -735,6 +765,8 @@ const taskQuote = (item: CardSource, label = "Task") =>
 
 type Builder = (item: CardSource, facts: CardFacts | undefined) => Body;
 
+const capital = (s: string): string => s.charAt(0).toUpperCase() + s.slice(1);
+
 /**
  * "Claude has a question about “Retry queue”". The agent is named by product,
  * never by slug; the task title is data, cut short and set in quotation marks
@@ -754,12 +786,13 @@ function askedTitle(f: CardFacts | undefined): string {
 const BUILDERS: Record<InboxKind, Builder> = {
 	main_red: (item, f) => {
 		const escalated = f?.kind === "main_red" ? f.escalated : false;
+		const branch = branchPhrase(item.onBranch);
 		return base({
-			title: "The main line is failing its checks",
+			title: `${capital(branch)} is failing its checks`,
 			why: escalated
 				? "Landing work is paused. The repair was tried more than once and has not cleared it."
 				: "Landing work is paused until the checks pass again, and nothing is repairing it right now.",
-			options: [OPEN("the main line's checks", "Look at it")],
+			options: [OPEN("the branch's checks", "Look at it")],
 			quotes: compact([quote("What mfw saw", item.detail, "host", 400)]),
 		});
 	},
@@ -830,8 +863,8 @@ const BUILDERS: Record<InboxKind, Builder> = {
 	},
 	merge_parked: (item) =>
 		base({
-			title: "A finished task could not be brought onto the main line",
-			why: "It conflicted with the main line more than once, and mfw stopped retrying.",
+			title: `A finished task could not be brought onto ${branchPhrase(item.onBranch)}`,
+			why: "It conflicted with that branch more than once, and mfw stopped retrying.",
 			options: [
 				{
 					id: "retry_merge",
@@ -893,6 +926,63 @@ const BUILDERS: Record<InboxKind, Builder> = {
 				),
 				quote("What happened", item.detail, "repo", 400),
 			]),
+		}),
+	project_checks: (item, f) => {
+		const facts = f?.kind === "project_checks" ? f : null;
+		const waiting = (facts?.waiting ?? 0) > 0;
+		return base({
+			title:
+				facts?.state === "never"
+					? "You have not accepted this project’s checks"
+					: facts?.state === "accepted"
+						? "Merges wait on this project’s checks"
+						: "Project checks changed",
+			why: waiting
+				? "This affects every task in this project: merges wait for your one answer."
+				: "This affects every task in this project. Work still lands: mfw runs what you accepted beside what is saved.",
+			options: [OPEN("the settings", "Review in settings")],
+			facts: waiting
+				? [{ label: "Merges waiting", value: String(facts?.waiting) }]
+				: [],
+			quotes: compact([
+				quote("Project", item.project, "repo", 80),
+				quote("The checks", item.detail, "host", 600),
+			]),
+		});
+	},
+	new_check_failing: (item, f) =>
+		base({
+			title: "A new check does not pass yet",
+			why: `No landed task is to blame: I have never seen this check pass. I have not marked the branch broken or paused anything. Every merge still runs it, so work lands only if its result passes it. ${
+				f?.kind === "new_check_failing" && f.fixFiled
+					? "I filed one task to make it pass."
+					: "Make it pass, or change the check in the settings."
+			}`,
+			options: [OPEN("the settings", "Review in settings"), DISMISS()],
+			quotes: compact([quote("The check", item.detail, "repo", 600)]),
+		}),
+	default_check: () =>
+		base({
+			title: "Only “something changed” is checked",
+			why: "Add your test command so unattended merges are protected.",
+			options: [
+				OPEN("the settings", "Add a check"),
+				DISMISS("Got it", "Hides this note for this project."),
+			],
+		}),
+	checks_kept: (item) =>
+		base({
+			title: "A check you accepted was taken off a task",
+			why: "mfw ran it all the same before landing, and it passed. Nothing waits for you.",
+			options: [OPEN("the task", "See the task"), DISMISS()],
+			quotes: compact([quote("The check", item.detail, "repo", 300)]),
+		}),
+	unreadable_card: (item) =>
+		base({
+			title: "I can’t read one of your task cards",
+			why: "It is on no list, nothing lands for it, and any approval it had is withdrawn. Fix its file on disk.",
+			options: [OPEN("the plan", "See the plan")],
+			quotes: compact([quote("File", item.detail, "repo", 160)]),
 		}),
 	push_refused: (item) =>
 		base({
@@ -1007,7 +1097,15 @@ const BUILDERS: Record<InboxKind, Builder> = {
 				},
 				OPEN("the run", "See the run"),
 			],
-			quotes: compact([quote("It wants to", item.detail, "agent", 700)]),
+			// With no request summary the line is mfw's own, and nobody's claim.
+			quotes: compact([
+				quote(
+					"It wants to",
+					item.detail,
+					item.hostText?.detail ? "host" : "agent",
+					700,
+				),
+			]),
 		}),
 	stalled: (item, f) => {
 		const background = f?.kind === "stalled" && f.cause === "background";
@@ -1022,27 +1120,21 @@ const BUILDERS: Record<InboxKind, Builder> = {
 			quotes: compact([taskQuote(item, "Run")]),
 		});
 	},
-	budget: (_item, f) => {
-		const b = f?.kind === "budget" ? f : null;
-		return base({
-			title: "A spending limit is used up",
-			why: b
-				? b.scope === "brain"
-					? "The lead is paused until the limit is raised or the window resets."
-					: "Work that needs it is held until the limit is raised or the window resets."
-				: "Work that needs it is held until the limit is raised.",
-			options: [OPEN("the budgets", "See the budgets")],
-			facts: b
-				? [
-						{
-							label: "Used",
-							value: `${amount(b.used, b.unit)} of ${amount(b.limit, b.unit)}`,
-						},
-						{ label: "Resets", value: when(b.resetsAt) },
-					]
-				: [],
-		});
-	},
+	budget: (_item, f) =>
+		f?.kind === "spend_pause"
+			? base(
+					spendPauseBody(f.pause, f.taskTitle, {
+						amount,
+						when,
+						budgetName,
+						quote,
+					}),
+				)
+			: base({
+					title: "A spending limit was reached",
+					why: "What it covers waits until the limit is raised or starts again.",
+					options: [OPEN("the budgets", "See the budgets")],
+				}),
 	auth_hold: (_item, f) => {
 		const a = f?.kind === "auth_hold" ? f : null;
 		const who = a ? providerName(a.provider) : "one of your agent accounts";
@@ -1152,7 +1244,7 @@ const BUILDERS: Record<InboxKind, Builder> = {
 	},
 	dependency_change: (item) =>
 		base({
-			title: "Dependencies changed on the main line",
+			title: `Dependencies changed on ${branchPhrase(item.onBranch)}`,
 			why: "It landed without asking, because no install script or command changed.",
 			options: [OPEN("the task", "See the change"), DISMISS()],
 			quotes: compact([quote("What landed", item.detail, "host", 500)]),
@@ -1204,6 +1296,7 @@ const RIGHT_OF_ATTENTION: Record<InboxItem["attention"], Right> = {
 const NO_DISMISS: ReadonlySet<string> = new Set([
 	"brain_decision",
 	"brain_breaker",
+	"budget",
 ]);
 
 /**

@@ -52,6 +52,11 @@ describe("attention classes", () => {
 		"brain_decision",
 		"brain_breaker",
 		"dependency_change",
+		"project_checks",
+		"unreadable_card",
+		"checks_kept",
+		"new_check_failing",
+		"default_check",
 	];
 	const SEVERITIES: InboxSeverity[] = ["critical", "attention", "info"];
 
@@ -89,12 +94,13 @@ describe("attention classes", () => {
 describe("buildHeadline", () => {
 	test("the documented example", () => {
 		const h = buildHeadline({
+			branch: "trunk",
 			project: "mfw",
 			landedToday: 7,
 			inboxItems: [act, know],
 			budgets: [{ unit: "usd", fraction: 0.62 }],
 		});
-		expect(h.text).toBe("Landed 7, needs you 1; main green; spend 62%");
+		expect(h.text).toBe("Landed 7, needs you 1; “trunk” green; spend 62%");
 		expect(h.parts.map((p) => p.link)).toEqual([
 			"landed",
 			"needs_you",
@@ -105,27 +111,30 @@ describe("buildHeadline", () => {
 
 	test("only act items count as needs you", () => {
 		const h = buildHeadline({
+			branch: "trunk",
 			project: "p",
 			landedToday: 0,
 			inboxItems: [know, know, { kind: "sweep_infra", attention: "ambient" }],
 			budgets: [],
 		});
 		expect(h.needsYou).toBe(0);
-		expect(h.text).toBe("Landed 0, needs you 0; main green");
+		expect(h.text).toBe("Landed 0, needs you 0; “trunk” green");
 	});
 
-	test("a main_red item makes main red", () => {
+	test("a main_red item makes “trunk” red", () => {
 		const h = buildHeadline({
+			branch: "trunk",
 			project: "p",
 			landedToday: 1,
 			inboxItems: [{ kind: "main_red", attention: "act" }],
 			budgets: [],
 		});
-		expect(h.text).toBe("Landed 1, needs you 1; main red");
+		expect(h.text).toBe("Landed 1, needs you 1; “trunk” red");
 	});
 
 	test("spend is omitted without a dollar budget, never shown as 0%", () => {
 		const h = buildHeadline({
+			branch: "trunk",
 			project: "p",
 			landedToday: 0,
 			inboxItems: [],
@@ -150,6 +159,7 @@ describe("buildHeadline", () => {
 describe("collectHeadline", () => {
 	const source = (over: Partial<HeadlineSource> = {}): HeadlineSource => ({
 		name: "mfw",
+		integrationBranch: "trunk",
 		inbox: { list: async () => [act] },
 		budgets: { list: async () => [{ unit: "usd", fraction: 0.5 }] },
 		landedSince: async () => 3,
@@ -158,7 +168,7 @@ describe("collectHeadline", () => {
 
 	test("reads the facts", async () => {
 		expect((await collectHeadline(source())).text).toBe(
-			"Landed 3, needs you 1; main green; spend 50%",
+			"Landed 3, needs you 1; “trunk” green; spend 50%",
 		);
 	});
 
@@ -185,7 +195,7 @@ describe("collectHeadline", () => {
 				landedSince: async () => Promise.reject(new Error("x")),
 			}),
 		);
-		expect(h.text).toBe("Landed 0, needs you 0; main green");
+		expect(h.text).toBe("Landed 0, needs you 0; “trunk” green");
 	});
 });
 
@@ -213,6 +223,7 @@ describe("countLanded", () => {
 
 describe("headline: act budget and review debt", () => {
 	const base = {
+		branch: "trunk",
 		project: "p",
 		landedToday: 1,
 		inboxItems: [act, act, act],
@@ -224,7 +235,7 @@ describe("headline: act budget and review debt", () => {
 			...base,
 			attention: { heldBack: 0, debt: { count: 0, oldestAgeMs: null } },
 		});
-		expect(h.text).toBe("Landed 1, needs you 3; main green");
+		expect(h.text).toBe("Landed 1, needs you 3; “trunk” green");
 	});
 
 	test("held items stay in needs-you and are named beside it", () => {
@@ -237,7 +248,7 @@ describe("headline: act budget and review debt", () => {
 		});
 		expect(h.needsYou).toBe(3);
 		expect(h.text).toBe(
-			"Landed 1, needs you 3; main green; 2 held back; review debt 4, oldest 3d",
+			"Landed 1, needs you 3; “trunk” green; 2 held back; review debt 4, oldest 3d",
 		);
 		expect(h.parts.find((p) => p.key === "held_back")?.link).toBe("needs_you");
 	});

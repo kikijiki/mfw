@@ -222,11 +222,13 @@ export const EventSchema = z.discriminatedUnion("type", [
 		payload: z.object({
 			source: z.enum([
 				"human",
+				"token",
 				"planner",
 				"importer",
 				"lifetime",
 				"split",
 				"followup",
+				"unattributed",
 				"file",
 			]),
 			title: z.string(),
@@ -243,10 +245,14 @@ export const EventSchema = z.discriminatedUnion("type", [
 			actor: z.enum([
 				"scheduler",
 				"human",
+				"token",
 				"brain",
 				"verifier",
 				"watchdog",
 				"boot",
+				// A move found in the board's files: made on disk, by a hand or by
+				// git, with nobody signed in behind it.
+				"unattributed",
 			]),
 			reason: z.string().optional(),
 		}),
@@ -552,6 +558,19 @@ export const EventSchema = z.discriminatedUnion("type", [
 		runId: z.string(),
 		payload: z.object({ sha: z.string(), target: z.string() }),
 	}),
+	/**
+	 * A job waiting to land entered a working state, or went back to the queue;
+	 * `closed` once a landed job's task is closed. It carries nothing to read
+	 * back: it tells an open screen to look again.
+	 */
+	z.object({
+		type: z.literal("merge.progress"),
+		taskId: z.string().optional(),
+		runId: z.string(),
+		payload: z.object({
+			state: z.enum(["queued", "merging", "rebasing", "reverifying", "closed"]),
+		}),
+	}),
 	z.object({
 		type: z.literal("merge.deferred"),
 		taskId: z.string(),
@@ -620,6 +639,33 @@ export const EventSchema = z.discriminatedUnion("type", [
 			childRunId: z.string(),
 		}),
 	}),
+	/**
+	 * A job's approval was withdrawn before it landed: nothing merged. `cause`
+	 * is a code of `merge-approval.ts` and `reason` the host's sentence for it.
+	 * Terminal.
+	 */
+	z.object({
+		type: z.literal("merge.cancelled"),
+		taskId: z.string().optional(),
+		runId: z.string(),
+		payload: z.object({
+			target: z.string(),
+			cause: z.string(),
+			by: z.enum(["human", "token", "brain", "host"]),
+			reason: z.string(),
+		}),
+	}),
+	/**
+	 * The task's card was moved outside the daemon while its work was landing.
+	 * The work is on the target, so the task is closed; `from` is where the
+	 * card had been put. Follows `merge.completed`.
+	 */
+	z.object({
+		type: z.literal("merge.moved_while_landing"),
+		taskId: z.string(),
+		runId: z.string(),
+		payload: z.object({ from: z.string() }),
+	}),
 	/** An operator gave up on a parked job's branch (`abandon`, or first half of `sendToReady`). Terminal. */
 	z.object({
 		type: z.literal("merge.abandoned"),
@@ -674,6 +720,15 @@ export const EventSchema = z.discriminatedUnion("type", [
 	 */
 	z.object({
 		type: z.literal("main.red_escalated"),
+		payload: z.object({ causeTaskId: z.string() }),
+	}),
+	/**
+	 * A red main was pinned on a task after the breaker had already tripped
+	 * (`main.red` fires only when it trips). Kept so that the record of which
+	 * task's landing broke main outlives main going green again.
+	 */
+	z.object({
+		type: z.literal("main.red_attributed"),
 		payload: z.object({ causeTaskId: z.string() }),
 	}),
 	/**
@@ -953,6 +1008,34 @@ export const EventSchema = z.discriminatedUnion("type", [
 			key: z.string(),
 			kind: z.enum(["agent", "resource", "brain"]),
 			reason: z.enum(["window_reset", "limit_raised"]),
+		}),
+	}),
+	/** A spending cap was reached: what it covers is held and a note asks the owner. */
+	z.object({
+		type: z.literal("budget.paused"),
+		runId: z.string().optional(),
+		taskId: z.string().optional(),
+		payload: z.object({
+			key: z.string(),
+			kind: z.enum(["agent", "resource", "brain"]),
+			unit: z.enum(["usd", "tokens", "slot_hours"]),
+			target: z.enum(["run", "shared"]),
+			cap: z.number().nonnegative(),
+			used: z.number().nonnegative(),
+			beyond: z.number().nonnegative(),
+		}),
+	}),
+	/** The owner answered a spending pause. */
+	z.object({
+		type: z.literal("budget.pause_resolved"),
+		runId: z.string().optional(),
+		taskId: z.string().optional(),
+		payload: z.object({
+			key: z.string(),
+			kind: z.enum(["agent", "resource", "brain"]),
+			target: z.enum(["run", "shared"]),
+			action: z.enum(["raise", "continue_once", "stop"]),
+			amount: z.number().nonnegative().optional(),
 		}),
 	}),
 	/** A human reversed a brain decision; `decisionId` is the override row, `overriddenDecisionId` the original. */

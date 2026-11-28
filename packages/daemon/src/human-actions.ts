@@ -1,6 +1,15 @@
-import type { ProjectDbHandle } from "@mfw/db/client";
-import { type DecisionKind, decisions } from "@mfw/db/schema";
-import { currentTokenActor } from "./auth/actor.ts";
+import type { ProjectDbHandle, ProjectDbTx } from "@mfw/db/client";
+import {
+	type DecisionKind,
+	type DecisionRole,
+	decisions,
+} from "@mfw/db/schema";
+import {
+	type Actor,
+	currentTokenActor,
+	isOwner,
+	type PersonStatusActor,
+} from "./auth/actor.ts";
 import type { Logger } from "./log.ts";
 
 /**
@@ -17,10 +26,15 @@ import type { Logger } from "./log.ts";
 
 export type HumanAction =
 	| "tasks.create"
+	| "settings.acceptProjectChecks"
 	| "tasks.capture"
 	| "tasks.update"
 	| "tasks.move"
 	| "tasks.approve"
+	| "tasks.retireCheck"
+	| "tasks.reject"
+	// A merge job cancelled by a person's change (merge-approval.ts).
+	| "merge.cancel"
 	| "tasks.remove"
 	| "runs.start"
 	| "runs.stop"
@@ -40,6 +54,11 @@ export type HumanAction =
 	| "brain.decline";
 
 export interface HumanActionInput {
+	/**
+	 * Who did it: the caller's actor (`actorOf`), or, deeper in the daemon, the
+	 * status actor that was made from it. Required: there is no default.
+	 */
+	by: Actor | PersonStatusActor;
 	action: HumanAction;
 	taskId?: string | null;
 	runId?: string | null;
@@ -55,6 +74,70 @@ export interface HumanActionInput {
 
 const MAX_REASON = 2000;
 
+type Row = typeof decisions.$inferInsert;
+
+interface Waiting {
+	row: Row;
+	written: (id: number | null) => void;
+	failed: (err: unknown) => void;
+}
+
+/** The rows waiting for each database's next turn at its writer. */
+const waiting = new WeakMap<ProjectDbHandle, Waiting[]>();
+
+const insertRow = async (tx: ProjectDbTx, row: Row): Promise<number | null> => {
+	const [written] = await tx
+		.insert(decisions)
+		.values(row)
+		.returning({ id: decisions.id });
+	return written?.id ?? null;
+};
+
+/**
+ * Write one audit row through the database's single writer, behind the open
+ * transaction: the driver is synchronous, so a write beside one blocks the
+ * process until it times out and is lost. Rows that arrive while the writer is
+ * busy share its next transaction, in the order they came. A transaction each
+ * would double the queue every other call waits in.
+ */
+function writeRow(handle: ProjectDbHandle, row: Row): Promise<number | null> {
+	return new Promise((written, failed) => {
+		const item: Waiting = { row, written, failed };
+		const queued = waiting.get(handle);
+		if (queued) {
+			queued.push(item);
+			return;
+		}
+		const batch = [item];
+		waiting.set(handle, batch);
+		// Once the batch is being written, a later row starts the next one.
+		const close = () => {
+			if (waiting.get(handle) === batch) waiting.delete(handle);
+		};
+		handle
+			.withTx(async (tx) => {
+				close();
+				const ids: (number | null)[] = [];
+				for (const each of batch) ids.push(await insertRow(tx, each.row));
+				return ids;
+			})
+			.then(
+				(ids) => {
+					for (const [i, each] of batch.entries()) each.written(ids[i] ?? null);
+				},
+				async () => {
+					close();
+					// All were rolled back: each on its own, so one bad row fails alone.
+					for (const each of batch) {
+						await handle
+							.withTx((tx) => insertRow(tx, each.row))
+							.then(each.written, each.failed);
+					}
+				},
+			);
+	});
+}
+
 /** Record one human mutation. Never throws. */
 export async function recordHumanAction(
 	svc: { handle?: ProjectDbHandle; log?: Logger },
@@ -63,27 +146,33 @@ export async function recordHumanAction(
 ): Promise<number | null> {
 	if (!svc.handle) return null;
 	const ts = new Date(now());
-	const actor = currentTokenActor();
+	// A token behind this call is the token, whatever the caller passed.
+	const token =
+		typeof a.by === "object" && a.by.kind === "token"
+			? { kind: a.by.kind, id: a.by.id, name: a.by.name }
+			: currentTokenActor();
+	// `role: human` is read as the owner's word: only the owner gets it.
+	const role: DecisionRole =
+		!token && (a.by === "human" || isOwner(a.by)) ? "human" : "token";
 	try {
-		const [row] = await svc.handle.db
-			.insert(decisions)
-			.values({
-				ts,
-				role: "human",
-				taskId: a.taskId ?? null,
-				subjectRunId: a.runId ?? null,
-				model: "human",
-				status: "ok",
-				action: a.action,
-				reason: a.reason ? a.reason.slice(0, MAX_REASON) : null,
-				input: { ...(a.input ?? {}), ...(actor ? { principal: actor } : {}) },
-				output: a.output ?? { status: "applied" },
-				durationMs: 0,
-				finishedAt: ts,
-				kind: a.kind ?? "action",
-			})
-			.returning({ id: decisions.id });
-		return row?.id ?? null;
+		return await writeRow(svc.handle, {
+			ts,
+			role,
+			taskId: a.taskId ?? null,
+			subjectRunId: a.runId ?? null,
+			model: role,
+			status: "ok",
+			action: a.action,
+			reason: a.reason ? a.reason.slice(0, MAX_REASON) : null,
+			input: {
+				...(a.input ?? {}),
+				...(token ? { principal: { ...token } } : {}),
+			},
+			output: a.output ?? { status: "applied" },
+			durationMs: 0,
+			finishedAt: ts,
+			kind: a.kind ?? "action",
+		});
 	} catch (err) {
 		svc.log?.warn({ err, action: a.action }, "human action audit write failed");
 		return null;

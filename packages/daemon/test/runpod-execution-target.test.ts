@@ -30,6 +30,7 @@ import {
 	RunPodExecutionTarget,
 	type RunPodExecutionTransport,
 } from "../src/runpod-execution-target.ts";
+import { permitted } from "./support/launch-permit.ts";
 
 const roots: string[] = [];
 afterEach(async () => {
@@ -277,15 +278,17 @@ await Bun.write(runDir + "/events.jsonl", JSON.stringify({ type: "done", reason:
 	account.disposeHook = () =>
 		rm(join(root, "remote-machine"), { recursive: true, force: true });
 	const transport = new LocalRemoteTransport();
-	const target = new RunPodExecutionTarget({
-		account,
-		projectRoot: root,
-		integrationBranch: "main",
-		enabled: true,
-		remoteRoot: join(root, "remote-machine"),
-		remoteGitPath: Bun.which("git") as string,
-		transport: () => transport,
-	});
+	const target = permitted(
+		new RunPodExecutionTarget({
+			account,
+			projectRoot: root,
+			integrationBranch: "main",
+			enabled: true,
+			remoteRoot: join(root, "remote-machine"),
+			remoteGitPath: Bun.which("git") as string,
+			transport: () => transport,
+		}),
+	);
 	return { root, runDir, driver, baseSha, account, transport, target };
 }
 

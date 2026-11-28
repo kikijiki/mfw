@@ -1,3 +1,4 @@
+import { actorLabel, actorOf } from "@mfw/daemon/auth/actor";
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 import { createTRPCRouter, publicProcedure } from "../trpc.ts";
@@ -30,12 +31,14 @@ export const runpodAccountRouter = createTRPCRouter({
 					maxRuntimeMinutes: z.number().int().positive(),
 					maxRunSpend: z.number().finite().positive(),
 				}),
-				actor: z.string().trim().min(1).max(200),
 			}),
 		)
 		.mutation(async ({ ctx, input }) => {
 			try {
-				return await ctx.orchestrator.runpod.updateMachineSafety(input);
+				return await ctx.orchestrator.runpod.updateMachineSafety({
+					...input,
+					actor: actorLabel(actorOf(ctx.principal)),
+				});
 			} catch (error) {
 				if (
 					error instanceof Error &&
@@ -53,13 +56,15 @@ export const runpodAccountRouter = createTRPCRouter({
 			z.object({
 				expectedVersion: z.number().int().positive(),
 				policy: z.unknown(),
-				actor: z.string().trim().min(1).max(200),
 				reason: z.string().trim().min(1).max(500).optional(),
 			}),
 		)
 		.mutation(async ({ ctx, input }) => {
 			try {
-				return await ctx.orchestrator.runpod.updateMachinePolicy(input);
+				return await ctx.orchestrator.runpod.updateMachinePolicy({
+					...input,
+					actor: actorLabel(actorOf(ctx.principal)),
+				});
 			} catch (error) {
 				if (
 					error instanceof Error &&
@@ -77,13 +82,15 @@ export const runpodAccountRouter = createTRPCRouter({
 			z.object({
 				expectedVersion: z.number().int().positive(),
 				paused: z.boolean(),
-				actor: z.string().trim().min(1).max(200),
 				reason: z.string().trim().min(1).max(500).optional(),
 			}),
 		)
 		.mutation(async ({ ctx, input }) => {
 			try {
-				return await ctx.orchestrator.runpod.setDispatchPaused(input);
+				return await ctx.orchestrator.runpod.setDispatchPaused({
+					...input,
+					actor: actorLabel(actorOf(ctx.principal)),
+				});
 			} catch (error) {
 				if (
 					error instanceof Error &&
@@ -101,13 +108,15 @@ export const runpodAccountRouter = createTRPCRouter({
 			z.object({
 				podId: z.string().trim().min(1).max(256),
 				reason: z.string().trim().min(1).max(500),
-				actor: z.string().trim().min(1).max(200),
 				confirmed: z.literal(true),
 				expectedOwnershipFingerprint: z.string().regex(/^[a-f0-9]{64}$/),
 				expectedObservedAt: z.number().int().positive(),
 			}),
 		)
 		.mutation(({ ctx, input }) =>
-			ctx.orchestrator.runpod.requestCleanup(input),
+			ctx.orchestrator.runpod.requestCleanup({
+				...input,
+				actor: actorLabel(actorOf(ctx.principal)),
+			}),
 		),
 });

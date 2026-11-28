@@ -5,7 +5,7 @@ import { useMemo, useState } from "react";
 import { Button } from "~/components/ui/button";
 import { Input } from "~/components/ui/input";
 import { useTRPC } from "~/lib/trpc";
-
+import { shown } from "../../lib/shownData";
 import {
 	type FolderSuggestion,
 	joinPath,
@@ -113,7 +113,7 @@ export function FolderPicker({
 										fontSize: "var(--mfw-text-2xs)",
 									}}
 								>
-									{s.path}
+									{shown(s.path)}
 								</span>
 							</button>
 						</li>
@@ -176,7 +176,10 @@ export function FolderPicker({
 							disabled={!directory}
 							onClick={() => directory && onUse(directory.path, false)}
 						>
-							Use {directory ? directory.name || directory.path : "this folder"}
+							Use{" "}
+							{directory
+								? shown(directory.name) || shown(directory.path)
+								: "this folder"}
 						</Button>
 					</div>
 				)}

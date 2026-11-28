@@ -50,6 +50,7 @@ import { HumanOverrideService } from "../human-override.ts";
 import type { Logger } from "../log.ts";
 import type { ProviderHold, RoutingDecision } from "../routing.ts";
 import type { RunRegistry, RunRow } from "../run-registry.ts";
+import { isSpendRefusal, type SpendingGate } from "../spend-gate.ts";
 import type { TaskService } from "../task-service.ts";
 import { BrainActionService } from "./actions.ts";
 import { pruneAwaiting } from "./awaiting.ts";
@@ -64,6 +65,11 @@ import {
 } from "./digest.ts";
 import { BrainDirections } from "./directions.ts";
 import { BrainActionExecutor, type BrainExecutorDeps } from "./executor.ts";
+import {
+	type LeadHoldReason,
+	readLeadHolds,
+	setLeadHold,
+} from "./lead-holds.ts";
 import {
 	memoryTainted,
 	recordProvenance,
@@ -190,8 +196,20 @@ export interface BrainRuntimeDeps {
 	/** Chat's model transport, budget and inbox. Without them chat answers from the records. */
 	chat?: Pick<
 		BrainChatDeps,
-		"inference" | "refusesTransport" | "budget" | "inbox" | "caps"
+		| "inference"
+		| "refusesTransport"
+		| "budget"
+		| "inbox"
+		| "caps"
+		| "integrationBranch"
 	>;
+	/**
+	 * Asked right before a turn starts, on what has just been booked: false when
+	 * a spending limit refuses it (`spend-gate.ts`). One pass both closes a turn
+	 * and may start the next, so the budget's own timer would be a turn late.
+	 * Chat calls ask it too. Required: no lead spends without asking.
+	 */
+	spending: SpendingGate;
 	/** Raised once when the circuit opens. */
 	notifyStuck?: (detail: {
 		sessionId: string;
@@ -322,6 +340,8 @@ export class BrainRuntime {
 			projectName: deps.projectName,
 			config: deps.config,
 			session: () => this.currentSession(),
+			held: async () => (await this.holds()).length > 0,
+			spending: deps.spending,
 			latestPlan: () => this.latestPlan(),
 			...(deps.now ? { now: deps.now } : {}),
 		});
@@ -361,7 +381,7 @@ export class BrainRuntime {
 			session = await this.createSession(route);
 		}
 		if (session.status === "failed") return { state: "failed" };
-		if (session.status === "paused" || session.status === "retired") {
+		if (session.status === "retired" || (await this.holds()).length > 0) {
 			return { state: "paused" };
 		}
 		const live = await this.liveTurn(session.id);
@@ -461,11 +481,19 @@ export class BrainRuntime {
 		this.stuckNotified.delete(s.id);
 	}
 
-	/** Pause or resume waking (a human hold; a budget hold uses the same state). */
-	async setPaused(paused: boolean): Promise<void> {
-		const s = await this.currentSession();
-		if (!s || s.status === "failed") return;
-		await this.setSession(s.id, { status: paused ? "paused" : "idle" });
+	/** Every reason the lead is on hold now; it starts turns only with none. */
+	holds(): Promise<LeadHoldReason[]> {
+		return readLeadHolds(this.deps.handle);
+	}
+
+	/** The owner's pause and resume. It lifts the owner's reason and no other. */
+	setPaused(paused: boolean): Promise<void> {
+		return setLeadHold(this.deps.handle, "owner", paused, this.now());
+	}
+
+	/** The spending pause of the lead's budget. It lifts its own reason and no other. */
+	setBudgetPause(paused: boolean): Promise<void> {
+		return setLeadHold(this.deps.handle, "budget", paused, this.now());
 	}
 
 	// -----------------------------------------------------------------------
@@ -563,7 +591,27 @@ export class BrainRuntime {
 			(e) => classifyEvent(e, (id) => kinds.get(id)) !== null,
 		);
 		const eventsTo = relevant[relevant.length - 1]?.seq ?? head;
+		if (!(await this.maySpend(chosen.route))) return { state: "paused" };
 		return this.startTurn(session, cfg, chosen.route, wake, eventsTo);
+	}
+
+	/** The spending chokepoint's answer for a turn; a count that fails says no. */
+	private async maySpend(route: RoutingDecision): Promise<boolean> {
+		try {
+			const blocks = await this.deps.spending.admit(
+				{
+					runId: null,
+					kind: "brain",
+					accountKey: route.holdKey,
+					taskId: null,
+				},
+				{ ownerConfirmed: false, record: false },
+			);
+			return blocks.length === 0;
+		} catch (e) {
+			this.deps.log.warn({ err: e }, "budget evaluation failed: no turn");
+			return false;
+		}
 	}
 
 	private async hasWork(): Promise<boolean> {
@@ -759,6 +807,8 @@ export class BrainRuntime {
 		const { markdown, provenance } = renderDigest(input);
 		// Before the turn exists: a crash here over-records, it never under-records.
 		await recordProvenance(this.deps.handle, session.id, provenance, now);
+		// The owner may have paused while the digest was built.
+		if ((await this.holds()).length > 0) return { state: "paused" };
 
 		// Intent before effect: the turn row, the session's native id and the
 		// `brain.turn_started` event commit together, before anything launches.
@@ -844,11 +894,14 @@ export class BrainRuntime {
 				},
 			});
 		} catch (e) {
+			// Refused at the launch: not the lead's fault, so the circuit does
+			// not count it, and the same events come again once it may spend.
+			const refused = isSpendRefusal(e);
 			this.deps.log.error({ err: e, runId }, "brain turn failed to start");
-			await this.endTurn(runId, "failed", {
+			await this.endTurn(runId, refused ? "aborted" : "failed", {
 				error: `start failed: ${e instanceof Error ? e.message : String(e)}`,
 			});
-			return { state: "backoff" };
+			return { state: refused ? "paused" : "backoff" };
 		}
 		return { state: "started", runId, wakeClass };
 	}
@@ -1401,7 +1454,7 @@ export class BrainRuntime {
 				sessionPatch.cursor = Math.max(s.cursor, turn.eventsTo);
 				sessionPatch.consecutiveFailures = 0;
 				sessionPatch.retryAfter = null;
-				sessionPatch.status = s.status === "paused" ? "paused" : "idle";
+				sessionPatch.status = "idle";
 				// Codex reports its thread id only after the first turn.
 				if (!s.nativeSessionId && opts.nativeSessionId) {
 					sessionPatch.nativeSessionId = opts.nativeSessionId;
@@ -1501,7 +1554,8 @@ export class BrainRuntime {
 	async view() {
 		const s = await this.currentSession();
 		const cfg = this.deps.config();
-		if (!s) return { enabled: cfg !== null, session: null };
+		const holds = await this.holds();
+		if (!s) return { enabled: cfg !== null, session: null, holds };
 		const db = this.deps.handle.db;
 		const dayAgo = new Date(this.now() - 86_400_000);
 		const turns = await db
@@ -1514,8 +1568,14 @@ export class BrainRuntime {
 		const spend = await spendTotals(db, { since: dayAgo, kind: "brain" });
 		return {
 			enabled: cfg !== null,
+			holds,
 			session: {
 				...s,
+				// A failed circuit is said first; otherwise any hold reads as paused.
+				status:
+					s.status !== "failed" && holds.length > 0
+						? ("paused" as const)
+						: s.status,
 				turnsLast24h: turns.length,
 				liveTurnRunId: turns.find((t) => t.status === "running")?.runId ?? null,
 				lastTurn: turns[0] ?? null,

@@ -1,6 +1,7 @@
 import { loadBoardConfig } from "@mfw/board-core";
 import type { ProjectDbHandle } from "@mfw/db/client";
 import type { EventBus } from "@mfw/db/eventlog";
+import { savedChecksFrom } from "../../src/check-policy.ts";
 import { ensureBoardConfig } from "../../src/default-board-config.ts";
 import { silentLogger } from "../../src/log.ts";
 import { TaskService } from "../../src/task-service.ts";
@@ -29,6 +30,11 @@ export const MFW_EXCLUDE = [
 	"",
 ].join("\n");
 
+/** A project's saved checks, read through `merge` on every call. */
+export const savedProject = (
+	merge: () => VerificationPlan | null = () => null,
+) => savedChecksFrom(async () => ({ mergeChecks: merge(), checkPrefix: null }));
+
 /**
  * A TaskService wired the way `attachProject` wires one, including the initial
  * board load. Tests that skipped the load would get an empty index over a
@@ -39,7 +45,8 @@ export async function makeTasks(
 	bus: EventBus,
 	mfwDir: string,
 	taskKey = "MFW",
-	mergeChecks?: VerificationPlan | null,
+	/** A plan, or a function for a test that changes the saved checks. */
+	mergeChecks?: VerificationPlan | null | (() => VerificationPlan | null),
 ): Promise<TaskService> {
 	await ensureBoardConfig(mfwDir, taskKey);
 	const config = await loadBoardConfig(`${mfwDir}/board.yaml`);
@@ -51,7 +58,11 @@ export async function makeTasks(
 		config,
 		taskKey,
 		log: silentLogger(),
-		mergeChecks,
+		checks: savedProject(
+			typeof mergeChecks === "function"
+				? mergeChecks
+				: () => mergeChecks ?? null,
+		),
 	});
 	await svc.load();
 	return svc;

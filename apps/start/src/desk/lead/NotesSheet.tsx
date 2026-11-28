@@ -1,6 +1,7 @@
 import type { InboxItem } from "@mfw/daemon/inbox";
 import { isSetAside } from "@mfw/daemon/lead/note-order";
 import { quoteData } from "@mfw/daemon/lead/quote-data";
+import { withoutLine } from "@mfw/daemon/outward";
 import { DeskLink } from "../shell/DeskLink";
 import { linkTo } from "../shell/scaffold-links";
 import { Sheet } from "../ui/Sheet";
@@ -22,7 +23,8 @@ function lineOf(item: InboxItem): string {
 function subjectOf(item: InboxItem): string | null {
 	const q = item.card?.quotes[0];
 	if (!q) return null;
-	const first = q.text.split("\n")[0] ?? "";
+	const line = q.text.split("\n")[0] ?? "";
+	const first = item.kind === "brain_notice" ? withoutLine(line) : line;
 	const source = q.by === "lead" ? "lead" : q.by;
 	return quoteData(first, 70, source) || null;
 }

@@ -46,6 +46,7 @@ import {
 	projectWorkspacePort,
 	type WorkspacePort,
 } from "./run-workspace/factory.ts";
+import { redeemLaunchPermit } from "./spend-gate.ts";
 import { RemoteTransportError, type SshTransport } from "./ssh-transport.ts";
 
 /**
@@ -304,6 +305,7 @@ export class SshExecutionTarget implements ExecutionTarget {
 	}
 
 	async launch(request: LaunchExecutionRequest): Promise<void> {
+		redeemLaunchPermit(request.permit, request.owner.runId);
 		assertRemoteNotAutonomous(this.kind, request.driver.approvalMode);
 		assertPublicEnvironmentHasNoCredentials(request.driver.env);
 		const { hostId, hex } = parseRef(request.globalLeaseRef);

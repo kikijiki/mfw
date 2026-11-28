@@ -160,18 +160,24 @@ describe("action: notify", () => {
 			mkDispatch({ def, taskId: "MFW-1", runId: "r1" }),
 		);
 		expect(result.ok).toBe(true);
-		expect(result.detail).toBe("abc123 landed on main");
-		expect(calls).toEqual([
-			{
-				kind: "trigger",
-				detail: {
-					project: "demo",
-					taskId: "MFW-1",
-					runId: "r1",
-					message: "abc123 landed on main",
-				},
-			},
-		]);
+		const [call] = calls as [
+			{ kind: string; detail: { message?: unknown } & object },
+		];
+		// The definition is a repo file: its words go out inside quotation marks.
+		const sent = `trigger “${def.id}” says: “abc123 landed (claimed, no host record) on main”`;
+		expect(result.detail).toBe(sent);
+		expect(calls).toHaveLength(1);
+		expect(call.kind).toBe("trigger");
+		const delivered: unknown = {
+			...call.detail,
+			message: String(call.detail.message),
+		};
+		expect(delivered).toEqual({
+			project: "demo",
+			taskId: "MFW-1",
+			runId: "r1",
+			message: sent,
+		});
 	});
 
 	test("refuses loudly rather than silently no-op when no sink is configured", async () => {

@@ -1,6 +1,7 @@
 import type { ProjectDb } from "@mfw/db/client";
 import { decisions, runs } from "@mfw/db/schema";
 import { and, desc, eq, inArray, isNotNull, max } from "drizzle-orm";
+import type { LeadHoldReason } from "./brain-runtime/lead-holds.ts";
 import { guardBrainRows } from "./claims-evidence.ts";
 
 /**
@@ -126,11 +127,14 @@ export interface BrainSummary {
 	failures: number;
 	/** The last failed turn's error, for the needs-me line. */
 	error: string | null;
+	/** Every reason the lead is on hold (`lead-holds.ts`). */
+	holds: LeadHoldReason[];
 }
 
 /** Fold `BrainRuntime.view()` into the summary; pure. */
 export function summarizeBrain(view: {
 	enabled: boolean;
+	holds?: LeadHoldReason[];
 	session: {
 		status: string;
 		generation: number;
@@ -147,17 +151,20 @@ export function summarizeBrain(view: {
 			liveTurnRunId: null,
 			failures: 0,
 			error: null,
+			holds: [],
 		};
 	}
 	const s = view.session;
+	const holds = view.holds ?? [];
 	if (!s) {
 		return {
 			enabled: true,
-			state: "idle",
+			state: holds.length > 0 ? "paused" : "idle",
 			generation: null,
 			liveTurnRunId: null,
 			failures: 0,
 			error: null,
+			holds,
 		};
 	}
 	const state =
@@ -174,5 +181,6 @@ export function summarizeBrain(view: {
 		liveTurnRunId: s.liveTurnRunId,
 		failures: s.consecutiveFailures,
 		error: state === "failed" ? (s.lastTurn?.error ?? null) : null,
+		holds,
 	};
 }

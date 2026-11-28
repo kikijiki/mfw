@@ -30,6 +30,7 @@ import {
 	isIndependent,
 	parseAgentReview,
 	pickIndependentReviewer,
+	REVIEW_NOT_RUN_SPENDING,
 	REVIEW_VERDICTS,
 	type ReviewFailureCause,
 	type ReviewFinding,
@@ -39,6 +40,7 @@ import {
 	stricter,
 } from "./review-verdict.ts";
 import type { RunRegistry } from "./run-registry.ts";
+import type { SpendingGate } from "./spend-gate.ts";
 import type { TaskService } from "./task-service.ts";
 
 /**
@@ -520,6 +522,10 @@ export interface BrainServiceDeps {
 	}) => InferenceClient | null;
 	/** Budget for one agent review (it reads code and may run tests). */
 	agentReviewTimeoutMs?: number;
+	/** The spending chokepoint (`spend-gate.ts`). Required: every model call asks it. */
+	spending: SpendingGate;
+	/** The provider hold key these calls spend on; read per call. */
+	accountKey: string;
 }
 
 /** Default budget for an agent review. */
@@ -585,6 +591,10 @@ interface DecisionOpts {
 }
 
 const DISABLED_REASON = "brain disabled for this project";
+const notRunSpending = (point: string) =>
+	point === "critic"
+		? REVIEW_NOT_RUN_SPENDING
+		: `${point} not run: spending limit`;
 const MAX_ATTEMPTS = 2; // first try + ONE feedback retry
 const RAW_LOG_CAP = 256 * 1024;
 const P95_WINDOW = 200;
@@ -1019,6 +1029,16 @@ export class BrainService implements BrainPort {
 		const maxAttempts = opts.maxAttempts ?? MAX_ATTEMPTS;
 		// Disabled: record nothing, return a non-permissive status.
 		if (!this.enabled) return { status: "failed", reason: DISABLED_REASON };
+		// Over a spending limit no model is asked, and nothing passes: the
+		// result is a failed call, never a verdict.
+		if (await this.spendingRefuses()) {
+			this.log.warn({ point, runId: linkage.subjectRunId }, "spending limit");
+			return {
+				status: "failed",
+				reason: notRunSpending(point),
+				cause: "spending_limit",
+			};
+		}
 
 		const startedAt = Date.now();
 		this.calls++;
@@ -1096,6 +1116,10 @@ export class BrainService implements BrainPort {
 					prompts.push(prompt);
 					await this.writePrompt(dir, point, model, linkage, prompts);
 				}
+				// A retry is another call: the first one's own spend may have
+				// reached the limit.
+				if (attempt > 0 && (await this.spendingRefuses()))
+					throw new Error(notRunSpending(point));
 				const remaining = deadline - Date.now();
 				if (remaining <= 0) {
 					live.timedOut = true;
@@ -1181,6 +1205,25 @@ export class BrainService implements BrainPort {
 				this.byRun.delete(entry.runId);
 				this.byDecision.delete(entry.decisionId);
 			}
+		}
+	}
+
+	/** The chokepoint's answer for one model call; a count that fails refuses. */
+	private async spendingRefuses(): Promise<boolean> {
+		try {
+			const blocks = await this.deps.spending.admit(
+				{
+					runId: null,
+					kind: "call",
+					accountKey: this.deps.accountKey,
+					taskId: null,
+				},
+				{ ownerConfirmed: false, record: false },
+			);
+			return blocks.length > 0;
+		} catch (e) {
+			this.log.warn({ err: String(e) }, "budget evaluation failed: no call");
+			return true;
 		}
 	}
 

@@ -19,9 +19,10 @@
           gitRev = self.rev or self.dirtyRev or "unknown";
           sourceDateEpoch = self.lastModified or 0;
           # Fixed-output hash of node_modules (bun install --frozen-lockfile
-          # --ignore-scripts). Refresh it whenever bun.lock changes, with the network:
+          # --ignore-scripts, then normalize-node-modules.ts). Refresh it whenever
+          # bun.lock or that script changes, with the network:
           #   nix build .#mfw.nodeModules 2>&1 | grep 'got:'
-          nodeModulesHash = "sha256-dyIDTj7pSLgYIEGxNiwXZ9XsMw+JCfQe/jIthUYvx/Q=";
+          nodeModulesHash = "sha256-SiRkoj+wvKrUzyVrjDdAemStxPlnKqoHJrXAD1ZmK2I=";
         };
       in
       {

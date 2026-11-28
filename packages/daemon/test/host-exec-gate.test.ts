@@ -30,6 +30,11 @@ import {
 } from "../src/triggers/script-action.ts";
 import { TriggerService } from "../src/triggers/service.ts";
 import { MFW_EXCLUDE, makeTasks } from "./fixtures/board.ts";
+import {
+	acceptNoProjectChecks,
+	claimedByTheMergingRun,
+	noProjectChecks,
+} from "./fixtures/merge-approval.ts";
 
 /** The whole gate with the real script action: canaries prove what did not run. */
 
@@ -95,6 +100,7 @@ beforeEach(async () => {
 	await gitOk(["add", "-f", ".mfw/triggers/deploy.md"], root);
 	await gitOk(["commit", "-q", "-m", "init"], root);
 	handle = await openProjectDb(join(root, ".mfw"));
+	await acceptNoProjectChecks(handle);
 	bus = new EventBus();
 	const real = createScriptAction({
 		log: silentLogger(),
@@ -257,6 +263,8 @@ describe("merges", () => {
 	function queue(push?: PushSettings): MergeQueue {
 		return new MergeQueue({
 			handle,
+			approvalTask: claimedByTheMergingRun(handle),
+			checkPolicy: noProjectChecks,
 			bus,
 			projectRoot: root,
 			log: silentLogger(),

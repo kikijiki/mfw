@@ -14,13 +14,22 @@ import {
 	runGroups,
 } from "@mfw/db/schema";
 import { and, asc, eq, inArray } from "drizzle-orm";
-import { guardWithRecords } from "../claims-evidence.ts";
+import { evidenceOrNone } from "../claims-evidence.ts";
 import { DispatchPreflightError } from "../dispatch-preflight.ts";
+import { eachIsolated } from "../isolated.ts";
 import type { Logger } from "../log.ts";
+import type { Enqueued } from "../merge-queue.ts";
+import {
+	introduced,
+	leadMessage,
+	type OutwardText,
+	pageText,
+} from "../outward.ts";
 import { AdmissionHeldError } from "../project-dispatch-admission.ts";
 import { GlobalStopError, type GroupRunSpec } from "../run-engine.ts";
 import type { RunRegistry, RunRow } from "../run-registry.ts";
 import { createRunWorkspace } from "../run-workspace/factory.ts";
+import type { StartedBy } from "../spend-gate.ts";
 import type { TaskService } from "../task-service.ts";
 import { TaskOwnershipHeldError } from "../tasks/index.ts";
 import type { VerificationPlan } from "../tasks/types.ts";
@@ -54,12 +63,42 @@ export const BRAIN_HOLDS_KEY = "brain_task_holds";
 
 export interface TaskHold {
 	/** `human`: a person paused it from the UI (the same hold the brain's `pause` writes). */
-	by: "pause" | "awaiting_human" | "human";
+	by: TaskHoldSource;
 	reason: string;
 	actionId: string;
 	at: number;
 }
-export type TaskHolds = Record<string, TaskHold>;
+
+/**
+ * Why a task is on hold. Each is placed and lifted apart from the others, and
+ * the task starts nothing while any is left:
+ * `human`, the owner's pause, which only the owner lifts; `pause`, the lead's
+ * own; `awaiting_human`, the lead asked the owner about it. A spending pause of
+ * one of the task's runs is a further hold, derived from the open pauses
+ * (`BudgetService`), not stored here.
+ */
+const TASK_HOLD_SOURCES = ["human", "pause", "awaiting_human"] as const;
+type TaskHoldSource = (typeof TASK_HOLD_SOURCES)[number];
+/** The lead's own reasons: all its `resume` can lift. */
+const LEAD_TASK_HOLDS: readonly TaskHoldSource[] = ["pause", "awaiting_human"];
+/** A held task's reasons, the owner's first. A task with none is absent. */
+export type TaskHolds = Record<string, TaskHold[]>;
+type HoldsOfTask = Partial<Record<TaskHoldSource, TaskHold>>;
+type StoredTaskHolds = Record<string, HoldsOfTask>;
+
+/** The stored shape; a row written with one hold per task reads as that one. */
+function storedHolds(value: unknown): StoredTaskHolds {
+	const raw = (value as { holds?: Record<string, unknown> } | undefined)?.holds;
+	const out: StoredTaskHolds = {};
+	for (const [taskId, entry] of Object.entries(raw ?? {})) {
+		const single = entry as Partial<TaskHold>;
+		out[taskId] =
+			typeof single.by === "string"
+				? { [single.by]: single as TaskHold }
+				: { ...(entry as HoldsOfTask) };
+	}
+	return out;
+}
 
 /** The ids an action pre-minted and wrote to its row before any effect. */
 export interface SpawnEffects {
@@ -129,6 +168,8 @@ export interface BrainExecutorDeps {
 	integrationBranch: string;
 	engine: {
 		startGroupRun(spec: GroupRunSpec): Promise<{ runId: string }>;
+		/** For the owner's override of a stop (`HumanOverrideService`). */
+		assertContinueAllowed(runId: string, who: StartedBy): Promise<void>;
 		stop(runId: string): Promise<void>;
 		steer(runId: string, message: string): Promise<void>;
 		/** `spawn` role `plan`: a read-only planning run (draft expansion, or a plan from a brief). */
@@ -156,7 +197,7 @@ export interface BrainExecutorDeps {
 			targetBranch: string;
 			requireVerified?: boolean;
 			ownerApproved?: "review" | "select_winner";
-		}): Promise<void>;
+		}): Promise<Enqueued>;
 		settleDeclinedHostMerge?(actionId: string): Promise<void>;
 	};
 	/** `answer_question`: answer the worker's open question and resume it. */
@@ -173,6 +214,8 @@ export interface BrainExecutorDeps {
 		kind: string;
 		title: string;
 		body: string;
+		/** The page as it is to be sent (`outward.ts`). */
+		message: OutwardText;
 		taskIds: string[];
 	}) => Promise<void>;
 	/** `request_review`: run the review judge on a settled run. */
@@ -215,37 +258,66 @@ export class BrainActionExecutor {
 	// -----------------------------------------------------------------------
 
 	async holds(): Promise<TaskHolds> {
-		const [row] = await this.deps.handle.db
-			.select()
-			.from(engineKv)
-			.where(eq(engineKv.key, BRAIN_HOLDS_KEY));
-		return (row?.value as { holds?: TaskHolds } | undefined)?.holds ?? {};
+		const out: TaskHolds = {};
+		for (const [taskId, of] of Object.entries(await this.readHolds())) {
+			const list = TASK_HOLD_SOURCES.flatMap((s) => of[s] ?? []);
+			if (list.length > 0) out[taskId] = list;
+		}
+		return out;
 	}
 
-	/** A human override: drop these tasks' brain holds (`pause`, `awaiting_human`). Returns the ids that had one. */
-	async releaseHolds(taskIds: readonly string[]): Promise<string[]> {
-		const holds = await this.holds();
-		const released = taskIds.filter((id) => id in holds);
-		if (released.length === 0) return [];
-		for (const id of released) delete holds[id];
-		await this.writeHolds(holds);
-		return released;
+	/** The owner overrides the lead's `pause`: that reason goes, no other. Returns the ids that had it. */
+	releaseHolds(taskIds: readonly string[]): Promise<string[]> {
+		return this.liftHolds(taskIds, ["pause"]);
 	}
 
-	/** A human override of a `resume`: hold these tasks again. Existing holds stay. */
-	async addHolds(
+	/** The owner overrides the lead's `resume`: the owner holds these tasks, so the lead cannot lift it. */
+	addHolds(
 		taskIds: readonly string[],
 		reason: string,
 		actionId: string,
 	): Promise<string[]> {
-		const holds = await this.holds();
-		const added = taskIds.filter((id) => !(id in holds));
-		if (added.length === 0) return [];
-		for (const id of added) {
-			holds[id] = { by: "pause", reason, actionId, at: this.now() };
-		}
-		await this.writeHolds(holds);
-		return added;
+		return this.placeHolds(taskIds, {
+			by: "human",
+			reason,
+			actionId,
+			at: this.now(),
+		});
+	}
+
+	/** Place one reason on tasks. Returns those that did not have it. */
+	private placeHolds(
+		taskIds: Iterable<string>,
+		hold: TaskHold,
+	): Promise<string[]> {
+		return this.changeHolds((holds) => {
+			const added: string[] = [];
+			for (const id of taskIds) {
+				holds[id] ??= {};
+				const of = holds[id] as HoldsOfTask;
+				if (!of[hold.by]) added.push(id);
+				of[hold.by] = hold;
+			}
+			return added;
+		});
+	}
+
+	/** Lift the named reasons from tasks, and only those. Returns the ids that had one. */
+	private liftHolds(
+		taskIds: Iterable<string>,
+		sources: readonly TaskHoldSource[],
+	): Promise<string[]> {
+		return this.changeHolds((holds) => {
+			const lifted: string[] = [];
+			for (const id of taskIds) {
+				const of = holds[id];
+				if (!of) continue;
+				if (sources.some((s) => of[s])) lifted.push(id);
+				for (const s of sources) delete of[s];
+				if (Object.keys(of).length === 0) delete holds[id];
+			}
+			return lifted;
+		});
 	}
 
 	/**
@@ -262,15 +334,33 @@ export class BrainActionExecutor {
 		return true;
 	}
 
-	private async writeHolds(holds: TaskHolds): Promise<void> {
-		const value = { holds };
-		await this.deps.handle.db
-			.insert(engineKv)
-			.values({ key: BRAIN_HOLDS_KEY, value, updatedAt: new Date() })
-			.onConflictDoUpdate({
-				target: engineKv.key,
-				set: { value, updatedAt: new Date() },
-			});
+	private async readHolds(): Promise<StoredTaskHolds> {
+		const [row] = await this.deps.handle.db
+			.select()
+			.from(engineKv)
+			.where(eq(engineKv.key, BRAIN_HOLDS_KEY));
+		return storedHolds(row?.value);
+	}
+
+	private holdsChain: Promise<unknown> = Promise.resolve();
+
+	/** One change at a time: two writers never undo each other's reason. */
+	private changeHolds<T>(change: (holds: StoredTaskHolds) => T): Promise<T> {
+		const run = this.holdsChain.then(async () => {
+			const holds = await this.readHolds();
+			const out = change(holds);
+			const value = { holds };
+			await this.deps.handle.db
+				.insert(engineKv)
+				.values({ key: BRAIN_HOLDS_KEY, value, updatedAt: new Date() })
+				.onConflictDoUpdate({
+					target: engineKv.key,
+					set: { value, updatedAt: new Date() },
+				});
+			return out;
+		});
+		this.holdsChain = run.catch(() => {});
+		return run;
 	}
 
 	// -----------------------------------------------------------------------
@@ -878,7 +968,7 @@ export class BrainActionExecutor {
 			if (!id || !s.spec?.trim()) continue;
 			const cur = await this.deps.tasks.getSpec(id);
 			if (cur?.exists) continue;
-			await this.deps.tasks.setSpec(id, s.spec);
+			await this.deps.tasks.setSpec(id, s.spec, undefined, "lead");
 		}
 	}
 
@@ -926,20 +1016,17 @@ export class BrainActionExecutor {
 		if (input.subtree) {
 			for (const id of await this.descendants(input.subtree)) ids.add(id);
 		}
-		const holds = await this.holds();
-		for (const id of ids) {
-			if (input.paused) {
-				holds[id] = {
-					by: "human",
-					reason: input.reason,
-					actionId: `human:${input.decisionId}`,
-					at: this.now(),
-				};
-			} else {
-				delete holds[id];
-			}
+		if (input.paused) {
+			await this.placeHolds(ids, {
+				by: "human",
+				reason: input.reason,
+				actionId: `human:${input.decisionId}`,
+				at: this.now(),
+			});
+		} else {
+			// The owner's own reason only: the lead's stay, and are reported.
+			await this.liftHolds(ids, ["human"]);
 		}
-		await this.writeHolds(holds);
 		return [...ids];
 	}
 
@@ -971,21 +1058,25 @@ export class BrainActionExecutor {
 		if (typeof a.subtree === "string") {
 			for (const id of await this.descendants(a.subtree)) ids.add(id);
 		}
-		const holds = await this.holds();
 		if (row.tool === "pause") {
-			for (const id of ids) {
-				holds[id] = {
-					by: "pause",
-					reason: String(a.rationale ?? "paused by the brain"),
-					actionId: row.id,
-					at: this.now(),
-				};
-			}
-		} else {
-			for (const id of ids) delete holds[id];
+			await this.placeHolds(ids, {
+				by: "pause",
+				reason: String(a.rationale ?? "paused by the brain"),
+				actionId: row.id,
+				at: this.now(),
+			});
+			return { tool: row.tool, taskIds: [...ids] };
 		}
-		await this.writeHolds(holds);
-		return { tool: row.tool, taskIds: [...ids] };
+		await this.liftHolds(ids, LEAD_TASK_HOLDS);
+		const left = await this.holds();
+		const ownerPaused = [...ids].filter((id) =>
+			left[id]?.some((h) => h.by === "human"),
+		);
+		return {
+			tool: row.tool,
+			taskIds: [...ids],
+			...(ownerPaused.length ? { stillPausedByOwner: ownerPaused } : {}),
+		};
 	}
 
 	private async sleep(
@@ -1017,32 +1108,31 @@ export class BrainActionExecutor {
 			taskIds.length === 1 && taskIds[0]
 				? ({ kind: "task", id: taskIds[0] } as const)
 				: null;
-		const guard = (text: string) =>
-			guardWithRecords(this.deps.handle.db, text, {
-				author: "brain",
-				subject: about,
-			});
-		const [title, body] = await Promise.all([
-			guard(String(a.title)),
-			guard(String(a.body)),
-		]);
+		const raw = { title: String(a.title), body: String(a.body) };
+		const evidence = await evidenceOrNone(
+			this.deps.handle.db,
+			[raw.title, raw.body],
+			[about],
+		);
+		const written = leadMessage(raw, evidence, about);
+		// The lead's words are read away from here twice: in the page, and in the
+		// blocked task and session note the daemon makes of them. The title is the
+		// first thing either shows, so it carries the line.
+		const title = introduced(written.title);
 		await this.deps.notifyHuman?.({
 			kind: String(a.kind),
-			title: title.text,
-			body: body.text,
+			title,
+			body: written.body,
+			message: pageText(String(a.kind), written),
 			taskIds,
 		});
 		if (taskIds.length > 0) {
-			const holds = await this.holds();
-			for (const id of taskIds) {
-				holds[id] = {
-					by: "awaiting_human",
-					reason: title.text,
-					actionId: row.id,
-					at: this.now(),
-				};
-			}
-			await this.writeHolds(holds);
+			await this.placeHolds(taskIds, {
+				by: "awaiting_human",
+				reason: title,
+				actionId: row.id,
+				at: this.now(),
+			});
 		}
 		// The decision row is the escalation record the owner reads.
 		if (row.decisionId) {
@@ -1091,6 +1181,8 @@ export class BrainActionExecutor {
 			.select()
 			.from(mergeJobs)
 			.where(eq(mergeJobs.runId, runId));
+		if (job?.state === "cancelled")
+			return { approved: false, why: job.error ?? "the merge was cancelled" };
 		if (job) return { approved: true, enqueued: true, replay: true };
 		if (LIVE.includes(run.state as (typeof LIVE)[number])) {
 			return { approved: false, why: `run is ${run.state}` };
@@ -1127,13 +1219,15 @@ export class BrainActionExecutor {
 		await this.deps.tasks.reclaimForRetry(task.id, runId);
 		const targetBranch = run.integrationBranch ?? this.deps.integrationBranch;
 		await this.deps.registry.transition(runId, "merging");
-		await this.deps.mergeQueue.enqueue({
+		const sent = await this.deps.mergeQueue.enqueue({
 			runId,
 			taskId: task.id,
 			branch: run.branch,
 			targetBranch,
-			requireVerified: this.hasChecks(task),
+			requireVerified: await this.hasChecks(task),
 		});
+		// The queue put it in front of the owner instead.
+		if (!sent.queued) return { approved: false, review: true, why: sent.why };
 		return { approved: true, enqueued: true, targetBranch };
 	}
 
@@ -1141,19 +1235,18 @@ export class BrainActionExecutor {
 	// select_winner and attempt-group settlement
 	// -----------------------------------------------------------------------
 
-	private hasChecks(task: { verification: unknown } | null) {
-		return (
-			this.deps.tasks.effectiveVerification(
-				(task?.verification ?? null) as never,
-			) != null
+	private async hasChecks(task: { verification: unknown } | null) {
+		const saved = await this.deps.tasks.savedChecks(
+			(task?.verification ?? null) as never,
 		);
+		return saved.plan !== null;
 	}
 
 	async facts(runId: string): Promise<RunFacts> {
 		const run = await this.deps.registry.get(runId);
 		const task = run?.taskId ? await this.deps.tasks.get(run.taskId) : null;
 		return runFacts(this.deps.registry, runId, {
-			hasChecks: this.hasChecks(task),
+			hasChecks: await this.hasChecks(task),
 		});
 	}
 
@@ -1219,7 +1312,15 @@ export class BrainActionExecutor {
 			.select()
 			.from(mergeJobs)
 			.where(eq(mergeJobs.runId, fx.runId));
-		if (job) return { enqueued: true, replay: true };
+		// A person picking again after a withdrawal queues a new job.
+		const revives =
+			actor === "human" &&
+			(job?.state === "cancelled" || job?.state === "abandoned");
+		if (job && !revives) {
+			return job.state === "cancelled"
+				? { enqueued: false, why: job.error ?? "the merge was cancelled" }
+				: { enqueued: true, replay: true };
+		}
 		if (task && task.status === "review") return { review: true, replay: true };
 		const gated =
 			f.scopeOutside > 0 ||
@@ -1244,15 +1345,16 @@ export class BrainActionExecutor {
 			winner.integrationBranch ?? this.deps.integrationBranch;
 		// `merging` before the job is visible, as finalize's enqueue_merge does.
 		await this.deps.registry.transition(fx.runId, "merging");
-		await this.deps.mergeQueue.enqueue({
+		const sent = await this.deps.mergeQueue.enqueue({
 			runId: fx.runId,
 			taskId,
 			branch: winner.branch,
 			targetBranch,
-			requireVerified: this.hasChecks(task),
+			requireVerified: await this.hasChecks(task),
 			// A person's pick is their decision on this content; the brain's is not.
 			...(actor === "human" ? { ownerApproved: "select_winner" as const } : {}),
 		});
+		if (!sent.queued) return { review: true, reason: sent.why };
 		return { enqueued: true, targetBranch };
 	}
 
@@ -1276,15 +1378,21 @@ export class BrainActionExecutor {
 					inArray(runGroups.status, ["open", "selecting"]),
 				),
 			);
-		for (const g of groups) {
-			const members = await this.deps.registry.groupRuns(g.id);
-			if (members.length === 0) continue;
-			if (g.status === "open") {
-				changed += await this.settleOpen(g, members);
-			} else {
-				changed += await this.settleSelecting(g, members);
-			}
-		}
+		await eachIsolated(
+			groups,
+			async (g) => {
+				const members = await this.deps.registry.groupRuns(g.id);
+				if (members.length === 0) return;
+				if (g.status === "open") {
+					changed += await this.settleOpen(g, members);
+				} else {
+					changed += await this.settleSelecting(g, members);
+				}
+			},
+			this.deps.log,
+			"could not settle an attempt group",
+			isCrash,
+		);
 		return changed;
 	}
 
@@ -1370,7 +1478,21 @@ export class BrainActionExecutor {
 				.select()
 				.from(mergeJobs)
 				.where(eq(mergeJobs.runId, winnerId));
-			if (job?.state === "merged") {
+			if (job?.state === "cancelled") {
+				// The winner's work was withdrawn: the selection is over.
+				await this.deps.registry.setGroup(g.id, {
+					status: "abandoned",
+					closedAt: new Date(),
+				});
+				await this.emitGroup(
+					g.taskId,
+					g.id,
+					"abandoned",
+					winnerId,
+					job.error ?? "the merge was cancelled",
+				);
+				changed++;
+			} else if (job?.state === "merged") {
 				await this.deps.registry.setGroup(g.id, {
 					status: "merged",
 					closedAt: new Date(),
@@ -1436,7 +1558,9 @@ export class BrainActionExecutor {
 		let adopted = 0;
 		let pending = 0;
 		let replayed = 0;
-		for (const row of await this.accepted()) {
+		const replay = async (
+			row: Awaited<ReturnType<typeof this.accepted>>[number],
+		) => {
 			if (row.tool === "spawn" || row.tool === "spawn_attempts") {
 				const fx = row.effects as SpawnEffects | null;
 				const rows = fx?.runIds
@@ -1450,11 +1574,18 @@ export class BrainActionExecutor {
 					});
 					adopted++;
 				} else pending++;
-				continue;
+				return;
 			}
 			const out = await this.execute(row.id);
 			if (out.status !== "accepted") replayed++;
-		}
+		};
+		await eachIsolated(
+			await this.accepted(),
+			replay,
+			this.deps.log,
+			"could not recover a brain action",
+			isCrash,
+		);
 		return { adopted, pending, replayed };
 	}
 

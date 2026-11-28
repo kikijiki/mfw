@@ -106,15 +106,18 @@ describe("global RunPod account API", () => {
 		const cleanup = {
 			podId: "pod-99",
 			reason: "owned orphan",
-			actor: "operator",
 			confirmed: true as const,
 			expectedOwnershipFingerprint: "a".repeat(64),
 			expectedObservedAt: 1,
 		};
-		await caller.runpod.cleanup(cleanup);
+		// A name the caller brings is dropped: the principal says who it is.
+		await caller.runpod.cleanup({
+			...cleanup,
+			actor: "somebody else",
+		} as never);
 		expect(calls).toEqual([
 			["refresh", "operator audit"],
-			["cleanup", cleanup],
+			["cleanup", { ...cleanup, actor: "local-operator" }],
 		]);
 	});
 
@@ -131,7 +134,6 @@ describe("global RunPod account API", () => {
 			caller.runpod.cleanup({
 				podId: "",
 				reason: "",
-				actor: "",
 				confirmed: true,
 				expectedOwnershipFingerprint: "bad",
 				expectedObservedAt: 0,
@@ -159,10 +161,8 @@ describe("global RunPod account API", () => {
 			},
 		} as unknown as Orchestrator;
 		const caller = createCaller({ orchestrator });
-		const command = {
-			expectedVersion: 1,
-			actor: "operator",
-		};
+		const command = { expectedVersion: 1 };
+		const by = { actor: "local-operator" };
 		const safety = {
 			enabled: true as const,
 			maxHourlyPrice: 1,
@@ -177,9 +177,9 @@ describe("global RunPod account API", () => {
 		});
 		await caller.runpod.setPaused({ ...command, paused: true });
 		expect(calls).toEqual([
-			["safety", { ...command, safety }],
-			["policy", { ...command, policy: { enabled: false } }],
-			["pause", { ...command, paused: true }],
+			["safety", { ...command, ...by, safety }],
+			["policy", { ...command, ...by, policy: { enabled: false } }],
+			["pause", { ...command, ...by, paused: true }],
 		]);
 	});
 });

@@ -44,6 +44,7 @@ import {
 	type SeedProject,
 	type SeedRun,
 } from "./plan.ts";
+import { recordRunChecks } from "./runChecks.ts";
 import type { RunGit } from "./seedRepos.ts";
 
 const MIN = 60_000;
@@ -429,6 +430,7 @@ export async function seedHistory(input: HistoryInput): Promise<HistoryResult> {
 				role: (r.role ?? (group ? "attempt" : "implement")) as "implement",
 				transcriptSummary: null,
 			});
+			if (kind === "task") await recordRunChecks(tx, id);
 		});
 
 		const base = { runId: id, taskId: tid };

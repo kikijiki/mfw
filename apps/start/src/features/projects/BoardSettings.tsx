@@ -8,6 +8,7 @@ import { ErrorState } from "../../components/ErrorState";
 import { StatusIcon, TaskTypeIcon } from "../../components/icons";
 import { LoadingRows } from "../../components/Loading";
 import { Chip, Panel } from "../../components/Page";
+import { shown } from "../../lib/shownData";
 import { useToast } from "../../lib/toast";
 import type { RouterOutputs } from "../../lib/trpc";
 import { useTRPC } from "../../lib/trpc";
@@ -167,7 +168,7 @@ export function BoardSettings({ project }: { project: string }) {
 						fontSize: "var(--mfw-text-xs)",
 					}}
 				>
-					{view.path}
+					{shown(view.path)}
 				</span>
 			}
 		>

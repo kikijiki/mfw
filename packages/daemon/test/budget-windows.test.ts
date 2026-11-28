@@ -47,6 +47,20 @@ describe("budget usage in core windows", () => {
 			ts: new Date(ts),
 		});
 
+	/** The counted figure, with each run capped at half the limit. */
+	const used = async (
+		b: BudgetWindowRef,
+		at: typeof bounds,
+		handles: ProjectDbHandle[],
+		project: string,
+	) =>
+		(
+			await windows.measure(b, at, handles, project, {
+				ceilingOf: () => b.limit / 2,
+				now: DAY + 2_000,
+			})
+		).used;
+
 	beforeEach(async () => {
 		home = await mkdtemp(join(tmpdir(), "mfw-budget-windows-"));
 		store = await openResourceStore(home, { now: () => DAY + 2_000 });
@@ -66,19 +80,18 @@ describe("budget usage in core windows", () => {
 		await spend(alpha, 30);
 		await spend(beta, 12.5);
 		for (let i = 0; i < 3; i++) {
-			expect(
-				await windows.measure(budget(), bounds, [alpha, beta], "alpha"),
-			).toBeCloseTo(42.5, 6);
+			expect(await used(budget(), bounds, [alpha, beta], "alpha")).toBeCloseTo(
+				42.5,
+				6,
+			);
 		}
 	});
 
 	test("spend already counted survives its project being detached", async () => {
 		await spend(alpha, 30);
 		await spend(beta, 10);
-		await windows.measure(budget(), bounds, [alpha, beta], "alpha");
-		expect(
-			await windows.measure(budget(), bounds, [alpha], "alpha"),
-		).toBeCloseTo(40, 6);
+		await used(budget(), bounds, [alpha, beta], "alpha");
+		expect(await used(budget(), bounds, [alpha], "alpha")).toBeCloseTo(40, 6);
 	});
 
 	test("rows outside the window and for other accounts do not count", async () => {
@@ -86,11 +99,9 @@ describe("budget usage in core windows", () => {
 		await spend(alpha, 7, bounds.end);
 		await spend(alpha, 9, DAY + 1, "runpod:other");
 		await spend(alpha, 2);
+		expect(await used(budget(), bounds, [alpha], "alpha")).toBeCloseTo(2, 6);
 		expect(
-			await windows.measure(budget(), bounds, [alpha], "alpha"),
-		).toBeCloseTo(2, 6);
-		expect(
-			await windows.measure(
+			await used(
 				budget({ id: "resource:runpod:*", key: "runpod:*" }),
 				bounds,
 				[alpha],
@@ -99,7 +110,7 @@ describe("budget usage in core windows", () => {
 		).toBeCloseTo(11, 6);
 	});
 
-	test("a corrected spend row replaces its earlier amount", async () => {
+	test("a corrected spend row raises its amount and never lowers it", async () => {
 		const usage = (usd: number) =>
 			recordSpend(
 				alpha.db,
@@ -111,16 +122,15 @@ describe("budget usage in core windows", () => {
 					usd,
 					ts: new Date(DAY + 1_000),
 				},
-				"replace",
+				"raise",
 			);
 		await usage(4);
-		expect(
-			await windows.measure(budget(), bounds, [alpha], "alpha"),
-		).toBeCloseTo(4, 6);
+		expect(await used(budget(), bounds, [alpha], "alpha")).toBeCloseTo(4, 6);
 		await usage(6);
-		expect(
-			await windows.measure(budget(), bounds, [alpha], "alpha"),
-		).toBeCloseTo(6, 6);
+		expect(await used(budget(), bounds, [alpha], "alpha")).toBeCloseTo(6, 6);
+		await usage(1);
+		await usage(-50);
+		expect(await used(budget(), bounds, [alpha], "alpha")).toBeCloseTo(6, 6);
 	});
 
 	test("large token totals stay exact", async () => {
@@ -134,7 +144,7 @@ describe("budget usage in core windows", () => {
 			ts: new Date(DAY + 1_000),
 		});
 		expect(
-			await windows.measure(
+			await used(
 				budget({ unit: "tokens", limit: 50_000_000_000 }),
 				bounds,
 				[alpha],
@@ -151,39 +161,34 @@ describe("budget usage in core windows", () => {
 			usd: 1e18,
 			ts: new Date(DAY + 1_000),
 		});
-		expect(
-			await windows.measure(budget(), bounds, [alpha], "alpha"),
-		).toBeGreaterThan(100);
+		expect(await used(budget(), bounds, [alpha], "alpha")).toBeGreaterThan(100);
 	});
 
-	test("reported spend is shown but never enters the core's ledger", async () => {
+	test("reported spend enters the core's ledger only up to its run's ceiling", async () => {
 		await recordSpend(alpha.db, {
 			kind: "agent",
 			accountKey: "runpod:main",
 			source: "run_usage",
 			runId: "forged",
 			usd: 1e18,
-			tokensIn: 1e15,
 			ts: new Date(DAY + 1_000),
 		});
-		expect(await windows.measure(budget(), bounds, [alpha], "alpha")).toBe(0);
-		expect(
-			await windows.measure(budget(), bounds, [alpha], "alpha", "reported"),
-		).toBe(1e18);
-		expect(await store.ledger()).toEqual([]);
+		const m = await windows.measure(budget(), bounds, [alpha], "alpha", {
+			ceilingOf: () => 50,
+			now: DAY + 2_000,
+		});
+		expect(m.used).toBe(50);
+		expect(m.measured).toBe(0);
+		// Stored as the largest believable figure, and shown past the share.
+		expect(m.beyond).toBe(1_000_000_000 - 50);
+		expect((await store.ledger()).map((e) => e.amount)).toEqual([50]);
 	});
 
 	test("the same budget in two projects counts separately", async () => {
 		const scoped = budget({ scope: "project" });
 		await spend(alpha, 3);
 		await spend(beta, 8);
-		expect(await windows.measure(scoped, bounds, [alpha], "alpha")).toBeCloseTo(
-			3,
-			6,
-		);
-		expect(await windows.measure(scoped, bounds, [beta], "beta")).toBeCloseTo(
-			8,
-			6,
-		);
+		expect(await used(scoped, bounds, [alpha], "alpha")).toBeCloseTo(3, 6);
+		expect(await used(scoped, bounds, [beta], "beta")).toBeCloseTo(8, 6);
 	});
 });

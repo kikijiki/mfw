@@ -8,6 +8,7 @@ import { boot } from "../src/boot.ts";
 import { git } from "../src/git.ts";
 import { silentLogger } from "../src/log.ts";
 import { openResourceStore } from "../src/resources/store.ts";
+import { launchPermit } from "./support/launch-permit.ts";
 
 const paths: string[] = [];
 afterEach(async () => {
@@ -186,6 +187,7 @@ describe("machine-wide boot foundation", () => {
 		await writeFile(driver, "await Bun.sleep(60_000);\n");
 		// A scripted host driver in place of the bridge: no agent starts.
 		await svc.host.launch({
+			permit: await launchPermit(runId),
 			runId,
 			runDir,
 			cwd: root,

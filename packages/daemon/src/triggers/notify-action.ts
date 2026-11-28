@@ -1,4 +1,5 @@
 import type { Notifier } from "../notify.ts";
+import { hostLine, said } from "../outward.ts";
 import type { TriggerActionHandler } from "./actions.ts";
 import {
 	eventRefs,
@@ -47,7 +48,10 @@ export function createNotifyAction(
 			taskId,
 			deps.tasks,
 		);
-		const message = renderPlaceholders(action.message, values);
+		// The definition is a file in the repo and its placeholders are task
+		// titles and run text: none of it is mfw's own words.
+		const rendered = renderPlaceholders(action.message, values);
+		const message = hostLine`trigger ${said(dispatch.def.id, "repo")} says: ${said(rendered, "repo")}`;
 
 		const results = await deps.notifier.notify("trigger", {
 			project: dispatch.projectName,
@@ -64,6 +68,6 @@ export function createNotifyAction(
 					.join("; "),
 			};
 		}
-		return { ok: true, detail: message };
+		return { ok: true, detail: String(message) };
 	};
 }

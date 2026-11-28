@@ -1,12 +1,18 @@
 import type { ProjectDbHandle } from "@mfw/db/client";
 import { appendEvent, type EventBus } from "@mfw/db/eventlog";
+import type { PersonStatusActor } from "./auth/actor.ts";
 import { git } from "./git.ts";
 import type { Logger } from "./log.ts";
 import type { RefusalFix } from "./refusal-fix.ts";
 import type { RunRegistry, RunRow } from "./run-registry.ts";
 import { createRunWorkspace } from "./run-workspace/factory.ts";
 import type { WipArchive } from "./run-workspace/run-workspace.ts";
-import { runHoldsClaim, type TaskService } from "./task-service.ts";
+import {
+	isPersonCall,
+	runHoldsClaim,
+	type StatusActor,
+	type TaskService,
+} from "./task-service.ts";
 
 /**
  * Lifecycle safety: nothing a human does from the UI
@@ -153,7 +159,7 @@ export class LifecycleService {
 	 */
 	async discardRun(
 		runId: string,
-		actor: "human" | "scheduler" = "human",
+		actor: StatusActor,
 		reason = "discarded",
 	): Promise<DiscardResult> {
 		const run = await this.deps.registry.get(runId);
@@ -169,6 +175,12 @@ export class LifecycleService {
 				throw new RunLiveError(runId, "still holding its task claim");
 			}
 		}
+		// Discarded work is withdrawn work: refused while it is landing.
+		await this.deps.tasks.mergeGuard?.cancelForRun(
+			runId,
+			"discarded",
+			isPersonCall(actor) ? actor : "host",
+		);
 		if (!run.branch || !run.baseSha) {
 			return { runId, archive: null, removed: false };
 		}
@@ -213,7 +225,19 @@ export class LifecycleService {
 	 * Discard every non-live run of a task that still has a branch. Refuses
 	 * (before touching anything) while any of its runs is live.
 	 */
-	async discardTask(taskId: string): Promise<DiscardResult[]> {
+	async discardTask(
+		taskId: string,
+		actor: PersonStatusActor,
+	): Promise<DiscardResult[]> {
+		return this.deps.tasks.withdrawing(taskId, () =>
+			this.discardTaskHeld(taskId, actor),
+		);
+	}
+
+	private async discardTaskHeld(
+		taskId: string,
+		actor: PersonStatusActor,
+	): Promise<DiscardResult[]> {
 		const runs = (await this.deps.registry.list({ taskId })).filter(
 			(run) => run.branch,
 		);
@@ -222,6 +246,8 @@ export class LifecycleService {
 				throw new RunLiveError(run.id, run.state);
 			}
 		}
+		await this.deps.tasks.refuseIfJustLanded(taskId);
+		await this.deps.tasks.mergeGuard?.cancelForTask(taskId, "discarded", actor);
 		const results: DiscardResult[] = [];
 		for (const run of runs) {
 			const path = this.workspacePathOf(run);
@@ -233,7 +259,7 @@ export class LifecycleService {
 			});
 			const registered = (await workspace.list()).includes(path);
 			if (result.sha === null && !registered) continue;
-			results.push(await this.discardRun(run.id, "human", "task discarded"));
+			results.push(await this.discardRun(run.id, actor, "task discarded"));
 		}
 		return results;
 	}

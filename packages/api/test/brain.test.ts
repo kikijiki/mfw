@@ -217,6 +217,7 @@ describe("brain router", () => {
 			about: "task:T-1",
 		});
 		expect(calls.find((c) => c[0] === "message")?.[1]).toEqual({
+			by: { kind: "owner" },
 			text: "hold the auth work",
 			about: "task:T-1",
 		});

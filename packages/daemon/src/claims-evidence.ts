@@ -1,6 +1,7 @@
 import type { ProjectDb, ProjectDbTx } from "@mfw/db/client";
-import { events } from "@mfw/db/schema";
-import { and, asc, inArray, or } from "drizzle-orm";
+import { decisions, engineKv, events, mergeJobs, runs } from "@mfw/db/schema";
+import { and, asc, desc, eq, inArray, or } from "drizzle-orm";
+import { type OwnerActor, requireOwner } from "./auth/actor.ts";
 import {
 	type ClaimAuthor,
 	type ClaimSubject,
@@ -9,11 +10,20 @@ import {
 	type GuardResult,
 	guardText,
 	HostEvidence,
+	type OwnerApproval,
 	type RenderedClaim,
 	renderClaim,
 	type StrongWord,
 	subjectIdsIn,
 } from "./claims.ts";
+import { repoWithdrawal } from "./claims-approval-git.ts";
+import {
+	APPROVAL_EVENT_TYPES,
+	type ApprovalRecord,
+	judgeApproval,
+	latestAnswers,
+} from "./claims-approval-validity.ts";
+import { HOST_MERGE_TOOL } from "./merge-gate.ts";
 
 /**
  * Reads the host's audit events into `HostEvidence`, and guards text with it.
@@ -24,6 +34,56 @@ import {
 const MAX_SUBJECTS = 64;
 
 type Db = ProjectDb | ProjectDbTx;
+
+/** The repository each project database speaks of, for what only git can say. */
+const REPOS = new WeakMap<object, string>();
+
+/**
+ * Tell the guard where a project's repository is. Without it, an approval of
+ * work that has landed cannot be shown to stand, so it backs nothing.
+ */
+export function registerGuardRepo(db: ProjectDb, projectRoot: string): void {
+	REPOS.set(db, projectRoot);
+}
+
+/** The one actor an owner-only route records. */
+const OWNER_ACTOR = "owner";
+
+/**
+ * What an approval is OF, to be written into its decision row: who, which
+ * commit the merge queue pinned for the run, and the newest audit event the
+ * owner's answer came after. Read `seen` with `latestEventSeq` BEFORE the
+ * answer takes effect, so nothing that follows it is missed.
+ */
+export async function ownerApprovalStamp(
+	/** Only the owner's own actor (`requireOwner`) gets an approval stamped. */
+	by: OwnerActor,
+	db: Db,
+	runId: string | null | undefined,
+	seen: number,
+): Promise<Record<string, unknown>> {
+	const [job] = runId
+		? await db
+				.select({ commit: mergeJobs.verifiedSha })
+				.from(mergeJobs)
+				.where(eq(mergeJobs.runId, runId))
+		: [];
+	requireOwner(by);
+	return {
+		actor: OWNER_ACTOR,
+		eventSeq: seen,
+		...(job?.commit ? { commit: job.commit } : {}),
+	};
+}
+
+export async function latestEventSeq(db: Db): Promise<number> {
+	const [row] = await db
+		.select({ seq: events.seq })
+		.from(events)
+		.orderBy(desc(events.seq))
+		.limit(1);
+	return row?.seq ?? 0;
+}
 
 export async function loadHostEvidence(
 	db: Db,
@@ -56,10 +116,157 @@ export async function loadHostEvidence(
 			),
 		)
 		.orderBy(asc(events.seq));
-	return HostEvidence.fromEvents(rows);
+	return HostEvidence.fromEvents(rows, await standingApprovals(db, ids));
 }
 
-async function evidenceOrNone(
+/**
+ * The owner's answers about the work of these tasks or runs, from the human
+ * decision rows: `tasks.approve` (the review's button) and an answer on the
+ * merge queue's own card. Both routes are owner-only; a row that names a token
+ * as who did it is left out. An answer on any other card approves an action of
+ * the lead's, not a task's work, and a card approval that could no longer be
+ * applied (`failed`) approves nothing.
+ */
+async function ownerWorkAnswers(
+	db: Db,
+	ids: string[],
+): Promise<ApprovalRecord[]> {
+	if (ids.length === 0) return [];
+	const rows = await db
+		.select({
+			seq: decisions.id,
+			ts: decisions.ts,
+			taskId: decisions.taskId,
+			runId: decisions.subjectRunId,
+			action: decisions.action,
+			input: decisions.input,
+			output: decisions.output,
+		})
+		.from(decisions)
+		.where(
+			and(
+				eq(decisions.role, "human"),
+				inArray(decisions.action, [
+					"tasks.approve",
+					"brain.approve",
+					"brain.decline",
+				]),
+				or(
+					inArray(decisions.taskId, ids),
+					inArray(decisions.subjectRunId, ids),
+				),
+			),
+		)
+		.orderBy(asc(decisions.id));
+	return rows.flatMap((r) => {
+		if (r.input.principal !== undefined) return [];
+		if (r.action !== "tasks.approve") {
+			if (r.input.tool !== HOST_MERGE_TOOL) return [];
+			if (r.action === "brain.approve" && r.output.status !== "applied")
+				return [];
+		}
+		const { actor, commit, eventSeq } = r.input;
+		return [
+			{
+				seq: r.seq,
+				ts: r.ts.getTime(),
+				taskId: r.taskId,
+				runId: r.runId,
+				approved: r.action !== "brain.decline",
+				actor: typeof actor === "string" ? actor : null,
+				commit: typeof commit === "string" ? commit : null,
+				eventSeq: typeof eventSeq === "number" ? eventSeq : null,
+			},
+		];
+	});
+}
+
+/**
+ * The approvals that stand right now: each owner answer judged against the
+ * task's runs, its merge job, what happened since, and the repository.
+ */
+async function standingApprovals(
+	db: Db,
+	ids: string[],
+): Promise<OwnerApproval[]> {
+	const answers = latestAnswers(await ownerWorkAnswers(db, ids)).filter(
+		(a) => a.approved,
+	);
+	if (answers.length === 0) return [];
+	const runIds = answers.flatMap((a) => (a.runId ? [a.runId] : []));
+	const answered = await db
+		.select({ taskId: runs.taskId })
+		.from(runs)
+		.where(inArray(runs.id, runIds));
+	const taskIds = [
+		...new Set(
+			[...answers, ...answered].flatMap((a) => (a.taskId ? [a.taskId] : [])),
+		),
+	];
+	const [runRows, jobRows, eventRows, redRows] = await Promise.all([
+		db
+			.select({
+				id: runs.id,
+				taskId: runs.taskId,
+				kind: runs.kind,
+				startedAt: runs.startedAt,
+				verifiedSha: runs.verifiedSha,
+			})
+			.from(runs)
+			.where(or(inArray(runs.id, runIds), inArray(runs.taskId, taskIds))),
+		db.select().from(mergeJobs).where(inArray(mergeJobs.runId, runIds)),
+		db
+			.select({
+				seq: events.seq,
+				type: events.type,
+				taskId: events.taskId,
+				runId: events.runId,
+				payload: events.payload,
+			})
+			.from(events)
+			.where(
+				and(
+					inArray(events.type, [...APPROVAL_EVENT_TYPES]),
+					or(
+						inArray(events.taskId, taskIds),
+						inArray(events.runId, runIds),
+						inArray(events.type, [
+							"main.red",
+							"main.red_attributed",
+							"main.red_escalated",
+						]),
+					),
+				),
+			)
+			.orderBy(asc(events.seq)),
+		db.select().from(engineKv).where(eq(engineKv.key, "main_red")),
+	]);
+	const red = redRows[0]?.value as
+		| { red?: boolean; causeTaskId?: string }
+		| undefined;
+	const facts = {
+		runs: runRows.map((r) => ({ ...r, startedAt: r.startedAt.getTime() })),
+		jobs: jobRows,
+		events: eventRows,
+		mainRed: { red: red?.red === true, causeTaskId: red?.causeTaskId },
+	};
+	const out: OwnerApproval[] = [];
+	for (const answer of answers) {
+		const judged = judgeApproval(answer, facts);
+		if (!judged.standing) continue;
+		const { record } = judged.value;
+		if (await repoWithdrawal(REPOS.get(db) ?? null, judged.value)) continue;
+		out.push({
+			taskId: record.taskId,
+			runId: record.runId,
+			actor: record.actor as string,
+		});
+	}
+	return out;
+}
+
+/** The evidence for these texts; a failed read gives none, so every claim is marked. */
+export async function evidenceOrNone(
 	db: Db,
 	texts: readonly string[],
 	subjects: readonly (ClaimSubject | null | undefined)[],
@@ -124,7 +331,16 @@ interface DecisionRowLike {
 
 /** The owner's own words are never marked: only model-written rows are. */
 const isOwnerRow = (d: DecisionRowLike) =>
-	d.role === "human" || d.kind === "override" || d.action === "brain.message";
+	// A row a token made is marked like any model's words, however it is filed.
+	!isTokenRow(d) &&
+	(d.role === "human" || d.kind === "override" || d.action === "brain.message");
+
+/** Rows written before tokens had a role of their own name them in `input`. */
+const isTokenRow = (d: DecisionRowLike) =>
+	d.role === "token" ||
+	(typeof d.input === "object" &&
+		d.input !== null &&
+		(d.input as { principal?: unknown }).principal !== undefined);
 
 /**
  * Decision rows as a view shows them: the reason, and a page's title and body,

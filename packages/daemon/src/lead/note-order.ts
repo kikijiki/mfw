@@ -8,7 +8,8 @@ import type { InboxItem } from "../inbox.ts";
  * so the browser bundle can take it.
  *
  * Order, strictest first:
- *   1. critical: mfw is stuck and cannot go on without you;
+ *   1. critical: mfw is stuck and cannot go on without you; then a spending
+ *      pause, which keeps live runs and new work frozen;
  *   2. the decision right: ask-first before notify-after before the rest;
  *   3. who is blocked: a held decision of the lead, then an agent that is
  *      waiting on you, then everything else;
@@ -52,7 +53,11 @@ function blockedRank(i: InboxItem): number {
 /** The sort key of one item: compare element by element. */
 export function noteKey(i: InboxItem): [number, number, number, number] {
 	return [
-		i.severity === "critical" ? 0 : 1,
+		i.severity === "critical"
+			? 0
+			: i.kind === "budget" && i.attention === "act"
+				? 1
+				: 2,
 		rightRank(i),
 		blockedRank(i),
 		i.ts,

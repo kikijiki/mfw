@@ -5,6 +5,7 @@ import { attachmentUrl } from "../features/tasks/attachments";
 import { downloadOnClick } from "../lib/auth-client";
 import { isAdrId, md, remarkTaskIds, TASK_HREF } from "../lib/markdown";
 import { useGo } from "../lib/nav";
+import { shown } from "../lib/shownData";
 import { useAllAdrs } from "../lib/tasks";
 import { href } from "../routes";
 import { AuthImage } from "./AuthImage";
@@ -106,7 +107,7 @@ export function MarkdownField(props: {
 							),
 						}}
 					>
-						{props.value}
+						{shown(props.value)}
 					</ReactMarkdown>
 				) : (
 					<p className="text-sm text-muted-foreground">

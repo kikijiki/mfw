@@ -403,14 +403,14 @@ describe("moves of a run", () => {
 });
 
 describe("useNodeActions: run moves", () => {
-	test("pause is the one stop mutation (workspace kept), with the same optimistic patch", async () => {
+	test("pause is its own mutation (the daemon holds the task), with the stop's optimistic patch", async () => {
 		const h = harness();
 		h.queryClient.setQueryData(h.trpc.runs.active.queryKey(), [
 			activeRow("alpha", "01RUN"),
 		]);
 		mountNode(h, runTarget()).run.pause.send();
 		await settle();
-		expect(h.ops.map((o) => o.path)).toEqual(["runs.stop"]);
+		expect(h.ops.map((o) => o.path)).toEqual(["runs.pause"]);
 		expect(
 			h.queryClient.getQueryData(h.trpc.runs.active.queryKey())?.[0]?.state,
 		).toBe("ended");
@@ -696,6 +696,7 @@ describe("no screen owns a run mutation", () => {
 
 	test.each([
 		"runs.stop.mutationOptions",
+		"runs.pause.mutationOptions",
 		"runs.steer.mutationOptions",
 		"runs.respondApproval.mutationOptions",
 		"runs.reroute.mutationOptions",
@@ -735,6 +736,7 @@ describe("the exception for the desk's note is narrow", () => {
 		);
 		for (const forbidden of [
 			"runs.stop",
+			"runs.pause",
 			"runs.steer",
 			"runs.reroute",
 			"groups.selectWinner",

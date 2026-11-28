@@ -1,3 +1,4 @@
+import { isPlainSentence } from "@mfw/daemon/lead/plain-errors";
 import {
 	CircleCheck,
 	Info,
@@ -191,8 +192,11 @@ export function humanizeError(error: unknown): string {
 		if (error.message.toLowerCase().includes("failed to fetch")) {
 			return "Server unreachable: the request never left the browser.";
 		}
+		// A sentence the host wrote for the owner needs no code after it.
 		const base =
-			data?.code && !error.message.includes(data.code)
+			data?.code &&
+			!isPlainSentence(error.message) &&
+			!error.message.includes(data.code)
 				? `${error.message} (${data.code})`
 				: error.message;
 		// A refusal's exact remedy, when the daemon sent one (`data.fix`).

@@ -70,6 +70,7 @@ function decision(over: Record<string, unknown> = {}) {
 
 const SESSION = {
 	enabled: true,
+	holds: [],
 	session: {
 		id: "S1",
 		status: "idle",
@@ -267,6 +268,7 @@ describe("what needs a person is first", () => {
 		seed(h, {
 			session: {
 				enabled: true,
+				holds: [],
 				session: {
 					...SESSION.session,
 					status: "failed",
@@ -293,6 +295,7 @@ describe("what needs a person is first", () => {
 		seed(h, {
 			session: {
 				enabled: true,
+				holds: [],
 				session: { ...SESSION.session, status: "turn" },
 			},
 		});

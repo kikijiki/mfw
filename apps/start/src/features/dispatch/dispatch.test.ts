@@ -96,7 +96,7 @@ describe("what the chip says", () => {
 			selfStopped: true,
 			reason: "main is red (MFW-1)",
 		});
-		expect(dispatchLabel(s)).toBe("Main is red");
+		expect(dispatchLabel(s)).toBe("Checks are red");
 		expect(dispatchTone(s)).toBe("critical");
 		expect(dispatchExplain(s)).toContain("mfw stopped itself");
 		expect(dispatchExplain(s)).toContain("MFW-1");

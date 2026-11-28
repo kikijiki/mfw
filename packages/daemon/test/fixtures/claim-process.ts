@@ -16,6 +16,7 @@ import { openProjectDb } from "@mfw/db/client";
 import { EventBus } from "@mfw/db/eventlog";
 import { silentLogger } from "../../src/log.ts";
 import { TaskService } from "../../src/task-service.ts";
+import { savedProject } from "./board.ts";
 
 const [mfwDir, taskId, runId] = process.argv.slice(2);
 if (!mfwDir || !taskId || !runId) {
@@ -35,6 +36,7 @@ try {
 		config,
 		taskKey: "MFW",
 		log: silentLogger(),
+		checks: savedProject(),
 	});
 	await svc.load();
 	verdict = (await svc.tryClaim(taskId, runId, 60_000)) ? "won" : "lost";

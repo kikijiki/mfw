@@ -7,7 +7,6 @@
 export type BudgetKind = "agent" | "resource" | "brain";
 export type BudgetScope = "project" | "machine";
 export type BudgetUnit = "usd" | "tokens" | "slot_hours";
-export type LiveRunPolicy = "stop" | "finish_turn";
 
 export const BUDGET_WINDOWS = ["hour", "day", "week", "month"] as const;
 export const BUDGET_UNITS: readonly BudgetUnit[] = [
@@ -25,7 +24,10 @@ export interface BudgetRowLike {
 	unit: BudgetUnit;
 	limit: number;
 	warnAt: number | null;
-	liveRunPolicy: LiveRunPolicy;
+	/** The cap each run has of its own on this budget, if set. */
+	runLimit: number | null;
+	/** The share of the limit one run's reports may fill, if set. */
+	runShare: number | null;
 	used: number;
 	fraction: number;
 	phase: "ok" | "warned" | "exhausted";
@@ -41,7 +43,10 @@ export interface BudgetDraft {
 	limit: string;
 	/** Percent (1..100) or empty for no warning. */
 	warnPercent: string;
-	liveRunPolicy: LiveRunPolicy;
+	/** Each run's own cap in the budget's unit, or empty. */
+	runLimit: string;
+	/** Percent (1..100) of the limit one run may fill, or empty for the default. */
+	runSharePercent: string;
 }
 
 export interface BudgetSetInput {
@@ -54,7 +59,8 @@ export interface BudgetSetInput {
 		limitTokens?: number;
 		limitSlotHours?: number;
 		warnAt?: number;
-		liveRunPolicy?: LiveRunPolicy;
+		runLimit?: number;
+		runShare?: number;
 	};
 }
 
@@ -67,7 +73,8 @@ export function blankDraft(kind: BudgetKind = "resource"): BudgetDraft {
 		unit: kind === "agent" ? "tokens" : "usd",
 		limit: "",
 		warnPercent: "80",
-		liveRunPolicy: "stop",
+		runLimit: "",
+		runSharePercent: "",
 	};
 }
 
@@ -81,7 +88,9 @@ export function draftOf(row: BudgetRowLike): BudgetDraft {
 		limit: String(row.limit),
 		warnPercent:
 			row.warnAt === null ? "" : String(Math.round(row.warnAt * 100)),
-		liveRunPolicy: row.liveRunPolicy,
+		runLimit: row.runLimit === null ? "" : String(row.runLimit),
+		runSharePercent:
+			row.runShare === null ? "" : String(Math.round(row.runShare * 100)),
 	};
 }
 
@@ -119,6 +128,21 @@ export function validateBudgetDraft(draft: BudgetDraft): BudgetSetInput {
 		}
 		warnAt = pct / 100;
 	}
+	let runLimit: number | undefined;
+	if (draft.runLimit.trim() !== "") {
+		runLimit = Number(draft.runLimit);
+		if (!Number.isFinite(runLimit) || runLimit <= 0) {
+			throw new Error("Each run's cap must be greater than zero, or empty");
+		}
+	}
+	let runShare: number | undefined;
+	if (draft.runSharePercent.trim() !== "") {
+		const pct = Number(draft.runSharePercent);
+		if (!Number.isFinite(pct) || pct <= 0 || pct > 100) {
+			throw new Error("One run's share must be between 1 and 100 percent");
+		}
+		runShare = pct / 100;
+	}
 	const unitField =
 		draft.unit === "usd"
 			? { limitUsd: limit }
@@ -133,9 +157,8 @@ export function validateBudgetDraft(draft: BudgetDraft): BudgetSetInput {
 			window,
 			...unitField,
 			...(warnAt === undefined ? {} : { warnAt }),
-			...(draft.kind === "resource"
-				? { liveRunPolicy: draft.liveRunPolicy }
-				: {}),
+			...(runLimit === undefined ? {} : { runLimit }),
+			...(runShare === undefined ? {} : { runShare }),
 		},
 	};
 }
@@ -164,19 +187,15 @@ export function budgetTone(row: Pick<BudgetRowLike, "phase">): BudgetTone {
 			: "ok";
 }
 
-/** What exhaustion does for this kind, as the panel's one-line consequence. */
-export function consequenceOf(
-	row: Pick<BudgetRowLike, "kind" | "liveRunPolicy">,
-): string {
+/** What reaching the limit does for this kind, as the panel's one-line consequence. */
+export function consequenceOf(row: Pick<BudgetRowLike, "kind">): string {
 	switch (row.kind) {
 		case "agent":
-			return "At the limit this account is held until the window resets; the brain may route to another harness.";
+			return "At the limit new work on this account waits, runs using it pause after their current step, and a note asks you what to do.";
 		case "brain":
-			return "At the limit the brain is paused until the window resets.";
+			return "At the limit the lead pauses between turns and a note asks you what to do.";
 		case "resource":
-			return row.liveRunPolicy === "stop"
-				? "At the limit new work on it is held and live runs are stopped."
-				: "At the limit new work on it is held and live runs stop after their turn.";
+			return "At the limit new work on it waits, runs using it pause after their current step, and a note asks you what to do.";
 	}
 }
 

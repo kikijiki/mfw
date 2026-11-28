@@ -6,6 +6,7 @@ import {
 	claim,
 	type EvidenceEvent,
 	foldText,
+	GUARDED_WORDS,
 	guardText,
 	HostEvidence,
 	inferred,
@@ -408,7 +409,7 @@ describe("guard properties", () => {
 		return seed / 2 ** 32;
 	};
 	const ATOMS = [
-		...STRONG_WORDS,
+		...GUARDED_WORDS,
 		"not",
 		"never",
 		"isn't",
@@ -479,9 +480,9 @@ describe("guard properties", () => {
 
 describe("statement", () => {
 	test("keeps the class of a plain statement", () => {
-		expect(statement("host-observed", "Landed 7")).toMatchObject({
+		expect(statement("host-observed", "Queued 7")).toMatchObject({
 			class: "host-observed",
-			text: "Landed 7",
+			text: "Queued 7",
 			weakened: false,
 		});
 	});

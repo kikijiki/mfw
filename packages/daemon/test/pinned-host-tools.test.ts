@@ -2,10 +2,10 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { AgentHost } from "../src/agent-host.ts";
 import { SecretEnvironment } from "../src/execution-environment.ts";
 import { git } from "../src/git.ts";
 import { pinnedTool, resetBwrapAvailableCache } from "../src/sandbox.ts";
+import { PermittedAgentHost } from "./support/launch-permit.ts";
 import {
 	fakeHome,
 	installCleanup,
@@ -37,7 +37,7 @@ describe("X8: git, mkfifo and sh are resolved from a trusted PATH only", () => {
 			const driver = join(base, "d.ts");
 			writeFileSync(driver, "process.exit(0);");
 			const { runner, procs } = runShTmux();
-			const host = new AgentHost(undefined, { tmuxRunner: runner });
+			const host = new PermittedAgentHost(undefined, { tmuxRunner: runner });
 			await host.launch({
 				...(await sandboxedSpec(base, "x8", mk("wt"))),
 				driverScript: driver,

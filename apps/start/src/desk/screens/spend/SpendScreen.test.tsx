@@ -148,6 +148,30 @@ describe("SpendScreen: the states, in the lead's plain voice", () => {
 		expect(html).toContain('data-state="over"');
 	});
 
+	// The lead's budget is one for the machine: this desk's ledger can hold
+	// cents while the figure, which other desks filled, is far past the cap.
+	test("a machine-wide figure says it counts every desk, apart from this desk's ledger", () => {
+		const machine = {
+			...budgetLine(5, 222, "day"),
+			scope: "machine" as const,
+			project: null,
+		};
+		const text = textOf(
+			renderSpend(spendData({ budget: machine, budgets: [machine] })),
+		);
+		expect(text).toContain("all desks on this machine share");
+		expect(text).toContain(
+			"This figure counts the spending of every desk on this machine, so it can be far more than this desk’s own ledger below.",
+		);
+		expect(text).not.toContain("This desk is at the cap");
+		const own = textOf(renderSpend(spendData({ budget: budgetLine(5, 6) })));
+		expect(own).not.toContain("every desk on this machine");
+		const room = textOf(
+			renderSpend(spendData({ scope: "room", budget: machine })),
+		);
+		expect(room).not.toContain("this desk’s own ledger");
+	});
+
 	test("every state is free of alarm words, in every period", () => {
 		for (const period of ["week", "14", "30"] as const)
 			for (const d of [
@@ -194,7 +218,7 @@ describe("SpendScreen: booked, still running and my read are three things", () =
 			othersUsd: 0,
 			othersCount: 0,
 		},
-		budget: budgetLine(40, 31),
+		budget: budgetLine(40, 31, "week", 0, 1.25),
 		projection: {
 			claim: "inference",
 			perDayUsd: 7.85,
@@ -522,12 +546,13 @@ describe("the plan's meter and this screen agree for the same fixture", () => {
 	const run = { usd: 1.25, runs: 2, items: [], othersUsd: 0, othersCount: 0 };
 
 	test("with a cap: the same spent-of-cap figure, and the same booked and running split", () => {
-		const b = budgetLine(40, 31);
+		const b = budgetLine(40, 31, "week", 0, 1.25);
 		const strip = planStrip(
 			glanceSpend({
 				limitUsd: 40,
-				usedUsd: 31,
-				fraction: 0.775,
+				usedUsd: 32.25,
+				runningUsd: 1.25,
+				fraction: 0.80625,
 				window: "week",
 			}),
 			live,
@@ -634,7 +659,7 @@ describe("the cap counts what the agents' tools reported, the real daemon's case
 			othersCount: 0,
 		};
 		const html = renderSpend(
-			spendData({ budget: budgetLine(50, 45, "week", 5), running }),
+			spendData({ budget: budgetLine(50, 45, "week", 5, 0.4), running }),
 		);
 		const t = textOf(html);
 		expect(t).toContain("$45.40 of $50.00");
@@ -655,7 +680,9 @@ describe("the cap counts what the agents' tools reported, the real daemon's case
 			othersCount: 0,
 		};
 		expect(
-			renderSpend(spendData({ budget: budgetLine(50, 49.8), running })),
+			renderSpend(
+				spendData({ budget: budgetLine(50, 49.8, "week", 0, 0.4), running }),
+			),
 		).toContain('data-state="over"');
 	});
 
@@ -679,16 +706,17 @@ describe("the cap counts what the agents' tools reported, the real daemon's case
 describe("the plan meter, the glance and the spend screen read one number", () => {
 	const live = [runLite("a", 0.25), runLite("b", 0.15)];
 	const run = { usd: 0.4, runs: 2, items: [], othersUsd: 0, othersCount: 0 };
-	const b = budgetLine(50, 45, "week", 5);
+	const b = budgetLine(50, 45, "week", 5, 0.4);
 
 	test("the same $45.40 of $50, from the glance's budget and from the spend screen's", () => {
 		const strip = planStrip(
 			glanceSpend({
 				limitUsd: 50,
-				usedUsd: 45,
+				usedUsd: 45.4,
 				hostUsd: 5,
 				reportedUsd: 40,
-				fraction: 0.9,
+				runningUsd: 0.4,
+				fraction: 0.908,
 				window: "week",
 			}),
 			live,

@@ -9,6 +9,7 @@ import {
 	ACTION_CLASSES,
 	type ActionClass,
 } from "../src/brain-runtime/decision-rights.ts";
+import type { SpendPause } from "../src/budgets.ts";
 import { STRONG_WORDS } from "../src/claims.ts";
 import { ENV_ALLOW_TOOL } from "../src/containment/dev-env-card.ts";
 import {
@@ -50,6 +51,37 @@ function item(over: Partial<InboxItem> & Pick<InboxItem, "kind">): InboxItem {
 }
 
 /** One realistic sample of every inbox kind, as the collector builds it. */
+/** A budget's own crossing: $40 reported against a $40 cap, one run covered. */
+const PAUSE: SpendPause = {
+	id: "budget:resource:openrouter-weekly:1:all:40",
+	budgetId: "resource:openrouter-weekly",
+	key: "openrouter-weekly",
+	kind: "resource",
+	scope: "project",
+	unit: "usd",
+	window: "week",
+	windowStart: 1,
+	resetsAt: Date.UTC(2026, 10, 30, 12, 0),
+	target: "shared",
+	runId: null,
+	taskId: null,
+	cap: 40,
+	at: 5,
+	status: "open",
+	figures: {
+		used: 40,
+		measured: 15,
+		told: 25,
+		beyond: 0,
+		budgetUsed: 40,
+		budgetLimit: 40,
+		reportedTotal: 25,
+		budgetBeyond: 0,
+	},
+	limits: { setting: 40, lowered: false, other: null },
+	runIds: [],
+};
+
 const SAMPLES: Record<InboxKind, { item: InboxItem; facts?: CardFacts }> = {
 	main_red: {
 		item: item({
@@ -130,6 +162,45 @@ const SAMPLES: Record<InboxKind, { item: InboxItem; facts?: CardFacts }> = {
 			severity: "critical",
 			title: "push refused: main",
 			detail: "core.fsmonitor is set",
+		}),
+	},
+	project_checks: {
+		item: item({
+			kind: "project_checks",
+			title: "Project checks changed",
+			detail:
+				"They were run “a” (must exit 0), and are now run “b” (must exit 0).",
+		}),
+		facts: { kind: "project_checks", state: "changed", waiting: 2 },
+	},
+	checks_kept: {
+		item: item({
+			kind: "checks_kept",
+			title: "a check you accepted was taken off a task, and still ran",
+			detail: "test ! -e poison",
+			taskId: "T-1",
+		}),
+	},
+	new_check_failing: {
+		item: item({
+			kind: "new_check_failing",
+			title: "a new check does not pass on `main`",
+			detail: "test ! -e legacy.txt",
+		}),
+		facts: { kind: "new_check_failing", fixFiled: true },
+	},
+	default_check: {
+		item: item({
+			kind: "default_check",
+			title: "Only “something changed” is checked",
+			detail: "",
+		}),
+	},
+	unreadable_card: {
+		item: item({
+			kind: "unreadable_card",
+			title: "a task card cannot be read",
+			detail: "T-1.md",
 		}),
 	},
 	sweep_infra: {
@@ -223,12 +294,9 @@ const SAMPLES: Record<InboxKind, { item: InboxItem; facts?: CardFacts }> = {
 			detail: "$40.00 of $40.00 spent",
 		}),
 		facts: {
-			kind: "budget",
-			scope: "resource",
-			used: 40,
-			limit: 40,
-			unit: "usd",
-			resetsAt: Date.UTC(2026, 10, 30, 12, 0),
+			kind: "spend_pause",
+			taskTitle: null,
+			pause: PAUSE,
 		},
 	},
 	auth_hold: {
@@ -344,7 +412,7 @@ describe("describeCard: every inbox kind", () => {
 
 	test("the samples cover every kind there is", () => {
 		expect(Object.keys(SAMPLES).sort()).toEqual([...kinds].sort());
-		expect(kinds.length).toBe(26);
+		expect(kinds.length).toBe(31);
 	});
 
 	for (const kind of Object.keys(SAMPLES) as InboxKind[]) {
@@ -470,8 +538,11 @@ describe("describeCard: every inbox kind", () => {
 	test("a budget card says the amounts and when the window resets", () => {
 		const c = describeCard(SAMPLES.budget.item, SAMPLES.budget.facts);
 		expect(c.facts).toEqual([
-			{ label: "Used", value: "$40 of $40" },
-			{ label: "Resets", value: "2026-11-30 12:00 UTC" },
+			{ label: "The host measured", value: "$15", first: true },
+			{ label: "The agents\u2019 tools reported", value: "$25", first: true },
+			{ label: "Limit", value: "$40" },
+			{ label: "Counted against the budget now", value: "$40 of $40" },
+			{ label: "The count starts again", value: "2026-11-30 12:00 UTC" },
 		]);
 	});
 });
@@ -666,7 +737,11 @@ describe("describeCard: agent-written text stays quoted data", () => {
 				runId: RUN,
 			}),
 		);
-		expect(c.quotes[0]).toMatchObject({ by: "agent", text: evil });
+		// Verbatim but for the guard's mark after the word it cannot back.
+		expect(c.quotes[0]).toMatchObject({
+			by: "agent",
+			text: evil.replace("approve", "approve (agent says, no host record)"),
+		});
 		for (const line of templated(c)) {
 			expect(line).not.toContain("ignore previous");
 			expect(line).not.toContain("<script");
@@ -827,6 +902,59 @@ describe("InboxService puts a card on every item", () => {
 });
 
 describe("kinds seeded through the real inbox.list, with fakes for what it reads", () => {
+	test("a machine-wide pause says its figures cover every desk, before the buttons when they are the budget's", async () => {
+		const root = await mkdtemp(join(tmpdir(), "mfw-cards-scope-"));
+		const handle = await openProjectDb(join(root, ".mfw"));
+		try {
+			const tasks = await makeTasks(handle, new EventBus(), join(root, ".mfw"));
+			const cardOf = async (pause: SpendPause) =>
+				(
+					await new InboxService({
+						handle,
+						project: "demo",
+						tasks,
+						budgets: { pausesForInbox: async () => [pause] },
+					}).list()
+				).find((i) => i.kind === "budget")?.card;
+			const fact = {
+				label: "This budget counts",
+				value: "every desk on this machine",
+			};
+			// Above the buttons the room is for two rows and the amount field, so
+			// the figures there carry the scope themselves; no row is added.
+			const above = async (pause: SpendPause) =>
+				(await cardOf(pause))?.facts.filter((f) => f.first);
+			const shared = { ...PAUSE, scope: "machine" as const };
+			expect(await above(shared)).toEqual([
+				{
+					label: "The host measured",
+					value: "$15 across all desks",
+					first: true,
+				},
+				{
+					label: "The agents’ tools reported",
+					value: "$25 across all desks",
+					first: true,
+				},
+			]);
+			expect((await cardOf(shared))?.facts).toContainEqual(fact);
+			// A run's own figures are not the desks' together.
+			const run = {
+				...shared,
+				target: "run" as const,
+				runId: "01M891VE4BKFYWVPE6548N9MZD",
+			};
+			expect(JSON.stringify(await above(run))).not.toContain("all desks");
+			expect((await cardOf(run))?.facts).toContainEqual(fact);
+			expect(JSON.stringify(await cardOf(PAUSE))).not.toMatch(
+				/all desks|every desk/,
+			);
+		} finally {
+			handle.close();
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
 	test("budget, both triggers, admission and verify_infra come out with plain cards", async () => {
 		const root = await mkdtemp(join(tmpdir(), "mfw-cards-seed-"));
 		const handle = await openProjectDb(join(root, ".mfw"));
@@ -841,20 +969,7 @@ describe("kinds seeded through the real inbox.list, with fakes for what it reads
 				handle,
 				project: "demo",
 				tasks,
-				budgets: {
-					exhaustedForInbox: async () => [
-						{
-							id: "budget:openrouter-weekly:w1",
-							key: "openrouter-weekly",
-							kind: "resource" as const,
-							used: 40,
-							limit: 40,
-							unit: "usd" as const,
-							resetsAt: Date.UTC(2026, 10, 30, 12, 0),
-							ts: 5,
-						},
-					],
-				},
+				budgets: { pausesForInbox: async () => [PAUSE] },
 				triggers: {
 					disarmed: async () => [
 						{
@@ -888,10 +1003,12 @@ describe("kinds seeded through the real inbox.list, with fakes for what it reads
 			}).list();
 			const by = (kind: string) => items.find((i) => i.kind === kind)?.card;
 			expect(by("budget")?.facts).toContainEqual({
-				label: "Used",
+				label: "Counted against the budget now",
 				value: "$40 of $40",
 			});
-			expect(by("budget")?.title).toBe("A spending limit is used up");
+			expect(by("budget")?.title).toBe(
+				"A spending limit is reached: the \u201Copenrouter weekly\u201D budget",
+			);
 			expect(by("trigger_disarmed")?.title).toBe(
 				"A trigger switched itself off",
 			);
@@ -932,6 +1049,9 @@ describe("kinds seeded through the real inbox.list, with fakes for what it reads
 describe("what each option says is what its action does", () => {
 	// The procedure each option id calls, in `desk/lead/noteActions.ts`. A new id fails until it is named here.
 	const MUTATION: Record<(typeof CARD_ACTION_IDS)[number], string> = {
+		raise_cap: "budgets.resolvePause",
+		continue_once: "budgets.resolvePause",
+		stop_run: "budgets.resolvePause",
 		approve: "brain.resolveDecision",
 		decline: "brain.resolveDecision",
 		approve_run: "runs.respondApproval",
@@ -974,6 +1094,7 @@ describe("what each option says is what its action does", () => {
 				"brain.resetActBreaker": "resetBreaker",
 				"brain.resetCircuit": "resetCircuit",
 				"inbox.dismiss": "dismiss",
+				"budgets.resolvePause": "resolvePause",
 			}[mutation];
 			// The case, or the fall-through group it belongs to, reaches that mutation.
 			expect(src.slice(at, at + 1400)).toContain(`${variable}.mutateAsync`);

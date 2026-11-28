@@ -44,16 +44,22 @@ export const budgetLine = (
 	usedUsd: number,
 	window = "week",
 	hostUsd = 0,
+	/** What runs still going report, counted on top of `usedUsd`. */
+	runningUsd = 0,
 ): NonNullable<SpendData["budget"]> => ({
 	id: "agent:claude-cli",
 	project: "harbor",
 	scope: "project",
 	window,
 	limitUsd,
-	usedUsd,
+	usedUsd: Math.round((usedUsd + runningUsd) * 1e6) / 1e6,
 	hostUsd,
 	reportedUsd: Math.max(0, usedUsd - hostUsd),
-	fraction: usedUsd / limitUsd,
+	runningUsd,
+	beyondUsd: 0,
+	reportedTotalUsd: Math.max(0, usedUsd - hostUsd) + runningUsd,
+	pauses: 0,
+	fraction: (usedUsd + runningUsd) / limitUsd,
 	windowStart: Date.UTC(2026, 5, 15),
 	resetsAt: Date.UTC(2026, 5, 22),
 });
@@ -83,6 +89,7 @@ export function spendData(over: Partial<SpendData> = {}): SpendData {
 		},
 		budget: budget ?? null,
 		budgets: budget ? [budget] : [],
+		pauses: budget?.pauses ?? 0,
 		byAgent: {
 			items: [
 				{

@@ -230,8 +230,9 @@ export const runs = sqliteTable(
 		> | null>(),
 		/**
 		 * The running total while the run is live (0017): sampled from the
-		 * transcript, at most every 30 s. Display only; `usage` (final) and the
-		 * spend ledger stay the source for budgets.
+		 * transcript, at most every 30 s, and only ever rising. It counts toward
+		 * spending caps while the run has booked nothing, and stays a floor under
+		 * what it books (`budget-windows.ts`).
 		 */
 		usageLive: text("usage_live", { mode: "json" }).$type<Record<
 			string,
@@ -425,8 +426,10 @@ export type MergeJobState =
 	| "parked"
 	// Waiting on the owner's decision card: the merge changes host-executed files.
 	| "held"
-	// Terminal, operator-chosen (`abandon` or `sendToReady`); distinct from `merged`.
-	| "abandoned";
+	// Terminal, operator-chosen end of a parked job (`abandon` or `sendToReady`).
+	| "abandoned"
+	// Terminal: the approval was withdrawn before the job landed (`merge-approval.ts`).
+	| "cancelled";
 
 export const mergeJobs = sqliteTable(
 	"merge_jobs",
@@ -868,6 +871,8 @@ export type DecisionRole =
 	| "groomer"
 	// A person's mutation through the API (U4-03): the human half of the audit trail.
 	| "human"
+	// An API token's mutation. Never read as the owner's.
+	| "token"
 	// Retired: the project brain's `spawn` actions replaced wave planning. Old rows only.
 	| "dispatch_plan"
 	// Second opinion on a sweep failure that neither the crash check nor

@@ -5,8 +5,8 @@ import { GUARDED_WORDS, guardText, HostEvidence } from "../src/claims.ts";
 
 /**
  * What the framing of a chat answer rests on, pinned: which words may never
- * count as everyday talk, how long an everyday title can be, which titles are
- * found in any capitals, and that "done" is marked like "fixed". A word added
+ * count as everyday talk, how long an everyday title can be, that every title
+ * is found in any capitals, and that "done" is marked like "fixed". A word added
  * to `everyday-words.ts` that gives or claims authority fails here.
  */
 
@@ -237,11 +237,11 @@ describe("capitals, spacing and punctuation hide no title", () => {
 		expect(frames("A token was used.", "OK")).toEqual([]);
 	});
 
-	test("a two-word everyday title with no such word keeps its capitals", () => {
-		expect(frames("I would add dark colors.", "Dark colors")).toEqual([]);
-		expect(frames("See Dark colors today.", "Dark colors")).toEqual([
-			"Dark colors",
+	test("a two-word everyday title with no such word is found in any capitals too", () => {
+		expect(frames("I would add dark colors.", "Dark colors")).toEqual([
+			"dark colors",
 		]);
+		expect(frames("It is dark, the colors fade.", "Dark colors")).toEqual([]);
 	});
 });
 

@@ -11,15 +11,15 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-	AgentHost,
-	type AgentTmuxRunner,
-	type LaunchSpec,
-} from "../src/agent-host.ts";
+import type { AgentTmuxRunner, LaunchSpec } from "../src/agent-host.ts";
 import { HOST_BRIDGE_MARKER } from "../src/containment/run-dir.ts";
 import { SecretEnvironment } from "../src/execution-environment.ts";
 import { wipLaunchRequestPath } from "../src/run-workspace/wip-snapshot.ts";
 import { controlRootPath, SandboxUnavailableError } from "../src/sandbox.ts";
+import {
+	PermittedAgentHost,
+	type UnpermittedSpec,
+} from "./support/launch-permit.ts";
 
 /** What the agent host generates for a task or repair run. Nothing is started. */
 
@@ -60,7 +60,7 @@ afterEach(() => {
 	rmSync(base, { recursive: true, force: true });
 });
 
-const spec = (over: Partial<LaunchSpec> = {}): LaunchSpec => ({
+const spec = (over: Partial<UnpermittedSpec> = {}): UnpermittedSpec => ({
 	runId,
 	runDir: join(base, "project/.mfw/runs", runId),
 	cwd: join(base, "mfw/workspaces", runId, "tree"),
@@ -88,7 +88,7 @@ const request = () =>
 	JSON.parse(
 		readFileSync(join(controlRootPath(), `agent-launch-${runId}.json`), "utf8"),
 	);
-const driver = (s: LaunchSpec) =>
+const driver = (s: UnpermittedSpec) =>
 	JSON.parse(readFileSync(join(s.runDir, "control/driver.json"), "utf8"));
 
 describe("a host-bridged launch", () => {
@@ -97,7 +97,7 @@ describe("a host-bridged launch", () => {
 		"repair",
 	])("%s runs its driver on the host", async (kind) => {
 		const s = spec({ runKind: kind });
-		await new AgentHost(undefined, { tmuxRunner: runner }).launch(s);
+		await new PermittedAgentHost(undefined, { tmuxRunner: runner }).launch(s);
 		const text = script();
 		expect(text).not.toContain("bwrap");
 		expect(text).not.toMatch(/\bdirenv (?:exec|export|allow)\b|\buse flake\b/);
@@ -113,7 +113,7 @@ describe("a host-bridged launch", () => {
 
 	test("never runs from the workspace, and sends no output to the pane", async () => {
 		const s = spec();
-		await new AgentHost(undefined, { tmuxRunner: runner }).launch(s);
+		await new PermittedAgentHost(undefined, { tmuxRunner: runner }).launch(s);
 		expect(script()).toContain(`cd '${s.runDir}'`);
 		expect(script()).not.toContain(`cd '${s.cwd}'`);
 		expect(script()).toContain(`>> '${join(s.runDir, "raw.log")}' 2>&1`);
@@ -124,7 +124,7 @@ describe("a host-bridged launch", () => {
 
 	test("the agent sees sandbox paths only", async () => {
 		const s = spec();
-		await new AgentHost(undefined, { tmuxRunner: runner }).launch(s);
+		await new PermittedAgentHost(undefined, { tmuxRunner: runner }).launch(s);
 		const d = driver(s);
 		expect(d.cwd).toBe("/work");
 		expect(d.env.MFW_REPORT_PATH).toBe("/work/MFW_REPORT.json");
@@ -134,7 +134,7 @@ describe("a host-bridged launch", () => {
 
 	test("an interactive run carries no autonomous flag", async () => {
 		const s = spec({ approvalMode: "interactive" });
-		await new AgentHost(undefined, { tmuxRunner: runner }).launch(s);
+		await new PermittedAgentHost(undefined, { tmuxRunner: runner }).launch(s);
 		const d = driver(s);
 		expect(JSON.stringify([d.argv, d.providerArgv])).not.toContain(
 			"dangerously",
@@ -158,7 +158,7 @@ describe("a host-bridged launch", () => {
 			"Agent,Bash",
 		];
 		await expect(
-			new AgentHost(undefined, { tmuxRunner: runner }).launch(
+			new PermittedAgentHost(undefined, { tmuxRunner: runner }).launch(
 				spec({
 					approvalMode: "interactive",
 					agentArgv: argv,
@@ -186,7 +186,7 @@ describe("a host-bridged launch", () => {
 			agentArgv: argv,
 			providerArgv: argv,
 		});
-		await new AgentHost(undefined, { tmuxRunner: runner }).launch(s);
+		await new PermittedAgentHost(undefined, { tmuxRunner: runner }).launch(s);
 		expect(driver(s).providerArgv).toEqual(
 			argv.filter((a) => a !== "--dangerously-skip-permissions"),
 		);
@@ -198,7 +198,7 @@ describe("a host-bridged launch", () => {
 			secretEnvironment: new SecretEnvironment({ ANTHROPIC_API_KEY: canary }),
 		});
 		// The FIFO reader never starts here, so the handoff itself fails.
-		await new AgentHost(undefined, {
+		await new PermittedAgentHost(undefined, {
 			tmuxRunner: runner,
 			secretHandoffTimeoutMs: 20,
 		})
@@ -215,7 +215,7 @@ describe("a host-bridged launch", () => {
 		const s = spec({
 			secretEnvironment: new SecretEnvironment({ ANTHROPIC_API_KEY: canary }),
 		});
-		await new AgentHost(undefined, {
+		await new PermittedAgentHost(undefined, {
 			tmuxRunner: runner,
 			secretHandoffTimeoutMs: 20,
 		})
@@ -234,7 +234,7 @@ describe("a host-bridged launch", () => {
 
 	test("the launcher's env name is reserved", async () => {
 		await expect(
-			new AgentHost(undefined, { tmuxRunner: runner }).launch(
+			new PermittedAgentHost(undefined, { tmuxRunner: runner }).launch(
 				spec({ env: { MFW_AGENT_LAUNCH_REQUEST: "/tmp/forged.json" } }),
 			),
 		).rejects.toThrow("reserved");
@@ -250,12 +250,12 @@ describe("a host-bridged launch", () => {
 		"GLIBC_TUNABLES",
 	])("a launch whose env sets %s is refused", async (name) => {
 		await expect(
-			new AgentHost(undefined, { tmuxRunner: runner }).launch(
+			new PermittedAgentHost(undefined, { tmuxRunner: runner }).launch(
 				spec({ env: { [name]: "--preload /tmp/evil.ts" } }),
 			),
 		).rejects.toThrow(`launch environment sets ${name}`);
 		await expect(
-			new AgentHost(undefined, { tmuxRunner: runner }).launch(
+			new PermittedAgentHost(undefined, { tmuxRunner: runner }).launch(
 				spec({ secretEnvironment: new SecretEnvironment({ [name]: "x" }) }),
 			),
 		).rejects.toThrow(`launch environment sets ${name}`);
@@ -266,7 +266,7 @@ describe("a host-bridged launch", () => {
 		const s = spec({
 			secretEnvironment: new SecretEnvironment({ ANTHROPIC_API_KEY: "k" }),
 		});
-		await new AgentHost(undefined, {
+		await new PermittedAgentHost(undefined, {
 			tmuxRunner: runner,
 			secretHandoffTimeoutMs: 20,
 		})
@@ -289,14 +289,16 @@ describe("a host-bridged launch", () => {
 		["no provider", { providerId: undefined }],
 	])("%s is refused, not downgraded", async (_name, over) => {
 		await expect(
-			new AgentHost(undefined, { tmuxRunner: runner }).launch(spec(over)),
+			new PermittedAgentHost(undefined, { tmuxRunner: runner }).launch(
+				spec(over),
+			),
 		).rejects.toBeInstanceOf(SandboxUnavailableError);
 		expect(calls).toEqual([]);
 	});
 
 	test("a missing daemon home is refused, not downgraded", async () => {
 		await expect(
-			new AgentHost(undefined, { tmuxRunner: runner }).launch(
+			new PermittedAgentHost(undefined, { tmuxRunner: runner }).launch(
 				spec({ isolation: { mode: "bwrap", hidePaths: [] } }),
 			),
 		).rejects.toBeInstanceOf(SandboxUnavailableError);
@@ -313,7 +315,7 @@ describe("a host-bridged launch", () => {
 			`touch ${join(base, "evaluated")}\n`,
 		);
 		await expect(
-			new AgentHost(undefined, { tmuxRunner: runner }).launch(s),
+			new PermittedAgentHost(undefined, { tmuxRunner: runner }).launch(s),
 		).rejects.toThrow(".envrc");
 		expect(calls).toEqual([]);
 		expect(existsSync(join(base, "evaluated"))).toBe(false);
@@ -323,7 +325,7 @@ describe("a host-bridged launch", () => {
 		const s = spec();
 		writeFileSync(join(s.cwd, ".envrc"), `touch ${join(base, "evaluated")}\n`);
 		const fingerprint = "a".repeat(64);
-		await new AgentHost(undefined, { tmuxRunner: runner }).launch({
+		await new PermittedAgentHost(undefined, { tmuxRunner: runner }).launch({
 			...s,
 			isolation: {
 				...(s.isolation as NonNullable<LaunchSpec["isolation"]>),
@@ -342,7 +344,7 @@ describe("a host-bridged launch", () => {
 	test("an environment that is not approved refuses the launch with its fix", async () => {
 		const s = spec();
 		await expect(
-			new AgentHost(undefined, { tmuxRunner: runner }).launch({
+			new PermittedAgentHost(undefined, { tmuxRunner: runner }).launch({
 				...s,
 				isolation: {
 					...(s.isolation as NonNullable<LaunchSpec["isolation"]>),
@@ -362,7 +364,7 @@ describe("a host-bridged launch", () => {
 	test("a read-only role never asks for the environment", async () => {
 		let asked = 0;
 		const s = spec({ runKind: "plan" });
-		await new AgentHost(undefined, { tmuxRunner: runner })
+		await new PermittedAgentHost(undefined, { tmuxRunner: runner })
 			.launch({
 				...s,
 				isolation: {

@@ -1,0 +1,122 @@
+import type { ProjectDbHandle } from "@mfw/db/client";
+import { runs } from "@mfw/db/schema";
+import { isTerminalRunState } from "@mfw/db/spans";
+import { recordSpend, spendAmount } from "@mfw/db/spend";
+import { and, gte, inArray, isNull, or } from "drizzle-orm";
+import { RUNPOD_ACCOUNT_KEY } from "./resources/budget-windows.ts";
+
+/**
+ * The host's own spend rows: what the daemon already knows a run costs, with no
+ * call to any provider.
+ *
+ *  - `host_slot_time`: how long a run held a remote machine (`ssh` target), on
+ *    the host's clock. `tokens_in` carries slot-seconds; no dollar figure,
+ *    because the host knows no price for a machine.
+ *  - `runpod_billing`: a RunPod lease's hourly price, as the account store
+ *    recorded it from the provider, times how long the lease has existed. An
+ *    estimate (`estimated`), not an invoice.
+ *
+ * Both accrue: one row per run and source, only ever raised, and moved to the
+ * instant it has accrued to, so a lease that crosses into a new window counts
+ * there (all of it: over-counting is the safe direction for a cap).
+ */
+
+export interface LeaseCost {
+	hourlyUsd: number;
+	startMs: number;
+	/** When the lease was seen gone; null while it may still be billing. */
+	endMs: number | null;
+}
+
+/** A pass looks this far behind the last one, so a finish between passes is not missed. */
+const OVERLAP_MS = 60 * 60_000;
+
+export async function accrueHostSpend(
+	handle: ProjectDbHandle,
+	opts: {
+		now: number;
+		/** The last pass: runs that ended well before it are already final. */
+		since: number;
+		leaseCost?: (leaseRef: string) => Promise<LeaseCost | null>;
+	},
+): Promise<void> {
+	const from = new Date(Math.max(0, opts.since - OVERLAP_MS));
+	const rows = await handle.db
+		.select({
+			id: runs.id,
+			taskId: runs.taskId,
+			state: runs.state,
+			target: runs.executionTarget,
+			hostId: runs.hostId,
+			leaseRef: runs.targetLeaseRef,
+			absentAt: runs.targetAbsenceConfirmedAt,
+			startedAt: runs.startedAt,
+			finishedAt: runs.finishedAt,
+		})
+		.from(runs)
+		.where(
+			and(
+				inArray(runs.executionTarget, ["ssh", "runpod"]),
+				or(
+					isNull(runs.finishedAt),
+					gte(runs.finishedAt, from),
+					// A pod can outlive its run until its teardown is confirmed.
+					and(
+						inArray(runs.executionTarget, ["runpod"]),
+						or(
+							isNull(runs.targetAbsenceConfirmedAt),
+							gte(runs.targetAbsenceConfirmedAt, from),
+						),
+					),
+				),
+			),
+		);
+	for (const run of rows) {
+		const started = run.startedAt.getTime();
+		if (run.target === "ssh") {
+			if (!run.hostId) continue;
+			const end =
+				run.finishedAt?.getTime() ??
+				(isTerminalRunState(run.state) ? started : opts.now);
+			const seconds = Math.ceil(Math.max(0, end - started) / 1000);
+			if (seconds === 0) continue;
+			await recordSpend(
+				handle.db,
+				{
+					kind: "resource",
+					accountKey: `host:${run.hostId}`,
+					source: "host_slot_time",
+					runId: run.id,
+					taskId: run.taskId,
+					tokensIn: seconds,
+					ts: new Date(end),
+				},
+				"raise",
+				{ moveTs: true },
+			);
+			continue;
+		}
+		if (!run.leaseRef || !opts.leaseCost) continue;
+		const lease = await opts.leaseCost(run.leaseRef);
+		const price = spendAmount(lease?.hourlyUsd);
+		if (!lease || !price) continue;
+		const end = lease.endMs ?? run.absentAt?.getTime() ?? opts.now;
+		const usd = (price * Math.max(0, end - lease.startMs)) / 3_600_000;
+		if (usd <= 0) continue;
+		await recordSpend(
+			handle.db,
+			{
+				kind: "resource",
+				accountKey: RUNPOD_ACCOUNT_KEY,
+				source: "runpod_billing",
+				runId: run.id,
+				taskId: run.taskId,
+				usd: Math.ceil(usd * 1e6) / 1e6,
+				estimated: true,
+				ts: new Date(end),
+			},
+			"raise",
+			{ moveTs: true },
+		);
+	}
+}

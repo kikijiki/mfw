@@ -59,7 +59,14 @@ since and spending screens; `desk-peeks`: the peek sweeps; all are
 fails on any problem (a failed check, a console error, a failed request) and on
 any skipped section. `--suite NAME` runs one list, each of which fits in under
 eight minutes on the machine it was measured on. It needs `tmux` and Chrome on the PATH. It does not set
-`MFW_SHOTS_SPEND_BULK` (the 100,000-row spend timing) or `MFW_SHOTS_MOTION`.
+`MFW_SHOTS_SPEND_BULK` (the 100,000-row spend timing), `MFW_SHOTS_CONFIRMS` or
+`MFW_SHOTS_MOTION`.
+
+`MFW_SHOTS_CONFIRMS=1` (with `MFW_SHOTS_DESK=1`, headless Chrome and a built app
+with `MFW_UI_SCAFFOLD=1`) adds the `spend-confirm-*` sections: Import, Plan,
+session start, Add attempt and Override, each pressed with the real pointer on a
+reached spending limit, cancelled, and confirmed. Without a systemd user manager
+the last two stop at the sandbox check, after the spending check, and say so.
 
 The `plan-peek-clamp*` sections open every card's peek on the nine-card,
 ten-agent and 1,300-card desks, on a desktop at five window sizes and on two

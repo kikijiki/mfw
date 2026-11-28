@@ -7,6 +7,7 @@ import type { AdmissionTransition } from "../../src/project-dispatch-admission.t
 import { acquireDaemonLock } from "../../src/resources/daemon-lock.ts";
 import type { ProjectServices } from "../../src/services.ts";
 import { openHostResourceStore } from "./host-contract.ts";
+import { OWNER } from "./owner.ts";
 
 type Common = {
 	readyPath: string;
@@ -212,7 +213,7 @@ async function crashDaemon(config: DaemonConfig): Promise<void> {
 		const service = await ownerFor(orchestrator.list(), config.taskId);
 		const owner = service ?? orchestrator.list()[0];
 		if (!owner) throw new Error("no project attached in crash child");
-		await owner.engine.startTask(config.taskId, { actor: "human" });
+		await owner.engine.startTask(config.taskId, { by: OWNER });
 		await publish(config.resultPath, {
 			error: `transition '${target}' was not reached`,
 		});
@@ -242,7 +243,7 @@ async function recoverDaemon(config: DaemonConfig): Promise<void> {
 			limit: 1_000,
 		});
 		const started = await owner.engine.startTask(config.taskId, {
-			actor: "human",
+			by: OWNER,
 		});
 		const recovered = {
 			bootId: orchestrator.bootId,

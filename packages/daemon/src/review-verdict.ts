@@ -35,7 +35,12 @@ export type ReviewMode = (typeof REVIEW_MODES)[number];
 /** Why a review did not produce a usable verdict (the human-review cause). */
 export type ReviewFailureCause =
 	| "reviewer_not_independent"
-	| "reviewer_modified_checkout";
+	| "reviewer_modified_checkout"
+	/** The account's spending limit is reached: no reviewer was asked. */
+	| "spending_limit";
+
+/** What is said of a review the spending limit refused, everywhere it is said. */
+export const REVIEW_NOT_RUN_SPENDING = "review not run: spending limit";
 
 const RANK: Record<ReviewVerdict, number> = { merge: 0, fix: 1, reject: 2 };
 

@@ -1,5 +1,8 @@
 import type { Logger } from "./log.ts";
-import type { StoredProviderHold } from "./provider-holds.ts";
+import {
+	type StoredProviderHold,
+	USAGE_HOLD_PREFIX,
+} from "./provider-holds.ts";
 import { CLAUDE_WEEKLY_SOURCE } from "./usage/claude-weekly.ts";
 import {
 	type UsageProbe,
@@ -43,15 +46,15 @@ export type {
  */
 
 export const USAGE_REFRESH_MS = 60_000;
-export const USAGE_HOLD_PREFIX = "subscription usage";
+export { USAGE_HOLD_PREFIX };
 
 export interface UsageHoldPort {
 	hold(
 		key: string,
 		hold: { until: number; reason: string },
 	): Promise<StoredProviderHold>;
-	clear(key: string): Promise<void>;
-	active(): Promise<Record<string, StoredProviderHold>>;
+	/** Only ever the monitor's own hold. */
+	clear(key: string, only: { source: "usage" }): Promise<void>;
 }
 
 export interface UsageMonitorDeps {
@@ -271,9 +274,7 @@ export class UsageMonitor {
 				});
 				return;
 			}
-			const current = (await holds.active())[s.probe.provider];
-			if (current?.reason.startsWith(USAGE_HOLD_PREFIX))
-				await holds.clear(s.probe.provider);
+			await holds.clear(s.probe.provider, { source: "usage" });
 		} catch (error) {
 			this.deps.log?.warn(
 				{ provider: s.probe.provider, err: String(error) },

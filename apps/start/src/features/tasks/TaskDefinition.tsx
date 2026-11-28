@@ -25,7 +25,9 @@ import type { RouterOutputs, TRPCError } from "../../lib/trpc";
 import { useTRPC } from "../../lib/trpc";
 import { ClarifyDialog } from "../clarify/ClarifyDialog";
 import { VerdictHistory } from "../review/VerdictHistory";
+import { ApprovalHint } from "./ApprovalHint";
 import { DepsPicker } from "./DepsPicker";
+import { HeldChecksPanel } from "./HeldChecksPanel";
 import { completeReopenConditions, ReopenWhenEditor } from "./ReopenWhenEditor";
 import { AttachmentsPanel, SpecPanel } from "./TaskExtras";
 import {
@@ -335,6 +337,9 @@ export function TaskDefinition({
 					onOpenChange={setAnswering}
 				/>
 			) : null}
+
+			<ApprovalHint project={project} taskId={taskId} status={task.status} />
+			<HeldChecksPanel project={project} taskId={taskId} type={task.type} />
 
 			{task.status === "draft" ? (
 				<div

@@ -25,6 +25,7 @@ import { EnvTrustStore } from "../src/containment/dev-env-trust.ts";
 import { git } from "../src/git.ts";
 import { describeHeld } from "../src/inbox.ts";
 import { brainUnit } from "./support/brain-unit.ts";
+import { OWNER } from "./support/owner.ts";
 
 let base: string;
 let root: string;
@@ -177,6 +178,7 @@ describe("deciding the card through the brain's held actions", () => {
 		expect(
 			(
 				await u.runtime.actions.resolveHeld({
+					by: OWNER,
 					actionId: "env-1",
 					approve: true,
 				})
@@ -185,6 +187,7 @@ describe("deciding the card through the brain's held actions", () => {
 		answer = { ok: false, message: "the files changed" };
 		await insert("env-2");
 		const stale = await u.runtime.actions.resolveHeld({
+			by: OWNER,
 			actionId: "env-2",
 			approve: true,
 		});
@@ -194,6 +197,7 @@ describe("deciding the card through the brain's held actions", () => {
 		expect(
 			(
 				await u.runtime.actions.resolveHeld({
+					by: OWNER,
 					actionId: "env-3",
 					approve: false,
 				})
@@ -242,7 +246,11 @@ describe("answers the host cannot take are plain refusals, not crashes", () => {
 		const { HeldCardError } = await import("../src/brain-runtime/actions.ts");
 		const u = await brainUnit({});
 		const error = await u.runtime.actions
-			.resolveHeld({ actionId: "01M891VE4BKFYWVPE6548N9MZD", approve: true })
+			.resolveHeld({
+				by: OWNER,
+				actionId: "01M891VE4BKFYWVPE6548N9MZD",
+				approve: true,
+			})
 			.catch((e) => e);
 		expect(error).toBeInstanceOf(HeldCardError);
 		expect(error.code).toBe("missing");
@@ -273,7 +281,7 @@ describe("answers the host cannot take are plain refusals, not crashes", () => {
 			}),
 		);
 		const error = await u.runtime.actions
-			.resolveHeld({ actionId: "env-short", approve: true })
+			.resolveHeld({ by: OWNER, actionId: "env-short", approve: true })
 			.catch((e) => e);
 		expect(error).toBeInstanceOf(HeldCardError);
 		expect(error.code).toBe("invalid");
@@ -298,7 +306,7 @@ describe("answers the host cannot take are plain refusals, not crashes", () => {
 			}),
 		);
 		const error = await u.runtime.actions
-			.resolveHeld({ actionId: "merge-gone", approve: true })
+			.resolveHeld({ by: OWNER, actionId: "merge-gone", approve: true })
 			.catch((e) => e);
 		expect(error).toBeInstanceOf(HeldCardError);
 		expect(error.code).toBe("stale");
@@ -328,7 +336,7 @@ describe("answers the host cannot take are plain refusals, not crashes", () => {
 		const { HeldCardError } = await import("../src/brain-runtime/actions.ts");
 		const { PLAIN_SENTENCES } = await import("../src/lead/plain-errors.ts");
 		const error = await u.runtime.actions
-			.resolveHeld({ actionId: id, approve })
+			.resolveHeld({ by: OWNER, actionId: id, approve })
 			.then(
 				() => null,
 				(e) => e,
@@ -402,7 +410,7 @@ describe("answers the host cannot take are plain refusals, not crashes", () => {
 					row("env-why", ENV_ALLOW_TOOL, { ...envArgs(goodCommit), ...over }),
 				);
 			const e = await u.runtime.actions
-				.resolveHeld({ actionId: "env-why", approve: true })
+				.resolveHeld({ by: OWNER, actionId: "env-why", approve: true })
 				.then(
 					() => null,
 					(x) => x as { code: string; message: string },
@@ -516,6 +524,7 @@ describe("answers the host cannot take are plain refusals, not crashes", () => {
 				.insert(brainActions)
 				.values(row("env-no", ENV_ALLOW_TOOL, envArgs(commit)));
 			const out = await u.runtime.actions.resolveHeld({
+				by: OWNER,
 				actionId: "env-no",
 				approve: false,
 			});
@@ -544,7 +553,11 @@ describe("answers the host cannot take are plain refusals, not crashes", () => {
 					.insert(brainActions)
 					.values(row("env-race", ENV_ALLOW_TOOL, envArgs(goodCommit)));
 				const answer = (approve: boolean) =>
-					u.runtime.actions.resolveHeld({ actionId: "env-race", approve });
+					u.runtime.actions.resolveHeld({
+						by: OWNER,
+						actionId: "env-race",
+						approve,
+					});
 				const outs = await Promise.all([answer(first), answer(!first)]);
 				const [after] = await u.handle.db
 					.select()
@@ -579,6 +592,7 @@ describe("answers the host cannot take are plain refusals, not crashes", () => {
 		await Promise.all(
 			["slow", "quick"].map((p) =>
 				u.runtime.actions.resolveHeld({
+					by: OWNER,
 					actionId: `env-${p}`,
 					approve: false,
 				}),
@@ -593,6 +607,7 @@ describe("answers the host cannot take are plain refusals, not crashes", () => {
 			.insert(brainActions)
 			.values(row("env-yes", ENV_ALLOW_TOOL, envArgs(goodCommit)));
 		const out = await u.runtime.actions.resolveHeld({
+			by: OWNER,
 			actionId: "env-yes",
 			approve: false,
 		});
@@ -612,6 +627,7 @@ describe("answers the host cannot take are plain refusals, not crashes", () => {
 			}),
 		);
 		const out = await u.runtime.actions.resolveHeld({
+			by: OWNER,
 			actionId: "merge-lost",
 			approve: false,
 		});

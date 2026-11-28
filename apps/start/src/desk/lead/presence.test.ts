@@ -2,13 +2,16 @@ import { describe, expect, test } from "bun:test";
 import { FACE_STATES } from "../motion/faces";
 import { type PresenceInput, presenceOf } from "./presence";
 
-const brain = (over: Partial<NonNullable<PresenceInput["brain"]>> = {}) => ({
+const brain = (
+	over: Partial<NonNullable<PresenceInput["brain"]>> = {},
+): NonNullable<PresenceInput["brain"]> => ({
 	enabled: true,
 	state: "idle" as const,
 	generation: 1,
 	liveTurnRunId: null,
 	failures: 0,
 	error: null,
+	holds: [],
 	...over,
 });
 
@@ -206,6 +209,22 @@ describe("presenceOf: the first match wins", () => {
 		expect(p.mood).toBe("offline");
 		expect(p.face).toBe("offline");
 		expect(p.waiting).toBe(true);
+	});
+
+	test("a spending pause is waited for out loud, even by a lead it put on hold, and never called a question", () => {
+		for (const over of [
+			{},
+			{ brain: brain({ state: "paused" }) },
+			{ liveRuns: 2 },
+			{ chatPending: 1 },
+		]) {
+			const p = presenceOf(w({ actItems: 3, spendPause: true, ...over }));
+			expect(p.face).toBe("waiting");
+			expect(p.words).toBe("waiting for you at a spending limit");
+		}
+		expect(
+			presenceOf(w({ actItems: 1, spendPause: true, stuckItem: true })).face,
+		).toBe("stuck");
 	});
 
 	test("reconnecting is not offline: the last known mood stays", () => {

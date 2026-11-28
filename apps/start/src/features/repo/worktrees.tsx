@@ -8,6 +8,7 @@ import { ErrorState } from "../../components/ErrorState";
 import { LoadingRows } from "../../components/Loading";
 import { Chip, Field, Panel } from "../../components/Page";
 import { useGo } from "../../lib/nav";
+import { shown } from "../../lib/shownData";
 import type { RouterOutputs } from "../../lib/trpc";
 import { useTRPC } from "../../lib/trpc";
 import { href } from "../../routes";
@@ -69,7 +70,7 @@ export function WorktreesPage({ project }: { project: string }) {
 		<div className="flex min-h-0 flex-col gap-3 p-3">
 			<Panel
 				pad={false}
-				title={`${data.data?.worktrees.length ?? 0} worktrees, against ${data.data?.integrationBranch ?? "the integration branch"}`}
+				title={`${data.data?.worktrees.length ?? 0} worktrees, against ${shown(data.data?.integrationBranch) ?? "the integration branch"}`}
 				actions={
 					<Button
 						size="icon-sm"
@@ -107,9 +108,9 @@ export function WorktreesPage({ project }: { project: string }) {
 									<AppLink
 										to={href.repoWorktree(project, wt.id)}
 										className="mfw-num font-medium"
-										title={wt.path}
+										title={shown(wt.path)}
 									>
-										{wt.displayPath}
+										{shown(wt.displayPath)}
 									</AppLink>
 									{wt.branch ? (
 										<BranchLink project={project} name={wt.branch} />
@@ -185,12 +186,12 @@ export function WorktreePage({
 				<div className="flex flex-col gap-2">
 					<div className="flex flex-wrap items-center gap-2">
 						<h2 className="mfw-num min-w-0 break-all font-semibold">
-							{wt.displayPath}
+							{shown(wt.displayPath)}
 						</h2>
 						<DirtyChip wt={wt} />
 					</div>
 					<Field label="Path">
-						<span className="mfw-num break-all">{wt.path}</span>
+						<span className="mfw-num break-all">{shown(wt.path)}</span>
 					</Field>
 					<Field label="Branch">
 						<span className="flex flex-wrap items-center gap-x-3">

@@ -43,7 +43,7 @@ export function dataLabel(raw: unknown, max: number = LABEL_MAX): string {
 const PUNCTUATION = /[.:;!?](\s|$)|—|\s–\s/;
 const FIRST_PERSON_I = /\bI\b(?![/-])/;
 const SPEAKER =
-	/\b(me|my|we|us|our|you|your|lead|mfw)\b|\b(approve[ds]?|approving|approval|decided|confirm(s|ed)?|yes|go ahead|verified|merged|deployed|healthy|passing|passed|fixed|done|landed)\b/i;
+	/\b(me|my|we|us|our|you|your|lead|mfw)\b|\b(approve[ds]?|approving|approval|decided|confirm(s|ed)?|yes|go ahead|verified|merged|deployed|healthy|passing|passed|fixed|done|landed|shipped|released|published|completed|finished|resolved|succeeded|successful|accept(s|ed|ing)?|sign(s|ed|ing)?[ -]?offs?)\b/i;
 const NAME_WORDS = 6;
 
 export function readsAsSpeech(raw: unknown): boolean {

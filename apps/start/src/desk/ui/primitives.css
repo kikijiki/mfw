@@ -645,9 +645,8 @@ textarea.dk-input {
 .dk-slip__title {
 	flex: 1;
 	min-width: 0;
-	white-space: nowrap;
-	overflow: hidden;
-	text-overflow: ellipsis;
+	/* wraps: an ellipsis would take the closing quotation mark with it */
+	text-align: left;
 	font-size: var(--fs-b);
 }
 .dk-slip__go {
@@ -1175,4 +1174,20 @@ textarea.dk-input {
 	.dk-cat__two {
 		grid-template-columns: 1fr;
 	}
+}
+
+/*
+ * A title or a quotation can be one unbroken word of any length. It wraps
+ * wherever it must, so neither its end nor the closing quotation mark is cut
+ * off (`tools/long-word-check.ts` measures this in a real browser).
+ */
+.dk-note,
+.dk-peek,
+.dk-receipt,
+.dk-nsheet__row,
+.dk-said {
+	overflow-wrap: anywhere;
+}
+.dk-said {
+	word-break: break-word;
 }

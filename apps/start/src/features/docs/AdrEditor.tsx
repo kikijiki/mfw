@@ -20,6 +20,7 @@ import { Mono } from "../../components/Cost";
 import { ErrorState } from "../../components/ErrorState";
 import { Chip, Panel } from "../../components/Page";
 import { useGo } from "../../lib/nav";
+import { shown } from "../../lib/shownData";
 import { useAllTasks } from "../../lib/tasks";
 import { useToast } from "../../lib/toast";
 import type { RouterOutputs, TRPCError } from "../../lib/trpc";
@@ -370,8 +371,8 @@ export function AdrEditor({
 						<div className="flex flex-col gap-3">
 							{selected.error ? (
 								<p style={{ color: "var(--mfw-warn)" }}>
-									{selected.fileName} could not be parsed ({selected.error}).
-									Fix the file in your editor.
+									{shown(selected.fileName)} could not be parsed (
+									{selected.error}). Fix the file in your editor.
 								</p>
 							) : null}
 							{!editable && !selected.error ? (

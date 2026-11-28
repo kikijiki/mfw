@@ -198,6 +198,7 @@ export const systemRouter = createTRPCRouter({
 				);
 				digests.push(
 					buildDigest(svc.name, since, events, (id) => board.get(id), {
+						branch: svc.integrationBranch,
 						now: Date.now(),
 					}),
 				);
@@ -313,6 +314,10 @@ export const systemRouter = createTRPCRouter({
 				}
 			}
 			const svc = await ctx.orchestrator.attach({ ...attach, name });
+			// Adding a project is the owner standing behind the checks it starts
+			// with: the baseline an automatic approval is judged against.
+			if (ctx.principal?.kind === "owner")
+				await svc.mergeQueue.ownerAcceptsProjectChecks();
 			return {
 				name: svc.name,
 				root: svc.root,

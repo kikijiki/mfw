@@ -1,3 +1,4 @@
+import { sanitizeLabel } from "@mfw/daemon/lead/quote-data";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { FileDiff, MessageSquare, Play, Trash2 } from "lucide-react";
 import { useMemo, useState } from "react";
@@ -8,6 +9,7 @@ import { AppLink } from "../../components/AppLink";
 import { ConfirmDialog } from "../../components/ConfirmDialog";
 import { ErrorState } from "../../components/ErrorState";
 import { LoadingRows } from "../../components/Loading";
+import { OverBudgetConfirm } from "../../components/OverBudgetConfirm";
 import { Chip, Page, PageHeader } from "../../components/Page";
 import { RelativeTime } from "../../components/RelativeTime";
 import { StatusPill, type TaskStatus } from "../../components/StatusPill";
@@ -20,6 +22,7 @@ import { href } from "../../routes";
 import { MessageBrain } from "../inspector/MessageBrain";
 import { TaskStory } from "../inspector/TaskStory";
 import { ReviewPage } from "../review/ReviewPage";
+import { ReviewTitle } from "../review/ReviewTitle";
 import { TaskDefinition } from "./TaskDefinition";
 
 export { executionTargetOptions } from "./TaskDefinition";
@@ -101,7 +104,7 @@ export function TaskPage({
 
 	const start = useMutation(
 		trpc.runs.startTask.mutationOptions({
-			meta: { label: "Run task" },
+			meta: { label: "Run task", asksOverBudget: true },
 			onSuccess: (run) => {
 				toast({ tone: "success", title: "Run started" });
 				go(href.run(project, run.runId));
@@ -183,8 +186,12 @@ export function TaskPage({
 				title={
 					<span className="flex min-w-0 items-center gap-2">
 						<StatusPill kind="task" value={task.status} />
-						<TipSpan className="min-w-0 truncate" tip={task.title} clipped>
-							{task.title}
+						<TipSpan
+							className="min-w-0 truncate"
+							tip={sanitizeLabel(task.title)}
+							clipped
+						>
+							<ReviewTitle title={task.title} />
 						</TipSpan>
 					</span>
 				}
@@ -307,6 +314,8 @@ export function TaskPage({
 					onSent={() => setMessaging(false)}
 				/>
 			) : null}
+
+			<OverBudgetConfirm start={start} />
 
 			<ConfirmDialog
 				open={confirmingDelete}

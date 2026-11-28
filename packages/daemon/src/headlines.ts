@@ -5,6 +5,7 @@ import type { ReviewDebt } from "./act-budget.ts";
 import type { ClaimClass } from "./claims.ts";
 import type { InboxItem } from "./inbox.ts";
 import { isWaiting } from "./lead/note-order.ts";
+import { branchPhrase } from "./lead/plain-errors.ts";
 import { startOfLocalDay } from "./project-summary.ts";
 
 /**
@@ -13,7 +14,7 @@ import { startOfLocalDay } from "./project-summary.ts";
  * ledger). No model writes it and nothing in it is interpreted, so every
  * number is a count or a ratio a person can follow to its list.
  *
- * Example: "Landed 7, needs you 1; main green; spend 62%".
+ * Example: "Landed 7, needs you 1; “trunk” green; spend 62%".
  */
 
 /** Where a headline number leads. The client maps each to a route. */
@@ -50,6 +51,8 @@ export interface HeadlineAttention {
 
 export interface HeadlineInputs {
 	project: string;
+	/** The branch the project's work lands on. */
+	branch?: string;
 	landedToday: number;
 	inboxItems: readonly Pick<InboxItem, "kind" | "attention" | "deferred">[];
 	/** The budgets in force, as `BudgetService.list()` returns them. */
@@ -102,7 +105,7 @@ export function buildHeadline(input: HeadlineInputs): Headline {
 		},
 		{
 			key: "main",
-			text: mainRed ? "main red" : "main green",
+			text: `${branchPhrase(input.branch)} ${mainRed ? "red" : "green"}`,
 			link: "main",
 			// "green" is only the absence of a red record, not a passing sweep.
 			claimClass: mainRed ? "host-observed" : "inference",
@@ -139,7 +142,7 @@ export function buildHeadline(input: HeadlineInputs): Headline {
 			claimClass: "inference",
 		});
 	}
-	// "Landed 7, needs you 1; main green; spend 62%"
+	// "Landed 7, needs you 1; “trunk” green; spend 62%"
 	const text = [
 		`${parts[0]?.text}, ${parts[1]?.text}`,
 		...parts.slice(2).map((p) => p.text),
@@ -159,6 +162,7 @@ export function buildHeadline(input: HeadlineInputs): Headline {
 /** The slice of `ProjectServices` the collector reads (so a test can fake it). */
 export interface HeadlineSource {
 	name: string;
+	integrationBranch?: string;
 	inbox: {
 		list(): Promise<
 			readonly Pick<InboxItem, "kind" | "attention" | "deferred">[]
@@ -182,6 +186,7 @@ export async function collectHeadline(
 	]);
 	return buildHeadline({
 		project: src.name,
+		...(src.integrationBranch ? { branch: src.integrationBranch } : {}),
 		landedToday: landed,
 		inboxItems: inbox,
 		budgets,

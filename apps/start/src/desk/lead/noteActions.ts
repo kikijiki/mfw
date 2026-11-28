@@ -47,7 +47,13 @@ export function screenOfNote(item: InboxItem): Screen {
 		case "auth_hold":
 		case "budget":
 		case "push_refused":
+		// Accepting the project's checks is done where they are set.
+		case "project_checks":
+		case "new_check_failing":
+		case "default_check":
 			return { kind: "desk-settings" };
+		case "unreadable_card":
+			return { kind: "plan" };
 		case "brain_stuck":
 		case "brain_breaker":
 		case "brain_notice":
@@ -277,7 +283,12 @@ export type NoteResult =
 export interface AnswerInput {
 	/** The text of an `answer` option: what the owner wrote or picked. */
 	text?: string;
+	/** `raise_cap`: how much to add, in the budget's unit. */
+	amount?: number;
 }
+
+/** What the owner reads for a raise with no usable amount. */
+const NO_AMOUNT = "Write how much to add: a number above zero.";
 
 /** What the owner reads once a set-aside note is waiting again. */
 export const BROUGHT_BACK = "Brought back. It is waiting for you again.";
@@ -315,6 +326,7 @@ export function useNoteActions(): NoteActions {
 		void queryClient.invalidateQueries(trpc.clarify.open.queryFilter());
 		void queryClient.invalidateQueries(trpc.runs.active.queryFilter());
 		void queryClient.invalidateQueries(trpc.brain.states.queryFilter());
+		void queryClient.invalidateQueries(trpc.lead.spend.queryFilter());
 	}, [queryClient, trpc]);
 
 	const resolve = useMutation(
@@ -340,6 +352,9 @@ export function useNoteActions(): NoteActions {
 	);
 	const resetCircuit = useMutation(
 		trpc.brain.resetCircuit.mutationOptions({ meta: NO_TOAST }),
+	);
+	const resolvePause = useMutation(
+		trpc.budgets.resolvePause.mutationOptions({ meta: NO_TOAST }),
 	);
 	const dismiss = useMutation(
 		trpc.inbox.dismiss.mutationOptions({ meta: NO_TOAST }),
@@ -424,6 +439,36 @@ export function useNoteActions(): NoteActions {
 				case "reset_circuit":
 					await resetCircuit.mutateAsync({ project });
 					return done();
+				case "raise_cap":
+				case "continue_once":
+				case "stop_run": {
+					const amount = input?.amount;
+					if (
+						option.id === "raise_cap" &&
+						!(
+							typeof amount === "number" &&
+							Number.isFinite(amount) &&
+							amount > 0
+						)
+					)
+						return { kind: "error", message: NO_AMOUNT };
+					const r = await resolvePause.mutateAsync({
+						project,
+						pauseId: item.id,
+						action:
+							option.id === "raise_cap"
+								? "raise"
+								: option.id === "stop_run"
+									? "stop"
+									: "continue_once",
+						...(option.id === "raise_cap" && amount !== undefined
+							? { amount }
+							: {}),
+					});
+					return r.alreadyResolved
+						? { kind: "receipt", text: "Already answered.", tone: "already" }
+						: done();
+				}
 				case "dismiss":
 				// "Not now" is the same call: the daemon sets an answerable note aside instead of hiding it.
 				case "later":
@@ -440,6 +485,7 @@ export function useNoteActions(): NoteActions {
 			sendToReady,
 			resetBreaker,
 			resetCircuit,
+			resolvePause,
 			dismiss,
 		],
 	);

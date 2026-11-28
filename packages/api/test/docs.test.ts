@@ -48,7 +48,9 @@ async function fixture() {
 		boardDir: root,
 		docs,
 		engine: {
-			startImport: async (o: unknown) => {
+			startImport: async (o: { beforePrompt?: () => Promise<void> }) => {
+				// The real engine runs it once the start is allowed.
+				await o.beforePrompt?.();
 				started.push(o);
 				return { runId: "run-1" };
 			},

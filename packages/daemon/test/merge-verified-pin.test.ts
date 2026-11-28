@@ -5,12 +5,20 @@ import { join } from "node:path";
 import { openProjectDb, type ProjectDbHandle } from "@mfw/db/client";
 import { EventBus } from "@mfw/db/eventlog";
 import { ulid } from "@mfw/db/ids";
-import { mergeJobs, runs } from "@mfw/db/schema";
+import { engineKv, mergeJobs, runs } from "@mfw/db/schema";
 import { eq } from "drizzle-orm";
 import { git, gitOk } from "../src/git.ts";
 import { silentLogger } from "../src/log.ts";
+import { cancelSentence, mergeApprovalKey } from "../src/merge-approval.ts";
 import { MergeQueue, type MergeQueueDeps } from "../src/merge-queue.ts";
+import { planHash } from "../src/run-checks.ts";
 import { MFW_EXCLUDE } from "./fixtures/board.ts";
+import {
+	acceptNoProjectChecks,
+	claimedByTheMergingRun,
+	ONE_CHECK,
+	projectChecksWhile,
+} from "./fixtures/merge-approval.ts";
 
 type Reverify = MergeQueueDeps["reverify"];
 
@@ -25,12 +33,15 @@ interface Pin {
 	setHasChecks(value: boolean): void;
 	run(name: string, file: string, content: string): Promise<string>;
 	verify(runId: string, name: string): Promise<string>;
-	enqueue(runId: string, name: string): Promise<void>;
+	enqueue(runId: string, name: string): Promise<unknown>;
 	commit(name: string, file: string, content: string): Promise<string>;
 	job(runId: string): Promise<typeof mergeJobs.$inferSelect>;
 	main(): Promise<string>;
 	tip(name: string): Promise<string>;
 }
+
+/** What an owner approving with nothing to run was shown. */
+const NOTHING_SHOWN = planHash({ plan: null, prefix: null }, []);
 
 const open: Pin[] = [];
 
@@ -44,6 +55,7 @@ async function pin(): Promise<Pin> {
 	await git(["commit", "-q", "-m", "init"], root);
 	await writeFile(join(root, ".git/info/exclude"), MFW_EXCLUDE);
 	const handle = await openProjectDb(join(root, ".mfw"));
+	await acceptNoProjectChecks(handle);
 	const merged: string[] = [];
 	const reverified: string[] = [];
 	let reverifyImpl: Reverify = async () => ({ passed: true });
@@ -51,17 +63,20 @@ async function pin(): Promise<Pin> {
 	const reclaimed: string[] = [];
 	const queue = new MergeQueue({
 		handle,
+		approvalTask: claimedByTheMergingRun(handle, () =>
+			hasChecks ? ONE_CHECK : { plan: null, prefix: null },
+		),
+		checkPolicy: projectChecksWhile(() => hasChecks),
 		bus: new EventBus(),
 		projectRoot: root,
 		log: silentLogger(),
-		reverify: (job, base, tip) => {
+		reverify: (job, base, tip, checks) => {
 			reverified.push(tip);
-			return reverifyImpl(job, base, tip);
+			return reverifyImpl(job, base, tip, checks);
 		},
 		onMerged: async (_job, sha) => {
 			merged.push(sha);
 		},
-		hasChecks: async () => hasChecks,
 		reclaimTask: async (job) => {
 			reclaimed.push(job.runId);
 		},
@@ -120,6 +135,13 @@ async function pin(): Promise<Pin> {
 				branch: name,
 				targetBranch: "main",
 				requireVerified: true,
+				// With nothing to run, only a person lets work land.
+				...(hasChecks
+					? {}
+					: {
+							ownerApproved: "review" as const,
+							seenChecks: NOTHING_SHOWN,
+						}),
 			}),
 		commit,
 		job: async (runId) => {
@@ -291,10 +313,52 @@ describe("the merge queue lands only the verified commit", () => {
 			enqueuedAt: new Date(),
 			updatedAt: new Date(),
 		});
+		await p.handle.db.insert(engineKv).values({
+			key: mergeApprovalKey(runId),
+			value: {
+				by: "auto",
+				// Past the rule for unattended landings: the pin is what is tried.
+				ownerReviewed: true,
+				runId,
+				commit: null,
+				verified: false,
+				at: 0,
+				card: null,
+				substance: null,
+				checks: ONE_CHECK,
+				policies: [],
+			},
+			updatedAt: new Date(),
+		});
 
 		expect(await p.queue.tick()).toBe("parked");
 		expect(await p.main()).toBe(before);
 		expect((await p.job(runId)).error).toContain("no verified commit");
+	});
+
+	test("a job with no record of its checks never lands", async () => {
+		const p = await pin();
+		const before = await p.main();
+		const runId = await p.run("mfw/a", "a.txt", "a\n");
+		await p.verify(runId, "mfw/a");
+		await p.enqueue(runId, "mfw/a");
+		// The record as it was before mfw kept the checks.
+		const key = mergeApprovalKey(runId);
+		const [row] = await p.handle.db
+			.select()
+			.from(engineKv)
+			.where(eq(engineKv.key, key));
+		const { checks: _, ...old } = row?.value as Record<string, unknown>;
+		await p.handle.db
+			.update(engineKv)
+			.set({ value: old })
+			.where(eq(engineKv.key, key));
+
+		expect(await p.queue.tick()).toBe("cancelled");
+		expect(await p.main()).toBe(before);
+		expect((await p.job(runId)).error).toBe(
+			cancelSentence("checks_unrecorded"),
+		);
 	});
 
 	test("a run that must be verified cannot be queued without a recorded commit", async () => {
@@ -327,14 +391,16 @@ describe("the merge queue lands only the verified commit", () => {
 		const p = await pin();
 		const before = await p.main();
 		const runId = await p.run("mfw/a", "a.txt", "a\n");
+		p.setHasChecks(false);
 		await p.queue.enqueue({
 			runId,
 			taskId: "T-1",
 			branch: "mfw/a",
 			targetBranch: "main",
+			ownerApproved: "review",
+			seenChecks: NOTHING_SHOWN,
 		});
 		await p.commit("mfw/a", "evil.txt", "unverified\n");
-		p.setHasChecks(false);
 		expect(await p.queue.tick()).toBe("parked");
 		expect((await p.job(runId)).error).toContain(MOVED);
 		const { id } = await p.job(runId);
@@ -356,17 +422,19 @@ describe("the merge queue lands only the verified commit", () => {
 		expect(await p.main()).toBe(before);
 	});
 
-	test("if the checks cannot be read, the retry of a moved tip is refused", async () => {
+	test("checks the task asks for only after the approval do not make a moved tip retryable", async () => {
 		const p = await pin();
 		const runId = await p.run("mfw/a", "a.txt", "a\n");
 		await p.verify(runId, "mfw/a");
+		p.setHasChecks(false);
 		await p.enqueue(runId, "mfw/a");
 		await p.commit("mfw/a", "evil.txt", "unverified\n");
 		expect(await p.queue.tick()).toBe("parked");
-		p.setHasChecks(false);
+		p.setHasChecks(true);
 		const { id } = await p.job(runId);
 		await expect(p.queue.retry(id)).rejects.toThrow(MOVED);
 		expect((await p.job(runId)).state).toBe("parked");
+		expect(p.reverified).toEqual([]);
 	});
 
 	test("an operator's retry of a moved tip with checks re-verifies that tip, then lands", async () => {

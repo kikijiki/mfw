@@ -96,6 +96,7 @@ async function ready(
 				usage: () => budget?.usage(),
 			} as unknown as ChatBudget,
 			inbox: async () => inbox,
+			integrationBranch: "trunk",
 		},
 	});
 	budget = new ChatBudget(
@@ -432,7 +433,7 @@ describe("fallback answerer", () => {
 	test("today counts what landed", async () => {
 		await ready([], { model: false });
 		await ask("what did you do today");
-		expect((await lastAnswer()).text).toContain("0 merges landed");
+		expect((await lastAnswer()).text).toContain("0 merges onto “trunk”");
 	});
 
 	test("says plainly when it cannot answer", async () => {
@@ -806,12 +807,18 @@ describe("crash recovery", () => {
 
 	test("shutdown mid-turn leaves the question for recovery", async () => {
 		const { model } = await ready();
+		let called: () => void = () => {};
+		const inTheModel = new Promise<void>((r) => {
+			called = r;
+		});
 		model.client.complete = (_p, o) =>
 			new Promise((_res, rej) => {
 				o.signal?.addEventListener("abort", () => rej(new Error("aborted")));
+				called();
 			});
 		await u.runtime.chat.ask({ text: "is it fine", key: "shutdown-key" });
-		await Bun.sleep(5);
+		// Mid-turn means the model has the question; how soon is not promised.
+		await inTheModel;
 		await u.runtime.chat.stop();
 		expect(await u.runtime.chat.thread.open()).toHaveLength(1);
 		const usage = await new ChatBudget(
@@ -1095,11 +1102,16 @@ describe("pointing (chat about a node, and phrase links in the answer)", () => {
 			]).client.complete;
 			await ask("what should I look at");
 			const a = await lastAnswer();
-			// "Retry queue" is an everyday title: the model's own "the retry queue" stays its words, with its link.
-			expect(a.text).toBe("Look at the retry queue first.");
+			// "Retry queue" is a two-word title: in any capitals it is the card's words, framed as data, and the link goes with them.
+			expect(a.text).toBe("Look at the “retry queue” first.");
 			expect(composeAnswer(a.spans ?? [])).toBe(a.text);
 			expect(a.spans?.filter((s) => s.ref)).toEqual([
-				{ text: "the retry queue", claim: "inference", ref: `task:${t.id}` },
+				{
+					text: "retry queue",
+					claim: "inference",
+					ref: `task:${t.id}`,
+					data: true,
+				},
 			]);
 			expect(a.spans?.every((s) => s.claim === "inference")).toBe(true);
 		});

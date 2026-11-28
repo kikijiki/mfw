@@ -16,6 +16,7 @@ import {
 
 const none = { count: 0, first: null, overnight: false, anchored: false };
 const quietFacts: NarrationFacts = {
+	branch: "trunk",
 	mainRed: false,
 	authHold: null,
 	egressBudget: false,
@@ -55,6 +56,36 @@ const landedOne = (title: string, over = {}) => ({
 	overnight: false,
 	anchored: false,
 	...over,
+});
+
+describe("a spending pause is not a small thing", () => {
+	const pause = { ...note, title: "paused at a spending limit", pause: true };
+
+	test("it has its own sentence, first, and never 'whenever you have a minute'", () => {
+		const { narration, meeting } = run({
+			note: pause,
+			needsYou: 21,
+			folded: 20,
+			working: 2,
+			areas: [{ name: null, count: 2 }],
+		});
+		expect(text(narration)).toStartWith(
+			"A spending limit is holding work until you answer, and 20 more can wait.",
+		);
+		expect(text(narration)).not.toContain("small thing");
+		expect(text(narration)).not.toContain("whenever");
+		expect(narration.tone).toBe("attention");
+		expect(text(meeting)).toStartWith("A spending limit is holding work;");
+		expect(text(meeting)).not.toContain("when you're free");
+		expect(strongWordCount(text(narration))).toBe(0);
+	});
+
+	test("a lead on hold still names the pause first", () => {
+		const { narration } = run({ note: pause, needsYou: 1, paused: true });
+		expect(text(narration)).toStartWith(
+			"A spending limit is holding work until you answer.",
+		);
+	});
 });
 
 describe("narration templates", () => {
@@ -224,7 +255,7 @@ describe("overrides come first and cannot be softened", () => {
 		{
 			kind: "main_red",
 			over: { mainRed: true },
-			first: "Main is red, so merges are on hold.",
+			first: "“trunk” is red, so merges are on hold.",
 		},
 		{
 			kind: "auth_hold",
@@ -277,7 +308,7 @@ describe("overrides come first and cannot be softened", () => {
 		const f = facts({ breaker: true, mainRed: true, authHold: "codex-cli" });
 		expect(overridesOf(f)).toEqual(["main_red", "auth_hold", "brain_breaker"]);
 		expect(text(buildNarration(f, HostEvidence.empty()).narration)).toStartWith(
-			"Main is red",
+			"“trunk” is red",
 		);
 	});
 
@@ -288,7 +319,9 @@ describe("overrides come first and cannot be softened", () => {
 			needsYou: 1,
 			note: { ...note, title: "x", ref: null, critical: true },
 		});
-		expect(text(narration)).toStartWith("Main is red, so merges are on hold.");
+		expect(text(narration)).toStartWith(
+			"“trunk” is red, so merges are on hold.",
+		);
 	});
 
 	test("the note an override already states is not said twice", () => {
@@ -316,7 +349,7 @@ describe("overrides come first and cannot be softened", () => {
 	test("an unresolved failure is named beside an override, in the meeting line too", () => {
 		const { meeting } = run({ mainRed: true, failedSince: 2 });
 		expect(text(meeting)).toBe(
-			"Main is red, so merges are on hold. Two runs failed in the last day.",
+			"“trunk” is red, so merges are on hold. Two runs failed in the last day.",
 		);
 	});
 });
@@ -492,8 +525,19 @@ describe("claim classes come from the template, never from text", () => {
 	test("the template's own words never carry a strong word or an emoji", () => {
 		for (const f of FIXTURES) {
 			const { narration, meeting } = run(f);
-			expect(strongWordCount(text(narration))).toBe(0);
-			expect(strongWordCount(text(meeting))).toBe(0);
+			// "landed" is the one reserved word of the template, vouched from merge
+			// records; "ready" in "ready when …" states nothing about any work.
+			const own = (n: Narration) =>
+				text(n)
+					// The note's title is data, quoted; it is not the template's.
+					.replace(`“${note.title}”`, "")
+					.replace(/\blanded\b/gi, "")
+					.replace("ready when", "");
+			expect(strongWordCount(own(narration))).toBe(0);
+			if ((f.landed?.count ?? 0) === 0)
+				expect(text(narration)).not.toMatch(/\blanded\b/i);
+			expect(text(narration) + text(meeting)).not.toContain("no host record");
+			expect(strongWordCount(own(meeting))).toBe(0);
 			expect(emojiRe.test(text(narration))).toBe(false);
 		}
 	});

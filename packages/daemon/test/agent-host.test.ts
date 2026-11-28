@@ -9,12 +9,12 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-	AgentHost,
-	type AgentTmuxRunner,
-	type LaunchSpec,
-} from "../src/agent-host.ts";
+import type { AgentTmuxRunner } from "../src/agent-host.ts";
 import { SecretEnvironment } from "../src/execution-environment.ts";
+import {
+	PermittedAgentHost,
+	type UnpermittedSpec,
+} from "./support/launch-permit.ts";
 import { sandboxedLaunchLayout } from "./support/sandboxed-launch.ts";
 
 async function waitFor(
@@ -54,11 +54,11 @@ async function setup(
 	await mkdir(cwd, { recursive: true });
 	const driverScript = join(base, "driver.ts");
 	await writeFile(driverScript, DRIVER);
-	const host = new AgentHost();
+	const host = new PermittedAgentHost();
 	const runId = `t${Date.now().toString(36)}${Math.floor(Math.random() * 1e6).toString(36)}`;
 	const layout = await sandboxedLaunchLayout(base, runId);
 	const runDir = layout.runDir;
-	const spec: LaunchSpec = {
+	const spec: UnpermittedSpec = {
 		runId,
 		runDir,
 		cwd,
@@ -204,7 +204,7 @@ describe("AgentHost v2", () => {
 					signalCode: null,
 				};
 			};
-			const host = new AgentHost(undefined, {
+			const host = new PermittedAgentHost(undefined, {
 				tmuxRunner: runner,
 				secretCarrierRoot: carrierRoot,
 				secretHandoffTimeoutMs: 30,
@@ -238,7 +238,7 @@ describe("AgentHost v2", () => {
 			const fixture = await setup();
 			const carrierRoot = join(fixture.base, "secret-carriers");
 			await mkdir(carrierRoot);
-			const host = new AgentHost(undefined, {
+			const host = new PermittedAgentHost(undefined, {
 				secretCarrierRoot: carrierRoot,
 				secretHandoffWriter: async (handle, content) => {
 					const carrier = await handle.stat();

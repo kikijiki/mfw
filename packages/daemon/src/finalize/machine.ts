@@ -498,9 +498,12 @@ function nextTask(ctx: FinalizeCtx): Directive | Terminal {
 			const critic = ctx.critic;
 			const note =
 				review === "infra_failure"
-					? critic?.cause
-						? `review gate: ${critic.cause}`
-						: "review gate: no usable verdict"
+					? critic?.cause === "spending_limit"
+						? // `REVIEW_NOT_RUN_SPENDING` (this module imports types only).
+							"review not run: spending limit"
+						: critic?.cause
+							? `review gate: ${critic.cause}`
+							: "review gate: no usable verdict"
 					: review === "review_reject"
 						? "review verdict reject: the approach is wrong or faked"
 						: "review verdict fix: findings to address";

@@ -44,6 +44,32 @@ const FILES = [
 	// the stream's lifecycle: one of them writes sentences into the page by hand
 	"apps/start/src/lib/restore-guard.ts",
 	"apps/start/src/lib/live-lifecycle.ts",
+	// the merge lifecycle: what is said about an approval and its landing
+	"apps/start/src/features/review/DecisionBar.tsx",
+	"apps/start/src/features/review/ReviewTitle.tsx",
+	"packages/daemon/src/merge-approval.ts",
+	"packages/daemon/src/landing-gate.ts",
+	"packages/daemon/src/landing-checks.ts",
+	"packages/daemon/src/landing-verify.ts",
+	"packages/daemon/src/check-policy.ts",
+	"packages/daemon/src/task-substance.ts",
+	"packages/daemon/src/run-checks.ts",
+	"packages/daemon/src/checks-baseline.ts",
+	"packages/daemon/src/unreadable-card.ts",
+	"packages/daemon/src/isolated.ts",
+	"packages/api/src/invalid-input.ts",
+	"apps/start/src/features/review/CheckPlanPanel.tsx",
+	"apps/start/src/features/settings/ProjectChecksCard.tsx",
+	"packages/daemon/src/automatic-landing.ts",
+	"apps/start/src/features/tasks/ApprovalHint.tsx",
+	"apps/start/src/lib/live.ts",
+	"apps/start/src/lib/shownData.ts",
+	"packages/daemon/src/checks-on-main.ts",
+	"apps/start/src/features/settings/ChecksProtection.tsx",
+	// the confirm of a start past a spending limit, and what is said about holds
+	"apps/start/src/components/OverBudgetConfirm.tsx",
+	"apps/start/src/lib/over-budget.ts",
+	"apps/start/src/lib/holds.ts",
 ];
 
 const walk = (d: string): string[] =>
@@ -64,7 +90,19 @@ const ROOTS = /^(item|args|call|facts|row|note|quote|issue|input|raw)\b/;
 const NOT_TEXT =
 	/===|!==|\?\s|\.length|\bNumber\(|\bMath\.|\bnum\(|\bstrings\(|\bArray\./;
 const SAFE =
-	/^(quoteData|sanitizeData|quoteBlock|providerName|budgetName|deskName|plural|numberWord|amount|dollars|when|cap)\(/;
+	/^(h\.)?(quoteData|sanitizeData|quoteBlock|providerName|budgetName|deskName|plural|numberWord|amount|dollars|when|cap)\(/;
+/** A bare value or a field of one, the way a raw string is handed on. */
+const RAW_VALUE = /^[A-Za-z_][\w]*(\??\.[A-Za-z_]\w*)*$/;
+
+/** What a (possibly nested) ternary can evaluate to; none when it is no ternary. */
+function ternaryBranches(expr: string): string[] {
+	const at = expr.search(/\?(?![.?])/);
+	if (at < 0) return [];
+	return expr
+		.slice(at + 1)
+		.split(/\?(?![.?])|(?<!\?):/)
+		.map((part) => part.trim());
+}
 
 interface Hit {
 	file: string;
@@ -82,6 +120,23 @@ export function scanText(file: string, text: string): Hit[] {
 		const rhs = (m[2] ?? "").trim();
 		if (SAFE.test(rhs) || NOT_TEXT.test(rhs)) continue;
 		if (named(rhs) || ROOTS.test(rhs)) aliases.add(m[1] ?? "");
+	}
+	// A ternary is judged by what it can give, not by its condition: `const s =
+	// x ? null : p.key` hands the raw key on, however the condition reads.
+	for (const m of text.matchAll(
+		/\b(?:const|let)\s+([A-Za-z_]\w*)\s*(?::[^=;]+)?=\s*([^;{}`]{0,300}?);/g,
+	)) {
+		const branches = ternaryBranches(m[2] ?? "");
+		if (
+			branches.some(
+				(b) =>
+					RAW_VALUE.test(b) &&
+					// a count, not the text it counts
+					!/\.length$/.test(b) &&
+					(named(b) || ROOTS.test(b)),
+			)
+		)
+			aliases.add(m[1] ?? "");
 	}
 	const flagged = (expr: string): boolean => {
 		if (SAFE.test(expr)) return false;
@@ -104,6 +159,15 @@ export function scanText(file: string, text: string): Hit[] {
 			if (flagged(expr)) hits.push({ file, expr: `+ ${expr}` });
 		}
 	}
+	// A check's own words are called `value`, and often reach the screen
+	// through `.map().join()` with no template for the rules above to read.
+	for (const line of text.split("\n")) {
+		if (/^\s*(\/\/|\*|\/\*)/.test(line)) continue;
+		if (!/\b(l|line|c|check)\.value\b/.test(line)) continue;
+		if (/sanitizeData\(|quote\(|<Value value=\{line\.value\} \/>/.test(line))
+			continue;
+		hits.push({ file, expr: `value: ${line.trim()}` });
+	}
 	return hits;
 }
 
@@ -119,6 +183,51 @@ export function scan(): Hit[] {
 
 /** [file, expression, why it is safe]. The file is matched as a prefix, the expression exactly or by pattern. */
 const REVIEWED: [string, string | RegExp, string][] = [
+	[
+		"packages/daemon/src/landing-checks.ts",
+		"p.text",
+		"a command's own characters for the owner to read: plain ASCII, or a glyph with its code after it; callers quote and sanitise it in sentences",
+	],
+	[
+		"apps/start/src/desk/motion/AgentMark.tsx",
+		"who",
+		"the name (or harness word) its caller passes: NowRow passes agentNameOf and dataLabel, both through the shared sanitizer and the name quoted by `said`; the catalog passes fixed words",
+	],
+	[
+		"packages/daemon/src/merge-approval.ts",
+		"runId",
+		"a run id inside the engine_kv key of an approval record, never drawn",
+	],
+	[
+		"packages/daemon/src/landing-verify.ts",
+		"job.runId",
+		"a run id inside the label of a check's disposable clone: a directory name, never drawn",
+	],
+	[
+		"packages/daemon/src/checks-baseline.ts",
+		"taskId",
+		"a task id inside the engine_kv key of a task's check baseline, never drawn",
+	],
+	[
+		"packages/daemon/src/run-checks.ts",
+		"runId",
+		"a run id inside the engine_kv key of a run's check record, never drawn",
+	],
+	[
+		"packages/api/src/invalid-input.ts",
+		'parts.join("; ")',
+		"every part is sanitizeData() of a schema issue's field path and message",
+	],
+	[
+		"packages/daemon/src/checks-on-main.ts",
+		"taskId",
+		"a task id inside the engine_kv key of the checks a task's landing ran, never drawn",
+	],
+	[
+		"apps/start/src/lib/live.ts",
+		"taskId",
+		"a task id inside a key of the in-memory set of cards to read again, never drawn",
+	],
 	[
 		"packages/daemon/src/lead/since.ts",
 		"id",
@@ -183,8 +292,28 @@ const REVIEWED: [string, string | RegExp, string][] = [
 	],
 	[
 		"packages/daemon/src/lead/cards.ts",
-		/^target \?/,
-		"a boolean choosing a fixed phrase",
+		/^(branchPhrase\(item\.onBranch\)|capital\(branch\))$/,
+		"branchPhrase(): the branch sanitised, claim-guarded as repository data and set in quotation marks, or the host's own words",
+	],
+	[
+		"apps/start/src/features/review/DecisionBar.tsx",
+		"branchPhrase(job.target)",
+		"the same quoted branch phrase, from the merge job's own target",
+	],
+	[
+		"packages/daemon/src/brain-runtime/chat-fallback.ts",
+		"branchPhrase(s.integrationBranch)",
+		"the same quoted branch phrase",
+	],
+	[
+		"packages/daemon/src/lead/plain-errors.ts",
+		/^(name|branchPhrase\(targetBranch\))$/,
+		"`name` is quoteData()'s output, set in quotation marks; the other is the phrase built from it",
+	],
+	[
+		"packages/daemon/src/lead/since.ts",
+		'target ?? ""',
+		"part of the key that groups events into moments, never drawn",
 	],
 	[
 		"packages/daemon/src/lead/cards.ts",
@@ -270,6 +399,11 @@ const REVIEWED: [string, string | RegExp, string][] = [
 		"apps/start/src/desk/lead/DeskNote.tsx",
 		"title",
 		"card.title, already built from sanitised pieces, spoken once to assistive tech",
+	],
+	[
+		"apps/start/src/desk/lead/DeskNote.tsx",
+		"label",
+		"raiseLabel: the card option's own host literal ('Raise the limit'), followed by an amount that parsed as a positive finite number",
 	],
 	[
 		"apps/start/src/desk/shell/crumb.ts",
@@ -504,7 +638,7 @@ const REVIEWED: [string, string | RegExp, string][] = [
 	],
 	[
 		"packages/daemon/src/lead/task.ts",
-		/^(newestLive\.id|i\.verify\.runId|r\.id)$/,
+		/^(newestLive\.id|i\.verify\.runId|i\.cancelledLanding\.runId|r\.id)$/,
 		"run ids from the run table inside a `run:<id>` ref, which fact() drops unless NODE_REF accepts it",
 	],
 
@@ -516,7 +650,7 @@ const REVIEWED: [string, string | RegExp, string][] = [
 	],
 	[
 		"packages/daemon/src/lead/spend-source.ts",
-		/^(spendLedger\.taskId|r\.source|kind|r\.accountKey|p\.src\.name|id)$/,
+		/^(spendLedger\.(taskId|source)|r\.source|kind|r\.accountKey|p\.src\.name|id)$/,
 		"a SQL column reference, or a Map key made from ledger fields and a desk name joined with a NUL: grouping keys inside the reader, never drawn; buildSpend sanitises every label it sends",
 	],
 	[
@@ -532,7 +666,10 @@ describe("no unreviewed text interpolation in the lead's code", () => {
 		REVIEWED.find(
 			([file, expr]) =>
 				h.file.startsWith(file) &&
-				(typeof expr === "string" ? h.expr === expr : expr.test(h.expr)),
+				// A check's own words are never waved through by a pattern.
+				(typeof expr === "string"
+					? h.expr === expr
+					: !h.expr.startsWith("value: ") && expr.test(h.expr)),
 		);
 
 	test("every interpolation of a text-like value is reviewed", () => {
@@ -590,6 +727,30 @@ describe("the scan sees an alias, an unknown field, a join and a bare variable",
 		expect(hit(`const t = \`x ${D}{item.title}\`;`)).toBeGreaterThan(0);
 		expect(hit(`const t = "Task: " + item.title;`)).toBeGreaterThan(0);
 		expect(hit(`const t = \`x ${D}{facts.whatever}\`;`)).toBeGreaterThan(0);
+	});
+	/*
+	 * The pause note's two uses of the sanitizer, each taken out of the real
+	 * source: the scan must say so. (Its condition reads `===`, which once hid
+	 * the whole assignment.)
+	 */
+	test("the pause note's budget name without the sanitizer, as a ternary or not", () => {
+		const file = "packages/daemon/src/lead/spend-pause-card.ts";
+		const real = readFileSync(join(ROOT, file), "utf8");
+		const clean = scanText(file, real).map((h) => h.expr);
+		const raw = real.replace("h.budgetName(p.key)", "p.key");
+		expect(raw).not.toBe(real);
+		const added = scanText(file, raw)
+			.map((h) => h.expr)
+			.filter((e) => !clean.includes(e));
+		expect(added).toContain("named");
+		expect(
+			hit(
+				`const s = a === 1\n\t? null\n\t: item.title;\nconst t = \`x ${D}{s}\`;`,
+			),
+		).toBe(1);
+		expect(
+			hit(`const s = a === 1 ? "one" : "more";\nconst t = \`x ${D}{s}\`;`),
+		).toBe(0);
 	});
 	test("what it must let through", () => {
 		expect(hit(`const t = \`x ${D}{quoteData(args.x, 40)}\`;`)).toBe(0);

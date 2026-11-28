@@ -235,7 +235,9 @@ describe("the other live tools", () => {
 		expect(paused.status).toBe("applied");
 		const refused = await act("spawn", { taskId: id, role: "implement" });
 		expect(refused.rejection?.code).toBe("task_paused");
-		expect((await u.runtime.executor.holds())[id]?.by).toBe("pause");
+		expect((await u.runtime.executor.holds())[id]?.map((h) => h.by)).toEqual([
+			"pause",
+		]);
 
 		await act("resume", { taskIds: [id] });
 		expect(await u.runtime.executor.holds()).toEqual({});
@@ -265,7 +267,9 @@ describe("the other live tools", () => {
 			blocking: [id],
 		});
 		expect(n.status).toBe("applied");
-		expect((await u.runtime.executor.holds())[id]?.by).toBe("awaiting_human");
+		expect((await u.runtime.executor.holds())[id]?.map((h) => h.by)).toEqual([
+			"awaiting_human",
+		]);
 		const [d] = await u.handle.db
 			.select()
 			.from(decisions)

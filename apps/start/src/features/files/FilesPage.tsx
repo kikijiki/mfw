@@ -23,6 +23,7 @@ import { LoadingRows } from "../../components/Loading";
 import { Chip, Page, Panel } from "../../components/Page";
 import { RelativeTime } from "../../components/RelativeTime";
 import { useGo, useWideViewport } from "../../lib/nav";
+import { shown } from "../../lib/shownData";
 import type { RouterOutputs } from "../../lib/trpc";
 import { useTRPC } from "../../lib/trpc";
 import { href } from "../../routes";
@@ -380,7 +381,7 @@ function BaseControl({
 			<TipSpan className="flex shrink-0 items-center gap-1.5" tip={BASE_HELP}>
 				{icon}
 				<span className="mfw-num" style={{ fontSize: "var(--mfw-text-xs)" }}>
-					{branch ?? "project root"}
+					{shown(branch ?? "project root")}
 				</span>
 			</TipSpan>
 		);
@@ -405,12 +406,14 @@ function BaseControl({
 			>
 				{/* The root's branch is known only while the root is open (gitStatus answers per base). */}
 				<option value="">
-					{value == null && branch ? `${branch}: project root` : "project root"}
+					{value == null && branch
+						? `${shown(branch)}: project root`
+						: "project root"}
 				</option>
 				{bases.map((base) => (
 					<option key={base.runId} value={base.runId}>
 						{base.branch
-							? `${base.branch}: ${base.label} (${base.state})`
+							? `${shown(base.branch)}: ${base.label} (${base.state})`
 							: `${base.label} (${base.state})`}
 					</option>
 				))}
@@ -503,7 +506,7 @@ function Breadcrumbs({
 								{segment}
 							</span>
 						) : (
-							<AppLink to={linkTo({ path: upto })}>{segment}</AppLink>
+							<AppLink to={linkTo({ path: upto })}>{shown(segment)}</AppLink>
 						)}
 					</span>
 				);
@@ -582,7 +585,9 @@ function EntryRow({
 						entry.kind === "dir" ? "var(--mfw-accent)" : "var(--mfw-fg-faint)",
 				}}
 			/>
-			<span className="mfw-num min-w-0 flex-1 truncate">{entry.name}</span>
+			<span className="mfw-num min-w-0 flex-1 truncate">
+				{shown(entry.name)}
+			</span>
 			{inside ? (
 				<Chip
 					tone={inside.tone}
@@ -735,7 +740,9 @@ function FileViewer({
 			title={
 				<span className="flex items-center gap-2">
 					<StatusCell git={git} />
-					<span className="mfw-num truncate normal-case">{data.path}</span>
+					<span className="mfw-num truncate normal-case">
+						{shown(data.path)}
+					</span>
 				</span>
 			}
 			actions={

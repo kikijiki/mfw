@@ -93,8 +93,11 @@ export function classifyEvent(
 		case "budget.threshold":
 		case "budget.exhausted":
 		case "budget.restored":
+		case "budget.paused":
+		case "budget.pause_resolved":
 			return "capacity";
 		case "merge.parked":
+		case "merge.cancelled":
 		case "merge.abandoned":
 		case "main.red":
 		case "main.green":
@@ -132,6 +135,7 @@ export const WAKE_EVENT_TYPES = [
 	"task.status_changed",
 	"merge.completed",
 	"merge.parked",
+	"merge.cancelled",
 	"merge.abandoned",
 	"main.red",
 	"main.green",
@@ -143,6 +147,8 @@ export const WAKE_EVENT_TYPES = [
 	"budget.threshold",
 	"budget.exhausted",
 	"budget.restored",
+	"budget.paused",
+	"budget.pause_resolved",
 	"human.brain_message",
 	"brain.action",
 	"run.group_changed",

@@ -3,6 +3,7 @@ import { decisions } from "@mfw/db/schema";
 import { and, desc, eq, gte } from "drizzle-orm";
 import { classifyRunFailure } from "../failure-class.ts";
 import { countLanded } from "../headlines.ts";
+import { branchPhrase } from "../lead/plain-errors.ts";
 import { quoteData, sanitizeData } from "../lead/quote-data.ts";
 import { startOfLocalDay } from "../project-summary.ts";
 import type { RunRegistry, RunRow } from "../run-registry.ts";
@@ -51,6 +52,8 @@ export function wantsAction(question: string): boolean {
 }
 
 export interface FallbackSources {
+	/** The branch the project's work lands on. */
+	integrationBranch?: string;
 	handle: Pick<ProjectDbHandle, "db">;
 	registry: Pick<RunRegistry, "list">;
 	capacity: () => Promise<{
@@ -95,6 +98,8 @@ const WHY: Record<ChatFallbackReason, string> = {
 		"The brain's act breaker is open, so this comes straight from the records.",
 	over_budget:
 		"The chat budget is used up, so this comes straight from the records.",
+	spending_limit:
+		"A spending limit is reached, so no model was asked and this comes straight from the records.",
 	busy: "The brain is answering another question, so this comes straight from the records.",
 	failed:
 		"The brain could not answer, so this comes straight from the records.",
@@ -212,7 +217,13 @@ async function failed(s: FallbackSources): Promise<Body> {
 			bad.length === 0
 				? "No run failed in the last 24 hours."
 				: `${plural(bad.length, "run")} failed in the last 24 hours:`,
-			...shown.map((x) => runLine(x.r, `${x.c} (${x.r.state})`)),
+			...shown.map((x) =>
+				// The state `completed` is the agent's process ending, not a finished task.
+				runLine(
+					x.r,
+					`${x.c} (${x.r.state === "completed" ? "ended" : x.r.state})`,
+				),
+			),
 			...more(bad.length),
 			...note,
 		].join("\n"),
@@ -240,7 +251,8 @@ async function today(s: FallbackSources): Promise<Body> {
 	const shown = rows.slice(0, LIST);
 	return {
 		text: [
-			`Today: ${plural(landed, "merge")} landed, ${plural(rows.length, "brain decision")}.`,
+			// "merges", with no verb: the claim guard reads these lines too.
+			`Today: ${plural(landed, "merge")} onto ${branchPhrase(s.integrationBranch)}, ${plural(rows.length, "brain decision")}.`,
 			...shown.map(
 				(d) =>
 					`- decision ${d.id}: ${idText(String(d.action ?? d.kind))}${d.taskId ? ` on ${idText(d.taskId)}` : ""}`,

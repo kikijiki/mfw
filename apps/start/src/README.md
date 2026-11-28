@@ -455,7 +455,11 @@ and otherwise invalidate the narrowest filter that can have changed.
 | `run.finalize_step` | - | `runs.get`, `runs.steps` |
 | `verify.check` | - | `runs.get`, `runs.steps`, `tasks.get`, `node.story`, `flow.spans` (a failed check only) |
 | `merge.completed` | - | `flow.spans`, `tasks.list`, `tasks.get`, `node.story`, `runs.list`, `runs.get`, `inbox.list`, `system.health` |
+| `merge.cancelled` | - | `flow.spans`, `tasks.list`, `tasks.get`, `node.story`, `runs.list`, `runs.get`, `inbox.list`, `system.health` |
 | `merge.deferred` | - | `flow.spans`, `tasks.get`, `tasks.list`, `inbox.list`, `system.health` |
+| `merge.progress` | - | `review.bundle`, `review.activeMerges` |
+| `merge.parked` / `retried` / `abandoned` / `push_failed` / `moved_while_landing` / `board_reverted` / `unblock_started` | - | `flow.spans`, `tasks.get`, `tasks.list`, `node.story`, `inbox.list`, `system.health`, `review.bundle`, `review.activeMerges` |
+| `task.*` changes, `run.state_changed`, `brain.action`, `merge.completed` / `cancelled` / `deferred`, `main.red` / `main.green` | - | also `review.bundle` and `review.activeMerges` (what the review screen still offers) |
 | `main.red` / `main.green` | - | `system.scheduler.status`, `system.scheduler.all`, `inbox.list`, `system.health` |
 | `board.suspended` / `board.resumed` | - | `system.scheduler.status`, `system.scheduler.all`, `tasks.list`, `system.health` |
 | `scheduler.paused` / `scheduler.resumed` | - | `system.scheduler.status`, `system.scheduler.all`, `system.health` |

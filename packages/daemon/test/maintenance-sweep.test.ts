@@ -6,6 +6,8 @@ import { openProjectDb, type ProjectDbHandle } from "@mfw/db/client";
 import { EventBus } from "@mfw/db/eventlog";
 import { engineKv, events as eventsTable } from "@mfw/db/schema";
 import { eq } from "drizzle-orm";
+import { checksOf } from "../src/checks-baseline.ts";
+import { recordLandedChecks } from "../src/checks-on-main.ts";
 import { git } from "../src/git.ts";
 import { silentLogger } from "../src/log.ts";
 import { Maintenance } from "../src/maintenance.ts";
@@ -79,8 +81,20 @@ async function fixture(mergeChecks?: VerificationPlan | null): Promise<F> {
 	};
 }
 
-/** Land a task on `done` like the merge queue: completed run row, then release. The sweep requires the run row as evidence of prior verification. */
+/** Land a task on `done` like the merge queue: completed run row, release, and
+ *  the record of the checks that passed on the merge commit. The sweep requires
+ *  the run row as evidence of prior verification. */
 async function mergeDone(f: F, taskId: string): Promise<void> {
+	const saved = await f.tasks.savedProjectChecks();
+	const task = await f.tasks.get(taskId);
+	await recordLandedChecks(f.handle, {
+		taskId,
+		sha: (await git(["rev-parse", "HEAD"], f.root)).stdout.trim(),
+		checks: checksOf(
+			(await f.tasks.savedChecks(task?.verification ?? null)).plan,
+		),
+		project: checksOf(saved.mergeChecks),
+	});
 	const run = await f.registry.create({
 		kind: "task",
 		taskId,
@@ -732,7 +746,7 @@ describe("regression sweep: the red-main safety net", () => {
 		expect(raised[0]).toMatchObject({
 			source: "main_red",
 			taskId: null,
-			title: "main is red: the introducing merge is ambiguous",
+			title: "“main” is red: the introducing merge is ambiguous",
 		});
 		expect(raised[0]?.context).toContain("3 times");
 		expect(raised[0]?.context).toContain("feature.txt");

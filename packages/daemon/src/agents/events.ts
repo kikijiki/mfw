@@ -74,6 +74,15 @@ export const AgentEventSchema = z.discriminatedUnion("type", [
 	}),
 	z.object({
 		...base,
+		/**
+		 * The host asked the run to hold (a spending pause). `waiting` true: the
+		 * driver reached a turn boundary and starts nothing; false: it goes on.
+		 */
+		type: z.literal("hold"),
+		waiting: z.boolean(),
+	}),
+	z.object({
+		...base,
 		type: z.literal("session"),
 		provider: z.string(),
 		sessionId: z.string(),

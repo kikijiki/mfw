@@ -2,9 +2,9 @@ import { describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { AgentHost } from "../src/agent-host.ts";
 import { silentLogger } from "../src/log.ts";
 import { SandboxUnavailableError } from "../src/sandbox.ts";
+import { PermittedAgentHost } from "./support/launch-permit.ts";
 
 /**
  * MFW-33 item 3 (G2a): a missing bwrap is a refusal, not a degrade; it uses AgentHost's narrow sandbox seam.
@@ -24,7 +24,7 @@ describe("AgentHost fails closed when bwrap is unavailable", () => {
 		await writeFile(driverScript, 'console.log("ran"); process.exit(0);');
 
 		const tmuxCalls: string[][] = [];
-		const host = new AgentHost(silentLogger(), {
+		const host = new PermittedAgentHost(silentLogger(), {
 			tmuxRunner: async (args) => {
 				tmuxCalls.push(args);
 				return {

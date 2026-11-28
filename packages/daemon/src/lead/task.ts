@@ -8,6 +8,7 @@ import {
 	STRONG_WORDS,
 	type StrongWord,
 } from "../claims.ts";
+import { type CancelCause, cancelSentence } from "../merge-approval.ts";
 import type { TaskRecord } from "../tasks/index.ts";
 import { isOpen } from "../tasks/slim.ts";
 import type { VerificationCheck } from "../tasks/types.ts";
@@ -91,7 +92,9 @@ export interface TaskStepInput {
 export interface TaskHistoryInput {
 	seq: number;
 	at: number;
-	kind: "created" | "moved";
+	kind: DeskTask["history"]["rows"][number]["kind"];
+	/** Set for a cancelled landing whose cause is one the host knows. */
+	cause: CancelCause | null;
 	from: string | null;
 	to: string | null;
 	actor: string | null;
@@ -120,6 +123,9 @@ export interface TaskInput {
 	steps: { runId: string | null; rows: readonly TaskStepInput[] };
 	history: { rows: readonly TaskHistoryInput[]; total: number };
 	intent: { rationale: string; at: number } | null;
+	/** Set when the card's newest merge record is a cancellation. A cause code:
+	 *  the sentence is written here, never read from the record. */
+	cancelledLanding?: { cause: CancelCause; runId: string | null } | null;
 	hasBody: boolean;
 	historyLimit: number;
 	runsLimit: number;
@@ -392,6 +398,19 @@ export function buildTask(i: TaskInput): DeskTask {
 		if (f) facts.push(f);
 	}
 
+	if (i.cancelledLanding) {
+		facts.push(
+			fact(
+				"host-observed",
+				cancelSentence(i.cancelledLanding.cause),
+				null,
+				i.cancelledLanding.runId
+					? `run:${i.cancelledLanding.runId}`
+					: undefined,
+			),
+		);
+	}
+
 	// told: what an agent said.
 	for (const r of liveHere) {
 		if (!r.question) continue;
@@ -524,6 +543,7 @@ export function buildTask(i: TaskInput): DeskTask {
 				seq: h.seq,
 				at: h.at,
 				kind: h.kind,
+				cause: h.cause,
 				from: h.from ? u(sanitizeLabel(h.from), 40) : null,
 				to: h.to ? u(sanitizeLabel(h.to), 40) : null,
 				by: moverOf(h.actor),

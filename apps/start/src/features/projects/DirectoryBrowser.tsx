@@ -8,6 +8,7 @@ import { LoadingRows } from "~/components/Loading";
 import { Button } from "~/components/ui/button";
 import type { RouterOutputs } from "~/lib/trpc";
 import { useTRPC } from "~/lib/trpc";
+import { shown } from "../../lib/shownData";
 
 export type Directory = RouterOutputs["system"]["projectDirectory"];
 export type DirectoryEntry = Directory["directories"][number];
@@ -126,7 +127,7 @@ export function DirectoryBrowser({
 										>
 											{entry.isRepository ? <FolderGit2 /> : <Folder />}
 											<span className="min-w-0 flex-1 truncate">
-												{entry.name}
+												{shown(entry.name)}
 											</span>
 											{isRepoPick && entry.attached ? (
 												<span style={{ fontSize: "var(--mfw-text-2xs)" }}>

@@ -6,6 +6,7 @@ import { brainIntents } from "../brain-view.ts";
 import { HostEvidence } from "../claims.ts";
 import { loadHostEvidence } from "../claims-evidence.ts";
 import type { InboxItem } from "../inbox.ts";
+import { isCancelCause } from "../merge-approval.ts";
 import type { RunListFilter } from "../run-registry.ts";
 import type { TaskRecord } from "../tasks/index.ts";
 import type { PlanRun } from "./plan.ts";
@@ -28,6 +29,14 @@ import {
 	type TaskBody,
 	taskBodySchema,
 } from "./types.ts";
+
+/** What the card's history list is made of. */
+const HISTORY_EVENTS = [
+	"task.created",
+	"task.status_changed",
+	"merge.cancelled",
+	"merge.moved_while_landing",
+] as const;
 
 /**
  * The readers behind `lead.task` and `lead.taskBody`. One indexed read per
@@ -224,7 +233,7 @@ export async function collectTask(
 			.where(
 				and(
 					eq(events.taskId, rec.id),
-					inArray(events.type, ["task.status_changed", "task.created"]),
+					inArray(events.type, [...HISTORY_EVENTS]),
 				),
 			)
 			.orderBy(desc(events.seq))
@@ -235,7 +244,7 @@ export async function collectTask(
 			.where(
 				and(
 					eq(events.taskId, rec.id),
-					inArray(events.type, ["task.status_changed", "task.created"]),
+					inArray(events.type, [...HISTORY_EVENTS]),
 				),
 			),
 		// A failed read fails closed: no evidence, so no strong word is backed.
@@ -304,21 +313,66 @@ export async function collectTask(
 
 	const history: TaskHistoryInput[] = histRows.map((h) => {
 		const p = h.payload as Record<string, unknown>;
+		const row = { seq: h.seq, at: h.ts.getTime() };
+		if (h.type === "merge.cancelled") {
+			return {
+				...row,
+				kind: "landing_cancelled",
+				from: null,
+				to: null,
+				actor: str(p.by) === "host" ? "scheduler" : str(p.by),
+				reason: null,
+				cause: isCancelCause(p.cause) ? p.cause : null,
+			};
+		}
+		if (h.type === "merge.moved_while_landing") {
+			return {
+				...row,
+				kind: "moved_while_landing",
+				from: null,
+				to: str(p.from),
+				actor: "scheduler",
+				reason: null,
+				cause: null,
+			};
+		}
 		const created = h.type === "task.created";
 		return {
-			seq: h.seq,
-			at: h.ts.getTime(),
+			...row,
+			cause: null,
 			kind: created ? "created" : "moved",
 			from: created ? null : str(p.from),
 			to: created ? null : str(p.to),
 			actor: created
-				? str(p.source) === "brain"
-					? "brain"
+				? str(p.source) === "brain" || str(p.source) === "token"
+					? str(p.source)
 					: "human"
 				: str(p.actor),
 			reason: created ? null : str(p.reason),
 		};
 	});
+
+	// The newest word on the card's landing: only a cancellation is told here.
+	const [lastMerge] = await db
+		.select({ type: events.type, runId: events.runId, payload: events.payload })
+		.from(events)
+		.where(
+			and(
+				eq(events.taskId, rec.id),
+				inArray(events.type, [
+					"merge.cancelled",
+					"merge.completed",
+					"merge.parked",
+					"merge.retried",
+				]),
+			),
+		)
+		.orderBy(desc(events.seq))
+		.limit(1);
+	const cause =
+		lastMerge?.type === "merge.cancelled"
+			? (lastMerge.payload as { cause?: unknown }).cause
+			: null;
 
 	const newest = mine[0];
 	const [stepRows, intents, spec] = await Promise.all([
@@ -345,6 +399,9 @@ export async function collectTask(
 		evidence,
 		steps: { runId: newest?.id ?? null, rows: stepRows },
 		history: { rows: history, total: histTotal[0]?.total ?? 0 },
+		cancelledLanding: isCancelCause(cause)
+			? { cause, runId: lastMerge?.runId ?? null }
+			: null,
 		intent: intent
 			? { rationale: intent.rationale, at: intent.at.getTime() }
 			: null,

@@ -176,6 +176,10 @@
 .dk-pile svg {
 	color: var(--warm);
 }
+/* A spending pause holds work: the pile carries the waiting ring, a shape as well as a colour. */
+.dk-pile[data-ring="pause"] {
+	box-shadow: 0 0 0 1.5px var(--warm);
+}
 .dk-chrome__plain {
 	background: none;
 	border: 0;

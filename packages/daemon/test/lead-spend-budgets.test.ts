@@ -13,11 +13,11 @@ import { openTestBudgetStores, openTestHolds } from "./support/host-ledger.ts";
 
 /**
  * The cap's meter, over the REAL budget service and a real ledger. On a real
- * daemon the only writers are `run_usage` and `brain_usage` (what the agents'
- * tools report): the host basis the enforcement counts (`used`) is 0 for an
- * agent or brain budget, so the meter must count `reported` as well or it can
- * never say "close to the cap". Every figure here is written from what the
- * fixture put in.
+ * daemon the writers for an agent or lead budget are `run_usage` and
+ * `brain_usage` (what the agents' tools report), and they count: the meter
+ * draws the very figure enforcement compares (`spend-count.ts`), reported spend
+ * only up to each run's share (half of a shared limit by default). Every figure
+ * here is written from what the fixture put in.
  */
 
 const NOW = Date.UTC(2026, 5, 17, 12);
@@ -56,6 +56,7 @@ const service = () =>
 		windows,
 		registry: { list: async () => [] },
 		stopRun: async () => {},
+		holdRun: async () => {},
 		ledgers: () => [handle],
 		now: () => NOW,
 		minIntervalMs: 0,
@@ -78,22 +79,13 @@ async function put(
 	});
 }
 
-async function view(running: { id: string; cost: number }[] = []) {
+async function view() {
 	const budgets = service();
 	const src: SpendSource = {
 		name: "a",
 		handle: { db: handle.db },
 		tasks: { titles: () => new Map() },
-		registry: {
-			list: async () =>
-				running.map((r) => ({
-					id: r.id,
-					kind: "task",
-					taskId: null,
-					label: "w",
-					usageLive: { costUsd: r.cost },
-				})),
-		},
+		registry: { list: async () => [] },
 		budgets: { list: () => budgets.list() },
 	};
 	return collectSpend([src], "project", {
@@ -108,25 +100,34 @@ const byId = (v: Awaited<ReturnType<typeof view>>, id: string) =>
 
 describe("the cap counts what the host measured AND what the agents' tools reported", () => {
 	test("the exact failing case: $45 reported against a $50 cap reads 90 percent, not 0", async () => {
-		await put("agent", "claude-cli", "run_usage", 45);
-		const v = await view();
-		const b = byId(v, "agent:claude-cli");
-		// the enforcement's own basis is blind to it (by design: forged usage must not stop the fleet)
-		expect(
-			(await service().list()).find((x) => x.key === "claude-cli")?.used,
-		).toBe(0);
+		await put("agent", "claude-cli", "run_usage", 23);
+		await put("agent", "claude-cli", "run_usage", 22);
+		const b = byId(await view(), "agent:claude-cli");
 		expect(b).toMatchObject({
 			usedUsd: 45,
 			hostUsd: 0,
 			reportedUsd: 45,
+			beyondUsd: 0,
 			limitUsd: 50,
 		});
 		expect(b?.fraction).toBeCloseTo(0.9, 9);
-		expect(v.budget?.id).toBe("agent:claude-cli");
+		// And it is the figure enforcement reads.
+		expect(
+			(await service().list()).find((x) => x.key === "claude-cli")?.used,
+		).toBe(45);
 	});
 
-	test("$50 reported against a $50 cap is a full cap", async () => {
-		await put("agent", "claude-cli", "run_usage", 50);
+	test("one run alone fills at most its share, and the rest is named", async () => {
+		await put("agent", "claude-cli", "run_usage", 45);
+		expect(byId(await view(), "agent:claude-cli")).toMatchObject({
+			usedUsd: 25,
+			beyondUsd: 20,
+		});
+	});
+
+	test("$50 reported by two runs against a $50 cap is a full cap", async () => {
+		await put("agent", "claude-cli", "run_usage", 25);
+		await put("agent", "claude-cli", "run_usage", 25);
 		const b = byId(await view(), "agent:claude-cli");
 		expect(b?.fraction).toBe(1);
 		expect(b?.usedUsd).toBe(50);
@@ -147,7 +148,7 @@ describe("the cap counts what the host measured AND what the agents' tools repor
 		expect(b?.fraction).toBeCloseTo(0.9, 9);
 	});
 
-	test("a brain budget counts the brain's own reported usage", async () => {
+	test("a project's own lead budget counts the lead's reported usage in full", async () => {
 		await put("brain", "claude-cli", "brain_usage", 4);
 		const b = byId(await view(), "brain");
 		expect(b).toMatchObject({ usedUsd: 4, hostUsd: 0, reportedUsd: 4 });
@@ -155,52 +156,55 @@ describe("the cap counts what the host measured AND what the agents' tools repor
 	});
 
 	test("a per-provider budget counts that provider's rows and no other's", async () => {
-		await put("agent", "claude-cli", "run_usage", 45);
+		await put("agent", "claude-cli", "run_usage", 25);
 		await put("agent", "codex-cli", "run_usage", 5);
 		const v = await view();
-		expect(byId(v, "agent:claude-cli")?.usedUsd).toBe(45);
+		expect(byId(v, "agent:claude-cli")?.usedUsd).toBe(25);
 		expect(byId(v, "agent:codex-cli")?.usedUsd).toBe(5);
 		expect(byId(v, "agent:codex-cli")?.fraction).toBeCloseTo(0.25, 9);
 	});
 
-	test("running-only: nothing booked, the cap's own figure stays 0 and running is told apart", async () => {
-		const v = await view([{ id: "run-a", cost: 0.4 }]);
-		const b = byId(v, "agent:claude-cli");
-		expect(b?.usedUsd).toBe(0);
-		expect(b?.fraction).toBe(0);
-		expect(v.running.usd).toBe(0.4);
-	});
-
 	test("the fullest budget is picked by the total, so 90 percent reported beats 70 percent host-measured", async () => {
-		await put("agent", "claude-cli", "run_usage", 45);
+		await put("agent", "claude-cli", "run_usage", 23);
+		await put("agent", "claude-cli", "run_usage", 22);
 		await put("resource", "runpod:x", "runpod_billing", 7);
 		expect((await view()).budget?.id).toBe("agent:claude-cli");
 	});
 });
 
 describe("countedUsd and the shared pick", () => {
-	test("host plus reported, never less than either, fraction on the total", () => {
-		expect(countedUsd({ used: 2, limit: 10, reported: { value: 3 } })).toEqual({
+	test("the total is what enforcement counted; the parts only name it", () => {
+		expect(
+			countedUsd({
+				used: 5,
+				limit: 10,
+				measured: 2,
+				running: 1,
+				beyond: 7,
+				reportedTotal: 10,
+			}),
+		).toEqual({
+			reportedTotalUsd: 10,
 			hostUsd: 2,
-			reportedUsd: 3,
+			reportedUsd: 2,
+			runningUsd: 1,
+			beyondUsd: 7,
 			totalUsd: 5,
 			fraction: 0.5,
 		});
 		expect(countedUsd({ used: 0, limit: 10 }).totalUsd).toBe(0);
-		expect(
-			countedUsd({ used: 0, limit: 0, reported: { value: 5 } }).fraction,
-		).toBe(0);
+		expect(countedUsd({ used: 5, limit: 0 }).fraction).toBe(0);
 		// garbage never goes negative or NaN
 		expect(
-			countedUsd({ used: Number.NaN, limit: 10, reported: { value: -4 } }),
-		).toMatchObject({ totalUsd: 0, fraction: 0 });
+			countedUsd({ used: Number.NaN, limit: 10, measured: -4 }),
+		).toMatchObject({ totalUsd: 0, hostUsd: 0, reportedUsd: 0, fraction: 0 });
 	});
 
 	test("fullestUsdBudget ignores token budgets and picks by the total fraction", () => {
 		const pick = fullestUsdBudget([
-			{ unit: "tokens", used: 9, limit: 10, reported: { value: 9 } },
+			{ unit: "tokens", used: 18, limit: 10 },
 			{ unit: "usd", used: 7, limit: 10 },
-			{ unit: "usd", used: 0, limit: 50, reported: { value: 45 } },
+			{ unit: "usd", used: 45, limit: 50 },
 		]);
 		expect(pick?.totalUsd).toBe(45);
 	});

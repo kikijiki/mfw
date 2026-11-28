@@ -459,25 +459,35 @@ describe("ReviewService bundle, mergeJob (MFW-50)", () => {
 			tasks: f.tasks,
 			projectRoot: f.root,
 			mergeQueue: {
-				byRun: async () => ({ state, error: null }),
+				byRun: async () => ({ state, error: null, targetBranch: "main" }),
 				paused: async () => paused,
 			},
 		});
 
 		expect(await review.bundle(t.id)).toMatchObject({
-			mergeJob: { state: "queued", paused: true, error: null },
+			mergeJob: {
+				state: "queued",
+				paused: true,
+				cancelCause: null,
+				target: "main",
+			},
 		});
 
 		// In flight: the breaker no longer applies (it already cleared the queue).
 		state = "merging";
 		paused = false;
 		expect(await review.bundle(t.id)).toMatchObject({
-			mergeJob: { state: "merging", paused: false, error: null },
+			mergeJob: {
+				state: "merging",
+				paused: false,
+				cancelCause: null,
+				target: "main",
+			},
 		});
 		await f.cleanup();
 	});
 
-	test("a parked job is not reported as active, parking hands the task a fresh decision", async () => {
+	test("a parked job still in review is reported (it will be retried), without its raw error; an abandoned one is not", async () => {
 		const f = await fixture();
 		const t = await f.tasks.create({ title: "reviewable" });
 		const baseSha = (await git(["rev-parse", "HEAD"], f.root)).stdout.trim();
@@ -498,17 +508,29 @@ describe("ReviewService bundle, mergeJob (MFW-50)", () => {
 			baseSha,
 		});
 
+		let state: "parked" | "abandoned" = "parked";
 		const review = new ReviewService({
 			handle: f.handle,
 			registry: f.registry,
 			tasks: f.tasks,
 			projectRoot: f.root,
 			mergeQueue: {
-				byRun: async () => ({ state: "parked", error: "merge conflict" }),
+				byRun: async () => ({
+					state,
+					error: "merge conflict",
+					targetBranch: "main",
+				}),
 				paused: async () => false,
 			},
 		});
 
+		expect((await review.bundle(t.id)).mergeJob).toEqual({
+			state: "parked",
+			paused: false,
+			cancelCause: null,
+			target: "main",
+		});
+		state = "abandoned";
 		expect((await review.bundle(t.id)).mergeJob).toBeNull();
 		await f.cleanup();
 	});

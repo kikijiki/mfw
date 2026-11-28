@@ -6,6 +6,7 @@ import { loadBoardConfig } from "@mfw/board-core";
 import { openProjectDb, type ProjectDbHandle } from "@mfw/db/client";
 import { EventBus, type StoredEvent } from "@mfw/db/eventlog";
 import { ulid } from "@mfw/db/ids";
+import { mergeJobs, runs } from "@mfw/db/schema";
 import { defaultBoardYaml } from "../src/default-board-config.ts";
 import { silentLogger } from "../src/log.ts";
 import {
@@ -18,7 +19,7 @@ import {
 	TaskService,
 } from "../src/task-service.ts";
 import type { VerificationPlan } from "../src/tasks/types.ts";
-import { makeTasks } from "./fixtures/board.ts";
+import { makeTasks, savedProject } from "./fixtures/board.ts";
 
 interface Env {
 	dir: string;
@@ -107,6 +108,7 @@ describe("create", () => {
 			config: await loadBoardConfig(`${dir}/board.yaml`),
 			taskKey: "MFW",
 			log: silentLogger(),
+			checks: savedProject(),
 		});
 		await peer.load();
 
@@ -562,6 +564,32 @@ describe("claim / release / lease", () => {
 });
 
 describe("merge tail under board rules", () => {
+	/** What the queue has written by the time it calls the merge tail. */
+	async function recordLanded(
+		handle: Env["handle"],
+		taskId: string,
+		runId: string,
+	) {
+		await handle.db.insert(runs).values({
+			id: runId,
+			kind: "task",
+			taskId,
+			label: "landed",
+			model: "sonnet",
+			cwd: "/tmp",
+			startedAt: new Date(),
+		});
+		await handle.db.insert(mergeJobs).values({
+			runId,
+			taskId,
+			branch: "mfw/landed",
+			targetBranch: "main",
+			state: "merged",
+			enqueuedAt: new Date(),
+			updatedAt: new Date(),
+		});
+	}
+
 	/** A project board.yaml whose task type adds `rules` (written before load). */
 	async function ruledEnv(rules: string[]): Promise<Env> {
 		const dir = await mkdtemp(join(tmpdir(), "mfw-v2-svc-rules-"));
@@ -584,7 +612,7 @@ describe("merge tail under board rules", () => {
 		"{ id: done-verified, field: labels, when: { status: done }, must_match: '^verified$' }";
 
 	test("a rule refusing done lands the merged task in review, cause rule_violation, without throwing", async () => {
-		const { svc, seen } = await ruledEnv([DONE_NEEDS_VERIFIED]);
+		const { svc, seen, handle } = await ruledEnv([DONE_NEEDS_VERIFIED]);
 		const t = await svc.create({
 			title: "t",
 			status: "ready",
@@ -592,6 +620,7 @@ describe("merge tail under board rules", () => {
 		});
 		const runId = ulid();
 		expect(await svc.tryClaim(t.id, runId, 60_000)).toBe(true);
+		await recordLanded(handle, t.id, runId);
 		// The gate is real: a plain release to done is refused.
 		await expect(
 			svc.release(t.id, runId, "done", "scheduler", "merged"),
@@ -613,7 +642,7 @@ describe("merge tail under board rules", () => {
 	});
 
 	test("without a violation the merged task goes to done", async () => {
-		const { svc } = await ruledEnv([DONE_NEEDS_VERIFIED]);
+		const { svc, handle } = await ruledEnv([DONE_NEEDS_VERIFIED]);
 		const t = await svc.create({
 			title: "t",
 			status: "ready",
@@ -621,6 +650,7 @@ describe("merge tail under board rules", () => {
 		});
 		const runId = ulid();
 		expect(await svc.tryClaim(t.id, runId, 60_000)).toBe(true);
+		await recordLanded(handle, t.id, runId);
 		expect(await svc.releaseMerged(t.id, runId)).toEqual({
 			to: "done",
 			violation: null,
@@ -692,10 +722,10 @@ describe("DoR promotion + ready set", () => {
 		);
 		// The file itself is untouched: the default is resolved, never written.
 		expect((await svc.get(noDod.id))?.verification).toBeNull();
-		expect(svc.effectiveVerification(null)).toEqual(DOD);
+		expect((await svc.savedChecks(null)).plan).toEqual(DOD);
 		const ownDod = (await svc.get(own.id))?.verification ?? null;
 		expect(ownDod).not.toBeNull();
-		expect(svc.effectiveVerification(ownDod)).toEqual({
+		expect((await svc.savedChecks(ownDod)).plan).toEqual({
 			verifier: "deterministic",
 			checks: [...DOD.checks, ...(ownDod?.checks ?? [])],
 		});
@@ -881,22 +911,18 @@ describe("MFW-49: draft capture + expansion", () => {
 	test("recordDraftExpandFailure counts up, then marks the draft failed", async () => {
 		const { svc } = await freshEnv();
 		const draft = await svc.captureQuick("do the thing");
-		const fallback = {
-			verifier: "deterministic" as const,
-			checks: [{ diff_against_base: true }],
-		};
 
-		expect(await svc.recordDraftExpandFailure(draft.id, 3, fallback)).toEqual({
+		expect(await svc.recordDraftExpandFailure(draft.id, 3)).toEqual({
 			exhausted: false,
 			attempts: 1,
 		});
 		expect((await svc.get(draft.id))?.draftPhase).toBe("retrying");
 
-		expect(await svc.recordDraftExpandFailure(draft.id, 3, fallback)).toEqual({
+		expect(await svc.recordDraftExpandFailure(draft.id, 3)).toEqual({
 			exhausted: false,
 			attempts: 2,
 		});
-		expect(await svc.recordDraftExpandFailure(draft.id, 3, fallback)).toEqual({
+		expect(await svc.recordDraftExpandFailure(draft.id, 3)).toEqual({
 			exhausted: true,
 			attempts: 3,
 		});
@@ -911,41 +937,29 @@ describe("MFW-49: draft capture + expansion", () => {
 		const { svc } = await freshEnv();
 		const draft = await svc.captureQuick("do the thing");
 		await svc.edit(draft.id, { verification: DOD });
-		const fallback = {
-			verifier: "deterministic" as const,
-			checks: [{ diff_against_base: true }],
-		};
-		await svc.recordDraftExpandFailure(draft.id, 1, fallback);
+		await svc.recordDraftExpandFailure(draft.id, 1);
 		expect((await svc.get(draft.id))?.verification).toEqual(DOD);
 	});
 
 	test("recordDraftExpandFailure is a no-op for a task that is not a draft", async () => {
 		const { svc } = await freshEnv();
 		const t = await svc.create({ title: "not a draft" });
-		expect(await svc.recordDraftExpandFailure(t.id, 3, DOD)).toBeNull();
+		expect(await svc.recordDraftExpandFailure(t.id, 3)).toBeNull();
 	});
 
 	test("applyDraftExpansion edits the SAME task in place and clears draft", async () => {
 		const { svc, seen } = await freshEnv();
 		const draft = await svc.captureQuick("build the thing");
 		const before = draft.id;
-		const fallback = {
-			verifier: "deterministic" as const,
-			checks: [{ diff_against_base: true }],
-		};
 
-		const got = await svc.applyDraftExpansion(
-			draft.id,
-			{
-				title: "Build the thing properly",
-				body: "A fleshed-out description.",
-				verification: DOD,
-				criteria: [{ text: "it works" }],
-				owns: ["src/only/**"],
-				modelTier: "strong",
-			},
-			fallback,
-		);
+		const got = await svc.applyDraftExpansion(draft.id, {
+			title: "Build the thing properly",
+			body: "A fleshed-out description.",
+			verification: DOD,
+			criteria: [{ text: "it works" }],
+			owns: ["src/only/**"],
+			modelTier: "strong",
+		});
 
 		expect(got.id).toBe(before); // same task, not a new one
 		expect(got.status).toBe("draft");
@@ -979,15 +993,10 @@ describe("MFW-49: draft capture + expansion", () => {
 	test("applyDraftExpansion leaves task checks empty when the entry gave none", async () => {
 		const { svc } = await freshEnv();
 		const draft = await svc.captureQuick("build the thing");
-		const fallback = {
-			verifier: "deterministic" as const,
-			checks: [{ diff_against_base: true }],
-		};
-		const got = await svc.applyDraftExpansion(
-			draft.id,
-			{ title: "Build the thing", verification: null },
-			fallback,
-		);
+		const got = await svc.applyDraftExpansion(draft.id, {
+			title: "Build the thing",
+			verification: null,
+		});
 		expect(got.verification).toBeNull();
 	});
 
@@ -998,12 +1007,8 @@ describe("MFW-49: draft capture + expansion", () => {
 		svc.onDraftCaptured = () => {
 			wakes++;
 		};
-		const fallback = {
-			verifier: "deterministic" as const,
-			checks: [{ diff_against_base: true }],
-		};
-		await svc.recordDraftExpandFailure(draft.id, 5, fallback);
-		await svc.recordDraftExpandFailure(draft.id, 5, fallback);
+		await svc.recordDraftExpandFailure(draft.id, 5);
+		await svc.recordDraftExpandFailure(draft.id, 5);
 		expect((await svc.get(draft.id))?.draftAttempts).toBe(2);
 
 		await svc.edit(draft.id, { body: "do the corrected thing" });

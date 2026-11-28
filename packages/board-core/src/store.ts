@@ -216,6 +216,10 @@ export interface BoardStoreOptions {
 	 * Default `<root>/.board`; a daemon passes its own directory so nothing but
 	 * board files appears in the board folder. */
 	stateDir?: string;
+	/** Runs around the replacement of a document's file, with its path: for a
+	 * caller that must know which changes to a document were its own. It must
+	 * call `write` exactly once. */
+	aroundWrite?: (path: string, write: () => Promise<void>) => Promise<void>;
 	/** Rule ids whose new violations a write may introduce anyway (the caller
 	 * asked for it explicitly); advisory rules never gate a write. */
 	overrideRules?: readonly string[];
@@ -322,6 +326,32 @@ export class BoardStore {
 		const path = join(this.typeDir(type), name, type.primary as string);
 		const raw = await safeRead(path);
 		return raw === null ? null : { path, raw }; // no primary file: not a document (e.g. attachments-only leftover)
+	}
+
+	/**
+	 * Entries whose document file is there but cannot be read (permissions, a
+	 * directory in its place). `list` and `validate` pass over them, so a caller
+	 * that must not read "unreadable" as "deleted" asks here.
+	 */
+	async unreadableEntries(
+		typeName: string,
+	): Promise<{ name: string; path: string; reason: string }[]> {
+		const type = this.typeOf(typeName);
+		const out: { name: string; path: string; reason: string }[] = [];
+		for (const name of await this.entryNames(type)) {
+			const path =
+				type.layout === "flat"
+					? join(this.typeDir(type), name)
+					: join(this.typeDir(type), name, type.primary as string);
+			try {
+				await readFile(path, "utf8");
+			} catch (e) {
+				const code = (e as NodeJS.ErrnoException).code ?? "unknown";
+				if (code !== "ENOENT")
+					out.push({ name, path, reason: `the file cannot be read (${code})` });
+			}
+		}
+		return out;
 	}
 
 	/** Every file/directory in a type's dir that could be one of its documents, unparsed. */
@@ -695,7 +725,7 @@ export class BoardStore {
 			hash: sha256(content),
 		};
 		await mkdir(dirname(path), { recursive: true });
-		await writeFileAtomic(path, content);
+		await this.replaceDocument(path, content);
 		return doc;
 	}
 
@@ -910,8 +940,16 @@ export class BoardStore {
 			path: current.path, // paths never move after creation (see TypeSpec.slugFrom)
 			hash: sha256(content),
 		};
-		await writeFileAtomic(current.path, content);
+		await this.replaceDocument(current.path, content);
 		return next;
+	}
+
+	/** The one place a document's file is written. */
+	private async replaceDocument(path: string, content: string): Promise<void> {
+		const write = () => writeFileAtomic(path, content);
+		await (this.options.aroundWrite
+			? this.options.aroundWrite(path, write)
+			: write());
 	}
 
 	async updateDocument(

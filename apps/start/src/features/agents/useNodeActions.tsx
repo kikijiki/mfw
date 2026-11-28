@@ -3,8 +3,11 @@ import { useCallback, useState } from "react";
 
 import { ConfirmDialog } from "../../components/ConfirmDialog";
 import { Mono } from "../../components/Cost";
+import type { AskingStart } from "../../components/OverBudgetConfirm";
+import { afterRunPause, taskStillHeld } from "../../lib/holds";
 import { patchActiveActivity } from "../../lib/live";
 import { useGo } from "../../lib/nav";
+import { isOverBudget } from "../../lib/over-budget";
 import { useToast } from "../../lib/toast";
 import { type RouterInputs, type RouterOutputs, useTRPC } from "../../lib/trpc";
 import { href } from "../../routes";
@@ -117,6 +120,8 @@ export interface RunControls extends RunControlState {
 		pending: boolean;
 		/** The server's refusal, with its fix, while the dialog is open. */
 		error: string | null;
+		/** A reroute or resume past a spending limit, for `OverBudgetConfirm`. */
+		asking: AskingStart<RouterInputs["runs"]["reroute"]>;
 	};
 	/** The run's open question, answered (the agent resumes in its workspace). */
 	answer: {
@@ -145,6 +150,8 @@ export interface GroupActions {
 		send: (input: AddAttemptInput) => void;
 		pending: boolean;
 		error: string | null;
+		/** An added attempt past a spending limit, for `OverBudgetConfirm`. */
+		asking: AskingStart<RouterInputs["groups"]["addAttempt"]>;
 	};
 	stopAll: {
 		request: () => void;
@@ -232,6 +239,37 @@ export function useNodeActions(target: NodeActionTarget): NodeActions {
 	const stopRun = (id: string, onSuccess?: () => void) =>
 		stop.mutate({ project, runId: id }, onSuccess ? { onSuccess } : {});
 
+	// The daemon stops the run and puts the owner's pause on its task in one call.
+	const pauseRun = useMutation(
+		trpc.runs.pause.mutationOptions({
+			meta: { label: "Pause run" },
+			onMutate: async (vars) => {
+				await queryClient.cancelQueries(trpc.runs.active.queryFilter());
+				await queryClient.cancelQueries(
+					trpc.runs.get.queryFilter({ project, runId: vars.runId }),
+				);
+				return {
+					snapshot: markRunStopping(queryClient, trpc, project, vars.runId),
+				};
+			},
+			onError: (_err, _vars, ctx) => {
+				restoreRunSnapshot(queryClient, ctx?.snapshot);
+			},
+			onSuccess: (out) =>
+				toast({
+					tone: "success",
+					title: afterRunPause(out?.held ?? false),
+					description: "The workspace is kept.",
+				}),
+			onSettled: (_data, _err, vars) => {
+				refreshRun(vars.runId);
+				void queryClient.invalidateQueries(
+					trpc.holds.list.queryFilter({ project }),
+				);
+			},
+		}),
+	);
+
 	const steer = useMutation(
 		trpc.runs.steer.mutationOptions({
 			meta: { label: "Steer" },
@@ -280,7 +318,7 @@ export function useNodeActions(target: NodeActionTarget): NodeActions {
 
 	const reroute = useMutation(
 		trpc.runs.reroute.mutationOptions({
-			meta: { label: "Reroute run" },
+			meta: { label: "Reroute run", asksOverBudget: true },
 			onMutate: async (vars) => {
 				setRerouteError(null);
 				await queryClient.cancelQueries(trpc.runs.active.queryFilter());
@@ -294,12 +332,19 @@ export function useNodeActions(target: NodeActionTarget): NodeActions {
 			},
 			onError: (err, _vars, ctx) => {
 				restoreRunSnapshot(queryClient, ctx?.snapshot);
-				setRerouteError(refusalText(err));
+				// A question, not a refusal: the confirm asks it.
+				if (!isOverBudget(err)) setRerouteError(refusalText(err));
 			},
 			onSuccess: (out) => {
 				setRerouteOpen(false);
+				// A resume lifted the owner's pause only: what is left is named.
+				const still = taskStillHeld(out.stillHeld ?? []);
+				void queryClient.invalidateQueries(
+					trpc.holds.list.queryFilter({ project }),
+				);
 				toast({
 					tone: "success",
+					...(still ? { description: still, duration: 0 } : {}),
 					title: `Continuing ${label || out.stoppedRunId} on a new route`,
 					action: {
 						label: "Open the run",
@@ -370,9 +415,11 @@ export function useNodeActions(target: NodeActionTarget): NodeActions {
 
 	const addAttempt = useMutation(
 		trpc.groups.addAttempt.mutationOptions({
-			meta: { label: "Add attempt" },
+			meta: { label: "Add attempt", asksOverBudget: true },
 			onMutate: () => setAddError(null),
-			onError: (err) => setAddError(refusalText(err)),
+			onError: (err) => {
+				if (!isOverBudget(err)) setAddError(refusalText(err));
+			},
 			onSuccess: (out) => {
 				setAddOpen(false);
 				toast({
@@ -408,7 +455,14 @@ export function useNodeActions(target: NodeActionTarget): NodeActions {
 	const resumeTask = useMutation(
 		trpc.holds.resume.mutationOptions({
 			meta: { label: "Resume task" },
-			onSuccess: () => toast({ tone: "success", title: "Resumed" }),
+			onSuccess: (out) => {
+				const still = taskStillHeld(out?.stillHeld ?? []);
+				toast(
+					still
+						? { tone: "info", title: still, duration: 0 }
+						: { tone: "success", title: "Resumed" },
+				);
+			},
 			onSettled: () => {
 				void queryClient.invalidateQueries(
 					trpc.holds.list.queryFilter({ project }),
@@ -454,15 +508,8 @@ export function useNodeActions(target: NodeActionTarget): NodeActions {
 		},
 		moves,
 		pause: {
-			send: () =>
-				stopRun(runId, () =>
-					toast({
-						tone: "success",
-						title: `Paused ${label}`,
-						description: "The workspace is kept. Resume continues it.",
-					}),
-				),
-			pending: stop.isPending,
+			send: () => pauseRun.mutate({ project, runId }),
+			pending: pauseRun.isPending,
 		},
 		resume: {
 			send: () => reroute.mutate({ project, runId, keepRoute: true }),
@@ -477,6 +524,7 @@ export function useNodeActions(target: NodeActionTarget): NodeActions {
 			send: (input) => reroute.mutate({ project, runId, ...input }),
 			pending: reroute.isPending,
 			error: rerouteError,
+			asking: reroute,
 		},
 		answer: {
 			send: (text, opts) => {
@@ -540,6 +588,7 @@ export function useNodeActions(target: NodeActionTarget): NodeActions {
 			},
 			pending: addAttempt.isPending,
 			error: addError,
+			asking: addAttempt,
 		},
 		stopAll,
 	};

@@ -19,7 +19,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { openProjectDb, type ProjectDbHandle } from "@mfw/db/client";
 import { sql } from "drizzle-orm";
-import { AgentHost } from "../src/agent-host.ts";
+import type { AgentHost } from "../src/agent-host.ts";
 import {
 	type AgentLaunchRequest,
 	launchAgentSandbox,
@@ -36,6 +36,7 @@ import {
 import { SecretEnvironment } from "../src/execution-environment.ts";
 import { installWipHelper } from "../src/run-workspace/wip-helper-install.ts";
 import { type CageConfig, cagedSteps } from "./support/caged-launch.ts";
+import { PermittedAgentHost } from "./support/launch-permit.ts";
 import { liveGate } from "./support/live-gate.ts";
 import { runShTmux } from "./support/run-sh-tmux.ts";
 
@@ -481,7 +482,7 @@ ln -s '${f.home}/.ssh/id_canary' /mfw-run/outbox/events.jsonl
 `);
 		writeFileSync(join(f.runDir, "control/driver.json"), "{}");
 		writeFileSync(join(f.runDir, "control/host-bridge"), "1\n");
-		const host = new AgentHost(undefined, {
+		const host = new PermittedAgentHost(undefined, {
 			tmuxRunner: runShTmux().runner,
 			controlRoot: join(f.base, "control"),
 		});
@@ -963,7 +964,7 @@ describe.skipIf(skip !== null)("the real drivers and bridges", () => {
 			{},
 			{ MFW_CAGE_CONFIG: readFileSync(f.cageFile, "utf8").trim() },
 		);
-		const host = new AgentHost(undefined, {
+		const host = new PermittedAgentHost(undefined, {
 			tmuxRunner: runner,
 			controlRoot: join(f.base, "control"),
 		});

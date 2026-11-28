@@ -151,7 +151,7 @@ describe("M1: forged rate-limit and login signals", () => {
 	});
 });
 
-describe("M1: reported spend is display-only", () => {
+describe("M1: reported spend counts only up to its run's share", () => {
 	let handle: ProjectDbHandle;
 	let windows: BudgetWindows;
 	beforeEach(async () => {
@@ -175,12 +175,13 @@ describe("M1: reported spend is display-only", () => {
 			windows,
 			registry: { list: async () => [] },
 			stopRun: async () => {},
+			holdRun: async () => {},
 			ledgers: () => [handle],
 			now: () => Date.now(),
 			minIntervalMs: 0,
 		} as never);
 
-	test("forged usage cannot exhaust a budget, and is shown as reported", async () => {
+	test("forged usage cannot exhaust a shared budget: it fills its own share, and is shown", async () => {
 		await recordSpend(handle.db, {
 			kind: "agent",
 			accountKey: "claude-cli",
@@ -193,12 +194,18 @@ describe("M1: reported spend is display-only", () => {
 		await svc.evaluate();
 		const [status] = (await svc.list()).filter((b) => b.key === "claude-cli");
 		expect(status?.phase).toBe("ok");
-		expect(status?.used).toBe(0);
+		expect(status?.used).toBe(5);
+		expect(status?.measured).toBe(0);
 		expect(status?.reported).toEqual({
-			value: 1e9,
+			value: 5,
 			provenance: "sandbox-reported",
 		});
+		expect(status?.beyond).toBe(1e9 - 5);
+		// The fleet is not held; the one run that said it is asked about.
 		expect(await machineHold()).toBeNull();
+		expect(await svc.pausesForInbox()).toMatchObject([
+			{ target: "run", runId: "r1" },
+		]);
 	});
 
 	test("a host-observed charge still enforces the budget", async () => {

@@ -1,8 +1,24 @@
+import {
+	actorOf,
+	type PersonStatusActor,
+	requireOwner,
+	statusActorOf,
+} from "@mfw/daemon/auth/actor";
+import {
+	latestEventSeq,
+	ownerApprovalStamp,
+} from "@mfw/daemon/claims-evidence";
 import { LIVE_RUN_STATES } from "@mfw/daemon/flow";
 import { recordHumanAction } from "@mfw/daemon/human-actions";
+import { contentAuthorOf } from "@mfw/daemon/merge-approval";
 import { RoutingError, resolveProviderRef } from "@mfw/daemon/routing";
 import type { ProjectServices } from "@mfw/daemon/services";
-import { TaskClaimedError, type TokenAuthor } from "@mfw/daemon/task-service";
+import {
+	NotInReviewError,
+	TaskClaimedError,
+	type TokenAuthor,
+} from "@mfw/daemon/task-service";
+import { TaskGoneError } from "@mfw/daemon/tasks/index";
 import {
 	LIST_DEFAULT_LIMIT,
 	LIST_MAX_LIMIT,
@@ -78,10 +94,11 @@ type MoveInput = {
 async function moveTask(
 	svc: ProjectServices,
 	input: MoveInput,
+	actor: PersonStatusActor,
 	token?: TokenAuthor,
 ) {
 	try {
-		return await svc.tasks.move(input.id, input.to, "human", input.reason, {
+		return await svc.tasks.move(input.id, input.to, actor, input.reason, {
 			discard: input.discard,
 			...(token ? { token } : {}),
 		});
@@ -104,14 +121,14 @@ async function moveTask(
 			input.id,
 			e.runId,
 			input.to,
-			"human",
+			actor,
 			input.reason,
 		);
 		// Claim was reassigned since the guard (a resume): re-run the guarded
 		// move so a live claim surfaces as a conflict.
 		return (
 			released ??
-			(await svc.tasks.move(input.id, input.to, "human", input.reason))
+			(await svc.tasks.move(input.id, input.to, actor, input.reason))
 		);
 	}
 }
@@ -287,6 +304,7 @@ export const tasksRouter = createTRPCRouter({
 		.mutation(async ({ ctx, input }) => {
 			await assertRoutable(ctx.svc, input.provider);
 			const token = tokenAuthor(ctx.principal);
+			const by = actorOf(ctx.principal);
 			const created = await ctx.svc.tasks.create(
 				{
 					...input,
@@ -295,11 +313,11 @@ export const tasksRouter = createTRPCRouter({
 						input.status === "backlog" || ctx.principal.kind === "token"
 							? "manual"
 							: "automatic",
-					source: "human",
 				},
-				token ? { token } : {},
+				token ? { token } : { by: contentAuthorOf(by) },
 			);
 			await recordHumanAction(ctx.svc, {
+				by,
 				action: "tasks.create",
 				taskId: created.id,
 				input: {
@@ -323,13 +341,17 @@ export const tasksRouter = createTRPCRouter({
 			}),
 		)
 		.mutation(async ({ ctx, input }) => {
+			const by = actorOf(ctx.principal);
+			const token = tokenAuthor(ctx.principal);
 			const captured = await ctx.svc.tasks.captureQuick(
 				input.text,
 				input.requestId,
 				input.afterExpansion,
 				input.requireReview,
+				token ? { token } : { by: contentAuthorOf(by) },
 			);
 			await recordHumanAction(ctx.svc, {
+				by,
 				action: "tasks.capture",
 				taskId: captured.id,
 				input: { afterExpansion: input.afterExpansion },
@@ -373,12 +395,14 @@ export const tasksRouter = createTRPCRouter({
 		.mutation(async ({ ctx, input }) => {
 			await assertRoutable(ctx.svc, input.patch.provider);
 			const token = tokenAuthor(ctx.principal);
+			const by = actorOf(ctx.principal);
 			const edited = await ctx.svc.tasks.edit(input.id, input.patch, {
 				baseRev: input.baseRev,
 				source: "api",
-				...(token ? { token } : {}),
+				...(token ? { token } : { by: contentAuthorOf(by) }),
 			});
 			await recordHumanAction(ctx.svc, {
+				by,
 				action: "tasks.update",
 				taskId: input.id,
 				input: {
@@ -387,6 +411,28 @@ export const tasksRouter = createTRPCRouter({
 				},
 			});
 			return edited;
+		}),
+
+	/** The checks a task and the tasks under it are held to. */
+	heldChecks: projectProcedure
+		.input(z.object({ id: z.string() }))
+		.query(({ ctx, input }) => ctx.svc.tasks.heldChecks(input.id)),
+
+	/** The owner retires one of them from the task and everything under it. */
+	retireCheck: projectProcedure
+		.input(
+			z.object({ id: z.string(), key: z.string().regex(/^[0-9a-f]{32}$/) }),
+		)
+		.mutation(async ({ ctx, input }) => {
+			const owner = requireOwner(actorOf(ctx.principal));
+			const tasks = await ctx.svc.tasks.retireCheck(owner, input.id, input.key);
+			await recordHumanAction(ctx.svc, {
+				by: owner,
+				action: "tasks.retireCheck",
+				taskId: input.id,
+				input: { key: input.key, tasks: tasks.length },
+			});
+			return { tasks };
 		}),
 
 	/** One acceptance checklist operation, applied under the task's lock (concurrent toggles both land). A board rule that refuses it is `PRECONDITION_FAILED`, listing the violations. */
@@ -403,7 +449,9 @@ export const tasksRouter = createTRPCRouter({
 			return ctx.svc.tasks.editCriteria(input.id, input.op, {
 				baseRev: input.baseRev,
 				source: "api",
-				...(token ? { token } : {}),
+				...(token
+					? { token }
+					: { by: contentAuthorOf(actorOf(ctx.principal)) }),
 			});
 		}),
 
@@ -420,8 +468,15 @@ export const tasksRouter = createTRPCRouter({
 			}),
 		)
 		.mutation(async ({ ctx, input }) => {
-			const moved = await moveTask(ctx.svc, input, tokenAuthor(ctx.principal));
+			const by = actorOf(ctx.principal);
+			const moved = await moveTask(
+				ctx.svc,
+				input,
+				statusActorOf(by),
+				tokenAuthor(ctx.principal),
+			);
 			await recordHumanAction(ctx.svc, {
+				by,
 				action: "tasks.move",
 				taskId: input.id,
 				reason: input.reason ?? null,
@@ -444,14 +499,16 @@ export const tasksRouter = createTRPCRouter({
 			}),
 		)
 		.mutation(async ({ ctx, input }) => {
+			const by = actorOf(ctx.principal);
 			const result = await ctx.svc.tasks.moveMany(
 				input.ids,
 				input.from,
 				input.to,
-				"human",
+				statusActorOf(by),
 			);
 			for (const id of result.moved) {
 				await recordHumanAction(ctx.svc, {
+					by,
 					action: "tasks.move",
 					taskId: id,
 					input: { from: input.from, to: input.to, bulk: true },
@@ -462,35 +519,50 @@ export const tasksRouter = createTRPCRouter({
 
 	/** Approval goes through the merge queue, the single serialized path to the integration branch. */
 	approve: projectProcedure
-		.input(z.object({ id: z.string() }))
+		.input(
+			z.object({
+				id: z.string(),
+				/** `review.bundle`'s `checkPlan.hash`: the checks the caller saw. */
+				checksHash: z.string().max(128).optional(),
+			}),
+		)
 		.mutation(async ({ ctx, input }) => {
-			const task = await ctx.svc.tasks.get(input.id);
-			if (!task) throw new Error(`unknown task ${input.id}`);
-			if (task.status !== "review")
-				throw new Error(
-					`task ${input.id} is not awaiting review (status: ${task.status})`,
-				);
-			// Newest first: a re-dispatched task has older stale branches, and
-			// ReviewService shows the newest; merge the diff that was reviewed.
-			const runs = await ctx.svc.registry.list({ taskId: input.id });
-			const run = runs
-				.filter((r) => r.branch)
-				.sort((a, b) => b.startedAt.getTime() - a.startedAt.getTime())[0];
-			if (!run?.branch)
-				throw new Error(`task ${input.id} has no branch to merge`);
-			await ctx.svc.mergeQueue.enqueue({
-				runId: run.id,
-				taskId: input.id,
-				branch: run.branch,
-				targetBranch: run.integrationBranch ?? ctx.svc.integrationBranch,
-				// Owner-only procedure: this click is also the answer to the
-				// host-executed merge gate for the same content.
-				ownerApproved: "review",
+			// One change at a time per task: a rejection or a move cannot slip
+			// between reading `review` and queueing the job.
+			let seen = 0;
+			// Asked first: everything below carries the owner's approval.
+			const owner = requireOwner(actorOf(ctx.principal));
+			const run = await ctx.svc.tasks.withdrawing(input.id, async () => {
+				const task = await ctx.svc.tasks.get(input.id);
+				if (!task) throw new TaskGoneError(input.id);
+				if (task.status !== "review") throw new NotInReviewError();
+				// Newest first: a re-dispatched task has older stale branches, and
+				// ReviewService shows the newest; merge the diff that was reviewed.
+				const runs = await ctx.svc.registry.list({ taskId: input.id });
+				const run = runs
+					.filter((r) => r.branch)
+					.sort((a, b) => b.startedAt.getTime() - a.startedAt.getTime())[0];
+				if (!run?.branch) throw new NotInReviewError("nothingToApprove");
+				// Read first: whatever happens after this click can take the approval back.
+				seen = await latestEventSeq(ctx.svc.handle.db);
+				await ctx.svc.mergeQueue.enqueue({
+					runId: run.id,
+					taskId: input.id,
+					branch: run.branch,
+					targetBranch: run.integrationBranch ?? ctx.svc.integrationBranch,
+					// Owner-only procedure: this click is also the answer to the
+					// host-executed merge gate for the same content.
+					ownerApproved: "review",
+					seenChecks: input.checksHash,
+				});
+				return run;
 			});
 			await recordHumanAction(ctx.svc, {
+				by: owner,
 				action: "tasks.approve",
 				taskId: input.id,
 				runId: run.id,
+				input: await ownerApprovalStamp(owner, ctx.svc.handle.db, run.id, seen),
 			});
 			return { queued: true };
 		}),
@@ -498,14 +570,26 @@ export const tasksRouter = createTRPCRouter({
 	/** The reason is required: it feeds the next run's prompt. */
 	reject: projectProcedure
 		.input(z.object({ id: z.string(), reason: z.string().min(1) }))
-		.mutation(({ ctx, input }) =>
-			ctx.svc.review.reject(input.id, input.reason),
-		),
+		.mutation(async ({ ctx, input }) => {
+			const rejected = await ctx.svc.review.reject(input.id, input.reason);
+			await recordHumanAction(ctx.svc, {
+				by: actorOf(ctx.principal),
+				action: "tasks.reject",
+				taskId: input.id,
+				reason: input.reason,
+			});
+			return rejected;
+		}),
 
 	/** Archive every finished run of the task to `wip/` and remove its workspaces and branches. PRECONDITION_FAILED (`RunLiveError`) while one is live. */
 	discard: projectProcedure
 		.input(z.object({ id: z.string() }))
-		.mutation(({ ctx, input }) => ctx.svc.lifecycle.discardTask(input.id)),
+		.mutation(({ ctx, input }) =>
+			ctx.svc.lifecycle.discardTask(
+				input.id,
+				statusActorOf(actorOf(ctx.principal)),
+			),
+		),
 
 	promoteReady: projectProcedure.mutation(({ ctx }) =>
 		ctx.svc.tasks.promoteReady(),
@@ -515,9 +599,11 @@ export const tasksRouter = createTRPCRouter({
 	remove: projectProcedure
 		.input(z.object({ id: z.string() }))
 		.mutation(async ({ ctx, input }) => {
-			const removed = await ctx.svc.tasks.remove(input.id);
+			const by = actorOf(ctx.principal);
+			const removed = await ctx.svc.tasks.remove(input.id, contentAuthorOf(by));
 			if (removed) {
 				await recordHumanAction(ctx.svc, {
+					by,
 					action: "tasks.remove",
 					taskId: input.id,
 				});
@@ -571,6 +657,7 @@ export const tasksRouter = createTRPCRouter({
 				input.id,
 				input.body,
 				input.baseHash,
+				contentAuthorOf(actorOf(ctx.principal)),
 			);
 			if (!doc) throw new TRPCError({ code: "NOT_FOUND" });
 			return doc;

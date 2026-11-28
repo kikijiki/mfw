@@ -8,7 +8,13 @@
  * a second server), the pages production still shows old, and the phone.
  *
  *   bun run tools/header-check.ts [--chrome PATH] [--app DIR] [--out DIR] [--shots-only]
- *     [--only rows,resizes,paint,interactions,production,phone,pictures,crumbs]
+ *     [--only rows,resizes-plan,resizes-last,paint,interactions,production,phone,pictures,crumbs]
+ *
+ * The whole run is long, so a gate runs it as the six parts in `package.json`
+ * (`check:header:layout`, `:resize-plan`, `:resize-last`, `:input`,
+ * `:old-pages`, `:pictures`), each well under eight minutes; together they are every check.
+ * `--only resizes` is both resize parts. A line is printed as each part, page load
+ * and resize step starts, with the time since the start.
  *
  * after `MFW_BASE_PATH=/ bun run build` in apps/start. `--shots-only` takes the
  * screenshots and checks nothing, for the build before this change (`--app`).
@@ -66,6 +72,11 @@ git("init", "-q", "-b", "main");
 writeFileSync(join(repo, "README.md"), "x\n");
 git("add", ".");
 git("commit", "-q", "-m", "init");
+
+const started = Date.now();
+/** What is being done now, so a slow stretch is never a silent one. */
+const progress = (what: string) =>
+	console.log(`.... ${((Date.now() - started) / 1000).toFixed(0)}s ${what}`);
 
 let failed = 0;
 let passed = 0;
@@ -138,6 +149,7 @@ const atPath = (want: string) =>
 	until(`location.pathname + location.search === ${JSON.stringify(want)}`);
 
 async function open(to: string) {
+	progress(`load ${to}`);
 	await b.goto(`${server.base}${to}`);
 	await b.waitFor(".dk-screen__body", 20_000);
 	await b.settle(500, 12_000);
@@ -346,13 +358,19 @@ async function resize(step: Step) {
 }
 
 /** After any run of resizes the row must be what a fresh load at that size gives. */
-async function resizes() {
-	for (const [page, to] of [
-		["plan", DESK],
-		["last tab", `${DESK}/settings`],
-	] as const) {
+const RESIZE_PAGES = {
+	plan: ["plan", DESK],
+	last: ["last tab", `${DESK}/settings`],
+} as const;
+
+async function resizes(which: keyof typeof RESIZE_PAGES) {
+	{
+		const [page, to] = RESIZE_PAGES[which];
 		const fresh = new Map<string, Row>();
-		for (const step of SEQUENCE) {
+		for (const [i, step] of SEQUENCE.entries()) {
+			progress(
+				`resize ${page}: fresh load ${i + 1}/${SEQUENCE.length} (${step.w})`,
+			);
 			await resize(step);
 			await open(to);
 			fresh.set(step.name, await row());
@@ -361,6 +379,7 @@ async function resizes() {
 		await open(to);
 		await b.eval("window.__sameDocument = true");
 		for (const [i, step] of SEQUENCE.entries()) {
+			progress(`resize ${page}: step ${i + 1}/${SEQUENCE.length} (${step.w})`);
 			if (i > 0) await resize(step);
 			const label = `resize ${page}, ${i + 1}. ${step.name} (${step.w})`;
 			const want = fresh.get(step.name) as Row;
@@ -916,23 +935,36 @@ try {
 		await shot("phone-last-390");
 		await pictures(ids);
 	} else {
-		const only = option("--only")?.split(",");
-		for (const [name, run] of [
+		const only = option("--only")
+			?.split(",")
+			.flatMap((n) =>
+				n === "resizes" ? ["resizes-plan", "resizes-last"] : [n],
+			);
+		const parts = [
 			["rows", wideAndNarrow],
-			["resizes", resizes],
+			["resizes-plan", () => resizes("plan")],
+			["resizes-last", () => resizes("last")],
 			["paint", firstPaint],
 			["interactions", interactions],
 			["production", allowList],
 			["phone", phone],
 			["pictures", () => pictures(ids)],
-		] as const)
-			if (!only || only.includes(name)) await run();
+		] as const;
+		const known: string[] = [...parts.map(([name]) => name), "crumbs"];
+		const unknown = only?.filter((n) => !known.includes(n)) ?? [];
+		check(unknown.length === 0, `--only names parts that exist (${unknown})`);
+		for (const [name, run] of parts)
+			if (!only || only.includes(name)) {
+				progress(`part ${name}`);
+				await run();
+			}
 		const issues = b.takeIssues().filter((i) => i.kind === "exception");
 		check(
 			issues.length === 0,
 			`no page exceptions (${issues.map((i) => i.text).join(" / ")})`,
 		);
 		if (!only || only.includes("crumbs")) {
+			progress("part crumbs (a second server, with the board)");
 			await server.stop();
 			server = await serve(true);
 			await b.setPreload("");

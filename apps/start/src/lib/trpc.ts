@@ -1,5 +1,5 @@
 import type { AppRouter } from "@mfw/api";
-import { PLAIN_SENTENCES } from "@mfw/daemon/lead/plain-errors";
+import { isPlainSentence } from "@mfw/daemon/lead/plain-errors";
 import { MutationCache, QueryClient } from "@tanstack/react-query";
 import {
 	createTRPCClient,
@@ -9,8 +9,10 @@ import {
 	loggerLink,
 	splitLink,
 	type TRPCClientErrorLike,
+	type TRPCLink,
 } from "@trpc/client";
 import type { inferRouterInputs, inferRouterOutputs } from "@trpc/server";
+import { observable } from "@trpc/server/observable";
 import {
 	createTRPCContext,
 	type TRPCOptionsProxy,
@@ -20,6 +22,8 @@ import SuperJSON from "superjson";
 import { authedFetch } from "./auth-client";
 import { makeFetchEventSource } from "./fetch-event-source";
 import { HUB_LET_GO } from "./live-hub";
+import { isOverBudget } from "./over-budget";
+import { cleanDisplayFields } from "./shownData";
 import { reportStreamUnauthorized } from "./stream-auth";
 import { humanizeError, toastBus } from "./toast";
 
@@ -79,8 +83,30 @@ export function logsResult(op: {
 	return !(
 		typeof code === "string" &&
 		REFUSAL_CODES.has(code) &&
-		PLAIN_SENTENCES.has(op.result.message)
+		isPlainSentence(op.result.message)
 	);
+}
+
+/** Everything the daemon answers or streams, with its display fields cleaned (`shownData.ts`). */
+export const displayDataLink: TRPCLink<AppRouter> =
+	() =>
+	({ op, next }) =>
+		observable((observer) =>
+			next(op).subscribe({
+				next: (value) => observer.next(cleanedResult(value)),
+				error: (error) => observer.error(error),
+				complete: () => observer.complete(),
+			}),
+		);
+
+/** The same envelope, with whatever data it carries cleaned. */
+function cleanedResult<T extends { result: object }>(value: T): T {
+	const result = value.result as { data?: unknown };
+	if (result.data === undefined) return value;
+	const data = cleanDisplayFields(result.data);
+	return data === result.data
+		? value
+		: { ...value, result: { ...result, data } };
 }
 
 /** Subscriptions are SSE and cannot use the batch link, so `splitLink` routes by operation type. */
@@ -91,6 +117,7 @@ export function makeTRPCClient() {
 			loggerLink({
 				enabled: (op) => logsResult(op),
 			}),
+			displayDataLink,
 			splitLink({
 				condition: (op) => op.type === "subscription",
 				true: httpSubscriptionLink({
@@ -147,9 +174,11 @@ export function makeQueryClient(opts: QueryClientOptions = {}): QueryClient {
 		mutationCache: new MutationCache({
 			onError: (error, _vars, _ctx, mutation) => {
 				const meta = mutation.options.meta as
-					| { toast?: boolean; label?: string }
+					| { toast?: boolean; label?: string; asksOverBudget?: boolean }
 					| undefined;
 				if (meta?.toast === false) return;
+				// Not a failure: the button asks "Run anyway?" (`OverBudgetConfirm`).
+				if (meta?.asksOverBudget && isOverBudget(error)) return;
 				if (opts.onMutationError) {
 					opts.onMutationError(error, meta?.label);
 					return;

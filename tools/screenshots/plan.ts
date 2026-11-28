@@ -61,6 +61,8 @@ export interface Section {
 	 * it or from anything else, still is one.
 	 */
 	refuses?: string;
+	/** The status that refusal answers with, when it is not 400. The client's own console line about that call is part of it. */
+	refusesStatus?: number;
 }
 
 /**

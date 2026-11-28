@@ -1,4 +1,5 @@
 import { guardText, HostEvidence } from "../claims.ts";
+import { INVISIBLE } from "./invisible.ts";
 
 /**
  * The one place text that someone else wrote is made safe to put into a
@@ -70,16 +71,6 @@ const quoteLike = (ch: string): boolean =>
 	((ch.codePointAt(0) ?? 0) > 0x7f && NON_ASCII_BRACKET.test(ch));
 /** Apostrophes cannot close a double quotation, but all are turned into one plain mark so none can pose as another. */
 const APOSTROPHE = /['\u2018\u2019\u201A\u201B\u2032\u02BC\u02BB\u02BD\uFF07]/u;
-
-/*
- * Every character that changes how text is drawn, read or ordered, or that is
- * not a character at all: format (Cf: bidi, zero-width, joiners, the byte-order
- * mark, interlinear marks, TAG characters), control (Cc), surrogate (Cs),
- * private use (Co), unassigned (Cn), the line and paragraph separators, and
- * the variation selectors.
- */
-const INVISIBLE =
-	/\p{Cf}|\p{Cc}|\p{Cs}|\p{Co}|\p{Cn}|\p{Zl}|\p{Zp}|\p{Variation_Selector}|\p{Default_Ignorable_Code_Point}|\u034F|[\u2800\u3164\u115F\u1160\uFFA0\u17B4\u17B5\u180E\u2065]/u;
 
 /** At most this many combining marks follow one base character: more is a flood that smears the line. */
 export const MAX_MARKS = 2;
@@ -321,7 +312,9 @@ export function capGuarded(text: string, max: number): string {
  * Run `guard` over a sanitised line and keep the result within `max`. The
  * guard only ever adds marks after strong words, so when it makes the line too
  * long the author's words are shortened (with an ellipsis) and the guard runs
- * again: the cap holds, and no strong word is left without its mark.
+ * again: the cap holds, and no strong word is left without its mark. The
+ * longest start of the line that fits is kept: a cut takes a mark away with its
+ * word, so cutting by the whole overflow would throw most of the line away.
  */
 export function fitGuarded(
 	line: string,
@@ -330,19 +323,24 @@ export function fitGuarded(
 ): string {
 	// The guard puts its mark after a strong word: an apostrophe that sat between two letters may now sit after ")", so the apostrophe rule runs again on its result.
 	const guard = (t: string) => lonelyApostrophes(rawGuard(t));
-	let text = line;
-	for (let i = 0; i < 8 && text; i++) {
-		const out = guard(text);
-		const over = Array.from(out).length - max;
-		if (over <= 0) return out;
-		const kept = Array.from(text).length - over - 1;
-		text = sanitizeData(
-			Array.from(text).slice(0, Math.max(0, kept)).join(""),
-			max,
-		);
+	if (!line) return "";
+	const whole = guard(line);
+	if (Array.from(whole).length <= max) return whole;
+	const points = Array.from(line);
+	let best = "";
+	let low = 1;
+	let high = Math.min(points.length - 1, max);
+	while (low <= high) {
+		const mid = (low + high) >> 1;
+		let text = sanitizeData(points.slice(0, mid).join(""), max);
 		if (text && !text.endsWith(ELLIPSIS)) text = `${text}${ELLIPSIS}`;
+		const out = text ? guard(text) : "";
+		if (Array.from(out).length <= max) {
+			if (out) best = out;
+			low = mid + 1;
+		} else high = mid - 1;
 	}
-	return text ? capGuarded(guard(text), max) : "";
+	return best || capGuarded(whole, max);
 }
 
 /**

@@ -2,6 +2,7 @@ import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { openProjectDb } from "@mfw/db/client";
 import type { LaunchSpec } from "../../src/agent-host.ts";
+import type { UnpermittedSpec } from "./launch-permit.ts";
 
 /**
  * The layout every launch needs now that each one is sandboxed: a project
@@ -42,7 +43,7 @@ export async function sandboxedSpec(
 	base: string,
 	runId: string,
 	cwd: string,
-): Promise<Omit<LaunchSpec, "driverScript">> {
+): Promise<Omit<UnpermittedSpec, "driverScript">> {
 	const {
 		mfwHome: _home,
 		stateDir: _state,

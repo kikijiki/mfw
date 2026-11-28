@@ -11,6 +11,7 @@ import { ReviewService } from "../src/review.ts";
 import { RunRegistry } from "../src/run-registry.ts";
 import type { TaskService } from "../src/task-service.ts";
 import { makeTasks } from "./fixtures/board.ts";
+import { OWNER } from "./support/owner.ts";
 
 /**
  * `buildPrompts` is what `describeTask` runs through for `.task` and
@@ -406,7 +407,9 @@ describe("buildPrompts: how a task run ends", () => {
 			kind: "task",
 			questions: ["Keep v1?"],
 		});
-		await clarify.answer(run.id, [{ index: 0, answer: "Until March." }]);
+		await clarify.answer(run.id, [{ index: 0, answer: "Until March." }], {
+			by: OWNER,
+		});
 		const prompts = buildPrompts(env.tasks, env.registry, clarify);
 
 		const prompt = await prompts.continuation(task.id, run.id);

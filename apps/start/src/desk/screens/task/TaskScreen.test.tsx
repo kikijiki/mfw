@@ -404,6 +404,7 @@ describe("TaskView: paging", () => {
 		seq: 300 - i,
 		at: NOW - i * 60_000,
 		kind: "moved" as const,
+		cause: null,
 		from: "ready",
 		to: "in_progress",
 		by: "host" as const,

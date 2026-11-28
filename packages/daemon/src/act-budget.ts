@@ -13,7 +13,8 @@ import { type InboxItem, type InboxKind, mergeInboxes } from "./inbox.ts";
  * Critical items (mfw is stuck, the breaker is open) are outside the budget:
  * always visible, never charged, and not review debt. Tool approvals are
  * outside it too, because a folded approval stalls a live run: always visible
- * and never charged, but they do count as review debt once aged.
+ * and never charged, but they do count as review debt once aged. So is a
+ * spending pause that holds work, for the same reason.
  *
  * `planActBudget` is pure. The only state is which items were already shown,
  * a ledger in each project's `engine_kv`, so a restart keeps the same picture.
@@ -98,7 +99,9 @@ const OTHER_KINDS = 3;
 
 /** Always shown and never charged to the window. */
 const bypassesBudget = (i: InboxItem) =>
-	i.severity === "critical" || i.kind === "approval_pending";
+	i.severity === "critical" ||
+	i.kind === "approval_pending" ||
+	i.kind === "budget";
 
 function releaseOrder(a: InboxItem, b: InboxItem): number {
 	return (

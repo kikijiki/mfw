@@ -34,6 +34,7 @@ import { useToast } from "~/lib/toast";
 import type { RouterOutputs } from "~/lib/trpc";
 import { useTRPC } from "~/lib/trpc";
 import { href } from "~/routes";
+import { shown } from "../../lib/shownData";
 import {
 	runPodComputeText,
 	runPodDispatchStatus,
@@ -46,7 +47,6 @@ import {
 type Model = RouterOutputs["runpod"]["get"];
 type Pod = Model["pods"][number];
 type ApiError = TRPCClientErrorLike<AppRouter>;
-const AUDIT_ACTOR = "local-operator";
 
 function money(value: number | null): string {
 	return value === null ? "unknown" : `$${value.toFixed(4)}`;
@@ -302,7 +302,6 @@ export function RunPodGlobalPage() {
 										pause.mutate({
 											expectedVersion: model.settings.version,
 											paused: !model.settings.dispatchPaused,
-											actor: AUDIT_ACTOR,
 										})
 									}
 								>
@@ -372,12 +371,12 @@ export function RunPodGlobalPage() {
 														style={{ borderColor: "var(--mfw-border)" }}
 													>
 														<td className="p-2">
-															<div>{pod.name || pod.podId}</div>
+															<div>{shown(pod.name) || shown(pod.podId)}</div>
 															<div
 																className="mfw-num"
 																style={{ color: "var(--mfw-fg-faint)" }}
 															>
-																{pod.podId}
+																{shown(pod.podId)}
 															</div>
 														</td>
 														<td className="p-2">
@@ -486,7 +485,7 @@ export function RunPodGlobalPage() {
 						setCleanupPod(null);
 					}
 				}}
-				title={`Terminate ${cleanupPod?.podId ?? "Pod"}`}
+				title={`Terminate ${shown(cleanupPod?.podId) ?? "Pod"}`}
 				description="MFW will check the live account again, confirm it created this Pod, terminate only this Pod, and verify that it is gone."
 				confirmText={cleanupPod?.podId}
 				confirmLabel="Terminate and verify"
@@ -501,7 +500,6 @@ export function RunPodGlobalPage() {
 					cleanup.mutate({
 						podId: cleanupPod.podId,
 						reason: "Operator terminated owned Pod from live inventory",
-						actor: AUDIT_ACTOR,
 						confirmed: true,
 						expectedOwnershipFingerprint: cleanupPod.ownershipFingerprint,
 						expectedObservedAt: model.inventory.observedAt,

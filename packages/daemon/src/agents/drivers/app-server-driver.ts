@@ -202,6 +202,8 @@ let controlRemainder = "";
 type Control =
 	| { type: "steer"; message: string }
 	| { type: "interrupt" }
+	| { type: "hold" }
+	| { type: "release" }
 	| { type: "approval"; requestId: string; decision: ApprovalDecision };
 
 function drainControls(): Control[] {
@@ -226,7 +228,12 @@ function drainControls(): Control[] {
 			const value = JSON.parse(line) as Control;
 			if (value.type === "steer" && typeof value.message === "string")
 				out.push(value);
-			else if (value.type === "interrupt") out.push(value);
+			else if (
+				value.type === "interrupt" ||
+				value.type === "hold" ||
+				value.type === "release"
+			)
+				out.push(value);
 			else if (
 				value.type === "approval" &&
 				typeof value.requestId === "string" &&
@@ -240,6 +247,36 @@ function drainControls(): Control[] {
 		}
 	}
 	return out;
+}
+
+/**
+ * The host's spending pause. While set, a finished turn is followed by nothing:
+ * no further turn starts and the session stays open, until `release` (go on) or
+ * `interrupt` (the owner's stop). The turn in progress is never touched.
+ */
+let held = false;
+
+/** Wait at the turn boundary while held. Returns what arrived meanwhile. */
+async function waitWhileHeld(): Promise<{
+	steers: string[];
+	stopped: boolean;
+}> {
+	const steers: string[] = [];
+	if (!held) return { steers, stopped: false };
+	emit({ type: "hold", waiting: true });
+	let stopped = false;
+	while (held && !stopped && !fatal) {
+		await Bun.sleep(100);
+		for (const control of drainControls()) {
+			if (control.type === "release") held = false;
+			else if (control.type === "hold") held = true;
+			else if (control.type === "interrupt") stopped = true;
+			else if (control.type === "steer" && cfg.steer !== false)
+				steers.push(control.message);
+		}
+	}
+	emit({ type: "hold", waiting: false });
+	return { steers, stopped };
 }
 
 function turnCompletion(): Promise<Record<string, unknown>> {
@@ -284,6 +321,8 @@ try {
 
 	let nextInputs = [cfg.initialMessage];
 	const retryInputs: string[] = [];
+	// A hold written before the first turn (a restarted session) applies to it too.
+	let ownerStopped = false;
 	while (nextInputs.length && !fatal) {
 		const text = nextInputs.join("\n\n");
 		const completion = turnCompletion();
@@ -320,6 +359,10 @@ try {
 						});
 						retryInputs.push(control.message);
 					}
+				} else if (control.type === "hold") {
+					held = true;
+				} else if (control.type === "release") {
+					held = false;
 				} else if (control.type === "interrupt") {
 					await call("turn/interrupt", { sessionId, turnId }).catch((error) =>
 						fail(error instanceof Error ? error.message : String(error)),
@@ -340,15 +383,20 @@ try {
 		}
 		if (fatal) break;
 		await Bun.sleep(cfg.steerGraceMs ?? 1500);
-		nextInputs = [
-			...retryInputs.splice(0),
-			...drainControls()
-				.filter(
-					(c): c is Extract<Control, { type: "steer" }> => c.type === "steer",
-				)
-				.map((c) => c.message),
-		];
+		const late: string[] = [];
+		for (const c of drainControls()) {
+			if (c.type === "steer") late.push(c.message);
+			else if (c.type === "hold") held = true;
+			else if (c.type === "release") held = false;
+		}
+		nextInputs = [...retryInputs.splice(0), ...late];
 		const status = String(completionValue.status ?? "failed");
+		// The safe point: the turn is over and nothing else has started.
+		if (status !== "failed" && status !== "interrupted") {
+			const waited = await waitWhileHeld();
+			nextInputs.push(...waited.steers);
+			ownerStopped = waited.stopped;
+		}
 		if (status === "failed") {
 			const error = completionValue.error as { message?: unknown } | undefined;
 			fail(
@@ -356,7 +404,7 @@ try {
 					? error.message
 					: "provider turn failed",
 			);
-		} else if (status === "interrupted") {
+		} else if (status === "interrupted" || ownerStopped) {
 			terminal = true;
 			emit({ type: "done", reason: "killed", resultText: lastResultText });
 		}

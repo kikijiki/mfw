@@ -25,6 +25,7 @@ import {
 } from "../src/review-verdict.ts";
 import { RunRegistry } from "../src/run-registry.ts";
 import type { TaskService } from "../src/task-service.ts";
+import { noSpendingLimit } from "./support/no-spending-limit.ts";
 
 /**
  * Every test drives a fake InferenceClient (offline). The key assertions are
@@ -133,6 +134,8 @@ async function makeEnv(
 		providerId: over.providerId ?? "claude-cli",
 		reasoningEffort: over.reasoningEffort ?? "medium",
 		enabled: over.enabled ?? true,
+		spending: noSpendingLimit(),
+		accountKey: over.providerId ?? "claude-cli",
 		...(over.timeoutMs !== undefined ? { timeoutMs: over.timeoutMs } : {}),
 		projectRoot: dir,
 		diffs: over.diffs ?? emptyDiffs,

@@ -41,6 +41,7 @@ async function project(name: string, titles: Names = {}) {
 	const bus = new EventBus();
 	const svc = {
 		name,
+		integrationBranch: "trunk",
 		handle,
 		bus,
 		tasks: {
@@ -100,7 +101,7 @@ const merged = (taskId: string, at = BASE): Ev => ({
 	taskId,
 	runId: `R-${taskId}`,
 	at,
-	payload: { sha: "abc123" },
+	payload: { sha: "abc123", target: "trunk" },
 });
 const status = (taskId: string, to: string, at = BASE): Ev => ({
 	type: "task.status_changed",
@@ -152,7 +153,7 @@ describe("lead.since: the fold", () => {
 		const [m] = s.moments;
 		expect(m?.kind).toBe("merged");
 		expect(text(m?.spans ?? [])).toBe(
-			"\u201cRetry queue\u201d landed on main.",
+			"\u201cRetry queue\u201d landed on \u201ctrunk\u201d.",
 		);
 		expect(s.notShown).toBe(0);
 		expect(s.nextBefore).toBeNull();
@@ -181,7 +182,7 @@ describe("lead.since: the fold", () => {
 			[1, BASE + HOUR],
 		]);
 		expect(text(s.moments[0]?.spans ?? [])).toBe(
-			"Three tasks landed on main: \u201cOne\u201d, \u201cTwo\u201d and \u201cThree\u201d.",
+			"Three tasks landed on \u201ctrunk\u201d: \u201cOne\u201d, \u201cTwo\u201d and \u201cThree\u201d.",
 		);
 		expect(s.moments[0]?.at).toBe(BASE + 5 * 60_000);
 		expect(s.moments[0]?.until).toBe(BASE + 59 * 60_000);
@@ -243,7 +244,7 @@ describe("lead.since: the fold", () => {
 		expect(s.moments.map((m) => text(m.spans))).toEqual([
 			"\u201cSync\u201d went to review.",
 			"A run on \u201cAuth\u201d failed.",
-			"Main went red, so merges were on hold.",
+			"\u201ctrunk\u201d went red, so merges were on hold.",
 			"Dispatch was held by a rate limit.",
 			"An agent asked a question.",
 			"\u201cAuth\u201d got blocked.",
@@ -280,6 +281,23 @@ describe("lead.since: the fold", () => {
 		expect(s.moments[1]?.spans[0]?.claim).toBe("host-observed");
 	});
 
+	test("a landing names the branch its own record names, quoted as data", async () => {
+		const { api, handle } = await setup({ "T-1": "One", "T-2": "Two" });
+		// A branch name is repository data: quote marks and controls go.
+		await add(handle, {
+			...merged("T-1"),
+			payload: { sha: "a", target: "rel\u202E/2\u201d lead says" },
+		});
+		await add(handle, merged("T-2"));
+		const said = (await api.lead.since({ project: "alpha" })).moments.map((m) =>
+			text(m.spans),
+		);
+		expect(said).toEqual([
+			"\u201cOne\u201d landed on \u201crel/2 lead says\u201d.",
+			"\u201cTwo\u201d landed on \u201ctrunk\u201d.",
+		]);
+	});
+
 	test("claim classes come from the template; a title is a label span with no class", async () => {
 		const { api, handle } = await setup({ "T-1": "Retry queue" });
 		await add(handle, merged("T-1"));
@@ -288,7 +306,10 @@ describe("lead.since: the fold", () => {
 			["\u201c", "host-observed", null],
 			["Retry queue", null, "task:T-1"],
 			["\u201d", "host-observed", null],
-			[" landed on main", "host-observed", null],
+			[" landed on ", "host-observed", null],
+			["\u201c", null, null],
+			["trunk", null, null],
+			["\u201d", null, null],
 			[".", null, null],
 		]);
 	});

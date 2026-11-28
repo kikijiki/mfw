@@ -702,11 +702,23 @@ async function plantedCookieInChrome(
 		const key = await ev(`localStorage.getItem(${JSON.stringify(KEY)})`);
 
 		await send("Page.navigate", { url: `http://localhost:${sibling.port}/` });
-		await until(`document.title === 'sibling'`);
+		const onSibling = await until(`document.title === 'sibling'`);
 		await ev(
 			`document.cookie = "mfw_session=${BOGUS}; path=/mfw/api; max-age=31536000"`,
 		);
-		check("Chrome: the sibling page planted the cookie", await hasPlanted());
+		// This is the attack's setup: if it fails, the checks below prove nothing.
+		// The store is asked for a few seconds, not once: one read has missed it
+		// on a loaded host.
+		let planted = await hasPlanted();
+		for (let i = 0; i < 50 && !planted; i++) {
+			await Bun.sleep(100);
+			planted = await hasPlanted();
+		}
+		check(
+			"Chrome: the sibling page planted the cookie",
+			planted,
+			`on the sibling page: ${onSibling}, at ${await ev("location.href")}, which sees ${await ev("document.cookie.split(';').map((c) => c.split('=')[0]).join(',')")}`,
+		);
 
 		await send("Page.navigate", { url: `${app}/settings` });
 		await until(

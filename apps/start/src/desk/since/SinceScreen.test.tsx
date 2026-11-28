@@ -67,6 +67,7 @@ const merge = (seq: number, taskId: string, ts: number) => ({
 	ts,
 	type: "merge.completed",
 	taskId,
+	payload: { target: "trunk" },
 });
 
 function render(data: Since | null, seen: Seen | null = null): string {
@@ -137,7 +138,8 @@ describe("SinceScreen: the story", () => {
 		expect(html).toContain(">Yesterday<");
 		expect(html).toContain(">Today<");
 		const text = textOf(html);
-		expect(text).toContain("\u201cSigning keys\u201d landed on main");
+		expect(text).toContain("\u201cSigning keys\u201d landed on");
+		expect(text).toContain("\u201ctrunk\u201d");
 		expect(text).toContain("A run on \u201cDelivery worker\u201d failed");
 		// the marks are the server's: solid for what the host recorded
 		expect(html).toContain('data-claim="host-observed"');

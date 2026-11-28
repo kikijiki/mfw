@@ -101,7 +101,7 @@ types:
       created: { optional: true }
       source:
         values: [human, planner, importer, lifetime, split, followup]
-        default: human
+        optional: true
       split_from: { ref: task, optional: true }
       lifetime_def: { optional: true }
       blocked_reason: { optional: true }

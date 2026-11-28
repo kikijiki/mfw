@@ -37,6 +37,7 @@ import {
 } from "./config.ts";
 import type { CredentialStore } from "./credentials.ts";
 import { validateDocSources } from "./docs.ts";
+import type { ContentAuthor } from "./merge-approval.ts";
 import { assertAppearance } from "./project-appearance.ts";
 import {
 	independenceProblem,
@@ -77,7 +78,10 @@ import type { ModelTier, VerificationPlan } from "./tasks/types.ts";
  *                                         run already prepared keeps the route
  *                                         persisted on its row
  *
- *   NEEDS RESTART  reviewModel, approvalMode, leaseMs, checkPrefix, notify (baked into
+ *                  checkPrefix, mergeChecks -> read from the config file by
+ *                                         everything that runs or shows checks
+ *
+ *   NEEDS RESTART  reviewModel, approvalMode, leaseMs, notify (baked into
  *                  RunEngine, StepRunner, Supervisor, Maintenance and the
  *                  notifier at `attachProject`)
  *
@@ -197,6 +201,9 @@ export const LIVE_KEYS = [
 	"routing",
 	// Read by the brain runtime on every tick.
 	"brain",
+	// Read from the stored entry wherever checks are run or shown (`SavedChecks`).
+	"checkPrefix",
+	"mergeChecks",
 	// Read from the stored entry on each Docs request.
 	"docs",
 ] as const satisfies readonly (keyof ProjectSettingsValues)[];
@@ -215,8 +222,6 @@ export const RESTART_KEYS = [
 	"review",
 	"approvalMode",
 	"leaseMs",
-	"checkPrefix",
-	"mergeChecks",
 	"notify",
 	"runpod",
 	"runpodTarget",
@@ -253,6 +258,13 @@ export interface SettingsAssistance {
 export interface SettingsMergeQueue {
 	readonly pushOnMerge: boolean;
 	setPushOnMerge(on: boolean): void;
+	/** Wraps a change of the project's checks, so the owner's keeps a waiting
+	 *  approval. Absent, such a change withdraws it (`CheckPolicy`). */
+	projectSettingsChange?<T>(
+		by: ContentAuthor,
+		write: () => Promise<T>,
+		wrote?: { mergeChecks: boolean; checkPrefix: boolean },
+	): Promise<T>;
 }
 
 /** The supervisor slice settings may touch: the watchdog limits, read every pass. */
@@ -305,21 +317,34 @@ export class SettingsService {
 	 * opposite order would leave a daemon running settings that exist nowhere
 	 * on disk.
 	 */
-	async update(patch: ProjectSettingsPatch): Promise<ProjectSettingsView> {
+	async update(
+		patch: ProjectSettingsPatch,
+		by: ContentAuthor = "unnamed",
+	): Promise<ProjectSettingsView> {
 		return this.withLifecycle(async () => {
-			const entry = await mutateConfig(this.deps.mfwHome, async (config) => {
-				const stored = this.entryOf(config);
-				let effectivePatch = patch;
-				if (patch.docs !== undefined) {
-					effectivePatch = {
-						...patch,
-						docs: await this.vetDocs(patch.docs, stored),
-					};
-				}
-				applyPatch(stored, effectivePatch);
-				this.assertIndependentReview(stored, patch);
-				return structuredClone(stored);
-			});
+			const write = () =>
+				mutateConfig(this.deps.mfwHome, async (config) => {
+					const stored = this.entryOf(config);
+					let effectivePatch = patch;
+					if (patch.docs !== undefined) {
+						effectivePatch = {
+							...patch,
+							docs: await this.vetDocs(patch.docs, stored),
+						};
+					}
+					applyPatch(stored, effectivePatch);
+					this.assertIndependentReview(stored, patch);
+					return structuredClone(stored);
+				});
+			const queue = this.deps.mergeQueue;
+			const entry =
+				queue.projectSettingsChange &&
+				(patch.mergeChecks !== undefined || patch.checkPrefix !== undefined)
+					? await queue.projectSettingsChange(by, write, {
+							mergeChecks: patch.mergeChecks !== undefined,
+							checkPrefix: patch.checkPrefix !== undefined,
+						})
+					: await write();
 
 			const values = this.effective(entry);
 			if (patch.maxConcurrent !== undefined) {

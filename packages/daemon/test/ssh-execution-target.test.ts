@@ -14,10 +14,7 @@ import {
 	BASE_EXECUTION_ENVIRONMENT,
 	SecretEnvironment,
 } from "../src/execution-environment.ts";
-import type {
-	ExecutionOwnership,
-	LaunchExecutionRequest,
-} from "../src/execution-target.ts";
+import type { ExecutionOwnership } from "../src/execution-target.ts";
 import { git, gitOk } from "../src/git.ts";
 import {
 	type HostConfig,
@@ -33,6 +30,7 @@ import {
 	SshHostUnavailableError,
 } from "../src/ssh-execution-target.ts";
 import { RemoteTransportError } from "../src/ssh-transport.ts";
+import { permitted, type UnpermittedRequest } from "./support/launch-permit.ts";
 import { liveGate } from "./support/live-gate.ts";
 
 const roots: string[] = [];
@@ -182,19 +180,21 @@ await Bun.write(runDir + "/events.jsonl", JSON.stringify({ type: "done" }) + "\\
 	};
 	const host: RegisteredHost = { config, observed, keyPath: "/unused" };
 	const transport = new LocalBoxTransport();
-	const target = new SshExecutionTarget({
-		hosts: {
-			require: async (id) => {
-				if (id !== host.config.id) throw new Error("unknown host");
-				return host;
+	const target = permitted(
+		new SshExecutionTarget({
+			hosts: {
+				require: async (id) => {
+					if (id !== host.config.id) throw new Error("unknown host");
+					return host;
+				},
+				list: async () => [host],
 			},
-			list: async () => [host],
-		},
-		projectRoot: project,
-		integrationBranch: "main",
-		enabled: true,
-		transport: () => transport,
-	});
+			projectRoot: project,
+			integrationBranch: "main",
+			enabled: true,
+			transport: () => transport,
+		}),
+	);
 	const prepared = await target.prepare({
 		owner,
 		runDir,
@@ -205,7 +205,7 @@ await Bun.write(runDir + "/events.jsonl", JSON.stringify({ type: "done" }) + "\\
 	});
 	const launch = (
 		secretEnvironment?: SecretEnvironment,
-	): LaunchExecutionRequest => ({
+	): UnpermittedRequest => ({
 		owner,
 		runDir,
 		projectRoot: project,

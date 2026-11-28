@@ -269,6 +269,7 @@ describe("buildTask over hostile records", () => {
 							seq: 1,
 							at: 1,
 							kind: "moved",
+							cause: null,
 							from: t(),
 							to: t(),
 							actor: t(),

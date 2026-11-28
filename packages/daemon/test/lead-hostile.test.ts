@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { HostEvidence } from "../src/claims.ts";
+import { guardText, HostEvidence } from "../src/claims.ts";
 import { ATTENTION_BY_KIND, type InboxItem } from "../src/inbox.ts";
 import { describeCard } from "../src/lead/cards.ts";
 import {
@@ -234,6 +234,8 @@ describe("buildNarration: a title sits inside its own quotes, whatever it says",
 						expect(label?.claim).toBeNull();
 						expect(hasQuote(label?.text ?? "")).toBe(false);
 						expect(points(label?.text ?? "")).toBeLessThanOrEqual(80);
+						// A title gets no benefit of the template's vouched word.
+						expect(unmarked(label?.text ?? "", "records")).toBe(false);
 					} else if (s?.claim === null) {
 						expect(hasQuote(s.text)).toBe(false);
 					}
@@ -241,7 +243,13 @@ describe("buildNarration: a title sits inside its own quotes, whatever it says",
 				const open = (all.match(/“/g) ?? []).length;
 				const close = (all.match(/”/g) ?? []).length;
 				expect(open).toBe(close);
-				expect(unmarked(all, "records")).toBe(false);
+				// The template vouches for its own "landed" (counted from merge records).
+				expect(
+					guardText(all, HostEvidence.empty(), {
+						author: "records",
+						vouched: ["landed"],
+					}).changed,
+				).toBe(false);
 			}
 		});
 	}
