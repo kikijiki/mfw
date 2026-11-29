@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { findOwnershipConflicts, type OwnershipConflict } from "@mfw/board";
 import {
 	type BoardConfig,
@@ -44,6 +44,13 @@ import {
 	inheritedChecks,
 	type LineageSource,
 } from "./checks-baseline.ts";
+import {
+	type Carried,
+	type HeldCheck,
+	ownCheckSets,
+	projectCheckSet,
+	trackedRegressions,
+} from "./checks-on-main.ts";
 import { eachIsolated } from "./isolated.ts";
 import type { LandingChecks, ProjectChecks } from "./landing-checks.ts";
 import { LandingNowError } from "./landing-gate.ts";
@@ -52,9 +59,24 @@ import { type LifecycleService, TaskUnmergedError } from "./lifecycle.ts";
 import type { Logger } from "./log.ts";
 import type { CancelCause, ContentAuthor } from "./merge-approval.ts";
 import { AlreadyLandedError, type MergeQueue } from "./merge-queue.ts";
-import { noteTemplate, recurringSource } from "./recurring-checks.ts";
+import {
+	type DefinitionKind,
+	isDefinition,
+	listedPlan,
+	noteTemplate,
+	type RecurringDefinition,
+	recurringId,
+	recurringSource,
+} from "./recurring-checks.ts";
 import { refusalFix } from "./refusal-fix.ts";
 import { type CheckLine, checkLines } from "./run-checks.ts";
+import {
+	CheckStoppedError,
+	planWithout,
+	StoppedChecks,
+	stopKey,
+	without,
+} from "./stopped-checks.ts";
 import { orderBatch } from "./tasks/batch.ts";
 import {
 	type AttachmentInfo,
@@ -101,6 +123,12 @@ import {
 	type TaskResourceRequirement,
 	type VerificationPlan,
 } from "./tasks/types.ts";
+import {
+	observeChecks,
+	type Unmet,
+	type UnmetBoard,
+	unmetNow,
+} from "./unmet-checks.ts";
 
 export { MalformedTaskFileError };
 
@@ -340,7 +368,7 @@ export type StatusActor =
 	| "unattributed";
 
 /** One check of a task or of the tasks under it (`TaskService.heldChecks`). */
-export interface HeldTaskCheck {
+interface HeldTaskCheck {
 	/** Names the check to `retireCheck`. */
 	key: string;
 	/** The check as it is shown: data. */
@@ -349,10 +377,63 @@ export interface HeldTaskCheck {
 	here: boolean;
 	/** How many tasks under it hold it. */
 	below: number;
+	/** Set in the settings' list: the task itself holds it, and it does not pass
+	 *  on the branch now. */
+	failing?: boolean;
+}
+
+interface HeldCheckHolders {
+	holders: {
+		id: string;
+		title: string;
+		checks: HeldTaskCheck[];
+		/** A recurring definition, not a task. */
+		recurring?: boolean;
+	}[];
+	more: number;
+}
+
+/** Every place that requires one check (`TaskService.stopPlaces`): what the
+ *  owner's "Stop requiring this check" ends it in. */
+export interface StopPlaces {
+	/** The project's checks have it, saved or accepted. */
+	project: boolean;
+	/** Cards that have it, or have it in their floor, in any column. */
+	tasks: { id: string; title: string; status: TaskStatus }[];
+	/** Cards that cannot be read, so it may be on them: with each file's
+	 *  name, which is data. */
+	unreadable: { id: string; file: string }[];
+	/** Recurring definitions: those whose next task would carry it, and those
+	 *  whose file cannot be read. */
+	definitions: {
+		/** `recurringId`. */
+		id: string;
+		kind: DefinitionKind;
+		defId: string;
+		/** Null when its file cannot be read. */
+		title: string | null;
+		/** Whether its file lists it now. */
+		listed: boolean;
+	}[];
 }
 
 const checkId = (check: Check): string =>
 	createHash("sha256").update(checkKey(check)).digest("hex").slice(0, 32);
+
+/** Whether the definition's file lists the command `key` names. */
+const lists = (def: RecurringDefinition, key: string): boolean =>
+	checksOf(listedPlan(def.verification)).some((c) => stopKey(c) === key);
+
+/** A check as the retiring action shows it, held nowhere yet. */
+const heldEntry = (check: Check): HeldTaskCheck => ({
+	key: checkId(check),
+	lines: checkLines({
+		plan: { verifier: "deterministic", checks: [check] },
+		prefix: null,
+	}),
+	here: false,
+	below: 0,
+});
 
 export interface CreateTaskInput {
 	title: string;
@@ -375,6 +456,9 @@ export interface CreateTaskInput {
 	source?: TaskSource;
 	parentId?: string | null;
 	lifetimeDefId?: string | null;
+	/** What `lifetimeDefId` names: a lifetime definition unless said. Not kept
+	 *  on the card. */
+	definitionKind?: DefinitionKind;
 	splitFromId?: string | null;
 	status?: TaskStatus;
 	/** Import path only: adopt this id rather than allocating one. */
@@ -781,6 +865,16 @@ export class TaskService {
 	 *  work. Absent (tests, no git) = no branch guard. */
 	closeGuard: Pick<LifecycleService, "unmergedBranch" | "discardRun"> | null =
 		null;
+	/** Set by boot: told the cards of each board read, for what is said once
+	 *  about the cards a project already had (`lead-commands.ts`). */
+	onBoardRead:
+		| ((
+				cards: readonly {
+					id: string;
+					verification: VerificationPlan | null;
+				}[],
+		  ) => Promise<void>)
+		| null = null;
 	/** Set by boot (the merge queue): withdrawing a task's work cancels its
 	 *  merge job. Absent (no queue) = there is nothing to cancel. */
 	mergeGuard: Pick<
@@ -800,6 +894,7 @@ export class TaskService {
 		| "taskChecksChanged"
 		| "retireTaskCheck"
 		| "contentChanged"
+		| "checksRetired"
 	> | null = null;
 	private suspended = false;
 
@@ -824,6 +919,8 @@ export class TaskService {
 	private readonly boardDir: string;
 	/** Follows every card this service writes; the merge queue shares it. */
 	readonly cardLedger: CardLedger;
+	/** The checks the owner stopped requiring. */
+	readonly stoppedChecks: StoppedChecks;
 
 	constructor(opts: {
 		handle: ProjectDbHandle;
@@ -845,6 +942,7 @@ export class TaskService {
 		this.cardLedger = new CardLedger(opts.handle, (path) =>
 			this.refuseCardWriteWhileLanding(path),
 		);
+		this.stoppedChecks = new StoppedChecks(opts.handle);
 		this.store = new TaskStore({
 			aroundWrite: this.cardLedger.aroundWrite,
 			boardDir: opts.boardDir,
@@ -880,6 +978,124 @@ export class TaskService {
 	/** The project's checks as saved now. */
 	savedProjectChecks(): Promise<ProjectChecks> {
 		return this.saved.project();
+	}
+
+	// ---------- checks the branch has never passed (`unmet-checks.ts`) ----------
+
+	/** What is read about them off the board, as it holds it now. */
+	private readonly unmetBoard: UnmetBoard = {
+		savedProjectChecks: () => this.saved.project(),
+		carried: () => this.carriedChecks(),
+	};
+
+	/** The recurring definitions mfw makes tasks from now (`boot.ts`). */
+	recurringDefinitions?: () => Promise<RecurringDefinition[]>;
+
+	/** A card's own checks as the host requires them: without those the owner
+	 *  stopped requiring while the card could not be read. */
+	private ownPlan(rec: TaskRecord): VerificationPlan | null {
+		return planWithout(
+			rec.file.frontmatter.verification,
+			this.stoppedChecks.leftOut(rec.id),
+		);
+	}
+
+	private row(
+		rec: TaskRecord,
+		opts?: Parameters<typeof toRow>[1],
+	): ReturnType<typeof toRow> {
+		return { ...toRow(rec, opts), verification: this.ownPlan(rec) };
+	}
+
+	/**
+	 * Who carries which checks now, besides the project: every task that is not
+	 * archived, by the landing gate's own union (`ownCheckSets`), and every
+	 * recurring definition, for what its next task would be held to. It is what
+	 * is SHOWN of who holds a check, and what keeps a note about one: nothing
+	 * about a red branch is decided from it.
+	 */
+	async carriedChecks(): Promise<Carried> {
+		const unreadable = this.store.unreadableCards().map((c) => c.id);
+		const carriers = await ownCheckSets(this.handle.db, [
+			...this.store
+				.list()
+				.filter((r) => r.status !== "archived")
+				.map((r) => ({ id: r.id, plan: this.ownPlan(r) })),
+			...unreadable.map((id) => ({ id, plan: null })),
+		]);
+		for (const def of (await this.recurringDefinitions?.()) ?? []) {
+			if (!def.live) continue;
+			carriers.push({
+				id: recurringId(def.kind, def.id),
+				title: def.title,
+				checks: await this.nextTaskChecks(def),
+			});
+		}
+		return {
+			carriers: carriers.filter((c) => c.checks.length > 0),
+			unreadable: new Set(unreadable),
+		};
+	}
+
+	/** What the next task made from a definition would be held to: what it
+	 *  lists and what the last one hands on (`lineageOf`), less what it goes
+	 *  without by the owner's own word (`StoppedChecks`). */
+	private async nextTaskChecks(def: RecurringDefinition): Promise<Check[]> {
+		const listed = listedPlan(def.verification);
+		const previous = this.previousInstance(def.id);
+		const handed =
+			this.mergeGuard && previous
+				? (
+						await recurringSource(
+							this.handle,
+							def.id,
+							listed,
+							await this.mergeGuard.taskBaseline(previous),
+						)
+					).baseline.required
+				: [];
+		return without(
+			distinct([...checksOf(listed), ...handed]),
+			this.stoppedChecks.leftOut(
+				recurringId(def.kind, def.id),
+				new Set(checksOf(listed).map(stopKey)),
+			),
+		);
+	}
+
+	/** The newest task made from a recurring definition, archived or not. */
+	private previousInstance(defId: string): string | undefined {
+		return this.store
+			.list()
+			.filter((r) => r.file.frontmatter.lifetime_def === defId)
+			.sort((a, b) => b.num - a.num)[0]?.id;
+	}
+
+	/** The checks required now that the branch has never passed. */
+	unmetChecks(): Promise<Unmet> {
+		return unmetNow(this.handle.db, this.unmetBoard);
+	}
+
+	/** Note what was just seen failing or passing on the branch. */
+	observeChecks(
+		now: number,
+		saw: { failed?: readonly HeldCheck[]; passed?: readonly Check[] } = {},
+	): Promise<void> {
+		return observeChecks(this.handle, this.unmetBoard, now, saw);
+	}
+
+	/** The card made with this creation key: null when there is none,
+	 *  `unreadable` when the card `id` is there and cannot be read. */
+	cardCreatedBy(
+		key: string,
+		id: string | null,
+	): TaskWithRefs | "unreadable" | null {
+		if (id && this.store.unreadableCards().some((c) => c.id === id))
+			return "unreadable";
+		const rec = this.store
+			.list()
+			.find((r) => r.file.frontmatter.created_by === key);
+		return rec ? this.row(rec) : null;
 	}
 
 	/**
@@ -948,10 +1164,19 @@ export class TaskService {
 
 	/** Build the index from the board. Called once at attach. */
 	async load(): Promise<LoadReport> {
+		await this.stoppedChecks.load();
 		const report = await this.store.load();
 		await this.noteSuspension(report.suspended, report.loaded);
 		await this.forgetRemoved(report.changes);
 		await this.noteChecksSeen(this.store.list().map((rec) => rec.id));
+		// Only of a board mfw believes.
+		if (!this.suspended)
+			await this.onBoardRead?.(
+				this.store.list().map((rec) => ({
+					id: rec.id,
+					verification: rec.file.frontmatter.verification,
+				})),
+			);
 		for (const q of report.quarantined) {
 			await this.emit({
 				type: "task.quarantined",
@@ -972,8 +1197,7 @@ export class TaskService {
 			ids,
 			async (id) => {
 				const rec = this.store.get(id);
-				if (rec)
-					await guard.taskChecksSeen(id, rec.file.frontmatter.verification);
+				if (rec) await guard.taskChecksSeen(id, this.ownPlan(rec));
 			},
 			this.log,
 			"could not record a card's checks",
@@ -1138,6 +1362,9 @@ export class TaskService {
 			...opts,
 			source: input.createdBy?.startsWith("brain:") ? "brain" : undefined,
 		});
+		// What a definition lists is not the caller's own asking (`lineageOf`).
+		if (!input.lifetimeDefId)
+			this.refuseStopped(author, checksOf(input.verification));
 		const lineage = await this.lineageOf(input, author);
 		const spec: CreateInput = {
 			title: input.title,
@@ -1191,6 +1418,8 @@ export class TaskService {
 				created.record.file.frontmatter.verification,
 				lineage.inherited,
 			);
+		if (!replayed && author === "owner")
+			await this.stoppedChecks.ownerRequires(checksOf(input.verification));
 		if (!replayed && input.lifetimeDefId)
 			await noteTemplate(
 				this.handle,
@@ -1214,7 +1443,7 @@ export class TaskService {
 				},
 			});
 		}
-		return toRow(rec);
+		return this.row(rec);
 	}
 
 	/**
@@ -1228,17 +1457,24 @@ export class TaskService {
 		input: CreateTaskInput,
 		author: ContentAuthor,
 	): Promise<{ plan: VerificationPlan | null; inherited?: Inherited }> {
-		const own = input.verification ?? null;
+		const asked = input.verification ?? null;
 		const guard = this.mergeGuard;
-		if (author === "owner" || !guard) return { plan: own };
+		if (author === "owner" || !guard) return { plan: asked };
 		const previous = input.lifetimeDefId
-			? this.store
-					.list()
-					.filter(
-						(r) => r.file.frontmatter.lifetime_def === input.lifetimeDefId,
-					)
-					.sort((a, b) => b.num - a.num)[0]?.id
+			? this.previousInstance(input.lifetimeDefId)
 			: undefined;
+		// What the definition goes without by the owner's word, its next task
+		// does too. This write is where it forgets what its listing changed.
+		const place = input.lifetimeDefId
+			? recurringId(input.definitionKind ?? "lifetime", input.lifetimeDefId)
+			: null;
+		if (place)
+			await this.stoppedChecks.settle(
+				place,
+				new Set(checksOf(listedPlan(asked)).map(stopKey)),
+			);
+		const left = place ? this.stoppedChecks.leftOut(place) : new Set<string>();
+		const own = planWithout(asked, left);
 		const ids = new Set(
 			[
 				...(input.derivedFrom ?? []),
@@ -1248,21 +1484,24 @@ export class TaskService {
 			].filter((id): id is string => !!id),
 		);
 		const sources: LineageSource[] = [];
-		for (const id of ids)
+		for (const id of ids) {
+			const source = this.store.get(id);
 			sources.push({
-				plan: this.store.get(id)?.file.frontmatter.verification ?? null,
+				plan: source ? this.ownPlan(source) : null,
 				baseline: await guard.taskBaseline(id),
 			});
+		}
 		// The one before in a recurring definition hands on less than any other.
-		if (input.lifetimeDefId && previous)
-			sources.push(
-				await recurringSource(
-					this.handle,
-					input.lifetimeDefId,
-					own,
-					await guard.taskBaseline(previous),
-				),
+		if (input.lifetimeDefId && previous) {
+			const handed = await recurringSource(
+				this.handle,
+				input.lifetimeDefId,
+				asked,
+				await guard.taskBaseline(previous),
 			);
+			handed.baseline.required = without(handed.baseline.required, left);
+			sources.push(handed);
+		}
 		return inheritedChecks(own, sources);
 	}
 
@@ -1286,7 +1525,7 @@ export class TaskService {
 			const existing = this.store
 				.list()
 				.find((record) => record.file.frontmatter.capture_id === requestId);
-			if (existing) return toRow(existing);
+			if (existing) return this.row(existing);
 		}
 		const task = await this.create(
 			{
@@ -1311,7 +1550,7 @@ export class TaskService {
 		const waiting = await this.waitingForAnswersTaskIds();
 		const missing = await this.templateMissing(rec, this.templateCache());
 		return {
-			...toRow(rec, { waitingForAnswers: waiting.has(id) }),
+			...this.row(rec, { waitingForAnswers: waiting.has(id) }),
 			templateMissing: missing,
 		};
 	}
@@ -1338,7 +1577,7 @@ export class TaskService {
 		for (const record of this.store.list()) {
 			if (status !== undefined && record.status !== status) continue;
 			out.push({
-				...toRow(record, { waitingForAnswers: waiting.has(record.id) }),
+				...this.row(record, { waitingForAnswers: waiting.has(record.id) }),
 				templateMissing: await this.templateMissing(record, templates),
 			});
 		}
@@ -1588,9 +1827,9 @@ export class TaskService {
 		const cur = this.store.get(id);
 		if (!cur) throw new Error(`unknown task ${id}`);
 		// Replay after a crash: this action's edit is already on the file.
-		if (cur.file.frontmatter.edited_by === by) return toRow(cur);
+		if (cur.file.frontmatter.edited_by === by) return this.row(cur);
 		// After the replay check: an edit made from the stored card is not made from its own result.
-		const patch = typeof change === "function" ? change(toRow(cur)) : change;
+		const patch = typeof change === "function" ? change(this.row(cur)) : change;
 		const write = () =>
 			this.edit(id, patch, {
 				baseRev: opts.baseRev,
@@ -1678,7 +1917,7 @@ export class TaskService {
 					},
 				});
 			}
-			return toRow(this.store.get(id) ?? record);
+			return this.row(this.store.get(id) ?? record);
 		} catch (e) {
 			throw this.asConflict(e);
 		}
@@ -1704,7 +1943,7 @@ export class TaskService {
 			const cur = this.store.get(id);
 			if (!cur) throw new Error(`unknown task ${id}`);
 			if (cur.status === to && (to !== "blocked" || !opts.reason)) {
-				return toRow(cur);
+				return this.row(cur);
 			}
 			if (isClaimLive(cur, Date.now()) && cur.state.claimedByGroupId) {
 				throw new TaskClaimedError(
@@ -1728,6 +1967,8 @@ export class TaskService {
 		return this.withdrawing(id, async () => {
 			if (to !== "archived" || !guard) return run();
 			return this.store.withClaimLock(async () => {
+				// A claim made while this waited for the lock refuses it.
+				await this.store.catchUp(id);
 				const unmerged = await guard.unmergedBranch(id);
 				if (unmerged) throw new TaskUnmergedError(id, unmerged);
 				return run();
@@ -1835,7 +2076,7 @@ export class TaskService {
 			{ actionId: by.actionId, skip: children.map((c) => c.id) },
 		);
 		const now = this.store.get(id);
-		return { children, original: now ? toRow(now) : toRow(original) };
+		return { children, original: now ? this.row(now) : this.row(original) };
 	}
 
 	/**
@@ -2093,11 +2334,16 @@ export class TaskService {
 			by?: ContentAuthor;
 		},
 	): Promise<TaskWithRefs> {
+		const author = authorOf(opts);
+		const written = checksOf(patch.verification);
+		this.refuseStopped(author, written);
 		// Every edit, whatever it names: what the card asks for before and after
 		// says whether an approval is touched, not a list of fields.
-		return this.changingContent(id, authorOf(opts), () =>
+		const edited = await this.changingContent(id, author, () =>
 			this.editHeld(id, patch, opts),
 		);
+		if (author === "owner") await this.stoppedChecks.ownerRequires(written);
+		return edited;
 	}
 
 	// ---------- retiring a check a task and its descendants are held to ----------
@@ -2118,7 +2364,7 @@ export class TaskService {
 		const rec = this.store.get(id);
 		if (!rec) return [];
 		const floor = (await this.mergeGuard?.taskBaseline(id))?.required ?? [];
-		return distinct([...checksOf(rec.file.frontmatter.verification), ...floor]);
+		return distinct([...checksOf(this.ownPlan(rec)), ...floor]);
 	}
 
 	/**
@@ -2132,21 +2378,95 @@ export class TaskService {
 		for (const taskId of [id, ...this.descendantsOf(id)]) {
 			for (const check of await this.ownChecks(taskId)) {
 				const key = checkId(check);
-				const entry = held.get(key) ?? {
-					key,
-					lines: checkLines({
-						plan: { verifier: "deterministic", checks: [check] },
-						prefix: null,
-					}),
-					here: false,
-					below: 0,
-				};
+				const entry = held.get(key) ?? heldEntry(check);
 				if (taskId === id) entry.here = true;
 				else entry.below++;
 				held.set(key, entry);
 			}
 		}
 		return [...held.values()];
+	}
+
+	/** The checks that do not pass on the branch now and are not the project's
+	 *  (the settings' checks editor takes those out), by `checkKey`: those never
+	 *  seen passing, and the sweep's regressions. */
+	private async failingTaskKeys(): Promise<Set<string>> {
+		// With the saved checks unreadable the first cannot be told, and the
+		// sweep's own record says which of the others were the project's.
+		const unmet = await this.unmetChecks().catch(() => null);
+		const project = await this.saved
+			.project()
+			.then(async (saved) =>
+				(await projectCheckSet(this.handle.db, saved)).map(checkKey),
+			)
+			.catch(() => null);
+		const keys = new Set<string>();
+		for (const entry of [
+			...(unmet?.entries ?? []),
+			...(await trackedRegressions(this.handle.db)),
+		]) {
+			const key = checkKey(entry.check);
+			if (project ? !project.includes(key) : !entry.project) keys.add(key);
+		}
+		return keys;
+	}
+
+	/**
+	 * Whatever the retiring action is offered for: first every task and
+	 * recurring definition that carries a check of its own which does not pass on
+	 * the branch, finished or not; then every epic, and every task with tasks
+	 * under it, that is held to a check of its own or below. `more` counts those
+	 * past the limit.
+	 */
+	async heldCheckHolders(limit = 40): Promise<HeldCheckHolders> {
+		const all = this.store.list();
+		const parents = new Set(all.map((r) => r.file.frontmatter.parent));
+		const bad = await this.failingTaskKeys();
+		const carriers = bad.size > 0 ? (await this.carriedChecks()).carriers : [];
+		const failing = new Map(
+			carriers
+				.filter((c) => c.checks.some((x) => bad.has(checkKey(x))))
+				.map((c) => [c.id, c]),
+		);
+		const tasks = [...failing.keys()].filter((id) => !isDefinition(id));
+		const handingDown = all.filter(
+			(r) => r.file.frontmatter.type === "epic" || parents.has(r.id),
+		);
+		const ids = new Set([
+			...sortIds(tasks),
+			...[...failing.keys()].filter(isDefinition),
+			...handingDown.map((r) => r.id),
+		]);
+		const found: HeldCheckHolders = { holders: [], more: 0 };
+		for (const id of ids) {
+			const recurring = isDefinition(id);
+			const carried = failing.get(id);
+			const title = recurring
+				? carried?.title
+				: this.store.get(id)?.file.frontmatter.title;
+			if (title === undefined) continue;
+			const mine = new Set(
+				carried?.checks.filter((x) => bad.has(checkKey(x))).map(checkId),
+			);
+			const checks = (
+				recurring
+					? (carried?.checks ?? []).map((c) => ({
+							...heldEntry(c),
+							here: true,
+						}))
+					: ((await this.heldChecks(id)) ?? [])
+			).map((c) => (mine.has(c.key) ? { ...c, failing: true } : c));
+			if (checks.length === 0) continue;
+			if (found.holders.length === limit) found.more++;
+			else
+				found.holders.push({
+					id,
+					title,
+					checks,
+					...(recurring ? { recurring: true } : {}),
+				});
+		}
+		return found;
 	}
 
 	/**
@@ -2159,30 +2479,150 @@ export class TaskService {
 	async retireCheck(by: Actor, id: string, key: string): Promise<string[]> {
 		// Only the owner lowers a floor.
 		requireOwner(by);
-		const ids = [id, ...this.descendantsOf(id)];
-		for (const taskId of ids) this.mergeGuard?.gate.assertNotLanding(taskId);
-		const retired: string[] = [];
-		for (const taskId of ids) {
-			const check = (await this.ownChecks(taskId)).find(
-				(c) => checkId(c) === key,
-			);
-			if (!check) continue;
-			const plan = this.store.get(taskId)?.file.frontmatter.verification;
-			const rest = checksOf(plan).filter((c) => checkId(c) !== key);
-			if (plan && rest.length < plan.checks.length)
-				await this.changingContent(taskId, "owner", () =>
-					this.editHeld(
-						taskId,
-						{
-							verification: rest.length > 0 ? { ...plan, checks: rest } : null,
-						},
-						{ evenIfClaimed: true },
-					),
+		if (isDefinition(id)) return this.retireFromRecurring(id, key);
+		const tree = () => [id, ...this.descendantsOf(id)];
+		const retire = async (ids: readonly string[]) => {
+			// Nothing is written unless every card can be.
+			for (const taskId of ids) await this.store.assertReadable(taskId);
+			const retired: string[] = [];
+			for (const taskId of ids) {
+				const check = (await this.ownChecks(taskId)).find(
+					(c) => checkId(c) === key,
 				);
-			await this.mergeGuard?.retireTaskCheck(taskId, check);
-			retired.push(taskId);
-		}
+				if (!check) continue;
+				await this.takeOffCard(taskId, new Set([stopKey(check)]));
+				await this.mergeGuard?.retireTaskCheck(taskId, stopKey(check));
+				retired.push(taskId);
+			}
+			return retired;
+		};
+		// One section against landings, for all of the tasks or none of them.
+		const gate = this.mergeGuard?.gate;
+		const retired = gate
+			? await gate.changeAll(tree, retire)
+			: await retire(tree());
+		if (retired.length > 0) await this.mergeGuard?.checksRetired();
 		return retired;
+	}
+
+	/** Rewrite a card without these checks, if it has any of them. Only for the
+	 *  owner's own taking out: it does not wait for a run. */
+	private async takeOffCard(
+		id: string,
+		keys: ReadonlySet<string>,
+	): Promise<void> {
+		const rec = this.store.get(id);
+		if (!rec) return;
+		const written = rec.file.frontmatter.verification;
+		// A write of its checks drops what it went without already, too.
+		const rest = planWithout(this.ownPlan(rec), keys);
+		if (rest === written) return;
+		await this.changingContent(id, "owner", () =>
+			this.editHeld(id, { verification: rest }, { evenIfClaimed: true }),
+		);
+	}
+
+	/** The owner's retiring from a recurring definition: the tasks made from it
+	 *  from now on go without the check. Tasks already made keep theirs, each
+	 *  retired on its own. */
+	private async retireFromRecurring(
+		id: string,
+		key: string,
+	): Promise<string[]> {
+		const def = (await this.recurringDefinitions?.())?.find(
+			(d) => recurringId(d.kind, d.id) === id,
+		);
+		const check =
+			def && (await this.nextTaskChecks(def)).find((c) => checkId(c) === key);
+		if (!def || !check) return [];
+		await this.stoppedChecks.leaveOut(stopKey(check), [
+			{ place: id, listed: lists(def, stopKey(check)) },
+		]);
+		await this.mergeGuard?.checksRetired();
+		return [id];
+	}
+
+	// ---------- the owner stops requiring a check (`stopped-checks.ts`) ----------
+
+	/**
+	 * Every place on the board and among the definitions that requires the check
+	 * `key` names, now. Throws when the saved checks cannot be read.
+	 */
+	async stopPlaces(key: string): Promise<StopPlaces> {
+		const has = (checks: readonly Check[]) =>
+			checks.some((c) => stopKey(c) === key);
+		const records = this.store.list();
+		const held = await ownCheckSets(
+			this.handle.db,
+			records.map((r) => ({ id: r.id, plan: this.ownPlan(r) })),
+		);
+		const holding = new Set(held.filter((c) => has(c.checks)).map((c) => c.id));
+		const definitions: StopPlaces["definitions"] = [];
+		for (const def of (await this.recurringDefinitions?.()) ?? []) {
+			if (!def.unreadable && !has(await this.nextTaskChecks(def))) continue;
+			definitions.push({
+				id: recurringId(def.kind, def.id),
+				kind: def.kind,
+				defId: def.id,
+				title: def.unreadable ? null : def.title,
+				// Unread, it may: it goes without the check once it can be read.
+				listed: def.unreadable === true || lists(def, key),
+			});
+		}
+		return {
+			project: has(
+				await projectCheckSet(this.handle.db, await this.saved.project()),
+			),
+			tasks: records
+				.filter((r) => holding.has(r.id))
+				.sort((a, b) => a.num - b.num)
+				.map((r) => ({
+					id: r.id,
+					title: r.file.frontmatter.title,
+					status: r.status,
+				})),
+			unreadable: this.store
+				.unreadableCards()
+				.map(({ id, file }) => ({ id, file: basename(file) }))
+				.sort((a, b) => a.file.localeCompare(b.file)),
+			definitions,
+		};
+	}
+
+	/**
+	 * The OWNER stops requiring the check `key` names, in every place of the
+	 * board and the definitions that has it. The project's checks and the
+	 * waiting approvals are the caller's (`MergeQueue.ownerStopsCheck`). The
+	 * record comes first, so what a crash leaves is taken out by doing it again.
+	 */
+	async stopRequiringCheck(by: Actor, key: string): Promise<StopPlaces> {
+		requireOwner(by);
+		const places = await this.stopPlaces(key);
+		const ids = () => places.tasks.map((t) => t.id);
+		const take = async (held: readonly string[]) => {
+			// Nothing is written unless every card that has to be can be.
+			for (const id of held) await this.store.assertReadable(id);
+			const unread = places.unreadable.map((u) => u.id);
+			await this.stoppedChecks.stop(key, [
+				...unread.map((place) => ({ place, listed: false })),
+				...places.definitions.map((d) => ({ place: d.id, listed: d.listed })),
+			]);
+			for (const id of held) await this.takeOffCard(id, new Set([key]));
+			// A floor is the host's own record, of a card that cannot be read too.
+			for (const id of [...held, ...unread])
+				await this.mergeGuard?.retireTaskCheck(id, key);
+		};
+		const gate = this.mergeGuard?.gate;
+		await (gate ? gate.changeAll(ids, take) : take(ids()));
+		return places;
+	}
+
+	/** A check someone other than the owner writes is not one the owner
+	 *  stopped requiring. */
+	private refuseStopped(by: ContentAuthor, checks: readonly Check[]): void {
+		if (by === "owner") return;
+		const stopped = this.stoppedChecks.stoppedAmong(checks);
+		if (stopped.length > 0) throw new CheckStoppedError(stopped);
 	}
 
 	/** `write` changes which tasks are children of `parents`. */
@@ -2287,6 +2727,8 @@ export class TaskService {
 		} catch (e) {
 			throw this.asConflict(e);
 		}
+		// A write of the card's checks settles what it went without.
+		if (patch.verification !== undefined) await this.stoppedChecks.settle(id);
 		if (result.fields.length > 0) {
 			await this.touch(id);
 			// Editing the captured prompt asks for another expansion pass; reset the
@@ -2312,9 +2754,9 @@ export class TaskService {
 			// `patchState` above returns a fresh record rather than mutating
 			// `result.record` in place (unlike the old store) - re-fetch so the
 			// response reflects the sidecar changes just made.
-			return toRow(this.store.get(id) ?? result.record);
+			return this.row(this.store.get(id) ?? result.record);
 		}
-		return toRow(result.record);
+		return this.row(result.record);
 	}
 
 	/** A human/API edit must not race a live run or an open clarification. */
@@ -2426,7 +2868,7 @@ export class TaskService {
 			});
 		}
 		return {
-			task: toRow(this.store.get(id) ?? result.record),
+			task: this.row(this.store.get(id) ?? result.record),
 			itemId,
 		};
 	}
@@ -2435,7 +2877,7 @@ export class TaskService {
 	private asConflict(e: unknown): unknown {
 		if (e instanceof TaskConflict) {
 			const rec = this.store.get(e.id);
-			if (rec) return new ConflictError(toRow(rec));
+			if (rec) return new ConflictError(this.row(rec));
 		}
 		return e;
 	}
@@ -2502,7 +2944,8 @@ export class TaskService {
 	async approvalTask(id: string) {
 		const now = await this.store.statusAndClaimNow(id);
 		if (!now) return null;
-		const { verification, ...task } = now;
+		const { verification: written, ...task } = now;
+		const verification = planWithout(written, this.stoppedChecks.leftOut(id));
 		const checks = await this.saved.of(verification);
 		return { ...task, checks, taskPlan: verification };
 	}
@@ -2544,7 +2987,7 @@ export class TaskService {
 			);
 		const cur = this.store.get(id);
 		if (!cur) throw new Error(`unknown task ${id}`);
-		if (cur.status === to) return toRow(cur);
+		if (cur.status === to) return this.row(cur);
 		// A live run is the more fundamental refusal (and its remedy differs).
 		const liveRun =
 			isClaimLive(cur, Date.now()) &&
@@ -2562,6 +3005,7 @@ export class TaskService {
 		// The branch check ran outside any lock: re-check under the claim lock,
 		// so a run that claimed the task and committed since cannot be closed over.
 		return this.store.withClaimLock(async () => {
+			await this.store.catchUp(id);
 			const again = await guard.unmergedBranch(id);
 			if (again) throw new TaskUnmergedError(id, again);
 			return this.moveChecked(id, to, actor, reason, undefined, opts.token);
@@ -2597,7 +3041,8 @@ export class TaskService {
 	): Promise<TaskWithRefs> {
 		const cur = this.store.get(id);
 		if (!cur) throw new TaskGoneError(id);
-		if (cur.status === to && (to !== "blocked" || !reason)) return toRow(cur);
+		if (cur.status === to && (to !== "blocked" || !reason))
+			return this.row(cur);
 		const tokenCheck = token
 			? (rec: TaskRecord) => assertTokenMayMove(rec, to, token)
 			: undefined;
@@ -2676,7 +3121,7 @@ export class TaskService {
 				},
 			});
 		}
-		return toRow(rec);
+		return this.row(rec);
 	}
 
 	/**
@@ -2987,7 +3432,7 @@ export class TaskService {
 			});
 		}
 		if (events.length > 0) await this.emit(...events);
-		return toRow(rec);
+		return this.row(rec);
 	}
 
 	/**
@@ -3037,8 +3482,14 @@ export class TaskService {
 				if (!(e instanceof RuleViolationError)) throw e;
 			}
 		}
+		await this.dropClaim(id, runId);
+		return { to: null, violation };
+	}
+
+	/** Let go of `runId`'s claim alone: the card stays where it is. */
+	private async dropClaim(id: string, runId: string): Promise<void> {
 		const held = this.store.get(id)?.state.claimedByGroupId;
-		if (held === (await this.holderOf(runId))) {
+		if (held && held === (await this.holderOf(runId))) {
 			await this.store.patchState(id, {
 				claimedByGroupId: null,
 				leadRunId: null,
@@ -3046,7 +3497,34 @@ export class TaskService {
 				leaseExpiresAt: null,
 			});
 		}
-		return { to: null, violation };
+	}
+
+	/**
+	 * Hand back what a run that is being closed had claimed. Where the board
+	 * refuses `to`, the card goes to review; where it refuses that too, the claim
+	 * alone goes. It never throws for a refused move: the run is closed whatever
+	 * the board allows, and a closed run keeps no claim. False when the card was
+	 * left where it was.
+	 */
+	async giveBack(
+		id: string,
+		runId: string,
+		to: TaskStatus,
+		reason: string,
+	): Promise<boolean> {
+		for (const status of new Set<TaskStatus>([to, "review"])) {
+			try {
+				await this.release(id, runId, status, "scheduler", reason);
+				return true;
+			} catch (err) {
+				this.log.warn(
+					{ err, taskId: id, runId, to: status },
+					"a closed run's task could not be moved",
+				);
+			}
+		}
+		await this.dropClaim(id, runId);
+		return false;
 	}
 
 	/**
@@ -3258,7 +3736,11 @@ export class TaskService {
 				draft.body = body;
 				fields.push("body");
 			}
-			const verification = entry.verification;
+			// An agent's proposal: a check the owner stopped requiring is left off.
+			const verification =
+				entry.verification === undefined
+					? undefined
+					: planWithout(entry.verification, this.stoppedChecks.stoppedKeys());
 			if (
 				verification !== undefined &&
 				!eqJson(verification ?? null, draft.frontmatter.verification)
@@ -3287,7 +3769,7 @@ export class TaskService {
 				},
 			});
 		}
-		return toRow(result.record);
+		return this.row(result.record);
 	}
 
 	// ---------------------------------------------------------------------
@@ -3453,7 +3935,7 @@ export class TaskService {
 						(d) => byId.get(d)?.status !== "done",
 					),
 			)
-			.map((record) => toRow(record));
+			.map((record) => this.row(record));
 	}
 
 	// ---------------------------------------------------------------------

@@ -16,6 +16,8 @@ import {
 const facts = (over: Partial<RightsFacts> = {}): RightsFacts => ({
 	ownerAuthored: () => false,
 	knownCommands: new Set(),
+	approvedCommands: new Set(),
+	addsOnlyApproved: () => false,
 	changedFiles: [],
 	hasRunToLand: () => false,
 	dropsAccepted: () => false,

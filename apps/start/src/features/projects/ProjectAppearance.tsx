@@ -20,6 +20,7 @@ import {
 } from "~/components/ui/dialog";
 import { Input } from "~/components/ui/input";
 import { Tip } from "~/components/ui/tooltip";
+import { quotedName, shownName } from "~/lib/shown-name";
 import { cn } from "~/lib/utils";
 import { Panel } from "../../components/Page";
 import { humanizeError, useToast } from "../../lib/toast";
@@ -82,7 +83,10 @@ function AppearanceEditor({
 		trpc.settings.update.mutationOptions({
 			meta: { toast: false },
 			onSuccess: () => {
-				toast({ tone: "success", title: `${project} appearance saved` });
+				toast({
+					tone: "success",
+					title: `${quotedName(project)} appearance saved`,
+				});
 				onSaved?.();
 			},
 			onError: (error) =>
@@ -235,7 +239,11 @@ function AppearanceEditor({
 								borderRadius: "var(--mfw-radius-md)",
 							}}
 						>
-							<ProjectAvatar name={project} appearance={draft} size={28} />
+							<ProjectAvatar
+								name={shownName(project)}
+								appearance={draft}
+								size={28}
+							/>
 						</span>
 						<span
 							className="inline-flex h-9 min-w-36 items-center gap-2 px-2"
@@ -245,8 +253,12 @@ function AppearanceEditor({
 								color: "var(--mfw-accent)",
 							}}
 						>
-							<ProjectAvatar name={project} appearance={draft} size={22} />
-							<span className="truncate">{project}</span>
+							<ProjectAvatar
+								name={shownName(project)}
+								appearance={draft}
+								size={22}
+							/>
+							<span className="truncate">{shownName(project)}</span>
 						</span>
 					</div>
 					<span
@@ -306,7 +318,11 @@ export function ProjectAppearanceCard({ project }: { project: string }) {
 	return (
 		<Panel id="appearance" title="Appearance">
 			<div className="flex items-center gap-3">
-				<ProjectAvatar name={project} appearance={current} size={28} />
+				<ProjectAvatar
+					name={shownName(project)}
+					appearance={current}
+					size={28}
+				/>
 				<span style={{ color: "var(--mfw-fg-muted)" }}>
 					{custom
 						? "Custom icon and colour"
@@ -345,7 +361,7 @@ export function ProjectAppearanceDialog({
 		<Dialog open={open} onOpenChange={onOpenChange}>
 			<DialogContent className="sm:max-w-2xl">
 				<DialogHeader>
-					<DialogTitle>Change icon for {project}</DialogTitle>
+					<DialogTitle>Change icon for {quotedName(project)}</DialogTitle>
 					<DialogDescription>
 						Shown in the collapsed sidebar, the project list and the presence
 						bar.

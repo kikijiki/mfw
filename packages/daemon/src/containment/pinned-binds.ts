@@ -17,13 +17,15 @@ import {
 	openSync,
 	readlinkSync,
 } from "node:fs";
+import { liftFd } from "./fd-lift.ts";
 
 /** Linux `O_PATH`; node does not export it. */
 const O_PATH = 0o10000000;
 const O_CLOEXEC = 0o2000000;
 
-export const PIN_OPEN_FLAGS =
-	O_PATH | O_CLOEXEC | constants.O_NOFOLLOW | constants.O_DIRECTORY;
+const PIN_FILE_FLAGS = O_PATH | O_CLOEXEC | constants.O_NOFOLLOW;
+
+const PIN_OPEN_FLAGS = PIN_FILE_FLAGS | constants.O_DIRECTORY;
 
 /** One bind the launcher must pass to bwrap on an exact child descriptor. */
 export interface PinnedBind {
@@ -35,6 +37,8 @@ export interface PinnedBind {
 	dest: string;
 	writable: boolean;
 	label: string;
+	/** A single file (an agent config entry); otherwise a directory. */
+	file?: boolean;
 }
 
 /** Which directory a pin really is: a path can be replaced, an inode cannot. */
@@ -103,15 +107,31 @@ export function openPinnedBinds(binds: readonly PinnedBind[]): OpenPins {
 		for (const bind of binds) {
 			let fd: number;
 			try {
-				fd = openSync(bind.source, PIN_OPEN_FLAGS);
+				fd = openSync(bind.source, bind.file ? PIN_FILE_FLAGS : PIN_OPEN_FLAGS);
 			} catch (err) {
 				const code = (err as NodeJS.ErrnoException).code ?? "open failed";
 				throw new PinnedBindError(
 					bind.label,
-					`${bind.source} is not a real directory (${code})`,
+					`${bind.source} is not a real ${bind.file ? "file" : "directory"} (${code})`,
 				);
 			}
+			fd = liftFd(fd);
 			parentFds.push(fd);
+			if (bind.file) {
+				// `O_PATH` opens a link itself; a writable file with a second name
+				// would change something this launch never mounted.
+				const st = fstatSync(fd);
+				const mine = process.getuid?.() ?? st.uid;
+				if (
+					!st.isFile() ||
+					(bind.writable && (st.nlink !== 1 || st.uid !== mine))
+				) {
+					throw new PinnedBindError(
+						bind.label,
+						`${bind.source} is not a plain file of yours with one name`,
+					);
+				}
+			}
 			const actual = readlinkSync(`/proc/self/fd/${fd}`);
 			if (actual !== bind.source) {
 				throw new PinnedBindError(

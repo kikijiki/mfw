@@ -188,17 +188,20 @@ export class OpenRouterAccountService implements ProviderCredentialCoordinator {
 	}
 
 	async start(): Promise<void> {
+		// Before the first read: a credentials file broken at startup must not
+		// leave the periodic refresh off once it is fixed.
+		if (!this.timer) {
+			this.timer = setInterval(() => {
+				void this.refresh("periodic").catch((error) =>
+					this.deps.log.warn(
+						{ code: errorText(error) },
+						"OpenRouter account refresh failed",
+					),
+				);
+			}, this.deps.refreshIntervalMs ?? OPENROUTER_REFRESH_INTERVAL_MS);
+			this.timer.unref?.();
+		}
 		await this.refresh("startup");
-		if (this.timer) return;
-		this.timer = setInterval(() => {
-			void this.refresh("periodic").catch((error) =>
-				this.deps.log.warn(
-					{ code: errorText(error) },
-					"OpenRouter account refresh failed",
-				),
-			);
-		}, this.deps.refreshIntervalMs ?? OPENROUTER_REFRESH_INTERVAL_MS);
-		this.timer.unref?.();
 	}
 
 	stop(): void {

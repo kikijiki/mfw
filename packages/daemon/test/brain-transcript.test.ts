@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
 	existsSync,
+	linkSync,
 	mkdirSync,
 	mkdtempSync,
+	readdirSync,
 	readFileSync,
 	realpathSync,
 	rmSync,
@@ -18,8 +20,8 @@ import {
 	removeBrainTranscripts,
 	restoreBrainTranscript,
 } from "../src/containment/brain-transcript.ts";
-import { parseSandboxProfile } from "../src/containment/profile.ts";
 import { buildReadOnlyAgentProfile } from "../src/containment/role-profiles.ts";
+import { fleetMounts } from "./support/fleet-mounts.ts";
 
 /**
  * Security review P7, M4: a brain's session state was writable and survived
@@ -31,11 +33,13 @@ let root: string;
 let turn: string;
 let store: string;
 
+const OWNER = "a".repeat(64);
+
 beforeEach(() => {
 	root = realpathSync(mkdtempSync(join(tmpdir(), "mfw-transcript-")));
 	turn = join(root, "turn");
 	mkdirSync(join(turn, "projects/mfw-brain-S1"), { recursive: true });
-	store = brainTranscriptStore(join(root, "home"), "S1", "claude");
+	store = brainTranscriptStore(join(root, "home"), OWNER, "S1", "claude");
 });
 afterEach(() => rmSync(root, { recursive: true, force: true }));
 
@@ -113,65 +117,83 @@ describe("what survives a brain turn", () => {
 		expect(existsSync(join(root, "escaped.jsonl"))).toBe(false);
 	});
 
+	test("a second name of another file is not read as the transcript", async () => {
+		const secret = join(root, "secret.jsonl");
+		writeFileSync(secret, "host secret\n");
+		linkSync(secret, transcript());
+		expect(await commitBrainTranscript(turn, store, "claude")).toBe(false);
+	});
+
+	test("a transcript directory that is a link is not entered", async () => {
+		const outside = join(root, "outside");
+		mkdirSync(outside);
+		writeFileSync(join(outside, "x.jsonl"), "host data\n");
+		rmSync(join(turn, "projects"), { recursive: true });
+		symlinkSync(outside, join(turn, "projects"));
+		expect(await commitBrainTranscript(turn, store, "claude")).toBe(false);
+	});
+
+	test.each([
+		"projects",
+		"projects/mfw-brain-S1",
+	])("restore writes nothing through a link planted at %s", async (at) => {
+		writeFileSync(transcript(), "{}\n");
+		await commitBrainTranscript(turn, store, "claude");
+		const outside = join(root, "outside");
+		mkdirSync(outside);
+		const next = join(root, "next");
+		mkdirSync(join(next, at, ".."), { recursive: true });
+		symlinkSync(outside, join(next, at));
+		expect(await restoreBrainTranscript(store, next)).toBe("tampered");
+		expect(readdirSync(outside)).toEqual([]);
+	});
+
+	test("restore replaces a link planted as the transcript file", async () => {
+		writeFileSync(transcript(), "{}\n");
+		await commitBrainTranscript(turn, store, "claude");
+		const target = join(root, "owner-file");
+		writeFileSync(target, "ORIGINAL\n");
+		const next = join(root, "next");
+		mkdirSync(join(next, "projects/mfw-brain-S1"), { recursive: true });
+		symlinkSync(target, join(next, "projects/mfw-brain-S1/abc.jsonl"));
+		expect(await restoreBrainTranscript(store, next)).toBe("restored");
+		expect(readFileSync(target, "utf8")).toBe("ORIGINAL\n");
+	});
+
 	test("retiring a session removes its state", async () => {
 		writeFileSync(transcript(), "{}\n");
 		await commitBrainTranscript(turn, store, "claude");
 		expect(existsSync(store)).toBe(true);
-		await removeBrainTranscripts(join(root, "home"), "S1");
+		await removeBrainTranscripts(join(root, "home"), OWNER, "S1");
 		expect(existsSync(store)).toBe(false);
 		expect(await restoreBrainTranscript(store, join(root, "n"))).toBe("none");
 	});
 });
 
 describe("the brain's profile", () => {
-	const profile = (cli: "claude" | "codex") => {
+	test.each([
+		"claude",
+		"codex",
+	] as const)("%s keeps exactly its transcript directory", (cli) => {
 		const tree = join(root, "clone/tree");
 		mkdirSync(tree, { recursive: true });
 		mkdirSync(join(root, "clone/git"), { recursive: true });
 		writeFileSync(join(root, "clone/mfw-workspace.json"), "{}");
-		return buildReadOnlyAgentProfile({
+		const fleet = buildReadOnlyAgentProfile({
 			role: "brain",
 			tree,
 			runDir: join(root, "run"),
-			cli,
-			fleetDir: join(root, "fleet"),
+			// An API key launch: the private entries are the kept ones alone.
+			fleet: fleetMounts(
+				cli,
+				{ launch: join(root, "launch"), template: join(root, "fleet") },
+				false,
+			),
 			binaries: [cli],
 			env: {},
-		});
-	};
-
-	test("claude persists only its transcript directory", () => {
-		const fleet = profile("claude").filesystem?.fleetConfig;
-		expect(fleet?.writable).toEqual(["projects"]);
-		expect([...(fleet?.tmpfs ?? [])].sort()).toEqual(["backups", "sessions"]);
-	});
-
-	test("codex's other directories are tmpfs", () => {
-		const fleet = profile("codex").filesystem?.fleetConfig;
-		expect(fleet?.writable).toEqual(["sessions"]);
-		expect([...(fleet?.tmpfs ?? [])].sort()).toEqual([
-			"cache",
-			"shell_snapshots",
-			"thread-writer-locks",
-			"tmp",
+		}).filesystem?.fleetConfig;
+		expect(fleet?.private.map((m) => m.rel)).toEqual([
+			cli === "claude" ? "projects" : "sessions",
 		]);
-	});
-
-	test("a directory cannot be both persisted and tmpfs", () => {
-		expect(() =>
-			parseSandboxProfile({
-				version: 1,
-				role: "brain",
-				filesystem: {
-					fleetConfig: {
-						cli: "claude",
-						source: "/r/fleet",
-						privateState: "/r/state",
-						writable: ["projects"],
-						tmpfs: ["projects"],
-					},
-				},
-			}),
-		).toThrow();
 	});
 });

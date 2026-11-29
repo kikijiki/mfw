@@ -10,7 +10,13 @@ import {
 	setGlobalDispatching,
 } from "@mfw/daemon/dispatch";
 import { buildDigest } from "@mfw/daemon/history";
+import { closeCardCommands } from "@mfw/daemon/lead-commands";
 import { z } from "zod";
+import {
+	checkedProjectName,
+	freeProjectName,
+	nameFromFolder,
+} from "../project-name.ts";
 import {
 	createTRPCRouter,
 	projectProcedure,
@@ -226,6 +232,11 @@ export const systemRouter = createTRPCRouter({
 		),
 	),
 
+	/** Configured desks not attached because of the identity their folder states, and which other folder states it. */
+	refusedDesks: publicProcedure.query(({ ctx }) =>
+		ctx.orchestrator.refusedIdentities(),
+	),
+
 	/** A daemon-side folder browser used by the sidebar's project picker. */
 	projectDirectory: publicProcedure
 		.input(z.object({ path: z.string().optional() }))
@@ -270,7 +281,8 @@ export const systemRouter = createTRPCRouter({
 	addProject: publicProcedure
 		.input(
 			z.object({
-				name: z.string().min(1).optional(),
+				/** Checked in the mutation (`project-name.ts`), whose refusals are sentences. */
+				name: z.string().optional(),
 				root: z.string().min(1),
 				boardRoot: z.string().min(1).optional(),
 				/** A BOARD_TEMPLATES id, used only when the board folder has no board.yaml. */
@@ -295,11 +307,12 @@ export const systemRouter = createTRPCRouter({
 			const names = new Set(
 				ctx.orchestrator.list().map((project) => project.name),
 			);
-			const baseName = input.name?.trim() || basename(resolve(input.root));
-			let name = baseName;
-			for (let suffix = 2; names.has(name); suffix++) {
-				name = `${baseName}-${suffix}`;
-			}
+			const name = freeProjectName(
+				input.name === undefined
+					? nameFromFolder(basename(resolve(input.root)))
+					: checkedProjectName(input.name),
+				names,
+			);
 			const { createBoardFolder, ...attach } = input;
 			if (createBoardFolder && attach.boardRoot) {
 				const target = resolve(attach.boardRoot);
@@ -316,8 +329,11 @@ export const systemRouter = createTRPCRouter({
 			const svc = await ctx.orchestrator.attach({ ...attach, name });
 			// Adding a project is the owner standing behind the checks it starts
 			// with: the baseline an automatic approval is judged against.
-			if (ctx.principal?.kind === "owner")
+			if (ctx.principal?.kind === "owner") {
 				await svc.mergeQueue.ownerAcceptsProjectChecks();
+				// Its cards' commands were not shown, so none of them is approved.
+				await closeCardCommands(svc.handle, null, Date.now());
+			}
 			return {
 				name: svc.name,
 				root: svc.root,

@@ -92,6 +92,38 @@ const out = (runId: string, offset: number, topic: string): StreamFrame => ({
 	frame: { kind: "delta", chunk: "x", offset },
 });
 
+describe("a topic's key does not grow with a desk's name", () => {
+	test("short names are in the key as they are; a long one is stood in for, within the server's 200", async () => {
+		const long = "n".repeat(600);
+		const other = `${"n".repeat(599)}m`;
+		const emoji = "\u{1F600}".repeat(600);
+		const r = rig();
+		const seen: number[] = [];
+		for (const name of ["p1", long, other, emoji]) {
+			r.hub.events(name, 0, (f) => f.kind === "event" && seen.push(1));
+			r.hub.runOutput(
+				{ project: name, runId: "01JABCDEF0123456789ABCDEFG", offset: 7 },
+				() => {},
+			);
+		}
+		r.hello();
+		await r.tick();
+		const sent = r.sets.at(-1)?.topics ?? [];
+		expect(sent).toHaveLength(8);
+		expect(new Set(sent.map((t) => t.key)).size).toBe(8);
+		for (const t of sent) expect(t.key.length).toBeLessThanOrEqual(200);
+		expect(sent[0]?.key).toBe("events:p1");
+		// the project itself still travels whole: it is what the server finds the desk by
+		expect(sent.map((t) => ("project" in t ? t.project : ""))).toContain(long);
+		// and a frame tagged with the key reaches the long desk's listener
+		const key = sent.find(
+			(t) => t.kind === "events" && t.project === long,
+		)?.key;
+		r.send({ ...ev(1), topic: key as string, project: long } as StreamFrame);
+		expect(seen).toEqual([1]);
+	});
+});
+
 describe("refcounted, deduped topics", () => {
 	test("two listeners of one project share one topic; it goes when the last leaves", async () => {
 		const r = rig();

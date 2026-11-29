@@ -132,8 +132,25 @@ interface Entry {
 	refused: boolean;
 }
 
+/** A name longer than this is stood in for in a topic's key. */
+const KEY_NAME_MAX = 64;
+
+/** A desk's part of a topic's key. The server bounds a key, and desks attached before names were limited can have any length: a long one becomes its length and two FNV-1a hashes of it. */
+function deskKey(project: string): string {
+	if (project.length <= KEY_NAME_MAX) return project;
+	let a = 0x811c9dc5;
+	let b = 0x01000193;
+	for (let i = 0; i < project.length; i++) {
+		a = Math.imul(a ^ project.charCodeAt(i), 0x01000193) >>> 0;
+		b =
+			Math.imul(b ^ project.charCodeAt(project.length - 1 - i), 0x85ebca6b) >>>
+			0;
+	}
+	return `#${project.length}.${a.toString(36)}.${b.toString(36)}`;
+}
+
 export function eventsKey(project: string): string {
-	return `events:${project}`;
+	return `events:${deskKey(project)}`;
 }
 export function runOutputKey(
 	project: string,
@@ -141,7 +158,7 @@ export function runOutputKey(
 	file: string,
 	offset: number,
 ): string {
-	return `out:${project}:${runId}:${file}#${offset}`;
+	return `out:${deskKey(project)}:${runId}:${file}#${offset}`;
 }
 
 /**

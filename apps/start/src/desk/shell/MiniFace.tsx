@@ -26,10 +26,13 @@ const PX = { s: 20, m: 28, l: 58 } as const;
 export function MiniFace({
 	state,
 	size = "s",
+	ring = false,
 	className,
 }: {
 	state: FaceState;
 	size?: "s" | "m" | "l";
+	/** Notes wait here: the ring, whatever the face's own shape says. */
+	ring?: boolean;
 	className?: string;
 }) {
 	return (
@@ -38,8 +41,9 @@ export function MiniFace({
 			className={cx("dk-miniface", className)}
 			data-s={state}
 			data-size={size}
+			data-ring={ring ? "" : undefined}
 		>
-			<Face state={DRAWN[state]} size={PX[size]} still />
+			<Face state={DRAWN[state]} size={PX[size]} ring={ring} still />
 		</span>
 	);
 }

@@ -55,6 +55,7 @@ async function harness(
 		log: silentLogger(),
 		mfwHome: home,
 		project: "unit",
+		ref: "unit",
 		stored: budgets,
 		holds,
 		windows,
@@ -231,6 +232,34 @@ describe("resource budgets (P5a)", () => {
 		expect(h.stops).toEqual([]);
 	});
 
+	test("a config.json broken while running keeps the last good limits on what is live, and starts nothing", async () => {
+		const h = await harness({}, { machine: RUNPOD });
+		await h.liveRun("POD-1", { executionTarget: "runpod" });
+		await h.spend("runpod:main", 60);
+		await h.svc.evaluate();
+		expect(h.held).toEqual([]);
+
+		await Bun.write(join(h.home, "config.json"), '{"projects": [');
+		await h.spend("runpod:main", 50);
+		await h.svc.tick();
+		// The machine's limit still counts: reached, said, and the live pod held.
+		expect(await h.eventsOf("budget.exhausted")).toHaveLength(1);
+		expect(h.held).toEqual(["hold:POD-1"]);
+		expect(await h.svc.holdFor({ executionTarget: "runpod" })).not.toBeNull();
+		await expect(
+			h.svc.admit(
+				{
+					kind: "task",
+					taskId: "T-1",
+					runId: null,
+					accountKey: "claude-cli",
+					executionTarget: "local",
+				} as never,
+				{} as never,
+			),
+		).rejects.toThrow();
+	});
+
 	test("warnAt fires budget.threshold once per window", async () => {
 		const h = await harness(RUNPOD);
 		await h.spend("runpod:main", 85);
@@ -314,12 +343,14 @@ describe("resource budgets (P5a)", () => {
 			log: silentLogger(),
 			mfwHome: h.home,
 			project: "unit",
+			ref: "unit",
 			holds: h.holds,
 			windows: h.windows,
 			registry: h.u.registry,
 			stopRun: async () => {},
 			holdRun: async () => {},
-			ledgers: () => [h.u.handle, other],
+			ledgers: () =>
+				[h.u.handle, other].map((handle, i) => ({ handle, ref: `desk${i}` })),
 			now: () => h.u.clock.t,
 			minIntervalMs: 0,
 		});
@@ -494,6 +525,7 @@ describe("brain budget", () => {
 			log: silentLogger(),
 			mfwHome: h.home,
 			project: "unit",
+			ref: "unit",
 			stored: { brain: { window: "day", limitUsd: 1 } },
 			holds: h.holds,
 			windows: h.windows,
@@ -537,6 +569,7 @@ describe("brain budget", () => {
 			log: silentLogger(),
 			mfwHome: h.home,
 			project: "unit",
+			ref: "unit",
 			stored: { brain: { window: "day", limitUsd: 1 } },
 			holds: h.holds,
 			windows: h.windows,

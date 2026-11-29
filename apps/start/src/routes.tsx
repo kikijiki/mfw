@@ -51,6 +51,7 @@ export type ProcedurePath =
 	| "holds.list"
 	| "board.schema"
 	| "system.projects"
+	| "system.refusedDesks"
 	| "system.projectDirectory"
 	| "system.scheduler.status"
 	| "stats.outcomes"
@@ -228,6 +229,7 @@ export const ROUTES = {
 			"clarify.open",
 			"sessions.open",
 			"system.projects",
+			"system.refusedDesks",
 			"flow.live",
 		],
 		notes:

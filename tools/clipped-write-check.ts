@@ -11,6 +11,7 @@
  * that speaks MCP to that server and makes the calls below. No real agent CLI
  * can run. The same caged-launcher stand-in as `smoke:agent`.
  */
+
 import {
 	chmodSync,
 	existsSync,
@@ -25,6 +26,7 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { saveConfig } from "../packages/daemon/src/config.ts";
+import { seedFleetLogin } from "../packages/daemon/test/support/fleet-login.ts";
 import {
 	BRIDGE,
 	buildWithBridge,
@@ -218,8 +220,8 @@ async function main(): Promise<number> {
 	const tmuxSocket = `mfw-clipped-${process.pid}`;
 	const tmuxDir = mkdtempSync(join(tmpdir(), "mfw-test-tmux-"));
 	mkdirSync(bin, { recursive: true });
-	mkdirSync(join(mfwHome, "agents/claude"), { recursive: true });
-	writeFileSync(join(mfwHome, "agents/claude/settings.json"), "{}\n");
+	seedFleetLogin(mfwHome);
+	writeFileSync(join(mfwHome, "agents/claude/template/settings.json"), "{}\n");
 	mkdirSync(join(project, ".mfw"), { recursive: true });
 	git(project, "init", "-q", "-b", "main");
 	writeFileSync(join(project, "README.md"), "# check\n");

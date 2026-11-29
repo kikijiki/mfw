@@ -254,6 +254,14 @@ export interface ExecutionOwnership {
 	ownerKey: string;
 }
 
+/** A run's record names a remote machine or folder that is not provably this run's. */
+export class ForeignRemoteError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "ForeignRemoteError";
+	}
+}
+
 export function executionOwnerKey(
 	projectId: string,
 	runId: string,

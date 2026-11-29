@@ -3,7 +3,11 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { eq } from "drizzle-orm";
-import { openProjectDb, type ProjectDbHandle } from "../src/client.ts";
+import {
+	openProjectDb,
+	type ProjectDbHandle,
+	WriteInsideTransactionError,
+} from "../src/client.ts";
 import { engineKv } from "../src/schema.ts";
 
 /**
@@ -133,4 +137,83 @@ describe("one writer per project database", () => {
 		await next;
 		expect(await read("after")).toEqual({ n: 3 });
 	});
+});
+
+/**
+ * Code inside a transaction holds the writer's turn. A write it makes beside
+ * the transaction would wait for that turn, which ends only when it returns:
+ * every later write would wait behind it. It is refused at once instead.
+ */
+describe("a write beside the transaction it is made in", () => {
+	const WAYS: [string, (n: number) => unknown][] = [
+		["through db", (n) => handle.db.insert(engineKv).values(row(`n${n}`, n))],
+		["through withTx", (n) => handle.withTx(async () => n)],
+		["through db.transaction", (n) => handle.db.transaction(async () => n)],
+		[
+			"through a batch",
+			(n) =>
+				handle.db.batch([handle.db.insert(engineKv).values(row(`b${n}`, n))]),
+		],
+		[
+			"as a WITH query",
+			() =>
+				handle.client.execute(
+					"WITH k AS (SELECT 'w' AS key) INSERT INTO engine_kv (key, value, updated_at) SELECT key, '{}', 0 FROM k",
+				),
+		],
+	];
+	const OUTERS = [
+		[
+			"a bare db.transaction",
+			(fn: () => Promise<void>) => handle.db.transaction(fn),
+		],
+		["withTx", (fn: () => Promise<void>) => handle.withTx(fn)],
+	] as const;
+
+	for (const [outer, start] of OUTERS)
+		for (const [name, write] of WAYS)
+			test(`${name}, inside ${outer}: refused at once, and later writes go on`, async () => {
+				await open();
+				const began = Date.now();
+				const inside = start(async () => {
+					await write(1);
+				});
+				// Drizzle wraps a refused query: the refusal is its cause.
+				const refused = await Promise.resolve(inside).then(
+					() => null,
+					(e: Error) => e,
+				);
+				expect([refused, refused?.cause]).toContainEqual(
+					expect.any(WriteInsideTransactionError),
+				);
+				expect(Date.now() - began).toBeLessThan(2_000);
+				await handle.db.insert(engineKv).values(row("later", 2));
+				await handle.withTx(async (tx) => {
+					await tx.insert(engineKv).values(row("later-tx", 3));
+				});
+				expect(await read("later-tx")).toEqual({ n: 3 });
+			}, 4_000);
+
+	test("a WITH query that only reads is a read: it waits for nobody", async () => {
+		await open();
+		await handle.db.transaction(async (tx) => {
+			await tx.insert(engineKv).values(row("held", 1));
+			const out = await handle.client.execute(
+				"WITH k AS (SELECT 1 AS n) SELECT n FROM k",
+			);
+			expect(Number(out.rows[0]?.n)).toBe(1);
+		});
+		expect(await read("held")).toEqual({ n: 1 });
+	}, 4_000);
+
+	test("the transaction's own writes and a nested one on it are unaffected", async () => {
+		await open();
+		await handle.db.transaction(async (tx) => {
+			await tx.insert(engineKv).values(row("outer", 1));
+			await tx.transaction(async (inner) => {
+				await inner.insert(engineKv).values(row("inner", 2));
+			});
+		});
+		expect(await read("inner")).toEqual({ n: 2 });
+	}, 4_000);
 });

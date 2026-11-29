@@ -13,6 +13,33 @@ afterEach(async () => {
 	}
 });
 
+/** Names as people type them, each with a character that on its own can't be seen. */
+const REAL_SEQUENCES = [
+	// family and professions: zero-width joiners between emoji
+	"\u{1F468}\u200d\u{1F469}\u200d\u{1F467}\u200d\u{1F466}",
+	"\u{1F469}\u200d\u{1F4BB}",
+	"\u{1F468}\u{1F3FD}\u200d⚕\ufe0f",
+	"\u{1F3F3}\ufe0f\u200d\u{1F308}",
+	"❤\ufe0f\u200d\u{1F525}",
+	// red heart, warning, gear
+	"❤\ufe0f",
+	"⚠\ufe0f ops",
+	"⚙\ufe0f config",
+	// keycaps
+	"1\ufe0f\u20e3 first",
+	"#\ufe0f\u20e3",
+	"*\ufe0f\u20e3",
+	// the three subdivision flags
+	"\u{1F3F4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}",
+	"\u{1F3F4}\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f}",
+	"\u{1F3F4}\u{e0067}\u{e0062}\u{e0077}\u{e006c}\u{e0073}\u{e007f}",
+	// flags and a skin tone
+	"\u{1F1EE}\u{1F1F9} \u{1F44D}\u{1F3FE}",
+	// Persian, and Devanagari after a virama
+	"می\u200cخواهم",
+	"क्\u200cष",
+];
+
 function caller(
 	projects: Array<Pick<ProjectServices, "name" | "root">> = [],
 	attach?: Orchestrator["attach"],
@@ -120,6 +147,172 @@ describe("the project repository picker", () => {
 				createBoardFolder: true,
 			}),
 		).rejects.toThrow("cannot create");
+	});
+
+	describe("a desk's name is checked when it is attached", () => {
+		const attached = (names: string[] = []) => {
+			const seen: string[] = [];
+			const api = caller(
+				names.map((name) => ({ name, root: "/repo/other" })),
+				async (config) => {
+					seen.push(config.name);
+					return {
+						name: config.name,
+						root: config.root,
+						integrationBranch: "main",
+					} as ProjectServices;
+				},
+			);
+			return { api, seen };
+		};
+		/** The refusal: a 400 in plain words, and nothing attached. */
+		const refused = async (name: string, words: RegExp) => {
+			const { api, seen } = attached();
+			const error = await api.system
+				.addProject({ name, root: "/repo/demo" })
+				.then(
+					() => null,
+					(e: unknown) => e as { code?: string; message: string },
+				);
+			expect(error?.code).toBe("BAD_REQUEST");
+			expect(error?.message).toMatch(words);
+			// plain words: no schema dump, no regular expression, no echo of the name
+			expect(error?.message).not.toMatch(/[[{\\]|zod|regex/i);
+			expect(seen).toEqual([]);
+		};
+
+		test("81 characters are refused; 80 are fine, counted as characters, not UTF-16 units", async () => {
+			await refused("a".repeat(81), /at most 80 characters/);
+			await refused("\u{1F600}".repeat(81), /at most 80 characters/);
+			for (const name of ["a".repeat(80), "\u{1F600}".repeat(80)]) {
+				const { api } = attached();
+				expect((await api.system.addProject({ name, root: "/r/x" })).name).toBe(
+					name,
+				);
+			}
+		});
+
+		test("empty, blank and dot-only names are refused with one sentence", async () => {
+			for (const name of [
+				"",
+				"   ",
+				"\t\n",
+				"\u00a0",
+				".",
+				"..",
+				"...",
+				" .. ",
+				"\u00a0.\u00a0",
+				// full-width dots, and the two-dot leader: dots once normalised
+				"．．",
+				"‥",
+			])
+				await refused(name, /^A project’s name can’t be empty or only dots\.$/);
+		});
+
+		test("emoji sequences and the joiners that scripts are written with stand, whole", async () => {
+			for (const name of REAL_SEQUENCES) {
+				const { api } = attached();
+				expect((await api.system.addProject({ name, root: "/r/x" })).name).toBe(
+					name,
+				);
+			}
+		});
+
+		test("a name from the folder keeps its emoji sequences too", async () => {
+			for (const folder of REAL_SEQUENCES) {
+				const { api } = attached();
+				const result = await api.system.addProject({ root: `/repo/${folder}` });
+				expect(result.name).toBe(folder);
+			}
+		});
+
+		test("a joiner or selector doing nothing visible is still refused", async () => {
+			for (const bad of [
+				// a zero-width joiner with an emoji on one side only, or doubled
+				"\u{1F468}\u200d",
+				"\u200d\u{1F468}",
+				"a\u200d\u{1F468}",
+				"\u{1F468}\u200da",
+				"\u{1F468}\u200d\u200d\u{1F469}",
+				// the emoji selector after a letter or a digit that is no keycap
+				"a\ufe0f",
+				"1\ufe0f",
+				"❤\ufe0f\ufe0f",
+				"❤\ufe0e",
+				// the non-joiner between Latin letters, beside a space, or across scripts
+				"ver\u200cified",
+				"می\u200c",
+				"\u200cم",
+				"م\u200ca",
+				"م\u200cक",
+				// tags: text nobody sees, an unfinished flag, a region with no flag
+				"a\u{e0067}\u{e007f}",
+				"\u{1F3F4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}",
+				"\u{1F3F4}\u{e0075}\u{e0073}\u{e0074}\u{e0078}\u{e007f}",
+				// text-direction characters, beside an emoji or not
+				"\u{1F468}\u202e\u200d\u{1F469}",
+				"❤\u200f",
+			])
+				await refused(bad, /characters that can’t be seen/);
+		});
+
+		test("control, bidi and invisible characters are refused", async () => {
+			for (const bad of [
+				"a\u0000b",
+				"a\nb",
+				"a\tb",
+				"a\u001bb",
+				"a\u007fb",
+				"a\u0085b",
+				"a‮b",
+				"a⁦b",
+				"a‎b",
+				"a​b",
+				"a‍b",
+				"a b",
+				"a­b",
+				"aㅤb",
+				"a\u{e0041}b",
+				"a\ud800b",
+				"ab",
+			])
+				await refused(bad, /characters that can’t be seen/);
+		});
+
+		test("the name is trimmed, and ordinary names in any script stand", async () => {
+			for (const [name, want] of [
+				["  harbor  ", "harbor"],
+				["Café ordres", "Café ordres"],
+				["港の机", "港の机"],
+				['a"b <c> {d}', 'a"b <c> {d}'],
+			] as const) {
+				const { api } = attached();
+				expect((await api.system.addProject({ name, root: "/r/x" })).name).toBe(
+					want,
+				);
+			}
+		});
+
+		test("a name taken from the folder is made to fit, since the owner typed none to correct", async () => {
+			for (const [folder, want] of [
+				["b".repeat(200), "b".repeat(80)],
+				["\u{1F600}".repeat(81), "\u{1F600}".repeat(80)],
+				["har‮bor​", "harbor"],
+				["​‮", "project"],
+			] as const) {
+				const { api } = attached();
+				const result = await api.system.addProject({ root: `/repo/${folder}` });
+				expect(result.name).toBe(want);
+			}
+		});
+
+		test("a second desk of an 80-character name is numbered and still fits", async () => {
+			const long = "c".repeat(80);
+			const { api } = attached([long]);
+			const result = await api.system.addProject({ name: long, root: "/r/x" });
+			expect(result.name).toBe(`${"c".repeat(78)}-2`);
+		});
 	});
 
 	test("removes an attachment without exposing a data-deletion option", async () => {

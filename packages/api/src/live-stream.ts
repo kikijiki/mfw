@@ -34,7 +34,8 @@ export const CHANGE_BURST = 30;
 export const CHANGE_PER_SECOND = 5;
 
 const key = z.string().min(1).max(200);
-const projectName = z.string().min(1).max(128);
+/** The desk a topic is about, by its name. Attaching limits a name to 80 characters (`project-name.ts`), but a desk attached before that has whatever it was given; this only bounds the input. */
+const projectName = z.string().min(1).max(4096);
 
 /** One thing the stream carries. `key` is the client's own name for it. */
 export const topicSpec = z.discriminatedUnion("kind", [

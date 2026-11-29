@@ -204,7 +204,7 @@ export async function collectSpend(
 		sources.map(async (src) => {
 			const [ledger, runRows, budgetRows] = await Promise.all([
 				readLedger(src.handle.db, src.name, since, until, tz),
-				src.registry.list({ states: LIVE_STATES }),
+				src.registry.list({ states: LIVE_STATES, atWork: true }),
 				src.budgets.list(),
 			]);
 			return { src, ledger, runRows, budgetRows };

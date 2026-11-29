@@ -1,5 +1,10 @@
 import { ModelId } from "@mfw/core/model-id";
-import { actorLabel, actorOf, requireOwner } from "@mfw/daemon/auth/actor";
+import {
+	actorLabel,
+	actorOf,
+	contentAuthorOf,
+	requireOwner,
+} from "@mfw/daemon/auth/actor";
 import {
 	brainSchema,
 	docSourceSchema,
@@ -7,7 +12,13 @@ import {
 	watchdogSchema,
 } from "@mfw/daemon/config";
 import { recordHumanAction } from "@mfw/daemon/human-actions";
-import { contentAuthorOf } from "@mfw/daemon/merge-approval";
+import {
+	acceptProject,
+	listLeadCommands,
+	projectAcceptance,
+	withdrawLeadCommand,
+} from "@mfw/daemon/lead-commands";
+import { splitHoldKey } from "@mfw/daemon/provider-holds";
 import {
 	RunPodPlacementRequestSchema,
 	RunPodProjectPolicySchema,
@@ -43,27 +54,56 @@ const notifyInput = z.object({
 export const settingsRouter = createTRPCRouter({
 	get: projectProcedure.query(({ ctx }) => ctx.svc.settings.get()),
 
-	/** The project's saved checks as they stand against what the owner accepted. */
+	/** The project's saved checks as they stand against what the owner accepted,
+	 *  and what the project's existing cards run, while that waits too. */
 	projectChecks: projectProcedure.query(({ ctx }) =>
-		ctx.svc.mergeQueue.projectChecks(),
+		projectAcceptance(ctx.svc),
 	),
 
 	/**
 	 * The owner accepts the saved project checks, for EVERY task of the
-	 * project. `hash` is `projectChecks`'s: the checks the caller was shown.
-	 * Owner only: no token scope reaches it.
+	 * project, and answers for the card commands listed beside them: with
+	 * `approveCommands` naming that list (`projectChecks`'s `commandsDigest`)
+	 * the lead may reuse them, with null it may not. A caller has to say one or
+	 * the other: there is no default, so one that does not know of the list, an
+	 * older open tab among them, is refused. `hash` is `projectChecks`'s: what
+	 * the caller was shown. Owner only: no token scope reaches it.
 	 */
 	acceptProjectChecks: projectProcedure
-		.input(z.object({ hash: z.string().min(1).max(128) }))
+		.input(
+			z.object({
+				hash: z.string().min(1).max(128),
+				approveCommands: z.string().min(1).max(128).nullable(),
+			}),
+		)
 		.mutation(async ({ ctx, input }) => {
 			const owner = requireOwner(actorOf(ctx.principal));
-			await ctx.svc.mergeQueue.acceptProjectChecks(owner, input.hash);
+			await acceptProject(ctx.svc, owner, input.hash, input.approveCommands);
 			await recordHumanAction(ctx.svc, {
 				by: owner,
 				action: "settings.acceptProjectChecks",
-				input: { hash: input.hash },
+				input,
 			});
 			return { accepted: true };
+		}),
+
+	/** The commands the owner lets the lead reuse without asking. */
+	leadCommands: projectProcedure.query(({ ctx }) =>
+		listLeadCommands(ctx.svc.handle.db),
+	),
+
+	/** The owner takes one back: its next use asks again. */
+	withdrawLeadCommand: projectProcedure
+		.input(z.object({ id: z.string().min(1).max(64) }))
+		.mutation(async ({ ctx, input }) => {
+			const owner = requireOwner(actorOf(ctx.principal));
+			const withdrawn = await withdrawLeadCommand(ctx.svc.handle, input.id);
+			await recordHumanAction(ctx.svc, {
+				by: owner,
+				action: "settings.withdrawLeadCommand",
+				input: { id: input.id },
+			});
+			return { withdrawn };
 		}),
 
 	update: projectProcedure
@@ -159,7 +199,20 @@ export const settingsRouter = createTRPCRouter({
 	providerHolds: createTRPCRouter({
 		list: publicProcedure.query(async ({ ctx }) =>
 			Object.entries(await ctx.orchestrator.providerHolds.active()).map(
-				([key, h]) => ({ key, ...h }),
+				([key, h]) => {
+					const { account, ref } = splitHoldKey(key);
+					return {
+						...h,
+						// `key` names the stored hold, for clearing it. The screen shows the rest.
+						key,
+						account,
+						onlyProject:
+							ref === null
+								? null
+								: (ctx.orchestrator.list().find((p) => p.projectRef === ref)
+										?.name ?? "a project that is not attached"),
+					};
+				},
 			),
 		),
 		clear: publicProcedure

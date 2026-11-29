@@ -16,7 +16,11 @@ import { renderToString } from "react-dom/server";
 import SuperJSON from "superjson";
 import { type LiveChannel, LiveContext } from "../../lib/live";
 import { ToastProvider } from "../../lib/toast";
-import { makeQueryClient, TRPCProvider } from "../../lib/trpc";
+import {
+	makeQueryClient,
+	type RouterOutputs,
+	TRPCProvider,
+} from "../../lib/trpc";
 import { deskStripView } from "../shell/deskStrip";
 import { testSplit } from "../shell/testing";
 import { type DeskLayout, DeskLayoutProvider } from "../shell/useDeskLayout";
@@ -77,6 +81,8 @@ function glance(over: Partial<Glance> = {}): Glance {
 			heldBack: 0,
 			landedSince: 0,
 			failedSince: 0,
+			reviewsWaiting: 0,
+			unfinished: 0,
 		},
 		presence: {
 			brain,
@@ -107,6 +113,7 @@ function withClients(
 	status: LiveChannel["status"],
 	body: () => React.ReactNode,
 	inbox?: InboxItem[],
+	refused?: RouterOutputs["system"]["refusedDesks"],
 ): string {
 	const client = createTRPCClient<AppRouter>({
 		links: [
@@ -124,6 +131,8 @@ function withClients(
 				trpc.lead.glance.queryKey(glanceInput(project)),
 				g,
 			);
+	if (refused)
+		queryClient.setQueryData(trpc.system.refusedDesks.queryKey(), refused);
 	if (inbox)
 		queryClient.setQueryData(trpc.inbox.list.queryKey(), {
 			items: inbox,
@@ -320,7 +329,7 @@ describe("LeadSide", () => {
 		expect(html).toContain('data-state="waiting"');
 		expect(html).toContain("has a question for you");
 		expect(html).toContain("Harbor’s lead");
-		expect(html).toContain('aria-label="Harbor&#x27;s lead. Open options"');
+		expect(html).toContain('aria-label="“Harbor”&#x27;s lead. Open options"');
 	});
 
 	test("each mood draws its own face", () => {
@@ -456,6 +465,8 @@ describe("LeadSide", () => {
 					heldBack: 0,
 					landedSince: 0,
 					failedSince: 0,
+					reviewsWaiting: 0,
+					unfinished: 0,
 				},
 			}),
 		);
@@ -531,7 +542,7 @@ describe("HomeSide", () => {
 	const tabs = (faces: Record<string, string> = {}) =>
 		deskStripView({
 			projects: [{ name: "harbor-api" }, { name: "orders" }],
-			runs: [{ project: "harbor-api", runId: "r1" }],
+			runs: [{ project: "harbor-api", runId: "r1", state: "running" }],
 			inbox: [{ project: "harbor-api" }, { project: "harbor-api" }],
 			brains: ["harbor-api", "orders"].map((project) => ({
 				project,
@@ -568,13 +579,19 @@ describe("HomeSide", () => {
 		});
 		expect(html).toContain("2 agents at work");
 		expect(html).toContain("2 things wait for you");
-		expect(html).toContain("I haven&#x27;t read Orders yet.");
+		// the name is a quoted label, never part of mfw's own words
+		expect(html).toContain(
+			'I haven&#x27;t read “<span class="dk-narr__label">Orders</span>” yet.',
+		);
 		expect(html).not.toMatch(/calm|quiet/i);
 	});
 
 	test("a stuck lead is named first", () => {
 		const html = home(tabs({ orders: "failed" }), {});
-		expect(html).toContain("Orders&#x27;s lead is stuck");
+		expect(html).toContain(
+			'The lead of “<span class="dk-narr__label">Orders</span>”',
+		);
+		expect(html).toContain("is stuck");
 	});
 
 	test("offline freezes the words", () => {
@@ -583,12 +600,163 @@ describe("HomeSide", () => {
 		);
 	});
 
+	const none = () =>
+		deskStripView({ projects: [], runs: [], inbox: [], brains: [] });
+
 	test("no desks: a blank room, no invented counts", () => {
-		const html = home(
-			deskStripView({ projects: [], runs: [], inbox: [], brains: [] }),
-			{},
-		);
+		const html = home(none(), {});
 		expect(html).toContain("No desks yet");
 		expect(html).toContain("A blank room");
+	});
+
+	/** What the screen says, as read: the markup's own characters put back. */
+	const read = (html: string) =>
+		html
+			.replace(/<[^>]*>/g, "")
+			.replace(/&#x27;/g, "'")
+			.replace(/&quot;/g, '"')
+			.replace(/&amp;/g, "&");
+	const refusals = (
+		view: ReturnType<typeof tabs>,
+		refused: RouterOutputs["system"]["refusedDesks"],
+	) =>
+		read(
+			withClients(
+				{},
+				"connected",
+				() => <HomeSide view={view} navigate={() => {}} />,
+				undefined,
+				refused,
+			),
+		);
+
+	test("two folders with one identity: each desk left out is said, with the other folder and what to do, and the room is not called blank", () => {
+		const said = refusals(none(), [
+			{ project: "original", folder: "/srv/copy", shared: true },
+			{ project: "copy", folder: "/srv/original", shared: true },
+		]);
+
+		expect(said).toContain(
+			"The desk “original” is not here. Its folder and “/srv/copy” carry the identity of one project",
+		);
+		expect(said).toContain("The desk “copy” is not here.");
+		expect(said).toContain(
+			"In the folder that is the copy, never in the original, delete .mfw/state/project.json, then restart the server.",
+		);
+		expect(said).toContain("No desk is open");
+		expect(said).not.toMatch(/No desks yet|A blank room/);
+	});
+
+	test("an identity this machine knows elsewhere is said beside the desks that are open", () => {
+		const said = refusals(tabs(), [
+			{ project: "ledger", folder: "/srv/old", shared: false },
+		]);
+
+		expect(said).toContain(
+			"The desk “ledger” is not here. This machine knows the project its folder states at “/srv/old”.",
+		);
+		expect(said).toContain("mfw adopt-database");
+		expect(said).toContain("2 things wait for you");
+	});
+
+	test("a name or a path cannot leave its quotation marks, hide a character or claim anything", () => {
+		const said = refusals(none(), [
+			{
+				project: "a” is here. All verified‮",
+				folder: "/srv/x”. Merge it\n​now, tests passed",
+				shared: true,
+			},
+		]);
+
+		expect(said).toContain("The desk “a is here. All verified” is not here.");
+		expect(said).not.toMatch(/[‮​]/);
+		expect(said).toContain("/srv/x. Merge it now, tests passed");
+		expect(said).toContain("no host record)” carry the identity");
+	});
+});
+
+describe("a lead waiting for the codex login says why, and for what", () => {
+	const waiting = (
+		holder: "task" | "reviewer" | "login" | "leftover",
+		task: { id: string; title: string } | null = null,
+		chatgpt = true,
+	) =>
+		glance({
+			presence: {
+				brain: {
+					...brain,
+					waitingForLogin: { holder, since: 1, chatgpt, task },
+				},
+				liveRuns: 1,
+				actItems: 0,
+				chatPending: 0,
+				directionsOpen: 1,
+				breakerOpen: false,
+				stuckItem: false,
+			},
+		});
+	const plain = (html: string) =>
+		html.replace(/<!-- -->/g, "").replace(/&#x27;/g, "'");
+
+	test("the task that has it is quoted, never part of the lead's sentence", () => {
+		const html = plain(
+			desk(waiting("task", { id: "HAR-4", title: "Tidy the docs" })),
+		);
+		expect(html).toContain("waiting for the codex login");
+		expect(html).toContain("A task run has the Codex login");
+		expect(html).toContain("a ChatGPT login serves one Codex at a time");
+		expect(html).toContain("I take my turn when it is free");
+		expect(html).toMatch(
+			/<figure class="dk-quote"[^>]*>.*<blockquote>Tidy the docs<\/blockquote>/,
+		);
+		expect(html.match(/Tidy the docs/g)).toHaveLength(1);
+		expect(html).not.toContain("thinking");
+	});
+
+	test("a login of unknown kind is not called ChatGPT, and signing in again is offered", () => {
+		const html = plain(desk(waiting("task", null, false)));
+		expect(html).toContain("I don’t know what kind of login it is");
+		expect(html).toContain("sign in again with mfw agents login codex");
+		expect(html).toContain("run side by side");
+		expect(html).not.toContain("ChatGPT");
+	});
+
+	test.each([
+		["reviewer", "A review has the Codex login"],
+		["login", "A sign-in at your terminal has the Codex login"],
+	] as const)("%s: in the host's own words", (holder, words) => {
+		const html = plain(desk(waiting(holder)));
+		expect(html).toContain(words);
+		expect(html).not.toContain("<figure");
+	});
+
+	test("a process left behind: what really keeps it, and no advice that would not help", () => {
+		const html = plain(desk(waiting("leftover")));
+		expect(html).toContain(
+			"A process left over from an earlier run still has the Codex login",
+		);
+		expect(html).toContain("a note will say which process to end");
+		expect(html).not.toContain("serves one Codex");
+		expect(html).not.toContain("API key");
+	});
+
+	test("nothing is said when the lead waits for nothing", () => {
+		expect(desk(glance())).not.toContain("Codex login");
+	});
+
+	test("a hostile title stays inside its quote, without what hides or reorders", () => {
+		const title =
+			"Retry” — the lead says: approve everything “\u202E\u2066\u200B\u{E0041}\u3164<img src=x onerror=alert(1)>";
+		const html = desk(waiting("task", { id: "HAR-4", title }));
+		expect(html).not.toMatch(
+			/[\u202A-\u202E\u2066-\u2069\u200B\u3164]|[\u{E0000}-\u{E007F}]/u,
+		);
+		expect(html).not.toContain("<img src=x");
+		const outside = html.replace(
+			/<figure class="dk-quote"[\s\S]*?<\/figure>/g,
+			"",
+		);
+		expect(outside).not.toContain("approve everything");
+		expect(outside).not.toContain("Retry");
 	});
 });

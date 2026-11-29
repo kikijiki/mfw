@@ -23,6 +23,7 @@ import {
 	createRoleClone,
 	sweepRoleClones,
 } from "../src/run-workspace/role-clone.ts";
+import { seedFleetLogin } from "./support/fleet-login.ts";
 import { PermittedAgentHost } from "./support/launch-permit.ts";
 
 /**
@@ -207,7 +208,7 @@ describe("sweeping role clones after a crash", () => {
 describe("a launch that throws after creating its clone", () => {
 	test("leaves no clone behind", async () => {
 		const mfwHome = join(root, "mfw");
-		mkdirSync(join(mfwHome, "agents/claude"), { recursive: true });
+		seedFleetLogin(mfwHome);
 		const stateDir = join(project, ".mfw");
 		const runDir = join(stateDir, "runs/m5-throw");
 		ensureRunDirLayout(runDir);

@@ -65,13 +65,21 @@ export const DEFAULT_DEPS_OUTPUTS: readonly string[] = [
 	"apps/*/node_modules",
 ];
 
+/**
+ * A path below a tree, spelled plainly. Outputs are copied into a clone at
+ * their path, and deleted there when the copy fails.
+ */
+const isTreePath = (path: string): boolean =>
+	!path.includes("\0") &&
+	path.split("/").every((s) => s !== "" && s !== "." && s !== "..");
+
 const DepsManifestSchema = z.strictObject({
 	version: z.literal(1),
 	fingerprint: z.string().regex(/^[0-9a-f]{64}$/),
 	lockKey: z.string().regex(/^[0-9a-f]{64}$/),
 	/** The commit installed from: the approved one, or a later one whose lockfiles alone changed. */
 	commit: z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/),
-	outputs: z.array(z.string()).max(1024),
+	outputs: z.array(z.string().refine(isTreePath)).max(1024),
 	egress: z.strictObject({
 		allowed: z.array(z.string()).max(256),
 		denied: z.array(z.string()).max(256),
@@ -344,6 +352,9 @@ export async function seedDeps(
 	const realTree = realpathSync(tree);
 	const seeded: string[] = [];
 	for (const rel of entry.outputs) {
+		if (!isTreePath(rel)) {
+			throw new Error(`${JSON.stringify(rel)} is not a path inside the tree`);
+		}
 		const src = join(entry.dir, rel);
 		const dst = join(realTree, rel);
 		if (!isRealDir(src)) continue;

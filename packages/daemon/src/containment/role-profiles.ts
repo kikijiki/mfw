@@ -4,27 +4,21 @@
  * ceilings (profile.ts) refuse anything beyond that, so a builder bug is a
  * refusal rather than a wider sandbox.
  *
- * | role                | workspace        | host paths it can write     | network |
- * |---------------------|------------------|-----------------------------|---------|
- * | verifier, merge     | disposable clone | that tree (gitdir is ro)    | none    |
- * | reviewer, plan,     | read-only        | outbox, private CLI state   | proxy   |
- * | import              |                  |                             |         |
- * | brain               | read-only        | outbox, private CLI state   | proxy + |
- * |                     |                  |                             | socket  |
- * | trigger             | read-only        | outbox, private CLI state   | proxy   |
+ * | role                | workspace        | host paths it can write        | network |
+ * |---------------------|------------------|--------------------------------|---------|
+ * | verifier, merge     | disposable clone | that tree (gitdir is ro)       | none    |
+ * | reviewer, plan,     | read-only        | outbox, private CLI config,    | proxy   |
+ * | import              |                  | transcripts, the login files   |         |
+ * | brain               | read-only        | the same                       | proxy + |
+ * |                     |                  |                                | socket  |
+ * | trigger             | read-only        | the same                       | proxy   |
  *
  * `trigger` is the agent of an `action` run. A trigger's `script` action is the
  * owner's armed host command and does not run here.
  */
 
-import {
-	AGENT_BASE_TOOLS,
-	cloneLayout,
-	type FleetCli,
-	fleetPrivateState,
-	TEMPORARY_FLEET_WRITABLE,
-} from "./agent-profile.ts";
-import { BRAIN_TRANSCRIPT_DIR } from "./brain-transcript.ts";
+import { AGENT_BASE_TOOLS, cloneLayout } from "./agent-profile.ts";
+import type { FleetMounts } from "./fleet-config.ts";
 import {
 	type DevEnvGrant,
 	parseSandboxProfile,
@@ -163,8 +157,8 @@ export interface ReadOnlyAgentInput {
 	role: ReadOnlyAgentRole;
 	tree: string;
 	runDir: string;
-	cli: FleetCli;
-	fleetDir: string;
+	/** This launch's agent config mounts (`prepareFleetLaunch`). */
+	fleet: FleetMounts;
 	binaries: readonly string[];
 	env: Record<string, string>;
 	/** The run's own proxy socket directory. Absent means no network at all. */
@@ -178,11 +172,6 @@ export function buildReadOnlyAgentProfile(
 	input: ReadOnlyAgentInput,
 ): SandboxProfile {
 	const clone = cloneLayout(input.tree);
-	const session = [...TEMPORARY_FLEET_WRITABLE[input.cli]] as string[];
-	// A brain's transcript is carried to its next turn, so it alone is on disk.
-	const kept =
-		input.role === "brain" ? [BRAIN_TRANSCRIPT_DIR[input.cli]] : session;
-	const discarded = session.filter((dir) => !kept.includes(dir));
 	return parseSandboxProfile({
 		version: 1,
 		role: input.role,
@@ -192,13 +181,7 @@ export function buildReadOnlyAgentProfile(
 			runDir: { source: input.runDir, outbox: "rw" },
 			scratch: "tmpfs",
 			toolchain: { binaries: [...new Set(input.binaries)] },
-			fleetConfig: {
-				cli: input.cli,
-				source: input.fleetDir,
-				writable: kept,
-				privateState: fleetPrivateState(clone.tree, input.cli),
-				...(discarded.length > 0 ? { tmpfs: discarded } : {}),
-			},
+			fleetConfig: input.fleet,
 			...(input.brainSocketDir
 				? { brainSocket: { source: input.brainSocketDir } }
 				: {}),

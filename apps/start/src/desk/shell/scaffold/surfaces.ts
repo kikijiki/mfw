@@ -42,8 +42,9 @@ export type ScaffoldSurface = (typeof SCAFFOLD_SURFACES)[number];
  * an agent raised (home: the rest of the old Home is deleted, R2.1 builds the
  * room); budgets, holds, hosts and RunPod spend
  * controls (capacity); a desk's environments and config (desk-settings);
- * approving or rejecting work (review, task, compare, decision, node); and
- * stopping or steering an agent (run).
+ * approving or rejecting work (review, task, compare, decision, node);
+ * stopping or steering an agent (run); and arming a trigger, which the desk's
+ * notes send the owner to (triggers: nothing else can arm one in a browser).
  *
  * Every entry goes away in the slice that rebuilds that screen, together with
  * its scaffold entry. `noLegacy.test.ts` holds this list exactly.
@@ -58,6 +59,7 @@ export const PRODUCTION_SCAFFOLDS = [
 	"compare",
 	"decision",
 	"node",
+	"triggers",
 ] as const satisfies readonly ScaffoldSurface[];
 
 /**

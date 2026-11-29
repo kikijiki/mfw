@@ -69,6 +69,8 @@ export interface FlowRunInfo {
 	continues?: NodeRef;
 	/** Set when the run is a member of a shown attempt group (U4-01). */
 	attempt?: FlowAttemptInfo;
+	/** Held for the owner: `state` is its record, and nothing is at work. */
+	held?: true;
 }
 
 /** A run's place in a competing attempt group. */
@@ -199,6 +201,8 @@ export interface FlowTreeOptions {
 	now?: number;
 	/** Build the tree as it was at a past time (see `flowAt`). */
 	asOf?: FlowAsOf;
+	/** Runs held for the owner now: in no live count or view, whatever their recorded state. */
+	held?: ReadonlySet<string>;
 }
 
 export interface FlowTree {
@@ -330,6 +334,18 @@ export async function flowTree(
 		: liveRunRows;
 	const runById = new Map(runRows.map((r) => [r.id, r]));
 	const taskById = new Map(opts.tasks.map((t) => [t.id, t]));
+	const isHeld = (r: { id: string }): boolean => opts.held?.has(r.id) ?? false;
+	/** What a run adds to a rollup: a held one is neither live, done nor asking. */
+	const count = (
+		roll: FlowRollup,
+		r: { id: string; state: string; activity: string | null },
+	): void => {
+		roll.total++;
+		if (isHeld(r)) return;
+		if (LIVE_STATES.has(r.state)) roll.live++;
+		else roll.done++;
+		if (attentionOf(r.state, r.activity)) roll.needsMe++;
+	};
 
 	// --- per-task rollups over the task subtree (own runs + descendants') ---
 	const childrenOf = new Map<string, string[]>();
@@ -345,11 +361,7 @@ export async function flowTree(
 	for (const r of runRows) {
 		if (!r.taskId) continue;
 		const roll = ownRollup.get(r.taskId) ?? emptyRollup();
-		roll.total++;
-		const live = LIVE_STATES.has(r.state);
-		if (live) roll.live++;
-		else roll.done++;
-		if (attentionOf(r.state, r.activity)) roll.needsMe++;
+		count(roll, r);
 		const at = (r.finishedAt ?? r.startedAt).getTime();
 		if (at >= dayAgo) roll.costUsdToday += costOf(r.usage) ?? 0;
 		ownRollup.set(r.taskId, roll);
@@ -496,10 +508,7 @@ export async function flowTree(
 		const roll = emptyRollup();
 		let lastAt = g.createdAt.getTime();
 		for (const r of list) {
-			roll.total++;
-			if (LIVE_STATES.has(r.state)) roll.live++;
-			else roll.done++;
-			if (attentionOf(r.state, r.activity)) roll.needsMe++;
+			count(roll, r);
 			const at = (r.finishedAt ?? r.startedAt).getTime();
 			if (at >= dayAgo) roll.costUsdToday += costOf(r.usage) ?? 0;
 			lastAt = Math.max(lastAt, at);
@@ -559,7 +568,9 @@ export async function flowTree(
 			startedAt: r.startedAt,
 			finishedAt: r.finishedAt,
 			costUsd: costOf(r.usage),
-			liveCostUsd: LIVE_STATES.has(r.state) ? costOf(r.usageLive) : null,
+			liveCostUsd:
+				LIVE_STATES.has(r.state) && !isHeld(r) ? costOf(r.usageLive) : null,
+			...(isHeld(r) ? { held: true as const } : {}),
 			...(r.spawnedByDecisionId !== null
 				? { spawnedBy: `decision:${r.spawnedByDecisionId}` }
 				: {}),
@@ -582,7 +593,7 @@ export async function flowTree(
 			kind: r.kind === "brain" ? "judge" : "run",
 			title: r.label,
 			run,
-			needsMe: attentionOf(r.state, r.activity),
+			needsMe: isHeld(r) ? null : attentionOf(r.state, r.activity),
 			lastAt: r.finishedAt ?? r.startedAt,
 		});
 	}
@@ -823,7 +834,7 @@ export function liveSubset(nodes: readonly FlowNode[]): FlowNode[] {
 	const byRef = new Map(nodes.map((n) => [n.ref, n]));
 	const keep = new Set<NodeRef>();
 	for (const n of nodes) {
-		if (n.run && LIVE_STATES.has(n.run.state)) {
+		if (n.run && !n.run.held && LIVE_STATES.has(n.run.state)) {
 			let at: FlowNode | undefined = n;
 			while (at && !keep.has(at.ref)) {
 				keep.add(at.ref);

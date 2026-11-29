@@ -19,6 +19,7 @@ import {
 	BRAIN_TURN_LABEL,
 	type BrainTurnLaunch,
 } from "../../src/brain-runtime/turn-run.ts";
+import { CodexLoginBusyError } from "../../src/containment/codex-checkout.ts";
 import { silentLogger } from "../../src/log.ts";
 import type { RoutingDecision } from "../../src/routing.ts";
 import type { GroupRunSpec } from "../../src/run-engine.ts";
@@ -129,9 +130,31 @@ export async function brainUnit(
 	const hooks: {
 		crashAt?: (point: ExecutorCrashPoint) => void;
 		failLaunch?: string;
+		/** The launch itself finds the codex login taken: the run never starts. */
+		loseLogin?: string;
 		/** What the spending chokepoint answers the owner's override with. */
 		refuseContinue?: (who: StartedBy) => Error | null;
 	} = {};
+	/** As the engine does it: the run row stays, ended as never started. */
+	const launchRow = async (runId: string) => {
+		if (!hooks.loseLogin) {
+			await registry.transition(runId, "running", { from: "starting" });
+			return;
+		}
+		await registry.recordExit(runId, {
+			outcome: "start_failed",
+			evidence: { provenance: "host-observed", source: "finalize" },
+		});
+		throw new CodexLoginBusyError(
+			{
+				holder: "reviewer",
+				says: `${hooks.loseLogin} has it`,
+				runId: null,
+				pids: [],
+			},
+			{ why: "one at a time", fix: "wait" },
+		);
+	};
 	const groupEngine = {
 		async assertContinueAllowed(_runId: string, who: StartedBy) {
 			const refusal = hooks.refuseContinue?.(who);
@@ -176,7 +199,7 @@ export async function brainUnit(
 				role: spec.role,
 				originRef: `brain:${spec.actionId}`,
 			});
-			await registry.transition(spec.runId, "running", { from: "starting" });
+			await launchRow(spec.runId);
 			return { runId: spec.runId };
 		},
 		async startPlan(
@@ -200,7 +223,7 @@ export async function brainUnit(
 				cwd: root,
 				...(o.originRef ? { originRef: o.originRef } : {}),
 			});
-			await registry.transition(o.runId, "running", { from: "starting" });
+			await launchRow(o.runId);
 			return { runId: o.runId };
 		},
 		async startImport(o: {
@@ -224,7 +247,7 @@ export async function brainUnit(
 				cwd: root,
 				...(o.originRef ? { originRef: o.originRef } : {}),
 			});
-			await registry.transition(o.runId, "running", { from: "starting" });
+			await launchRow(o.runId);
 			return { runId: o.runId };
 		},
 		async stop(runId: string) {

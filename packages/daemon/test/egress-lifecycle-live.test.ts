@@ -16,6 +16,7 @@ import {
 	runEgressPaths,
 	sweepRunEgress,
 } from "../src/containment/egress-run.ts";
+import { seedFleetLogin } from "./support/fleet-login.ts";
 import type { UnpermittedSpec } from "./support/launch-permit.ts";
 
 /**
@@ -77,6 +78,7 @@ beforeEach(() => {
 	mkdirSync(FIXTURES, { recursive: true });
 	base = realpathSync(mkdtempSync(join(FIXTURES, "egl-")));
 	mfwHome = join(base, "mfw");
+	seedFleetLogin(mfwHome);
 	control = join(base, "control");
 	mkdirSync(control, { mode: 0o700 });
 	runId = `life-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;

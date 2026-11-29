@@ -318,6 +318,7 @@ describe("refusals carry their fix over the wire", () => {
 	test("a refused discard is PRECONDITION_FAILED with data.fix", async () => {
 		const svc = {
 			name: "demo",
+			registry: { get: async () => ({ id: "01RUN" }) },
 			lifecycle: {
 				discardRun: async (runId: string) => {
 					throw new RunLiveError(runId, "running");

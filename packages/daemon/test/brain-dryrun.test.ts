@@ -123,31 +123,46 @@ async function workerRun(
 beforeEach(async () => {
 	u = await brainUnit({ maxConcurrent: 20 });
 	// A: claimed by a live run. F: claimed too. B overlaps A. C is free.
-	const a = await u.tasks.create({
-		title: "A",
-		status: "ready",
-		owns: ["src/a/**"],
-	});
-	const f = await u.tasks.create({
-		title: "F",
-		status: "ready",
-		owns: ["src/f/**"],
-	});
-	const b = await u.tasks.create({
-		title: "B overlaps A",
-		status: "ready",
-		owns: ["src/a/x.ts"],
-	});
-	const c = await u.tasks.create({
-		title: "C free",
-		status: "ready",
-		owns: ["src/c/**"],
-	});
-	const d = await u.tasks.create({
-		title: "D waits on A",
-		status: "backlog",
-		dependsOn: [a.id],
-	});
+	const a = await u.tasks.create(
+		{
+			title: "A",
+			status: "ready",
+			owns: ["src/a/**"],
+		},
+		{ by: "owner" },
+	);
+	const f = await u.tasks.create(
+		{
+			title: "F",
+			status: "ready",
+			owns: ["src/f/**"],
+		},
+		{ by: "owner" },
+	);
+	const b = await u.tasks.create(
+		{
+			title: "B overlaps A",
+			status: "ready",
+			owns: ["src/a/x.ts"],
+		},
+		{ by: "owner" },
+	);
+	const c = await u.tasks.create(
+		{
+			title: "C free",
+			status: "ready",
+			owns: ["src/c/**"],
+		},
+		{ by: "owner" },
+	);
+	const d = await u.tasks.create(
+		{
+			title: "D waits on A",
+			status: "backlog",
+			dependsOn: [a.id],
+		},
+		{ by: "owner" },
+	);
 	Object.assign(ids, { a: a.id, f: f.id, b: b.id, c: c.id, d: d.id });
 	const rA = await workerRun(u, a.id);
 	const rF = await workerRun(u, f.id);

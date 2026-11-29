@@ -18,10 +18,7 @@ import {
 	HARNESS_CONFIG_PATHS,
 	isHostExecutedPath,
 } from "../../src/brain-runtime/decision-rights.ts";
-import {
-	autonomyFlags,
-	TEMPORARY_FLEET_WRITABLE,
-} from "../../src/containment/agent-profile.ts";
+import { autonomyFlags } from "../../src/containment/agent-profile.ts";
 import { BRAIN_TRANSCRIPT_DIR } from "../../src/containment/brain-transcript.ts";
 import {
 	HARNESS_EGRESS,
@@ -207,7 +204,6 @@ export function captureHarnessMaps(): Record<string, unknown> {
 		defaultProviderId: DEFAULT_PROVIDER_ID,
 		modelSnapshotChecked: MODEL_SNAPSHOT_CHECKED,
 		credentialIds: catalogueCredentialIds(),
-		fleetWritable: TEMPORARY_FLEET_WRITABLE,
 		brainTranscriptDir: BRAIN_TRANSCRIPT_DIR,
 		egress: HARNESS_EGRESS,
 		allowlists,

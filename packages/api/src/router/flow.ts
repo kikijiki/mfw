@@ -18,6 +18,12 @@ export function flowTasks(
 	return svc.tasks.flowInputs();
 }
 
+/** The runs held for the owner, which the tree counts in nothing live. */
+const heldIds = async (
+	svc: Pick<ProjectServices, "registry">,
+): Promise<ReadonlySet<string>> =>
+	new Set((await svc.registry.heldRuns()).map((run) => run.id));
+
 /**
  * A short fingerprint of a tree's content. A client that sends it back as
  * `ifNoneMatch` is told `unchanged` instead of being sent the tree again, so
@@ -67,6 +73,7 @@ export const flowRouter = createTRPCRouter({
 			answerTree(
 				await flowTree(ctx.svc.handle.db, {
 					tasks: flowTasks(ctx.svc),
+					held: await heldIds(ctx.svc),
 					...(input.since ? { since: input.since } : {}),
 					...(input.include?.ended ? { ended: input.include.ended } : {}),
 				}),
@@ -110,6 +117,7 @@ export const flowRouter = createTRPCRouter({
 	live: projectProcedure.query(async ({ ctx }) => {
 		const tree = await flowTree(ctx.svc.handle.db, {
 			tasks: flowTasks(ctx.svc),
+			held: await heldIds(ctx.svc),
 		});
 		return { nodes: liveSubset(tree.nodes), seq: tree.seq };
 	}),

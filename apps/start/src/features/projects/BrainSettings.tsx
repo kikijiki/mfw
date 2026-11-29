@@ -4,6 +4,7 @@ import { useEffect, useMemo, useState } from "react";
 
 import { Button } from "~/components/ui/button";
 import { Input } from "~/components/ui/input";
+import { quotedName } from "~/lib/shown-name";
 import { ErrorState } from "../../components/ErrorState";
 import { LoadingRows } from "../../components/Loading";
 import { Chip, Panel } from "../../components/Page";
@@ -56,7 +57,10 @@ export function BrainSettings({ project }: { project: string }) {
 			meta: { label: "Save brain settings" },
 			onSuccess: (view) => {
 				setDraft(draftFromStored(view.values.brain));
-				toast({ tone: "success", title: `${project} brain settings saved` });
+				toast({
+					tone: "success",
+					title: `${quotedName(project)} brain settings saved`,
+				});
 			},
 			onSettled: () => {
 				void queryClient.invalidateQueries(

@@ -5,8 +5,13 @@
  * while and after the width changes, easing and reduced motion, a peek and a
  * menu open at the press, and a touch screen.
  *
- *   bun run tools/splitter-check.ts [--chrome PATH] [--out DIR]
- *     [--only widths,keys,lean,window,motion,overlays,touch,pictures]
+ *   bun run check:splitter [--chrome PATH] [--out DIR]
+ *     [--only widths,keys,lean,window,midresize,reading,motion,overlays,touch,pictures]
+ *
+ * (`midresize`: the window resized, blurred or hidden under a held drag;
+ * `reading`: the conversation's reading place across every change of width.
+ * The drag's commit and style budgets on a ten-agent desk are the screenshot
+ * suite's `plan-drag-perf`.)
  *
  * after `MFW_BASE_PATH=/ bun run build` in apps/start.
  */
@@ -180,10 +185,10 @@ const CUT = `(() => {
 		const r = el.getBoundingClientRect();
 		return r.left < box.left - 0.5 || r.right > box.right + 0.5;
 	};
-	const cut = [...document.querySelectorAll('.dk-screen__tabs [role="tab"]')]
+	const cut = [...document.querySelectorAll('.dk-screen__tabs [role="tab"]:not([hidden])')]
 		.filter((t) => outside(t, list) || outside(t, area))
 		.map((t) => t.textContent);
-	const more = document.querySelector('.dk-tabrow > button.dk-tabrow__more');
+	const more = document.querySelector('.dk-tabrow > button.dk-tabrow__more:not([hidden])');
 	if (more && outside(more, area)) cut.push('More');
 	return cut;
 })()`;
@@ -200,8 +205,8 @@ const row = () =>
 	b.eval<Row>(`(() => {
 		const list = document.querySelector('.dk-screen__tabs [role="tablist"]');
 		const area = document.querySelector('.dk-tabrow');
-		const more = document.querySelector('.dk-tabrow > button.dk-tabrow__more');
-		const shown = [...list.querySelectorAll('[role="tab"]')].map((t) => t.textContent);
+		const more = document.querySelector('.dk-tabrow > button.dk-tabrow__more:not([hidden])');
+		const shown = [...list.querySelectorAll('[role="tab"]:not([hidden])')].map((t) => t.textContent);
 		const hidden = [...document.querySelectorAll('.dk-tabrow__measure > span:not(.dk-tabrow__more)')]
 			.find((s) => !shown.includes(s.textContent));
 		return {
@@ -245,7 +250,7 @@ const startSampling = () =>
 		window.__seen = []; window.__sampling = true;
 		const sample = () => {
 			if (!window.__sampling) return;
-			window.__seen.push({ cut: ${CUT}, tabs: document.querySelectorAll('.dk-screen__tabs [role="tab"]').length });
+			window.__seen.push({ cut: ${CUT}, tabs: document.querySelectorAll('.dk-screen__tabs [role="tab"]:not([hidden])').length });
 			requestAnimationFrame(() => setTimeout(sample, 0));
 		};
 		requestAnimationFrame(() => setTimeout(sample, 0));
@@ -296,8 +301,15 @@ async function click(selector: string): Promise<boolean> {
 	return true;
 }
 
+/** `defaultLeadWidth` (split.ts), written out again so the check is its own: max(300, min(max(380, 41% of W-56), W-570)). */
 const expectedDefault = (w: number, max: number) =>
-	Math.min(max, Math.max(300, Math.round(Math.max(380, 0.41 * (w - 56)))));
+	Math.min(
+		max,
+		Math.max(
+			300,
+			Math.min(Math.round(Math.max(380, 0.41 * (w - 56))), w - 570),
+		),
+	);
 const expectedMax = (w: number) => Math.min(Math.floor(0.6 * w), w - 90 - 480);
 
 async function widths() {
@@ -687,12 +699,12 @@ async function windowSizes() {
 			`window ${w}: no room, so the divider is disabled and not a tab stop`,
 		);
 		check(
-			s.lead === 380 && s.stored === widest && !s.sideways,
-			`window ${w}: the layout is today's (${s.lead}px)`,
+			s.lead === 300 && s.stored === widest && !s.sideways,
+			`window ${w}: no room to share, so the conversation is its narrowest (${s.lead}px)`,
 		);
 		const at = s.x;
 		await drag(at + 200);
-		check((await state()).lead === 380, `window ${w}: dragging does nothing`);
+		check((await state()).lead === 300, `window ${w}: dragging does nothing`);
 		await shot(`desk-${w}-disabled`);
 	}
 	await size(900);
@@ -702,6 +714,31 @@ async function windowSizes() {
 	check(
 		s.lead === 330 && s.max === "330" && s.screen >= 480,
 		`window 900: the default gives way so the screen keeps 480px (${s.lead} / ${s.screen})`,
+	);
+
+	// the default is one continuous function of the window: one page, every width from the phone's edge up
+	await size(821);
+	await open(DESK);
+	const widthNow = () =>
+		b.eval<number>(
+			"Math.round(document.querySelector('.dk-desk__lead').getBoundingClientRect().width)",
+		);
+	let was = await widthNow();
+	let worst = { at: 821, jump: 0 };
+	const off: string[] = [];
+	for (let w = 822; w <= 1100; w++) {
+		await b.setViewport(w, 900, 1);
+		await frames();
+		const lead = await widthNow();
+		if (Math.abs(lead - was) > worst.jump)
+			worst = { at: w, jump: Math.abs(lead - was) };
+		const want = expectedDefault(w, Math.max(300, expectedMax(w)));
+		if (Math.abs(lead - want) > 1) off.push(`${w}: ${lead} (want ${want})`);
+		was = lead;
+	}
+	check(
+		worst.jump <= 1 && off.length === 0,
+		`default width, every window from 821 to 1100: never moves more than 1px per pixel (worst ${worst.jump}px at ${worst.at}) and is the formula's (${off.slice(0, 4).join(", ") || "all"})`,
 	);
 
 	await size(800);
@@ -735,6 +772,188 @@ async function windowSizes() {
 	await rowRight("after the cut-off drag");
 	await dragToWidth(500);
 	check((await state()).lead === 500, "and the next drag works");
+}
+
+/** The window resized under a held drag, to each of these: what is kept is what was drawn, as a share of the window it was drawn in. */
+async function midResize() {
+	for (const target of [1000, 850, 390]) {
+		await fresh(1440);
+		const from = await state();
+		const x = from.x + (755 - from.lead);
+		await drag(x, { release: false });
+		check(
+			(await state()).lead === 755,
+			`mid-drag resize to ${target}: dragged to 755px and held`,
+		);
+		await size(target, target === 390 ? 844 : 900);
+		const during = await b.eval<{
+			resizing: boolean;
+			stored: string | null;
+			sideways: boolean;
+		}>(
+			`({ resizing: 'resizing' in document.querySelector('.dk-desk').dataset, stored: localStorage.getItem(${JSON.stringify(KEY)}), sideways: document.scrollingElement.scrollWidth > innerWidth })`,
+		);
+		check(
+			!during.resizing &&
+				Math.abs(Number(during.stored) * 1440 - 755) < 0.01 &&
+				!during.sideways,
+			`mid-drag resize to ${target}: the drag ended at once, keeping 755/1440 (stored ${during.stored})`,
+		);
+		// the button is still down: moving and letting go change nothing now
+		await b.mouse("mouseMoved", 200, from.y, { held: true });
+		await b.mouse("mouseReleased", 200, from.y);
+		await frames();
+		await size(1440);
+		const back = await state();
+		check(
+			back.lead === 755 && Number(back.stored) < 1,
+			`mid-drag resize to ${target}: back at 1440 the conversation is ${back.lead}px`,
+		);
+	}
+	for (const [what, act] of [
+		["the window loses the focus", "window.dispatchEvent(new Event('blur'))"],
+		[
+			"the tab is hidden",
+			"(Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' }), document.dispatchEvent(new Event('visibilitychange')), delete document.visibilityState, 1)",
+		],
+	] as const) {
+		await fresh(1440);
+		const from = await state();
+		await drag(from.x + (640 - from.lead), { release: false });
+		await b.eval(`(${act}, 1)`);
+		await frames();
+		await b.mouse("mouseMoved", from.x + 300, from.y, { held: true });
+		await frames();
+		const s = await state();
+		check(
+			s.lead === 640 && Math.abs(Number(s.stored) * 1440 - 640) < 0.01,
+			`${what} mid-drag: the drag ends at 640px and later moves do nothing (${s.lead})`,
+		);
+		await b.mouse("mouseReleased", from.x + 300, from.y);
+	}
+}
+
+/**
+ * The reader's place in the conversation across every change of width. The
+ * desk's own thread is filled with long messages (no lead runs in this check);
+ * the line at the top of the view is marked by its first character and must
+ * stay at its height.
+ */
+async function reading() {
+	await fresh(1440);
+	await b.waitFor(".dk-lead__thread .dk-narr", 20_000);
+	await b.eval(`(() => {
+		const thread = document.querySelector('.dk-lead__thread');
+		const words = 'the retry queue keeps its order while the backoff policy spreads each attempt out and the dead letters wait for someone to read them ';
+		for (let i = 0; i < 40; i++) {
+			const d = document.createElement('div');
+			d.className = 'dk-item dk-say';
+			d.innerHTML = '<p class="dk-narr dk-reply"></p>';
+			d.firstChild.textContent = 'Message ' + i + ': ' + words.repeat(1 + (i % 3));
+			thread.append(d);
+		}
+		return 1;
+	})()`);
+	await Bun.sleep(400);
+	/** Mark the first line fully under the fade; returns its words. */
+	const markLine = () =>
+		b.eval<string>(`(() => {
+			const thread = document.querySelector('.dk-lead__thread');
+			const view = thread.getBoundingClientRect();
+			for (const p of thread.querySelectorAll('.dk-reply')) {
+				const text = p.firstChild;
+				const all = document.createRange();
+				all.selectNodeContents(text);
+				const line = [...all.getClientRects()].find((r) => r.top >= view.top + 42);
+				if (!line) continue;
+				const hit = document.caretPositionFromPoint(line.left + 1, line.top + line.height / 2);
+				const range = document.createRange();
+				range.setStart(hit.offsetNode, hit.offset);
+				range.setEnd(hit.offsetNode, hit.offset + 1);
+				window.__line = range;
+				return hit.offsetNode.textContent.slice(hit.offset, hit.offset + 30);
+			}
+			return '';
+		})()`);
+	const lineAt = () =>
+		b.eval<number>(
+			"window.__line.getBoundingClientRect().top - document.querySelector('.dk-lead__thread').getBoundingClientRect().top",
+		);
+	const fromEnd = () =>
+		b.eval<number>(
+			"(() => { const t = document.querySelector('.dk-lead__thread'); return t.scrollHeight - t.scrollTop - t.clientHeight; })()",
+		);
+	const scrollTo = async (js: string) => {
+		await b.eval(
+			`(() => { const t = document.querySelector('.dk-lead__thread'); t.scrollTop = ${js}; return 1; })()`,
+		);
+		await frames();
+		await Bun.sleep(150);
+	};
+
+	const changes: [string, () => Promise<unknown>][] = [
+		["drag to the narrowest", () => dragToWidth(300)],
+		["drag to the widest", () => dragToWidth(864)],
+		["drag to the middle", () => dragToWidth(520)],
+		["lean in", () => click(".dk-screen__lean")],
+		["sit back", () => click(".dk-screen__lean")],
+		["a narrower window", () => size(1100)],
+		["the wide window again", () => size(1440)],
+	];
+	for (const place of ["t.scrollHeight * 0.45", "t.scrollHeight * 0.7"]) {
+		await scrollTo(place);
+		const said = await markLine();
+		const start = await lineAt();
+		let worst = 0;
+		const seen: string[] = [];
+		for (const [what, act] of changes) {
+			await act();
+			await Bun.sleep(500);
+			const at = await lineAt();
+			worst = Math.max(worst, Math.abs(at - start));
+			seen.push(`${what} ${Math.round(at - start)}`);
+		}
+		check(
+			said !== "" && worst <= 3,
+			`reading "${said}…" at ${Math.round(start)}px: it stays there through every change of width (worst ${worst.toFixed(1)}px: ${seen.join(", ")})`,
+		);
+	}
+	await shot("reading-1440");
+
+	// pinned to the end: watched in every frame of a drag over the whole range
+	await dragToWidth(520);
+	await scrollTo("t.scrollHeight");
+	await b.eval(`(() => {
+		window.__ends = []; window.__sampling = true;
+		const t = document.querySelector('.dk-lead__thread');
+		const sample = () => {
+			if (!window.__sampling) return;
+			window.__ends.push(t.scrollHeight - t.scrollTop - t.clientHeight);
+			requestAnimationFrame(() => setTimeout(sample, 0));
+		};
+		requestAnimationFrame(() => setTimeout(sample, 0));
+		return 1;
+	})()`);
+	await dragToWidth(300);
+	await dragToWidth(864);
+	await dragToWidth(420);
+	const ends = await b.eval<number[]>(
+		"(window.__sampling = false, window.__ends)",
+	);
+	const worstEnd = Math.max(...ends);
+	check(
+		ends.length > 20 && worstEnd <= 1.5,
+		`pinned to the end: at the end in all ${ends.length} painted frames of the drags (worst ${worstEnd.toFixed(1)}px off)`,
+	);
+	for (const [what, act] of changes) {
+		await act();
+		await Bun.sleep(500);
+		const off = await fromEnd();
+		check(
+			off <= 1.5,
+			`pinned to the end: after ${what}, still there (${off}px)`,
+		);
+	}
 }
 
 async function motion() {
@@ -862,7 +1081,7 @@ async function overlays(ids: string[]) {
 
 	await size(1100);
 	await open(DESK);
-	await click(".dk-tabrow > button.dk-tabrow__more");
+	await click(".dk-tabrow > button.dk-tabrow__more:not([hidden])");
 	check(
 		await until(`!!document.querySelector('[role="menu"]')`),
 		"the More menu is open",
@@ -1043,6 +1262,8 @@ try {
 		["keys", keys],
 		["lean", lean],
 		["window", windowSizes],
+		["midresize", midResize],
+		["reading", reading],
 		["motion", motion],
 		["overlays", () => overlays(ids)],
 		["touch", () => touch(ids)],

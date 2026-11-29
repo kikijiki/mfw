@@ -19,6 +19,7 @@ import {
 	buildVerifierProfile,
 	type ReadOnlyAgentRole,
 } from "../src/containment/role-profiles.ts";
+import { fleetMounts } from "./support/fleet-mounts.ts";
 
 let root: string;
 let tree: string;
@@ -45,8 +46,10 @@ const agent = (role: ReadOnlyAgentRole) =>
 		role,
 		tree,
 		runDir: join(root, "run"),
-		cli: "claude",
-		fleetDir: join(root, "fleet"),
+		fleet: fleetMounts("claude", {
+			launch: join(root, "launch"),
+			template: join(root, "fleet"),
+		}),
 		binaries: ["claude"],
 		env: {},
 		egressSocketDir: join(root, "egress"),
@@ -68,7 +71,7 @@ describe("the builders stay within their role's ceiling", () => {
 		expect(READ_ONLY_ROLES.has(p.role)).toBe(true);
 		expect(p.filesystem?.workspace?.access).toBe("ro");
 		expect(p.filesystem?.runDir?.outbox).toBe("rw");
-		expect(p.filesystem?.fleetConfig?.privateState).toBeDefined();
+		expect(p.filesystem?.fleetConfig?.root).toEndWith("/root");
 	});
 });
 
@@ -109,11 +112,10 @@ describe("the ceilings refuse", () => {
 
 	test("a verifier with agent config", () => {
 		const p = verifier();
-		(p.filesystem as Record<string, unknown>).fleetConfig = {
-			cli: "claude",
-			source: "/r/fleet",
-			writable: [],
-		};
+		(p.filesystem as Record<string, unknown>).fleetConfig = fleetMounts(
+			"claude",
+			{ launch: "/r/launch", template: "/r/fleet" },
+		);
 		rejects(p);
 	});
 
@@ -123,9 +125,11 @@ describe("the ceilings refuse", () => {
 		rejects(p);
 	});
 
-	test.each(AGENT_ROLES)("%s writing the shared fleet config", (role) => {
+	test.each(AGENT_ROLES)("%s mounting a file that is no login file", (role) => {
 		const p = structuredClone(agent(role));
-		delete p.filesystem?.fleetConfig?.privateState;
+		(p.filesystem?.fleetConfig as { loginFiles?: unknown }).loginFiles = [
+			{ rel: "history.jsonl", source: "/r/fleet-login/history.jsonl" },
+		];
 		rejects(p);
 	});
 

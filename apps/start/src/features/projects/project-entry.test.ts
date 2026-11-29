@@ -33,7 +33,7 @@ describe("project attachment placement", () => {
 	});
 
 	test("opens project attachment from the chrome's New desk button", () => {
-		const chrome = source("desk/shell/Chrome.tsx");
+		const chrome = source("desk/shell/ChromeStrip.tsx");
 		const shell = source("desk/shell/DeskShell.tsx");
 		const overlays = source("desk/shell/scaffold/overlays.tsx");
 		expect(chrome).toContain('aria-label="New desk"');

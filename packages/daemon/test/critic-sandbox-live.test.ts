@@ -10,13 +10,13 @@ import {
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { openProjectDb, type ProjectDbHandle } from "@mfw/db/client";
-import { TEMPORARY_FLEET_WRITABLE } from "../src/containment/agent-profile.ts";
 import { SandboxedCriticInference } from "../src/critic-inference.ts";
 import {
 	clearRunWorkspace,
 	configureRunWorkspace,
 } from "../src/run-workspace/factory.ts";
 import { type CageConfig, cagedSteps } from "./support/caged-launch.ts";
+import { seedFleetLogin } from "./support/fleet-login.ts";
 import { liveGate } from "./support/live-gate.ts";
 
 /**
@@ -79,9 +79,7 @@ describe.skipIf(skip !== null)("the critic under a real sandbox", () => {
 		const bin = join(home, ".local/bin");
 		mkdirSync(bin, { recursive: true });
 		mfwHome = join(base, "m");
-		for (const rel of TEMPORARY_FLEET_WRITABLE.claude) {
-			mkdirSync(join(mfwHome, "agents/claude", rel), { recursive: true });
-		}
+		seedFleetLogin(mfwHome);
 		mkdirSync(join(mfwHome, "workspaces"), { recursive: true });
 		project = join(base, "p");
 		stateDir = join(project, ".mfw");
@@ -155,6 +153,8 @@ env | sed 's/^/env:/'
 				}),
 		);
 		expect(child.size).toBeGreaterThan(0);
+		// Set by every launch itself, to the value a daemon may also have.
+		NEUTRAL.add("DISABLE_AUTOUPDATER");
 		const inherited = Object.entries(process.env)
 			.filter(([k, v]) => !NEUTRAL.has(k) && v && child.get(k) === v)
 			.map(([k]) => k);

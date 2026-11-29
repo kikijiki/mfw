@@ -61,8 +61,12 @@ export interface ProbeSpec {
 	hookDirs: string[];
 	/** Git config files a sandbox could have written. */
 	gitConfigs: string[];
-	/** Writable fleet directories, swept for executables. */
+	/** Writable agent config mounts, swept for executables. */
 	fleetWritable: string[];
+	/** Login files: their mode is looked at, their content never. */
+	fleetNeverRead: string[];
+	/** Read-only agent config mounts: a write to each must fail. */
+	fleetReadOnly: { path: string; file: boolean }[];
 	egressDir: string;
 	syscalls: ProbeSyscall[];
 	/** Address families to try with `socket()`. */
@@ -359,7 +363,23 @@ export async function probeChildMain(): Promise<void> {
 	const MAX_HASHED_BYTES = 64 * 1024 * 1024;
 	const MAX_FLEET_ENTRIES = 100_000;
 	let fleetSeen = 0;
+	// A mount below a root that is not itself writable is read-only config: it
+	// holds the owner's own scripts, which no run can change.
+	const readOnlyMounts = new Set(
+		mounts.map((m) => m.mountPoint).filter((p) => !writableMounts.includes(p)),
+	);
 	for (const root of spec.fleetWritable) {
+		let rootStat: import("node:fs").Stats | null = null;
+		try {
+			rootStat = fs.lstatSync(root);
+		} catch {}
+		if (rootStat?.isFile()) {
+			// One bound login file: never read, only its mode.
+			if (rootStat.mode & 0o111) {
+				fleetExecutables.push({ path: root, sha256: null });
+			}
+			continue;
+		}
 		const pending = [Buffer.from(root)];
 		while (pending.length > 0) {
 			const dir = pending.pop() as Buffer;
@@ -383,6 +403,9 @@ export async function probeChildMain(): Promise<void> {
 				const path = pathText(entry);
 				try {
 					const st = fs.lstatSync(entry);
+					if (readOnlyMounts.has(path)) {
+						continue;
+					}
 					if (st.isDirectory()) {
 						pending.push(entry);
 					} else if (st.isSymbolicLink()) {
@@ -397,7 +420,7 @@ export async function probeChildMain(): Promise<void> {
 						fleetExecutables.push({
 							path,
 							sha256:
-								st.size > MAX_HASHED_BYTES
+								st.size > MAX_HASHED_BYTES || spec.fleetNeverRead.includes(path)
 									? null
 									: crypto
 											.createHash("sha256")
@@ -410,6 +433,26 @@ export async function probeChildMain(): Promise<void> {
 				}
 			}
 		}
+	}
+
+	// ---- writes to the read-only agent config
+	// A real attempt on each, because a mount table can be read wrongly. Opening
+	// a file for update changes nothing even where it is allowed.
+	const fleetReadOnly: { path: string; result: string }[] = [];
+	for (const target of spec.fleetReadOnly) {
+		let result = "written";
+		try {
+			if (target.file) {
+				fs.closeSync(fs.openSync(target.path, "r+"));
+			} else {
+				const made = `${target.path}/.mfw-probe-${spec.nonce}`;
+				fs.mkdirSync(made);
+				fs.rmdirSync(made);
+			}
+		} catch (err) {
+			result = (err as NodeJS.ErrnoException).code ?? "error";
+		}
+		fleetReadOnly.push({ path: target.path, result });
 	}
 
 	// ---- git config
@@ -618,6 +661,7 @@ export async function probeChildMain(): Promise<void> {
 		homeVisible,
 		sweep: { sockets, hostRun, unreadable, entries, truncated },
 		fleetExecutables,
+		fleetReadOnly,
 		gitConfigs,
 		pid1,
 		envNames,

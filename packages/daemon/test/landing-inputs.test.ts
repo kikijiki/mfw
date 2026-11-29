@@ -49,7 +49,12 @@ const DEPS = {
 	push: "live",
 	landingRoot: "live",
 	selfRepairMainRed: "live",
-	onProjectChecksMoved: "output",
+	ownerRequires: "output",
+	// This machine's records of whose repository a job's run is: they only hold
+	// a job back, or keep its rebase out of another repository's folder.
+	heldElsewhere: "live",
+	ownRunPath: "live",
+	onStranded: "output",
 } as const satisfies Record<keyof MergeQueueDeps, Treatment>;
 
 /** What the queue learns of the task. */
@@ -109,6 +114,8 @@ const QUEUE_IMPORTS = [
 	"@mfw/db/schema",
 	"drizzle-orm",
 	// Pure: the one rule every landing without a click passes.
+	// Who may move what is accepted: asked of the caller, never of the landing.
+	"./auth/actor.ts",
 	"./automatic-landing.ts",
 	"./board-layout.ts",
 	"./card-ledger.ts",
@@ -121,6 +128,10 @@ const QUEUE_IMPORTS = [
 	"./landing-checks.ts",
 	"./landing-gate.ts",
 	"./lead/plain-errors.ts",
+	// Pure, and imports nothing: what a red branch still lets merge, from the
+	// `main_red` row and the setting the queue already holds. One rule, said by
+	// the notes too.
+	"./lead/red-hold.ts",
 	"./log.ts",
 	"./maintenance.ts",
 	"./merge-approval.ts",
@@ -129,6 +140,10 @@ const QUEUE_IMPORTS = [
 	"./checks-baseline.ts",
 	"./checks-on-main.ts",
 	"./run-checks.ts",
+	// Pure helpers over one command (`planWithout`, `stopKey`): what the owner's
+	// own stop of a check takes out of the accepted checks and the waiting
+	// approvals. No landing decision reads the record it also keeps.
+	"./stopped-checks.ts",
 	// Types only.
 	"./tasks/types.ts",
 	// An error class and nothing else: how the queue knows a card it was told
@@ -136,8 +151,15 @@ const QUEUE_IMPORTS = [
 	"./unreadable-card.ts",
 ];
 
-/** The database rows the queue reads, by table and by `engine_kv` key. */
-const QUEUE_TABLES = ["brainActions", "engineKv", "mergeJobs", "runs"];
+/** The database rows the queue reads, by table and by `engine_kv` key.
+ *  `events` only says how a run left `merging` is closed: nothing is merged. */
+const QUEUE_TABLES = [
+	"brainActions",
+	"engineKv",
+	"events",
+	"mergeJobs",
+	"runs",
+];
 const QUEUE_KEYS = [
 	'"main_red"',
 	"PUSH_REFUSED_KEY",
@@ -160,6 +182,8 @@ const QUEUE_KEYS = [
  */
 const OTHER_KEY_USES = [
 	"inArray(engineKv.key, [hostMergeApprovalKey(job.runId),mergeApprovalKey(job.runId),])",
+	// A delete, when a landing is closed: its record and what passed on it.
+	"inArray(engineKv.key, [landingKey(job.runId),passedOnKey(job.runId),])",
 	// biome-ignore lint/suspicious/noTemplateCurlyInString: the source text matched
 	'like(engineKv.key, `${landingKey("")}%`)',
 	"target: engineKv.key",

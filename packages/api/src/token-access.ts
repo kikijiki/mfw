@@ -1,4 +1,8 @@
-import type { Principal, TokenPrincipal } from "@mfw/daemon/auth/service";
+import {
+	type Principal,
+	type TokenPrincipal,
+	UNBOUND_PROJECT,
+} from "@mfw/daemon/auth/service";
 import type { TokenScope } from "@mfw/daemon/auth/tokens";
 
 /**
@@ -205,7 +209,10 @@ export const OWNER_ONLY_PROCEDURES: ReadonlySet<string> = new Set([
 	"tasks.approve",
 	// The checks a task and those under it are held to, and the owner retiring one: only the owner lowers a floor.
 	"tasks.heldChecks",
+	"tasks.heldCheckHolders",
 	"tasks.retireCheck",
+	"tasks.stopRequiringPreview",
+	"tasks.stopRequiring",
 	"tasks.reject",
 	"tasks.discard",
 	"tasks.promoteReady",
@@ -275,6 +282,9 @@ export const OWNER_ONLY_PROCEDURES: ReadonlySet<string> = new Set([
 	"runs.activity",
 	"runs.steps",
 	"runs.discard",
+	// The owner's word releases what a run holds: nothing but the owner gives it.
+	"runs.confirmRemoteGone",
+	"runs.endRemoteUnconfirmed",
 	"runs.steer",
 	"runs.respondApproval",
 	"runs.startAction",
@@ -307,6 +317,7 @@ export const OWNER_ONLY_PROCEDURES: ReadonlySet<string> = new Set([
 	// Host paths and install layout: for the owner, never a token or a brain turn.
 	"system.doctor",
 	"system.projects",
+	"system.refusedDesks",
 	"system.projectDirectory",
 	"system.inspectBoardFolder",
 	"system.boardTemplates",
@@ -370,6 +381,8 @@ export const OWNER_ONLY_PROCEDURES: ReadonlySet<string> = new Set([
 	"settings.update",
 	"settings.projectChecks",
 	"settings.acceptProjectChecks",
+	"settings.leadCommands",
+	"settings.withdrawLeadCommand",
 	"settings.providerHolds.list",
 	"settings.providerHolds.clear",
 	"settings.providers.catalogue",
@@ -393,6 +406,45 @@ export const OWNER_ONLY_PROCEDURES: ReadonlySet<string> = new Set([
 	"usage.subscriptions",
 	"usage.refresh",
 ]);
+
+/**
+ * A project-bound token with its `project` resolved to the name of the attached
+ * desk whose `projectRef` it was issued for. Looked up each time it is read, so
+ * an open stream loses the desk the moment that desk is detached, whatever takes
+ * its name afterwards.
+ */
+export function bindTokenPrincipal(
+	principal: TokenPrincipal,
+	desks: { list(): readonly { name: string; projectRef: string }[] },
+): TokenPrincipal {
+	if (principal.project === null) return principal;
+	const ref = principal.projectRef;
+	// Reads through to the credential, never a copy of it: whatever else shrinks
+	// while a stream is open is seen too.
+	return {
+		kind: "token",
+		get id() {
+			return principal.id;
+		},
+		get tokenId() {
+			return principal.tokenId;
+		},
+		get name() {
+			return principal.name;
+		},
+		get scopes() {
+			return principal.scopes;
+		},
+		projectRef: ref,
+		get project(): string {
+			const desk =
+				ref === null
+					? undefined
+					: desks.list().find((d) => d.projectRef === ref);
+			return desk?.name ?? UNBOUND_PROJECT;
+		},
+	};
+}
 
 /** Why this token may not make this call, or null when it may. */
 export function tokenRefusal(

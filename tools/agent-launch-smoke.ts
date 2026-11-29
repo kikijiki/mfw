@@ -1,16 +1,4 @@
 #!/usr/bin/env bun
-/**
- * One sandboxed run through the PRODUCTION BUILD (review F5).
- *
- *   bun run build && MFW_REQUIRE_LIVE_SANDBOX=1 bun run smoke:agent
- *
- * The built server takes a human "Run" over HTTP and starts its real egress
- * proxy, driver, bridge, launcher and bwrap sandbox around a fake `claude`.
- * The one stand-in is the systemd scope, as in the conformance tests, so this
- * says nothing about a real scope. No real agent CLI can run: PATH holds only
- * the fake and single-tool store directories. Fixtures live in `.live-sandbox`.
- * It then runs real merges through the same server (`merge-lifecycle-check.ts`).
- */
 import {
 	chmodSync,
 	cpSync,
@@ -37,6 +25,19 @@ import {
 	HOST_SCRIPTS_MANIFEST,
 	sha256Hex,
 } from "../packages/daemon/src/containment/host-script.ts";
+/**
+ * One sandboxed run through the PRODUCTION BUILD (review F5).
+ *
+ *   bun run build && MFW_REQUIRE_LIVE_SANDBOX=1 bun run smoke:agent
+ *
+ * The built server takes a human "Run" over HTTP and starts its real egress
+ * proxy, driver, bridge, launcher and bwrap sandbox around a fake `claude`.
+ * The one stand-in is the systemd scope, as in the conformance tests, so this
+ * says nothing about a real scope. No real agent CLI can run: PATH holds only
+ * the fake and single-tool store directories. Fixtures live in `.live-sandbox`.
+ * It then runs real merges through the same server (`merge-lifecycle-check.ts`).
+ */
+import { seedFleetLogin } from "../packages/daemon/test/support/fleet-login.ts";
 import { installBuild } from "./install-build.ts";
 import { mergeLifecycleChecks } from "./merge-lifecycle-check.ts";
 
@@ -259,8 +260,8 @@ async function main(): Promise<number> {
 	// A unix socket path has a short limit, which the fixture path would exceed.
 	const tmuxDir = mkdtempSync(join(tmpdir(), "mfw-test-tmux-"));
 	mkdirSync(bin, { recursive: true });
-	mkdirSync(join(mfwHome, "agents/claude"), { recursive: true });
-	writeFileSync(join(mfwHome, "agents/claude/settings.json"), "{}\n");
+	seedFleetLogin(mfwHome);
+	writeFileSync(join(mfwHome, "agents/claude/template/settings.json"), "{}\n");
 	mkdirSync(join(project, ".mfw"), { recursive: true });
 	git(project, "init", "-q", "-b", "main");
 	writeFileSync(join(project, "README.md"), "# smoke\n");

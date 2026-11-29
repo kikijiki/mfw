@@ -40,7 +40,7 @@ async function holdFrom(
 		deps: unknown;
 		holdRateLimit(built: unknown): Promise<unknown>;
 	};
-	runner.deps = { providerHolds: store, projectName: project };
+	runner.deps = { providerHolds: store, projectRef: project };
 	return runner.holdRateLimit({
 		run: { id: runId, providerId: "claude-cli", routing: null },
 		results: new Map([["classify", classify]]),
@@ -167,6 +167,7 @@ describe("M1: reported spend counts only up to its run's share", () => {
 			log: { warn: () => {}, info: () => {} },
 			mfwHome: home,
 			project: "a",
+			ref: "a",
 			stored: {
 				agents: { "claude-cli": { window: "day", limitUsd: 10 } },
 				resources: { "runpod:x": { window: "day", limitUsd: 10 } },
@@ -176,7 +177,7 @@ describe("M1: reported spend counts only up to its run's share", () => {
 			registry: { list: async () => [] },
 			stopRun: async () => {},
 			holdRun: async () => {},
-			ledgers: () => [handle],
+			ledgers: () => [{ handle, ref: "a" }],
 			now: () => Date.now(),
 			minIntervalMs: 0,
 		} as never);

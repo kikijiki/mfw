@@ -8,6 +8,8 @@ const counts = (over: Partial<NonNullable<QuickState["counts"]>> = {}) => ({
 	heldBack: 0,
 	landedSince: 0,
 	failedSince: 0,
+	reviewsWaiting: 0,
+	unfinished: 0,
 	...over,
 });
 const state = (over: Partial<QuickState> = {}): QuickState => ({

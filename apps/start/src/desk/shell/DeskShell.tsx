@@ -1,3 +1,5 @@
+import { deskForAddress } from "@mfw/daemon/lead/desk-name";
+import { useQueryClient } from "@tanstack/react-query";
 import {
 	type CSSProperties,
 	type ReactNode,
@@ -9,6 +11,7 @@ import {
 import { useKeyBindings } from "../../lib/keyboard";
 import { LiveContext, useLive, useLiveChannel } from "../../lib/live";
 import { ToastProvider } from "../../lib/toast";
+import { useTRPC } from "../../lib/trpc";
 import { HomeSide, LeadSide } from "../lead/LeadSide";
 import { PointingProvider } from "../lead/PointingProvider";
 import { seeTurns } from "../lead/turnStore";
@@ -17,6 +20,7 @@ import { ChromeView, useDeskStrip } from "./Chrome";
 import { backBinding, crumbFor, overlayOpen, type Trail } from "./crumb";
 import { type DeskStripView, tabTitle } from "./deskStrip";
 import { sheetOpensOnMove, sheetStartsOpen } from "./layout";
+import { NoDeskScreen } from "./NoDeskScreen";
 import { PeekScreen } from "./PeekScreen";
 import { ScreenFrame } from "./ScreenFrame";
 import { Splitter } from "./Splitter";
@@ -47,6 +51,8 @@ export interface DeskShellProps {
 	history: ScreenHistory;
 	/** The page for an unknown path (the router's not-found), shown on the screen. */
 	notFound?: ReactNode;
+	/** The server looked and found no desk of this page's name (its document is a 404). What it says until the browser has read the desks itself. */
+	serverSaysNoDesk?: boolean;
 }
 
 /**
@@ -80,18 +86,45 @@ function LiveRoot(props: DeskShellProps) {
 	);
 }
 
-function Frame({ place, navigate, history, notFound }: DeskShellProps) {
+function Frame({
+	place,
+	navigate,
+	history,
+	notFound,
+	serverSaysNoDesk = false,
+}: DeskShellProps) {
 	const view = useDeskStrip();
 	const live = useLive();
-	const { project, screen } = place;
-	const atHome = project === null || isHomeKind(screen.kind);
-	const deskTab = view.tabs.find((t) => t.project === project);
+	const { screen } = place;
+	// A spelling that could be another desk's means no desk, even where one has the tidied name.
+	const mistakable =
+		place.spelled !== undefined &&
+		deskForAddress(
+			place.spelled,
+			view.tabs.map((t) => t.project),
+		) === null;
+	const deskTab = mistakable
+		? undefined
+		: view.tabs.find((t) => t.project === place.project);
+	// An address naming a desk there is none of. Until the browser has read the desks, the server's answer for this page stands.
+	const noDesk =
+		place.project !== null && (view.listed ? !deskTab : serverSaysNoDesk)
+			? (place.spelled ?? place.project)
+			: null;
+	useRecheckDesks(noDesk);
+	/** The desk the owner is at: none at Home, and none at an address with no desk. */
+	const project = noDesk === null ? place.project : null;
+	const atHome =
+		noDesk === null && (project === null || isHomeKind(screen.kind));
 
 	// The phone's sheet starts open for a deep link, and opens on every move after.
 	const layout = useDeskLayoutState(screen.kind, sheetStartsOpen(screen.kind));
-	const { setSheetOpen, sheetOpen, phone, quiet } = layout;
+	const { setSheetOpen, phone, quiet } = layout;
+	// With no desk, the screen is all there is to say: the sheet is up.
+	const sheetOpen = noDesk !== null || layout.sheetOpen;
 	const here = `${place.scaffold}:${project}:${JSON.stringify(screen)}`;
-	const link = linkTo(screen, project);
+	// the address itself, which has its desk's name even where there is no desk of it
+	const link = linkTo(screen, place.project);
 	const seen = useRef(here);
 	useEffect(() => {
 		if (seen.current === here) return;
@@ -116,7 +149,7 @@ function Frame({ place, navigate, history, notFound }: DeskShellProps) {
 	}, [view.needsTotal, project, atHome]);
 
 	const strip =
-		layout.phone && !layout.sheetOpen ? (
+		layout.phone && !sheetOpen ? (
 			<PeekScreen
 				project={project}
 				tab={deskTab}
@@ -141,7 +174,8 @@ function Frame({ place, navigate, history, notFound }: DeskShellProps) {
 		layout,
 		project,
 		// On a phone with the sheet down, the screen is not what the owner is looking at.
-		onEscape: crumb && !(phone && !layout.sheetOpen) ? goBack : null,
+		onEscape:
+			noDesk === null && crumb && !(phone && !sheetOpen) ? goBack : null,
 	});
 
 	return (
@@ -152,15 +186,8 @@ function Frame({ place, navigate, history, notFound }: DeskShellProps) {
 					data-lean={layout.lean}
 					data-split={layout.split.applied ? "set" : undefined}
 					data-ease={layout.split.ease ? "" : undefined}
-					style={
-						layout.split.applied
-							? ({
-									"--dk-lead-w": `${layout.split.sitting}px`,
-								} as CSSProperties)
-							: undefined
-					}
 					data-phone={layout.phone}
-					data-sheet={layout.sheetOpen}
+					data-sheet={sheetOpen}
 					data-stale={live.status === "offline" ? "" : undefined}
 				>
 					{/* Only where there is an input to skip to: not on Home, and not while the phone's sheet covers it. */}
@@ -177,7 +204,17 @@ function Frame({ place, navigate, history, notFound }: DeskShellProps) {
 						onAddDesk={() => setAddDesk(true)}
 					/>
 					<LiveBanner />
-					<main className="dk-desk__main">
+					<main
+						className="dk-desk__main"
+						// On the grid, not the root: a drag writes it every frame (`splitPress.ts`), and a variable on the root would restyle the whole desk each time.
+						style={
+							layout.split.applied
+								? ({
+										"--dk-lead-w": `${layout.split.sitting}px`,
+									} as CSSProperties)
+								: undefined
+						}
+					>
 						<aside
 							ref={lead}
 							id={LEAD_PANE_ID}
@@ -198,16 +235,20 @@ function Frame({ place, navigate, history, notFound }: DeskShellProps) {
 							)}
 						</aside>
 						<Splitter layout={layout} controls={LEAD_PANE_ID} />
-						<ScreenFrame
-							place={place}
-							deskTab={deskTab}
-							layout={layout}
-							crumb={crumb}
-							onBack={goBack}
-							navigate={navigate}
-							notFound={notFound}
-							line={leadLine(view, project)}
-						/>
+						{noDesk !== null ? (
+							<NoDeskScreen project={noDesk} view={view} navigate={navigate} />
+						) : (
+							<ScreenFrame
+								place={place}
+								deskTab={deskTab}
+								layout={layout}
+								crumb={crumb}
+								onBack={goBack}
+								navigate={navigate}
+								notFound={notFound}
+								line={leadLine(view, project)}
+							/>
+						)}
 					</main>
 					<LegacyOverlays
 						project={project ?? undefined}
@@ -218,6 +259,16 @@ function Frame({ place, navigate, history, notFound }: DeskShellProps) {
 			</PointingProvider>
 		</DeskLayoutProvider>
 	);
+}
+
+/** An address names a desk the list does not have: read the list again, once for that name, in case the desk was attached since (from the command line, or another device). */
+function useRecheckDesks(noDesk: string | null) {
+	const trpc = useTRPC();
+	const queryClient = useQueryClient();
+	useEffect(() => {
+		if (noDesk === null) return;
+		void queryClient.invalidateQueries(trpc.system.projects.queryFilter());
+	}, [noDesk, queryClient, trpc]);
 }
 
 /** The lead's one line for the phone strip, from the records the strip already reads. */

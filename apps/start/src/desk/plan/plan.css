@@ -289,6 +289,11 @@
 	stroke: var(--surf-fg2);
 	stroke-width: 1.8;
 }
+[data-state="unfinished"] .dk-pn__dot {
+	fill: var(--surf-ground);
+	stroke: var(--surf-fg2);
+	stroke-width: 1.8;
+}
 [data-state="held"] .dk-pn__dot {
 	fill: var(--surf-ground);
 	stroke: var(--surf-need);
@@ -365,6 +370,10 @@
 }
 .dk-pn__inner {
 	fill: var(--surf-need);
+}
+.dk-pn__half {
+	fill: var(--surf-fg2);
+	stroke: none;
 }
 .dk-pn__glass {
 	fill: none;
@@ -563,6 +572,8 @@
 
 /* ---- the now row ---- */
 .dk-now {
+	/* how the spending sits depends on the room the row has, not the window: the divider, leaning in and the phone all change it */
+	container: dk-now / inline-size;
 	display: flex;
 	flex-wrap: wrap;
 	align-items: flex-end;
@@ -606,6 +617,10 @@
 	overflow: hidden;
 	text-overflow: ellipsis;
 	white-space: nowrap;
+}
+/* A run with no agent at work: what it waits for is read whole, never cut. */
+.dk-now__row--open .dk-now__what {
+	white-space: normal;
 }
 .dk-now__task {
 	color: var(--surf-fg);
@@ -719,6 +734,11 @@
 	min-width: 150px;
 	text-align: right;
 }
+/* before the figures come: their room (the amount and its line, in the link's own box), so the plan above does not move */
+div.dk-now__spend {
+	min-height: 61px;
+	margin: -4px -6px;
+}
 a.dk-now__spend {
 	display: block;
 	color: inherit;
@@ -758,6 +778,45 @@ a.dk-now__spend:focus-visible {
 	display: block;
 	height: 100%;
 	background: var(--surf-fg);
+}
+/*
+ * No room beside the agents (380px of them, the gap and the spending's own
+ * 250px): the spending is a band of its own under them, the row's full width,
+ * left to right like them. The amount and what it is on one line (wrapping to
+ * two when they must), the meter the whole way across under them.
+ */
+@container dk-now (max-width: 653px) {
+	.dk-now__spend {
+		flex: 1 0 100%;
+		display: flex;
+		flex-wrap: wrap;
+		align-items: baseline;
+		column-gap: 12px;
+		text-align: left;
+	}
+	/* as a band under the agents the figures are one line */
+	div.dk-now__spend {
+		min-height: 38px;
+		margin: -4px 0;
+	}
+	a.dk-now__spend {
+		display: flex;
+		margin: -4px 0;
+		padding: 4px 0;
+	}
+	.dk-now__spend .dk-now__cap {
+		order: 1;
+		margin-top: 0;
+	}
+	.dk-now__spend .dk-now__meter {
+		order: 2;
+		flex: 0 0 100%;
+	}
+	.dk-now__spend .dk-now__running {
+		order: 3;
+		flex: 0 0 100%;
+		margin-top: 4px;
+	}
 }
 
 @keyframes dk-pn-in {
@@ -828,9 +887,6 @@ a.dk-now__spend:focus-visible {
 	.dk-pfind__list {
 		position: static;
 		margin-top: 6px;
-	}
-	.dk-now__spend {
-		text-align: left;
 	}
 	.dk-now__wave {
 		display: none;

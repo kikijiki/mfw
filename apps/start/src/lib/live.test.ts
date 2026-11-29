@@ -354,6 +354,7 @@ describe("the project brain", () => {
 	}
 
 	test.each([
+		["brain.waiting", { sessionId: "S", on: "codex_login", holder: "task" }],
 		["brain.turn_started", { sessionId: "S", seq: 1 }],
 		["brain.turn_ended", { sessionId: "S", status: "failed", actionsCount: 0 }],
 		["brain.action", { actionId: "A", tool: "spawn", status: "proposed" }],
@@ -372,6 +373,50 @@ describe("the project brain", () => {
 		applyEvent(queryClient, trpc, {
 			project: "alpha",
 			event: { type, runId: "01T", payload, seq: 1, ts: 1 } as never,
+		});
+		for (const k of keys) {
+			expect(queryClient.getQueryState(k)?.isInvalidated).toBe(true);
+		}
+		queryClient.clear();
+	});
+
+	test.each([
+		["run.waiting", { step: "critic", on: "codex_login", holder: "brain" }],
+		["run.wait_over", { step: "critic", on: "codex_login" }],
+	])("%s refreshes what lists the run and the notes, for the desk", (type, payload) => {
+		const { queryClient, trpc } = setup();
+		const keys = [
+			trpc.runs.active.queryKey(),
+			trpc.inbox.list.queryKey(),
+			trpc.runs.steps.queryKey({ project: "alpha", runId: "01R" }),
+		];
+		for (const k of keys) queryClient.setQueryData(k, [] as never);
+		applyEvent(queryClient, trpc, {
+			project: "alpha",
+			event: { type, runId: "01R", payload, seq: 1, ts: 1 } as never,
+		});
+		for (const k of keys)
+			expect(queryClient.getQueryState(k)?.isInvalidated).toBe(true);
+		queryClient.clear();
+	});
+
+	test("run.waiting refreshes the run and its completion steps", () => {
+		const { queryClient, trpc } = setup();
+		const input = { project: "alpha", runId: "01R" };
+		const keys = [
+			trpc.runs.get.queryKey(input),
+			trpc.runs.steps.queryKey(input),
+		];
+		for (const k of keys) queryClient.setQueryData(k, [] as never);
+		applyEvent(queryClient, trpc, {
+			project: "alpha",
+			event: {
+				type: "run.waiting",
+				runId: "01R",
+				payload: { step: "critic", on: "codex_login", holder: "brain" },
+				seq: 1,
+				ts: 1,
+			} as never,
 		});
 		for (const k of keys) {
 			expect(queryClient.getQueryState(k)?.isInvalidated).toBe(true);

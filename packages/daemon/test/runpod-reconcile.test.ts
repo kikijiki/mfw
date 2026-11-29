@@ -50,9 +50,9 @@ describe("process-global RunPod reconciliation", () => {
 		const provider = new FakeRunPodProvider();
 		const home = await mkdtemp(join(tmpdir(), "mfw-runpod-ambiguous-home-"));
 		homes.push(home);
-		provider.pods.push(
-			untrackedPod("ambiguous-owned", "detached-run", "detached-project-id"),
-		);
+		// A binding no attached project has.
+		const gone = "cd".repeat(32);
+		provider.pods.push(untrackedPod("ambiguous-owned", "detached-run", gone));
 
 		const orchestrator = await boot({
 			projects: [
@@ -69,7 +69,7 @@ describe("process-global RunPod reconciliation", () => {
 		expect(provider.deletes).toEqual([]);
 		expect(provider.pods).toHaveLength(1);
 		const gateReason = orchestrator.runpod.gate.status().reason ?? "";
-		expect(gateReason).toContain("unresolved identity detached-project-id");
+		expect(gateReason).toContain(`unresolved identity ${gone}`);
 		expect(gateReason).not.toContain("unrelated-first");
 		expect(gateReason).not.toContain("unrelated-second");
 		const model = await orchestrator.runpod.readModel();
@@ -100,7 +100,7 @@ describe("process-global RunPod reconciliation", () => {
 			runpod: reconcilePolicy,
 			runpodClient: provider,
 		});
-		const ownerId = first.get("configured-owner").projectId;
+		const ownerId = first.get("configured-owner").projectRef;
 		await admitInCore(first, "survives-attach-failure", ownerId);
 		const lease = await first.runpod.putLeaseIntent(
 			testIntent("survives-attach-failure", ownerId),
@@ -174,7 +174,7 @@ describe("process-global RunPod reconciliation", () => {
 			runpod: reconcilePolicy,
 			runpodClient: provider,
 		});
-		const projectId = first.get("detach-owner").projectId;
+		const projectId = first.get("detach-owner").projectRef;
 		await admitInCore(first, "partial-detach", projectId);
 		const lease = await first.runpod.putLeaseIntent(
 			testIntent("partial-detach", projectId),

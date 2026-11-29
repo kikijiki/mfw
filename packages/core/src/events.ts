@@ -202,6 +202,23 @@ export const SETTLE_CLASSES = [
 ] as const;
 export type SettleClass = (typeof SETTLE_CLASSES)[number];
 
+/** What can hold the one Codex login: closed, so the UI words each itself. */
+export const CODEX_LOGIN_HOLDERS = [
+	"task",
+	"repair",
+	"brain",
+	"reviewer",
+	"agent",
+	"login",
+	"migrate",
+	"refresh",
+	/** Processes of a run that is over, which still have the login's folder. */
+	"leftover",
+	/** Nobody can be named: the host's record of the login cannot be believed. */
+	"record",
+] as const;
+export type CodexLoginHolder = (typeof CODEX_LOGIN_HOLDERS)[number];
+
 /** Why the brain was woken (`brain.turn_started`). */
 export const WAKE_CLASSES = [
 	"settled",
@@ -528,6 +545,32 @@ export const EventSchema = z.discriminatedUnion("type", [
 			step: z.string(),
 			ok: z.boolean(),
 			detail: z.string().optional(),
+		}),
+	}),
+
+	/**
+	 * A finalization step cannot start yet: the review's agent needs the one
+	 * Codex login. Said once, and again if the holder changes. Wakes nothing.
+	 */
+	z.object({
+		type: z.literal("run.waiting"),
+		runId: z.string(),
+		taskId: z.string().optional(),
+		payload: z.object({
+			step: z.literal("critic"),
+			on: z.literal("codex_login"),
+			holder: z.enum(CODEX_LOGIN_HOLDERS),
+		}),
+	}),
+
+	/** The wait `run.waiting` announced is over: the step has begun. */
+	z.object({
+		type: z.literal("run.wait_over"),
+		runId: z.string(),
+		taskId: z.string().optional(),
+		payload: z.object({
+			step: z.literal("critic"),
+			on: z.literal("codex_login"),
 		}),
 	}),
 
@@ -909,6 +952,18 @@ export const EventSchema = z.discriminatedUnion("type", [
 			groupId: z.string().nullable().optional(),
 			class: z.enum(SETTLE_CLASSES),
 			facts: z.record(z.string(), z.unknown()),
+		}),
+	}),
+	/**
+	 * The lead has something to take a turn for and cannot yet: said once when
+	 * the wait begins, and again if the holder changes. Wakes nothing.
+	 */
+	z.object({
+		type: z.literal("brain.waiting"),
+		payload: z.object({
+			sessionId: z.string(),
+			on: z.literal("codex_login"),
+			holder: z.enum(CODEX_LOGIN_HOLDERS),
 		}),
 	}),
 	z.object({

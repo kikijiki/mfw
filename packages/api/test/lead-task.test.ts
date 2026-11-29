@@ -558,6 +558,7 @@ describe("lead.task: missing and refused", () => {
 		name: "t",
 		scopes,
 		project,
+		projectRef: project === null ? null : `ref:${project}`,
 	});
 
 	test("both are owner-only in the manifest: no scope reaches them", () => {

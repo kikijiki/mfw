@@ -123,7 +123,7 @@ describe("agentSandboxRefusal", () => {
 		const fs = d.seen.profile?.filesystem;
 		expect(fs?.runDir?.outbox).toBe("rw");
 		expect(fs?.workspace?.gitDir).toBeDefined();
-		expect(fs?.fleetConfig?.writable.length).toBeGreaterThan(0);
+		expect(fs?.fleetConfig?.loginDir).toEndWith("/agents/claude/login");
 		expect(d.seen.profile?.network).toEqual({ mode: "none" });
 		expect(existsSync(join(base, "mfw"))).toBe(true);
 		expect(readdirSync(join(base, "mfw"))).toEqual([]);

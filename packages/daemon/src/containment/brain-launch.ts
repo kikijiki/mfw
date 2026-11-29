@@ -120,6 +120,8 @@ async function bundleMcp(dest: string): Promise<void> {
 export async function prepareBrainSandbox(input: {
 	runDir: string;
 	mfwHome: string;
+	/** The binding (`projectRef`) whose conversations this host keeps. */
+	owner: string;
 	cli: FleetCli;
 	agentArgv: readonly string[];
 	providerArgv: readonly string[];
@@ -134,7 +136,12 @@ export async function prepareBrainSandbox(input: {
 	const session = launch.mcp.env.MFW_BRAIN_SESSION ?? "";
 	let transcriptStore: string;
 	try {
-		transcriptStore = brainTranscriptStore(input.mfwHome, session, input.cli);
+		transcriptStore = brainTranscriptStore(
+			input.mfwHome,
+			input.owner,
+			session,
+			input.cli,
+		);
 	} catch (err) {
 		throw new BrainLaunchError((err as Error).message);
 	}

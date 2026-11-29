@@ -30,6 +30,7 @@ const TOKEN = actorOf({
 	name: "ci",
 	scopes: ["runs:act", "board:write"],
 	project: null,
+	projectRef: null,
 });
 const LEAD = actorOf({
 	kind: "brain",

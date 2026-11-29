@@ -55,6 +55,7 @@ function fakeProject(name: string) {
 			readOutput: async () => ({ chunk: "", size: 0, complete: true }),
 		},
 	} as unknown as ProjectServices;
+	Object.assign(svc, { name, projectRef: `ref:${name}` });
 	return {
 		svc,
 		rows,
@@ -112,6 +113,7 @@ const token = (
 	name: "ci",
 	scopes,
 	project,
+	projectRef: project === null ? null : `ref:${project}`,
 });
 
 const events = (project: string, sinceSeq = 0): TopicSpec => ({
@@ -531,6 +533,38 @@ describe("caps and rate limit", () => {
 		await expect(live.set([{ kind: "usage", key: "" }])).rejects.toMatchObject({
 			code: "BAD_REQUEST",
 		});
+		await live.close();
+	});
+
+	test("a desk attached under a very long name, by a version that did not limit it, is carried", async () => {
+		for (const name of [
+			"n".repeat(129),
+			"n".repeat(600),
+			"\u{1F600}".repeat(600),
+		]) {
+			const w = world([name]);
+			const live = await openLive(callerFor(w.orchestrator, owner()));
+			await live.set([
+				{ kind: "events", key: "events:short", project: name, sinceSeq: 0 },
+				{
+					kind: "runOutput",
+					key: "out:short",
+					project: name,
+					runId: "task-run",
+					file: "events.jsonl",
+					offset: 0,
+				},
+			]);
+			await live.close();
+		}
+		// bounded all the same
+		const w = world();
+		const live = await openLive(callerFor(w.orchestrator, owner()));
+		await expect(
+			live.set([
+				{ kind: "events", key: "e", project: "n".repeat(5000), sinceSeq: 0 },
+			]),
+		).rejects.toMatchObject({ code: "BAD_REQUEST" });
 		await live.close();
 	});
 

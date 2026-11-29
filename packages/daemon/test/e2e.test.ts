@@ -12,6 +12,7 @@ import { BudgetWindows } from "../src/resources/budget-windows.ts";
 import { runWorkspaceOptions } from "../src/run-workspace/factory.ts";
 import type { ProjectServices } from "../src/services.ts";
 import { brainSpawn, openTurn, STUB_BRAIN } from "./support/brain-spawn.ts";
+import { seedFleetLogin } from "./support/fleet-login.ts";
 import { openTestLedger } from "./support/host-ledger.ts";
 import { useHostSnapshots } from "./support/host-snapshot.ts";
 import { pointDriverAtRunTree } from "./support/scripted-driver.ts";
@@ -189,6 +190,7 @@ const directAttach = async (
 	// Outside the repo: these tests assert that the primary checkout stays clean.
 	const home = await mkdtemp(join(tmpdir(), "mfw-e2e-ledger-"));
 	ledgerHomes.push(home);
+	seedFleetLogin(home);
 	const { ledger } = await openTestLedger(home, { processBootId: "boot-e2e" });
 	const svc = await attachProject(
 		{ ...cfg(root), ...extra },

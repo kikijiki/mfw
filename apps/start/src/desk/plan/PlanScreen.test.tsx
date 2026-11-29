@@ -74,6 +74,8 @@ const glance = (budget: Glance["spend"]["budget"] = null): Glance => ({
 		heldBack: 0,
 		landedSince: 0,
 		failedSince: 0,
+		reviewsWaiting: 0,
+		unfinished: 0,
 	},
 	presence: {
 		brain,
@@ -536,6 +538,7 @@ describe("PlanScreen: the agents at work", () => {
 		taskTitle: `Task ${task}`,
 		label: `Agent ${i}`,
 		model: i % 2 ? "claude-opus" : "codex-fast",
+		state: "running",
 		activity: i === 3 ? "needs_answer" : "working",
 		startedAt: NOW - i * 60_000,
 		liveCostUsd: 0.5,
@@ -594,13 +597,13 @@ describe("PlanScreen: the agents at work", () => {
 		expect(html).toContain("so far today");
 		expect(html).toContain("$0.00");
 		expect(html).toContain("booked");
-		expect(html).toContain("from agents still running");
+		expect(html).toContain("from runs still open");
 		expect(html).toContain('aria-valuenow="20"');
 	});
 
 	test("with nothing running there is no such line", () => {
 		const html = render({ plan: nineCards(), glance: glance() });
-		expect(html).not.toContain("still running");
+		expect(html).not.toContain("runs still open");
 	});
 
 	test("the spend slot shows the fullest budget and says whose figures they are", () => {

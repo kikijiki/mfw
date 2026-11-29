@@ -118,6 +118,7 @@ const token = (project: string | null = null): TokenPrincipal => ({
 	name: "test",
 	scopes: TOKEN_SCOPES,
 	project,
+	projectRef: project === null ? null : `ref:${project}`,
 });
 
 describe("lead.since: the fold", () => {

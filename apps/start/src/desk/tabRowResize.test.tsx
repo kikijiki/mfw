@@ -31,8 +31,28 @@ const TABS = [
 const widthOfLabel = (label: string) => 30 + label.length * 7;
 const MORE_WIDTH = 62;
 
+/** A tab or More: all the row does to one is set whether it shows. */
+interface FakeItem {
+	hidden: boolean;
+}
+
+/** The scrolling list of tabs, with the elements the row paints. */
+const fakeList = () => {
+	const items: FakeItem[] = TABS.map(() => ({ hidden: false }));
+	return {
+		items,
+		dataset: {} as Record<string, string>,
+		scrollLeft: 0,
+		clientWidth: 0,
+		scrollWidth: 0,
+		querySelectorAll: () => items,
+		querySelector: () => null,
+	};
+};
+
 interface FakeNode {
 	attached: boolean;
+	dataset: Record<string, string>;
 	size(): number;
 	getBoundingClientRect(): { width: number; left: number };
 	children: { getBoundingClientRect(): { width: number } }[];
@@ -46,6 +66,7 @@ class World {
 	node(kind: "row" | "copy"): FakeNode {
 		const node: FakeNode = {
 			attached: true,
+			dataset: {},
 			size: () =>
 				!node.attached
 					? 0
@@ -134,6 +155,25 @@ function mountRow(world: World) {
 	let dirty = true;
 	let tree: ReactNode = null;
 	const refs = new Map<"row" | "copy", { ref: Ref; node: FakeNode }>();
+	const list = fakeList();
+	// the markup says `hidden` on More; from there on it is painted
+	const moreButton: FakeItem = { hidden: true };
+
+	/** The row's children as React drew them: the tabs, and More's menu. */
+	const drawn = () => {
+		const children = (
+			(tree as ReactElement).props as { children: ReactNode[] }
+		).children.filter(isValidElement) as ReactElement<{
+			tabs?: { label: string }[];
+			listRef?: Ref;
+			items?: { label: string }[];
+			trigger?: ReactElement<{ ref?: Ref }>;
+		}>[];
+		const tabs = children.find((c) => c.props.tabs);
+		const menu = children.find((c) => c.props.items);
+		if (!tabs || !menu) throw new Error("the row lost its tabs or More");
+		return { tabs: tabs.props, menu: menu.props };
+	};
 
 	const slot = <T,>(make: () => T): T => {
 		const i = at++;
@@ -198,6 +238,9 @@ function mountRow(world: World) {
 			if (typeof el.type === "string") walk(props.children);
 		};
 		walk(tree);
+		const { tabs, menu } = drawn();
+		if (tabs.listRef) setRef(tabs.listRef, list);
+		if (menu.trigger?.props.ref) setRef(menu.trigger.props.ref, moreButton);
 		for (const [kind, held] of refs)
 			if (!found.has(kind)) {
 				held.node.attached = false;
@@ -256,17 +299,18 @@ function mountRow(world: World) {
 		throw new Error("the tab row never settled");
 	};
 
-	/** What the row shows now: its tabs, and whether More is there. */
+	/** What the row shows now: the tabs that are not hidden, and what is in More if More is there. */
 	const shows = () => {
-		const children = (
-			(tree as ReactElement).props as { children: ReactNode[] }
-		).children.filter(isValidElement) as ReactElement<{
-			tabs?: { label: string }[];
-			items?: { label: string }[];
-		}>[];
-		const row = children.find((c) => c.props.tabs)?.props.tabs ?? [];
-		const more = children.find((c) => c.props.items)?.props.items ?? [];
-		return { row: row.map((t) => t.label), more: more.map((t) => t.label) };
+		const { tabs, menu } = drawn();
+		const all = tabs.tabs ?? [];
+		const row = all.filter((_, i) => !list.items[i]?.hidden);
+		const items = (menu.items ?? []).map((t) => t.label);
+		// More is there exactly when it has something to hold, and holds exactly what is hidden
+		expect(moreButton.hidden).toBe(items.length === 0);
+		expect(items).toEqual(
+			all.filter((_, i) => list.items[i]?.hidden).map((t) => t.label),
+		);
+		return { row: row.map((t) => t.label), more: items };
 	};
 
 	return {

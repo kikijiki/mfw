@@ -13,11 +13,16 @@ export async function readKernelBootId(): Promise<string | null> {
 	}
 }
 
-/** Stable, path/name-independent identity stored with the project's metadata. */
-export async function stableProjectIdentity(
+/**
+ * The longest id taken from a repository's file, in UTF-16 code units: mfw
+ * writes UUIDs, and the id is shown and filed under all over the host.
+ */
+const MAX_PROJECT_ID = 128;
+
+/** The identity on disk, or null when there is none yet. A corrupt one throws. */
+export async function readProjectIdentity(
 	mfwDir: string,
-	now = Date.now(),
-): Promise<ProjectIdentity> {
+): Promise<ProjectIdentity | null> {
 	const path = join(mfwDir, "state", "project.json");
 	let raw: string | null = null;
 	try {
@@ -37,6 +42,7 @@ export async function stableProjectIdentity(
 		if (
 			typeof parsed.id === "string" &&
 			parsed.id.length > 0 &&
+			parsed.id.length <= MAX_PROJECT_ID &&
 			typeof parsed.createdAt === "number" &&
 			Number.isFinite(parsed.createdAt)
 		) {
@@ -44,6 +50,28 @@ export async function stableProjectIdentity(
 		}
 		throw new Error(`project identity metadata is invalid at ${path}`);
 	}
+	return null;
+}
+
+/** Stable, path/name-independent identity stored with the project's metadata. */
+export async function stableProjectIdentity(
+	mfwDir: string,
+	now = Date.now(),
+): Promise<ProjectIdentity> {
+	return (
+		(await readProjectIdentity(mfwDir)) ?? renewProjectIdentity(mfwDir, now)
+	);
+}
+
+/**
+ * Give the folder an identity of its own, in place of any it carries. A new
+ * identity has been granted nothing and nothing on the host is filed under it.
+ */
+export async function renewProjectIdentity(
+	mfwDir: string,
+	now = Date.now(),
+): Promise<ProjectIdentity> {
+	const path = join(mfwDir, "state", "project.json");
 	const identity = { id: crypto.randomUUID(), createdAt: now };
 	await mkdir(join(mfwDir, "state"), { recursive: true });
 	await writeFileAtomic(path, `${JSON.stringify(identity, null, 2)}\n`);

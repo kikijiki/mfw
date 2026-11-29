@@ -503,6 +503,7 @@ describe("anyone else's change of the project's checks withdraws the approval", 
 			name: "ci",
 			scopes: ["board:write", "runs:act"],
 			project: null,
+			projectRef: null,
 		});
 		for (const [path, input] of [
 			[

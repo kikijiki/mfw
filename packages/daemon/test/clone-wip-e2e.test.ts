@@ -20,10 +20,7 @@ import {
 	type AgentLaunchRequest,
 	launchAgentSandbox,
 } from "../src/containment/agent-launch.ts";
-import {
-	AGENT_BASE_TOOLS,
-	TEMPORARY_FLEET_WRITABLE,
-} from "../src/containment/agent-profile.ts";
+import { AGENT_BASE_TOOLS } from "../src/containment/agent-profile.ts";
 import type { SandboxProfile } from "../src/containment/profile.ts";
 import { ensureRunDirLayout } from "../src/containment/run-dir.ts";
 import {
@@ -53,6 +50,7 @@ import {
 	noProjectChecks,
 } from "./fixtures/merge-approval.ts";
 import { type CageConfig, cagedSteps } from "./support/caged-launch.ts";
+import { seedFleetLogin } from "./support/fleet-login.ts";
 import { liveGate } from "./support/live-gate.ts";
 
 /**
@@ -134,10 +132,8 @@ async function makeFixture(): Promise<Fixture> {
 	const mfwHome = join(base, "mfw");
 	mkdirSync(mfwHome);
 	writeFileSync(join(mfwHome, "credentials.json"), "{}\n");
-	for (const rel of TEMPORARY_FLEET_WRITABLE.claude) {
-		mkdirSync(join(mfwHome, "agents/claude", rel), { recursive: true });
-	}
-	writeFileSync(join(mfwHome, "agents/claude/settings.json"), "{}\n");
+	seedFleetLogin(mfwHome);
+	writeFileSync(join(mfwHome, "agents/claude/template/settings.json"), "{}\n");
 	const project = join(base, "project");
 	mkdirSync(project);
 	const g = (...args: string[]) => git(args, project);

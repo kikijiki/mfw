@@ -263,7 +263,7 @@ function changedBy(changes: readonly { by: ChangedBy }[]): string {
 }
 
 /** Said where the project's checks themselves are not accepted as they are. */
-export const PROJECT_UNACCEPTED =
+const PROJECT_UNACCEPTED =
 	"The project’s checks are not ones you accepted. That affects every task in this project: accept them in the project’s settings.";
 
 /** The one sentence a card held for its checks is described by. */
@@ -308,6 +308,10 @@ export const WAITS: Record<
 		"Waiting because a project check you accepted, which is no longer saved, did not pass. Accept the saved checks in the project’s settings, or put it back: one answer covers every task.",
 };
 
+/** A changed check prefix wraps every check: there is no running both. */
+const PREFIX_APART =
+	"The check prefix changed, so the old and new checks cannot run side by side.";
+
 /** Said of a task whose own accepted check is gone from it and does not pass. */
 export const TASK_CHECK_KEPT_FAILED =
 	"A check you accepted for this task is no longer on it, and did not pass on this work, so it waits for you.";
@@ -322,11 +326,12 @@ export function projectChecksSentence(view: {
 	was: readonly CheckLine[] | null;
 	changes: readonly { by: ChangedBy }[];
 	waiting: number;
+	prefixChanged?: boolean;
 }): string {
 	const who = changedBy(view.changes);
 	const change =
 		view.state === "changed"
-			? `They were ${quotedLines(view.was ?? [])}, and are now ${quotedLines(view.now)}.${who} Until you accept the new ones, mfw runs the accepted ones beside them.`
+			? `They were ${quotedLines(view.was ?? [])}, and are now ${quotedLines(view.now)}.${who} ${view.prefixChanged ? PREFIX_APART : "Until you accept the new ones, mfw runs the accepted ones beside them."}`
 			: view.state === "never"
 				? `You have not accepted them yet. They are ${quotedLines(view.now)}.`
 				: `The saved checks are ${quotedLines(view.now)}.`;

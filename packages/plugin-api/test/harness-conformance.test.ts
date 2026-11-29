@@ -85,17 +85,16 @@ describe("harness conformance", () => {
 		).toEqual(["the manifest passes the schema"]);
 	});
 
-	test("fails a writable dir over the ceiling", async () => {
+	test("fails a fleet layout that shares more than the login", async () => {
+		const claude = BUILTIN_HARNESS_MANIFESTS.find((m) => m.id === "claude-cli");
 		const names = await failing({
 			fleet: {
-				cli: "claude",
-				env: "CLAUDE_CONFIG_DIR",
-				writable: ["plugins"],
-				attestation: "unattested-config",
+				...claude?.fleet,
+				shared: [{ path: "settings.json", required: false }],
 			},
 		});
 		expect(names).toContain("the manifest is within the ceilings");
-		expect(names).toContain("fleet dirs are within the ceiling and marked");
+		expect(names).toContain("the fleet layout is within its CLI's rule");
 	});
 
 	test("fails a detector that accepts an impostor", async () => {

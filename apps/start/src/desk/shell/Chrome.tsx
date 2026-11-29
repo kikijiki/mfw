@@ -1,22 +1,14 @@
 import { useQuery } from "@tanstack/react-query";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useState } from "react";
 import { handleKeyDown } from "../../lib/keyboard";
 import { useTRPC } from "../../lib/trpc";
-import { deskName } from "../lead/deskName";
 import { cx } from "../ui/cx";
-import { Menu } from "../ui/Menu";
 import { Sheet } from "../ui/Sheet";
-import { Tip } from "../ui/Tip";
 import { useAppearance } from "../ui/useAppearance";
+import { DeskStrip } from "./ChromeStrip";
 import { DeskLink } from "./DeskLink";
-import {
-	type DeskStripView,
-	deskStripView,
-	scrollEdges,
-	splitStrip,
-} from "./deskStrip";
-import { PileIcon, PlusIcon, SearchIcon } from "./icons";
-import { MiniFace, RoomDots } from "./MiniFace";
+import { type DeskStripView, deskStripView } from "./deskStrip";
+import { PileIcon, SearchIcon } from "./icons";
 import { linkTo } from "./scaffold-links";
 
 /** Opens Find or ask. The palette owns its open state behind ⌘K; press the key for it. */
@@ -60,9 +52,11 @@ export interface ChromeProps {
 
 /**
  * The one bar that is always there: Home, a tab for every desk with its lead's
- * face (a desk that waits on you shows its face with the warm ring: a shape,
- * not a filled red number; the count is on the pile and in the words read out), Find or ask, the notes count, the Lamp and "I'm in a meeting". No
- * sidebar, no settings gear: those are reached from Home and the screen's tabs.
+ * face (`DeskStrip`; a desk that waits on you shows its face with the warm
+ * ring: a shape, not a filled red number; the count is on the pile and in the
+ * words read out), Find or ask, the notes count, the Lamp and "I'm in a
+ * meeting". No sidebar, no settings gear: those are reached from Home and the
+ * screen's tabs.
  *
  * On a phone it stays ONE row: Home, the desks as faces (the current one keeps
  * its name), Find, the pile and "Meeting". The Lamp switch moves into the
@@ -77,31 +71,9 @@ export function ChromeView({
 }: ChromeProps) {
 	const appearance = useAppearance();
 	const [meeting, setMeeting] = useState(false);
-	const { shown, folded } = splitStrip(view.tabs, project);
 	const lamp = appearance.resolved === "lamp";
 	const toggleLight = () => appearance.setLight(lamp ? "day" : "lamp");
 	const home = linkTo({ kind: "home" }, null);
-	const names = view.tabs.map((t) => t.project);
-
-	// The tab row scrolls; it fades at an edge with more tabs beyond it, and keeps the desk
-	// you are at in view (on a phone it is also ordered first).
-	const row = useRef<HTMLElement>(null);
-	const edges = useCallback(() => {
-		const n = row.current;
-		if (!n) return;
-		const e = scrollEdges(n.scrollLeft, n.clientWidth, n.scrollWidth);
-		n.dataset.fadeStart = e.start ? "true" : "false";
-		n.dataset.fadeEnd = e.end ? "true" : "false";
-	}, []);
-	// biome-ignore lint/correctness/useExhaustiveDependencies: re-run when the desks or the current one change
-	useEffect(() => {
-		row.current
-			?.querySelector<HTMLElement>('[data-current="true"]')
-			?.scrollIntoView?.({ inline: "nearest", block: "nearest" });
-		edges();
-		window.addEventListener("resize", edges);
-		return () => window.removeEventListener("resize", edges);
-	}, [project, view.tabs.length, edges]);
 
 	return (
 		<header className="dk-chrome">
@@ -109,69 +81,14 @@ export function ChromeView({
 				mfw
 			</DeskLink>
 
-			<nav
-				ref={row}
-				className="dk-chrome__desks"
-				aria-label="Desks"
-				onScroll={edges}
-			>
-				<DeskLink
-					to={home}
-					navigate={navigate}
-					className="dk-desktab dk-desktab--home"
-					aria-current={atHome ? "page" : undefined}
-				>
-					<RoomDots />
-					<span className="dk-desktab__name">Home</span>
-				</DeskLink>
-				{shown.map((t) => (
-					<DeskLink
-						key={t.project}
-						to={linkTo({ kind: "plan" }, t.project)}
-						navigate={navigate}
-						className="dk-desktab"
-						data-current={t.project === project ? "true" : undefined}
-						aria-current={t.project === project && !atHome ? "page" : undefined}
-					>
-						<MiniFace state={t.face} size="s" />
-						<span className="dk-desktab__name">
-							{deskName(t.project, names)}
-						</span>
-						<span className="dk-sr">
-							{deskName(t.project, names) === t.project
-								? ""
-								: ` (${t.project})`}
-							{`, ${t.label}`}
-						</span>
-					</DeskLink>
-				))}
-				{folded.length > 0 ? (
-					<Menu
-						trigger={
-							<button type="button" className="dk-desktab dk-desktab--more">
-								<RoomDots />
-								<span className="dk-desktab__name">{folded.length} more</span>
-							</button>
-						}
-						items={folded.map((t) => ({
-							id: t.project,
-							label: deskName(t.project, names),
-							hint: t.label,
-							onSelect: () => navigate(linkTo({ kind: "plan" }, t.project)),
-						}))}
-					/>
-				) : null}
-				<Tip label="New desk" side="bottom">
-					<button
-						type="button"
-						className="dk-desktab dk-desktab--add"
-						aria-label="New desk"
-						onClick={onAddDesk}
-					>
-						<PlusIcon />
-					</button>
-				</Tip>
-			</nav>
+			<DeskStrip
+				tabs={view.tabs}
+				project={project}
+				atHome={atHome}
+				navigate={navigate}
+				onAddDesk={onAddDesk}
+				listed={view.listed}
+			/>
 
 			<div className="dk-chrome__actions">
 				<button type="button" className="dk-find" onClick={openFind}>
@@ -191,6 +108,12 @@ export function ChromeView({
 						<PileIcon />
 						<span>{view.needsTotal}</span>
 					</DeskLink>
+				) : view.counted === false ? (
+					// the count's room, until it is read: the buttons beside it stay put when it comes
+					<span className="dk-pile dk-pile--held" aria-hidden="true">
+						<PileIcon />
+						<span>0</span>
+					</span>
 				) : null}
 				<button
 					type="button"

@@ -6,7 +6,7 @@ import {
 	useEffect,
 	useRef,
 } from "react";
-import { onResizeStart } from "../shell/resizing";
+import { closeWhenResizeStarts } from "../shell/resizing";
 import { peekPadding } from "./peekFit";
 
 /** Anything with a rectangle: a plan node's SVG element, or a virtual point. */
@@ -49,7 +49,7 @@ export function Peek({
 	closeLabel?: string;
 	portal?: boolean;
 	side?: "top" | "right" | "bottom" | "left";
-	/** The pane the peek stays inside from side to side; the window when absent. Top to bottom it is always the window. */
+	/** The pane the peek stays inside from side to side; the window when absent. At the bottom it also stops inside the lead's screen that holds the pane; the top is always the window's. */
 	boundary?: Element | null;
 }) {
 	const Wrap = portal ? Popover.Portal : Fragment;
@@ -57,19 +57,23 @@ export function Peek({
 	const close = useRef(onOpenChange);
 	close.current = onOpenChange;
 	useEffect(
-		() => (open ? onResizeStart(() => close.current(false)) : undefined),
+		() => closeWhenResizeStarts(open, () => close.current(false)),
 		[open],
 	);
-	const padding = peekPadding(boundary?.getBoundingClientRect() ?? null, {
-		width:
-			typeof document === "undefined"
-				? 0
-				: document.documentElement.clientWidth,
-		height:
-			typeof document === "undefined"
-				? 0
-				: document.documentElement.clientHeight,
-	});
+	const padding = peekPadding(
+		boundary?.getBoundingClientRect() ?? null,
+		{
+			width:
+				typeof document === "undefined"
+					? 0
+					: document.documentElement.clientWidth,
+			height:
+				typeof document === "undefined"
+					? 0
+					: document.documentElement.clientHeight,
+		},
+		boundary?.closest(".dk-screen")?.getBoundingClientRect().bottom ?? null,
+	);
 	return (
 		<Popover.Root open={open} onOpenChange={onOpenChange}>
 			{trigger ? <Popover.Trigger asChild>{trigger}</Popover.Trigger> : null}

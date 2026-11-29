@@ -26,6 +26,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import net from "node:net";
 import type { ProjectDb } from "@mfw/db/client";
+import { FLEET_RULES } from "@mfw/plugin-api/harness-registry";
 import { recordAttestation } from "./attestation-store.ts";
 import {
 	type CompiledSandbox,
@@ -33,6 +34,7 @@ import {
 	type CompileRefusal,
 	compileBwrap,
 	FIRST_PINNED_FD,
+	MANAGED_POLICY_DIRS,
 	NIX_DAEMON_SOCKET_DIR,
 	SANDBOX_PATHS,
 } from "./compile-bwrap.ts";
@@ -266,12 +268,13 @@ export function expectedWritableMounts(compiled: CompiledSandbox): string[] {
 		SANDBOX_PATHS.home,
 	]);
 	if (options.includes(SANDBOX_PATHS.scratch)) out.add(SANDBOX_PATHS.scratch);
-	options.forEach((option, i) => {
-		const next = options[i + 1];
-		if (option === "--tmpfs" && next?.startsWith(`${SANDBOX_PATHS.fleet}/`)) {
-			out.add(next);
-		}
-	});
+	if (
+		options.some(
+			(o, i) => o === "--tmpfs" && options[i + 1] === SANDBOX_PATHS.fleetLogin,
+		)
+	) {
+		out.add(SANDBOX_PATHS.fleetLogin);
+	}
 	for (const pin of compiled.pinnedBinds) {
 		if (pin.writable) out.add(pin.dest);
 	}
@@ -351,6 +354,34 @@ function escapedPath(path: string): string {
 	return out;
 }
 
+/** The agent config mounts of one access, as the probe must find them. */
+function fleetPins(
+	compiled: CompiledSandbox,
+	writable: boolean,
+): { path: string; file: boolean }[] {
+	return compiled.pinnedBinds
+		.filter(
+			(p) =>
+				p.writable === writable &&
+				(p.dest.startsWith(`${SANDBOX_PATHS.fleet}/`) ||
+					p.dest.startsWith(`${SANDBOX_PATHS.fleetLogin}/`) ||
+					Object.values(MANAGED_POLICY_DIRS).includes(p.dest)),
+		)
+		.map((p) => ({ path: p.dest, file: p.file === true }));
+}
+
+/** Where login files sit inside the sandbox: the probe never reads one. */
+function loginFilePaths(profile: SandboxProfile): string[] {
+	const fleet = profile.filesystem?.fleetConfig;
+	const rule = fleet && FLEET_RULES.get(fleet.cli);
+	if (!fleet || !rule) return [];
+	const base =
+		rule.login.mode === "own-dir"
+			? `${SANDBOX_PATHS.fleetLogin}/${fleet.cli}`
+			: `${SANDBOX_PATHS.fleet}/${fleet.cli}`;
+	return [...rule.shared].map((name) => `${base}/${name}`);
+}
+
 export interface ProbePlan {
 	spec: ProbeSpec;
 	expectation: ProbeExpectation;
@@ -402,11 +433,9 @@ export function buildProbePlan(
 				`${d}/config`,
 				`${d}/config.worktree`,
 			]),
-			fleetWritable: compiled.pinnedBinds
-				.filter(
-					(p) => p.writable && p.dest.startsWith(`${SANDBOX_PATHS.fleet}/`),
-				)
-				.map((p) => p.dest),
+			fleetWritable: fleetPins(compiled, true).map((p) => p.path),
+			fleetReadOnly: fleetPins(compiled, false),
+			fleetNeverRead: loginFilePaths(profile),
 			egressDir: SANDBOX_PATHS.egress,
 			syscalls,
 			socketFamilies: socketFamilyPlan().map((s) => s.family),
@@ -438,6 +467,8 @@ export function buildProbePlan(
 			},
 			sweepTolerated: targets.toolchainBinds.map(escapedPath),
 			fleetExecBaseline: targets.fleetExecBaseline,
+			fleet: profile.filesystem?.fleetConfig !== undefined,
+			fleetReadOnly: fleetPins(compiled, false).map((p) => p.path),
 			...(opts.sealedFds ? { sealedFds: opts.sealedFds } : {}),
 			...(profile.filesystem?.brainSocket
 				? { brainSocket: `${SANDBOX_PATHS.brain}/${BRAIN_SOCKET_NAME}` }

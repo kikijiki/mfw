@@ -109,6 +109,24 @@ function cleanedResult<T extends { result: object }>(value: T): T {
 		: { ...value, result: { ...result, data } };
 }
 
+/**
+ * A batch of queries is one GET with every input in its address, and Home asks
+ * about every desk at once: with long names in other scripts (12 characters of
+ * address to an emoji, 9 to a Chinese one) that passed the 16 KiB the server
+ * takes for a request's line and headers together, which is answered 431. A
+ * longer batch is split. Half the server's room, so cookies and headers fit,
+ * and within what common proxies take on one line.
+ */
+const BATCH_URL_MAX = 8000;
+
+/** A query whose input alone would not fit a batch's address: the batch link refuses one, so it goes by itself. */
+function tooLongToBatch(op: { type: string; input: unknown }): boolean {
+	if (op.type !== "query" || op.input === undefined) return false;
+	const sent = JSON.stringify({ 0: SuperJSON.serialize(op.input) });
+	// the rest of the address: the host, the procedure's name and `?batch=1&input=`
+	return encodeURIComponent(sent).length > BATCH_URL_MAX - 500;
+}
+
 /** Subscriptions are SSE and cannot use the batch link, so `splitLink` routes by operation type. */
 export function makeTRPCClient() {
 	const url = trpcEndpoint();
@@ -130,7 +148,7 @@ export function makeTRPCClient() {
 				// batched request is only aborted once every call in it is, so
 				// that one call goes alone.
 				false: splitLink({
-					condition: (op) => op.path === "live.subscribe",
+					condition: (op) => op.path === "live.subscribe" || tooLongToBatch(op),
 					true: httpLink({
 						transformer: SuperJSON,
 						url,
@@ -140,6 +158,7 @@ export function makeTRPCClient() {
 						transformer: SuperJSON,
 						url,
 						fetch: authedFetch,
+						maxURLLength: BATCH_URL_MAX,
 					}),
 				}),
 			}),

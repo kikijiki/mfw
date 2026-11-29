@@ -17,6 +17,8 @@ export interface FaceProps {
 	nod?: number;
 	/** No loops at all (breath, blink): for an agent's mark, whose motion is its real events only. */
 	still?: boolean;
+	/** The ring that says "this waits for you", on any face. The waiting face always has it. */
+	ring?: boolean;
 	/** Give it a name for assistive tech. Without one the face is decoration: the state is named in words beside it. */
 	label?: string;
 	className?: string;
@@ -50,6 +52,7 @@ export function Face({
 	gaze,
 	nod,
 	still = false,
+	ring = false,
 	label,
 	className,
 	style,
@@ -197,7 +200,7 @@ export function Face({
 						</g>
 					</>
 				)}
-				{state === "waiting" ? (
+				{state === "waiting" || ring ? (
 					<circle className="dk-face__ring" cx="50" cy="50" r="58.6" />
 				) : null}
 			</svg>

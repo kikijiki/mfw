@@ -7,6 +7,8 @@ export type MenuItem =
 			label: string;
 			/** One quiet line under the label. */
 			hint?: string;
+			/** A small decorative picture before the label (a lead's face); the words carry what it shows. */
+			icon?: ReactNode;
 			/** The key, as the keyboard help prints it. */
 			key?: string;
 			/** The one that is on now (a view, a light): marked in a stripe and `aria-current`. */
@@ -64,7 +66,10 @@ export function Menu({
 								disabled={item.disabled}
 								onSelect={item.onSelect}
 							>
-								<span>
+								{item.icon ? (
+									<span className="dk-menu__icon">{item.icon}</span>
+								) : null}
+								<span className="dk-menu__words">
 									{item.label}
 									{item.hint ? (
 										<small className="dk-menu__hint">{item.hint}</small>

@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { HostEvidence } from "@mfw/daemon/claims";
+import type { HostNoteKind } from "@mfw/daemon/host-notes";
 import {
 	ATTENTION_BY_KIND,
 	type InboxItem,
@@ -14,6 +15,7 @@ import {
 	buildNarration,
 	type NarrationFacts,
 } from "@mfw/daemon/lead/narration";
+import type { HoldFacts } from "@mfw/daemon/lead/red-hold";
 import { renderToString } from "react-dom/server";
 import {
 	HAS_INVISIBLE,
@@ -28,6 +30,7 @@ import {
 import { DeskNoteView } from "./DeskNote";
 import { noteError, receiptFor } from "./noteActions";
 import { pickNote } from "./pickNote";
+import { StopRequiringView } from "./StopRequiring";
 
 /**
  * A seeded, deterministic fuzz of everything that turns outside text into the
@@ -46,7 +49,45 @@ import { pickNote } from "./pickNote";
  *  - a strong word is never unmarked in text someone else wrote.
  */
 
+/** A red branch and a never-passed check, their lines hostile data. Each part
+ *  is drawn on its own: tied to the round, it would move with the kind. */
+const hostileHold = (h: () => string, roll: () => number): HoldFacts => {
+	const on = () => roll() < 0.5;
+	return {
+		red: on()
+			? {
+					escalated: on(),
+					selfRepair: on(),
+					admits:
+						(["run", "task", null] as const)[Math.floor(roll() * 3)] ?? null,
+					checks: h(),
+				}
+			: null,
+		newProject: on() ? h() : null,
+	};
+};
+
 const ROUNDS = 2000;
+/** Every kind of host note: a new one fails to type-check here until it is fuzzed. */
+const HOST_NOTE_KINDS = Object.keys({
+	secret_grants: 0,
+	grants_file: 0,
+	host_file: 0,
+	leases: 0,
+	pods: 0,
+	runpod_cap: 0,
+	tokens: 0,
+	remote_run: 0,
+	set_aside_database: 0,
+	pod_deleted: 0,
+	held_merge: 0,
+} satisfies Record<HostNoteKind, 0>) as HostNoteKind[];
+/** Added later, and drawn from a stream of their own so the seeded one holds. */
+const LATER_NOTE_KINDS: ReadonlySet<HostNoteKind> = new Set([
+	"set_aside_database",
+	"pod_deleted",
+	"held_merge",
+]);
 const KINDS = Object.keys(ATTENTION_BY_KIND) as InboxKind[];
 const OPEN = "“";
 const CLOSE = "”";
@@ -114,7 +155,11 @@ function checkCard(c: DecisionCard, where: string) {
 			expect(
 				unmarked(
 					q.text,
-					q.by === "lead" ? "brain" : q.by === "repo" ? "records" : "agent",
+					q.by === "lead"
+						? "brain"
+						: q.by === "repo" || q.by === "record"
+							? "records"
+							: "agent",
 				),
 				`${where}: quote ${q.label}`,
 			).toBe(false);
@@ -148,6 +193,8 @@ describe(`hostile fuzz, ${ROUNDS} seeded rounds`, () => {
 	test("every card builder keeps agent text inside its quotes, clean, capped and marked", () => {
 		const rng = mulberry32(20261125);
 		const h = () => hostileString(rng);
+		const second = mulberry32(20261128);
+		const later = () => hostileString(second);
 		for (let round = 0; round < ROUNDS; round++) {
 			const kind = KINDS[round % KINDS.length] as InboxKind;
 			const base = item(kind, h);
@@ -216,11 +263,59 @@ describe(`hostile fuzz, ${ROUNDS} seeded rounds`, () => {
 				{ kind: "clarify", unanswered: round % 4 },
 				{ kind: "stalled", cause: "quiet" },
 				{ kind: "failed_run", mode: "failed" },
-				{ kind: "main_red", escalated: false },
+				{ kind: "main_red", hold: hostileHold(h, rng) },
+				{
+					kind: "new_check_failing",
+					repair: (["open", "other", "spent", "none"] as const)[
+						round % 4
+					] as "open",
+					project: round % 2 === 0,
+					own: round % 3 === 0,
+					hold: hostileHold(h, rng),
+				},
 				{ kind: "ambient_infra", attempts: round % 6 },
+				// The token is in every one, so text copied into a template shows.
+				{ kind: "trigger_rearm", ids: [`${TOKEN} ${h()}`, h()] },
+				...HOST_NOTE_KINDS.map((what, i): CardFacts => {
+					const draw = LATER_NOTE_KINDS.has(what) ? later : h;
+					return {
+						kind: "host_grant",
+						note: {
+							what,
+							subjects: [`${TOKEN} ${draw()}`],
+							target: null,
+							// mfw's own, by contract: it holds no data.
+							sentence: "A sentence of mfw's own.",
+							data: [
+								{ label: "Pods", text: `${TOKEN} ${draw()}`, by: "record" },
+								{ label: "Triggers", text: draw(), by: "repo" },
+							],
+							...(what === "remote_run"
+								? {
+										remote: (round + i) % 2 ? "unconfirmed" : "unreachable",
+									}
+								: {}),
+						},
+					};
+				}),
+				{
+					kind: "lead_stuck",
+					failures: round % 5,
+					waiting: round % 3,
+					error: `${TOKEN} ${later()}`,
+				},
+				{ kind: "lead_paused", reason: `${TOKEN} ${later()}` },
 			];
-			for (const f of facts)
-				checkCard(describeCard(base, f), `${kind} round ${round}`);
+			for (const f of facts) {
+				// A host note's detail is built from its own record, data and all.
+				const card = describeCard(
+					f?.kind === "host_grant" || f?.kind === "trigger_rearm"
+						? { ...base, detail: `${TOKEN} ${base.detail}` }
+						: base,
+					f,
+				);
+				checkCard(card, `${kind} round ${round}`);
+			}
 			// the lead's held calls and the two special cards
 			const tool = [
 				"set_budget",
@@ -456,6 +551,8 @@ describe("hostile fuzz through the rendered desk", () => {
 		const rng = mulberry32(4242);
 		const h = () => hostileString(rng);
 		const noop = async () => undefined;
+		// Held commands have to be drawn for the invariants below to say anything.
+		let commandsDrawn = 0;
 		for (let round = 0; round < 300; round++) {
 			const items: InboxItem[] = [];
 			for (let i = 0; i < 6; i++) {
@@ -466,10 +563,56 @@ describe("hostile fuzz through the rendered desk", () => {
 						? { kind: "asked", harness: "claude-cli", taskTitle: h() }
 						: kind === "auth_hold"
 							? { kind: "auth_hold", provider: h(), until: 1 }
-							: undefined;
+							: kind === "brain_decision"
+								? // A held call shows the commands it asks about.
+									{
+										kind: "held",
+										call: {
+											flavour: "tool",
+											tool: "create_tasks",
+											args: { tasks: [{ title: h() }], rationale: h() },
+											effects: {
+												rights: {
+													actionClass: "verification_change",
+													cause: "taint",
+												},
+												commands: [
+													{ run: h(), exit: 0 },
+													{ run: `${h()} ${"x".repeat(4_100)}`, exit: 1 },
+												],
+											},
+										},
+									}
+								: kind === "new_check_failing"
+									? {
+											kind,
+											repair: (
+												[
+													"open",
+													"waiting",
+													"other",
+													"other_waiting",
+													"spent",
+													"none",
+												] as const
+											)[round % 6] as "open",
+											project: round % 2 === 0,
+											own: round % 3 === 0,
+											hold: hostileHold(h, rng),
+										}
+									: kind === "main_red"
+										? {
+												kind,
+												hold: hostileHold(h, rng),
+												cause: round % 3 ? h() : null,
+												stoppedBefore: round % 2 === 0,
+											}
+										: undefined;
 				items.push({
 					...base,
-					project: i % 2 ? "harbor" : "orders",
+					// By round too: a kind's place among the six has a fixed parity,
+					// which would keep half of the kinds off the desk that is drawn.
+					project: (i + round) % 2 ? "harbor" : "orders",
 					ts: i,
 					card: describeCard(base, facts),
 				});
@@ -509,6 +652,7 @@ describe("hostile fuzz through the rendered desk", () => {
 			const bare = outsideQuotes(textOf(withoutFrames(html)));
 			for (const leak of LEAKS)
 				expect(bare, `round ${round}: ${leak}`).not.toContain(leak);
+			commandsDrawn += html.split('data-testid="note-command"').length - 1;
 			// what a row shows in its frame is clean one-line data
 			for (const m of html.matchAll(
 				/<q class="dk-(?:nsheet__about|offer__text)"([^>]*)>([\s\S]*?)<\/q>/g,
@@ -520,6 +664,78 @@ describe("hostile fuzz through the rendered desk", () => {
 				// a line the host itself wrote (a host-labelled quote) is not a claim to mark
 				if (!hostLine) expect(unmarked(inner, "agent")).toBe(false);
 			}
+		}
+		expect(commandsDrawn).toBeGreaterThan(20);
+	});
+
+	test("the red note's stop of a check draws every title, file and command as data", () => {
+		const rng = mulberry32(917);
+		const h = () => hostileString(rng);
+		for (let round = 0; round < 300; round++) {
+			const earlier =
+				round % 4 === 0
+					? {
+							title: round % 8 === 0 ? null : h(),
+							detail: h(),
+							unfound: round % 12 !== 0,
+						}
+					: null;
+			const html = renderToString(
+				<StopRequiringView
+					items={[
+						{
+							key: "a",
+							lines: earlier ? [] : [{ kind: "run", value: h(), exit: 0 }],
+							earlier,
+						},
+						{
+							key: "b",
+							lines: [{ kind: "run", value: h(), exit: 1 }],
+							earlier: null,
+						},
+					]}
+					open="a"
+					view={{
+						key: "a",
+						lines: [],
+						others: round % 3,
+						earlier: null,
+						places:
+							round % 5 === 0
+								? null
+								: {
+										project: round % 2 === 0,
+										tasks: [{ id: "H-1", title: h(), status: "archived" }],
+										unreadable: [{ id: "H-2", file: h() }],
+										definitions: [
+											{
+												id: "recurring:lifetime:x",
+												kind: "lifetime",
+												defId: h(),
+												title: round % 2 === 0 ? null : h(),
+												listed: true,
+											},
+										],
+									},
+					}}
+					pending={false}
+					failed={round % 2 === 0 ? noteError(new Error(h())) : null}
+					offline={false}
+					onOpen={() => {}}
+					onConfirm={() => {}}
+				/>,
+			);
+			expect(html, `round ${round}`).not.toMatch(
+				/<(script|img|iframe|style|a)\b|\son(error|load|click)=|javascript:[^<]*"/i,
+			);
+			const seen = Array.from(textOf(html)).filter((c) =>
+				HAS_INVISIBLE_BLOCK.test(c),
+			);
+			expect(seen, `round ${round}`).toEqual([]);
+			// Outside the frames only the host speaks.
+			const bare = textOf(html.replace(/<bdi[ >][\s\S]*?<\/bdi>/g, ""));
+			for (const leak of LEAKS)
+				expect(bare, `round ${round}: ${leak}`).not.toContain(leak);
 		}
 	});
 });

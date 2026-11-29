@@ -19,6 +19,8 @@ export type PreflightCode =
 	| "provider_held"
 	/** A resource budget the task depends on is exhausted (`budgets.ts`); waitingFor = [budget key]. */
 	| "budget_exhausted"
+	/** The run needs the one ChatGPT login of Codex, and it is taken; waitingFor = [who, in host words]. */
+	| "codex_login_busy"
 	/** The owner paused the task, and the start is not the owner's; waitingFor = [task id]. */
 	| "task_paused"
 	/** Autonomous approval without a usable bwrap sandbox (missing, or isolation is `none`). */

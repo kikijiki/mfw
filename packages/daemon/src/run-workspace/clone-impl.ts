@@ -24,6 +24,7 @@ import {
 	quarantineWipPrefix,
 } from "../host-git/fetch.ts";
 import { HostGit, HostGitError } from "../host-git/runner.ts";
+import { WORKSPACE_MARKER as MARKER } from "../ownership.ts";
 import { isBookkeeping, MAX_SCOPE_PATHS } from "../scope-watchdog.ts";
 import type { CacheDeclaration } from "./caches.ts";
 import { preRebasePrefix } from "./rebase-clone.ts";
@@ -60,7 +61,6 @@ import { type WipAck, wipAckFile, wipControlLine } from "./wip-helper.ts";
  * binds in, so the agent cannot rewrite it.
  */
 
-const MARKER = "mfw-workspace.json";
 const BUNDLE_REL = "outbox/result.bundle";
 /** Beside the clone, never bound: the hooks and config taken out before the final snapshot. */
 const HELD_GIT_DIR = "held-git";

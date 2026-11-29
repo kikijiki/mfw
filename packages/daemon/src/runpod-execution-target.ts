@@ -15,7 +15,10 @@ import type {
 	PreparedExecution,
 	PrepareExecutionRequest,
 } from "./execution-target.ts";
-import { ExecutionLaunchUncertainError } from "./execution-target.ts";
+import {
+	ExecutionLaunchUncertainError,
+	ForeignRemoteError,
+} from "./execution-target.ts";
 import {
 	RemoteTransportError,
 	RunPodSshTransport,
@@ -70,6 +73,7 @@ export interface RunPodExecutionAccount {
 	reconcile: RunPodAccountService["reconcile"];
 	connection(ref: string): Promise<RunPodLeaseConnection | null>;
 	podPresent(podId: string): Promise<boolean>;
+	leaseOwner: RunPodAccountService["leaseOwner"];
 }
 
 export interface RunPodExecutionTransport {
@@ -211,7 +215,7 @@ export class RunPodExecutionTarget implements ExecutionTarget {
 		redeemLaunchPermit(request.permit, request.owner.runId);
 		assertRemoteNotAutonomous(this.kind, request.driver.approvalMode);
 		assertPublicEnvironmentHasNoCredentials(request.driver.env);
-		const ref = this.requireLease(request.globalLeaseRef);
+		const ref = await this.ownLease(request);
 		await this.options.account.command(
 			ref,
 			`${request.owner.ownerKey}/provision`,
@@ -350,7 +354,7 @@ export class RunPodExecutionTarget implements ExecutionTarget {
 	}
 
 	async observe(ref: ExecutionTargetRef): Promise<ExecutionObservation> {
-		const leaseRef = this.requireLease(ref.globalLeaseRef);
+		const leaseRef = await this.ownLease(ref);
 		const connection = await this.options.account.connection(leaseRef);
 		if (!connection) {
 			const lease = await this.options.account.observe(leaseRef);
@@ -388,7 +392,7 @@ export class RunPodExecutionTarget implements ExecutionTarget {
 		ref: ExecutionTargetRef,
 		command: ExecutionControl,
 	): Promise<void> {
-		const leaseRef = this.requireLease(ref.globalLeaseRef);
+		const leaseRef = await this.ownLease(ref);
 		const { transport } = await this.readyTransport(leaseRef);
 		const remote = paths(leaseRef, this.remoteRoot);
 		const encoded = Buffer.from(JSON.stringify(command)).toString("base64");
@@ -411,7 +415,7 @@ export class RunPodExecutionTarget implements ExecutionTarget {
 	}
 
 	async collect(ref: ExecutionTargetRef): Promise<CollectExecutionResult> {
-		const leaseRef = this.requireLease(ref.globalLeaseRef);
+		const leaseRef = await this.ownLease(ref);
 		if (!ref.workspace)
 			throw new Error("RunPod collection has no canonical workspace");
 		if (ref.evidenceSecretsUnavailable) {
@@ -481,7 +485,7 @@ export class RunPodExecutionTarget implements ExecutionTarget {
 	}
 
 	async dispose(ref: ExecutionTargetRef): Promise<DisposeExecutionResult> {
-		const leaseRef = this.requireLease(ref.globalLeaseRef);
+		const leaseRef = await this.ownLease(ref);
 		const lease = await this.options.account.command(
 			leaseRef,
 			`${ref.owner.ownerKey}/dispose`,
@@ -540,6 +544,24 @@ export class RunPodExecutionTarget implements ExecutionTarget {
 
 	private requireLease(ref: string | null): string {
 		if (!ref) throw new Error("RunPod target has no durable global lease link");
+		return ref;
+	}
+
+	/** The lease ref, when the account recorded it for exactly this owner and run. */
+	private async ownLease(target: {
+		globalLeaseRef: string | null;
+		owner: { projectId: string; runId: string };
+	}): Promise<string> {
+		const ref = this.requireLease(target.globalLeaseRef);
+		const owner = await this.options.account.leaseOwner(ref);
+		if (
+			owner &&
+			(owner.projectId !== target.owner.projectId ||
+				owner.runId !== target.owner.runId)
+		)
+			throw new ForeignRemoteError(
+				"this run names a RunPod lease the account recorded for another project or run, so it is not touched",
+			);
 		return ref;
 	}
 

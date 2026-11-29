@@ -24,10 +24,13 @@ const view = (over: Partial<ProjectChecks> = {}): ProjectChecks => ({
 	state: "changed",
 	hash: "h",
 	onlyDefault: false,
+	prefixChanged: false,
 	now: [{ kind: "run", value: `true${BIDI} <img src=x>`, exit: 0 }],
 	was: [{ kind: "run", value: "test ! -e pоison", exit: 0 }],
 	changes: [{ by: "outside", at: null }],
 	waiting: 0,
+	cardCommands: [],
+	commandsDigest: null,
 	...over,
 });
 

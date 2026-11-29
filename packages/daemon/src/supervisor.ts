@@ -1,4 +1,4 @@
-import { readdir, stat } from "node:fs/promises";
+import { lstat, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import type { RunActivity } from "@mfw/core/activity";
 import type { ProjectDbHandle } from "@mfw/db/client";
@@ -25,6 +25,7 @@ import { hostLine, type OutwardText, said } from "./outward.ts";
 import { RunEventTail } from "./run-event-tail.ts";
 import {
 	CLAIM_HOLDING_RUN_STATES,
+	endedUnconfirmed,
 	type RunRegistry,
 	type RunRow,
 } from "./run-registry.ts";
@@ -93,6 +94,8 @@ export interface SupervisorDeps {
 		finalizeExecutionTarget(runId: string): Promise<{
 			collectionError: unknown | null;
 		}>;
+		/** A run that is not this repository's to act on (`RunEngine.outOfReach`). */
+		outOfReach?(run: RunRow): Promise<boolean>;
 	};
 	stepRunner: StepRunner;
 	/**
@@ -394,6 +397,12 @@ export class Supervisor {
 			if (run.kind === "brain" && !isBrainTurnRun(run)) continue;
 			stats.observed++;
 			try {
+				// Waiting for the owner: it can be neither watched nor finalized,
+				// and what it holds stays held.
+				if (await this.waitsForOwner(run)) {
+					await this.renewUncertain(run);
+					continue;
+				}
 				if (run.state === "starting" || run.state === "running") {
 					const remote =
 						Boolean(this.deps.execution) && run.executionTarget !== "local";
@@ -441,7 +450,11 @@ export class Supervisor {
 							"target collection failed; provider absence was still proven",
 						);
 					}
-					await this.deps.stepRunner.finalize(run.id);
+					if (await this.deps.stepRunner.finalize(run.id)) {
+						// A step waits: the run keeps its task claim and slots.
+						await this.renewUncertain(run);
+						continue;
+					}
 					stats.finalized++;
 					this.forgetRun(run.id);
 					// Terminal now: free its resource slots.
@@ -822,6 +835,16 @@ export class Supervisor {
 		}
 	}
 
+	/** A run that is not this repository's, or one ended unconfirmed: only the owner moves it on. */
+	private async waitsForOwner(run: RunRow): Promise<boolean> {
+		// Once its absence is on record, it is finalized like any other run.
+		if (run.targetAbsenceConfirmedAt) return false;
+		return (
+			endedUnconfirmed(run) ||
+			((await this.deps.execution?.outOfReach?.(run)) ?? false)
+		);
+	}
+
 	private async renewUncertain(run: RunRow): Promise<void> {
 		if (run.taskId) {
 			await this.deps.tasks
@@ -867,9 +890,20 @@ export class Supervisor {
 		stats.killed++;
 	}
 
+	private async ownsSession(runId: string): Promise<boolean> {
+		return (
+			(await this.deps.host.ownsSession?.(
+				this.deps.registry.runDir(runId),
+				runId,
+			)) ?? true
+		);
+	}
+
 	private async outputMtime(runDir: string): Promise<number> {
 		try {
-			return (await stat(runEventsPath(runDir))).mtimeMs;
+			// The events file of an older run sits where the agent writes: a link
+			// there must not lend this run another file's activity.
+			return (await lstat(runEventsPath(runDir))).mtimeMs;
 		} catch {
 			return 0; // no events yet: idle is measured from startedAt
 		}
@@ -900,6 +934,11 @@ export class Supervisor {
 			// Preserve it (do not rewrite start_failed as interrupted); the normal
 			// pass resumes their idempotent finalization journal.
 			if (run.state === "ended" || run.state === "finalizing") return;
+			if (await this.waitsForOwner(run)) {
+				report.adopted++;
+				await this.renewUncertain(run);
+				return;
+			}
 			if (run.executionTarget !== "local" && this.deps.execution) {
 				let observation: Awaited<
 					ReturnType<NonNullable<SupervisorDeps["execution"]>["observeRun"]>
@@ -947,7 +986,9 @@ export class Supervisor {
 				}
 				return;
 			}
-			const alive = sessions.has(this.deps.host.session(run.id));
+			const alive =
+				sessions.has(this.deps.host.session(run.id)) &&
+				(await this.ownsSession(run.id));
 			if (alive) {
 				report.adopted++;
 				return;
@@ -988,6 +1029,9 @@ export class Supervisor {
 			if (known.has(session)) continue;
 			const runId = session.replace(/^mfw_/, "");
 			if (await this.deps.ownedElsewhere?.(runId)) continue;
+			// Started from another repository's run folder: that project's, even
+			// when it is not attached now.
+			if (!(await this.ownsSession(runId))) continue;
 			await this.deps.host.kill(
 				this.deps.registry.runDir(runId),
 				runId,

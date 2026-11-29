@@ -107,6 +107,11 @@ describe("runs", () => {
 		// Writes the row and the workspace; nothing of it spends until a launch.
 		prepareRun: {
 			declaration: "\tprivate async prepareRun(",
+			asks: "this.prepareClaimedRun(spec, targetResolution)",
+		},
+		// `prepareRun` once the run's turn for a shared login is claimed.
+		prepareClaimedRun: {
+			declaration: "\tprivate async prepareClaimedRun(",
 			asks: "await target.prepare(request)",
 		},
 		launchPreparedRun: {

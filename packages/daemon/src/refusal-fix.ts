@@ -6,6 +6,10 @@
  * old row gains a fix too.
  */
 
+import {
+	CODEX_RECORD_SAYS,
+	codexLaneBlocked,
+} from "./containment/codex-checkout.ts";
 import type { PreflightCode } from "./dispatch-preflight.ts";
 import type { RemoteRefusalCode } from "./remote-experimental.ts";
 import type { Held, HostCapacityHoldReason } from "./resources/host-types.ts";
@@ -226,6 +230,15 @@ export const REFUSAL_FIXES: Record<RefusalCode, FixFor> = {
 		kind: "setting",
 		text: `Raise the budget for ${waitingFor[0] ?? "the resource"} in Settings → Budgets, or wait for its window to reset; tasks that do not use it keep running.`,
 	}),
+	codex_login_busy: (waitingFor) => ({
+		kind: "ui",
+		text:
+			waitingFor[0] === CODEX_RECORD_SAYS
+				? "mfw's record of who has the codex login is damaged, and only you can fix it: a note on the desk and `mfw agents status codex` say how. A start your lead asked for is tried again by itself after that; one you made yourself, make again."
+				: codexLaneBlocked(waitingFor[0])
+					? "mfw cannot give the codex login out, and only you can fix what stops it: a note on the desk and `mfw agents status codex` say how. A start your lead asked for is tried again by itself after that; one you made yourself, make again."
+					: `Nothing to change: the codex login is taken (${waitingFor[0] ?? "another Codex agent has it"}). A start your lead asked for is tried again by itself; one you made yourself, make again once that has ended. To run Codex agents side by side they need an API key: if yours is one that mfw moved or did not see signed in, sign in again with \`mfw agents login codex\`.`,
+	}),
 	task_paused: ui(
 		(ids) =>
 			`Nothing to change: you paused ${ids}. Resume it when you want it started.`,
@@ -261,6 +274,68 @@ export const REFUSAL_FIXES: Record<RefusalCode, FixFor> = {
 			"Nothing to change: the release is retried each tick; if it persists, check the server log for the failing step and restart the server.",
 	),
 };
+
+/** For a start that was refused over a codex login nobody has any more. */
+export const LOGIN_FREE_FIX: RefusalFix = {
+	kind: "ui",
+	text: "Nothing to change: nobody has the codex login now. A start your lead asked for is tried again by itself; one you made yourself, make again.",
+};
+
+/** A run that has the codex login: what a start refused for it is told. */
+export interface LoginRun {
+	runId: string;
+	/** True: only processes of it that outlived it have the login. */
+	leftover: boolean;
+	/** True: mfw signals nothing now, for it cannot record that it would. */
+	unrecorded: boolean;
+}
+
+/** The codex login as it stands, for the note of a start refused over it. */
+export interface LoginNow {
+	/** Who keeps it, in the host's words ("a review has it"); null when nobody. */
+	says: string | null;
+	/** The run that has it; null when no run does, or one has only claimed it. */
+	run: LoginRun | null;
+}
+
+/**
+ * A run id as mfw makes those that can hold the login: a ULID, or a reviewer's
+ * `review-` before one or before a UUID. Nothing else goes into mfw's own
+ * words: letters, underscores and hyphens alone could read as a sentence.
+ */
+const PLAIN_RUN_ID =
+	/^(?:(?:review-)?[0-7][0-9A-HJKMNP-TV-Z]{25}|review-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
+
+/** After what the owner may have to do, since a note cuts a long remedy. */
+const MADE_AGAIN =
+	"A start your lead asked for is tried again by itself; make your own again.";
+
+/** What a run left running: mfw's to end, unless it can signal nothing. */
+const leftoverFix = (who: string, unrecorded: boolean): string =>
+	unrecorded
+		? `${who} left processes with the codex login, and mfw signals nothing now: it cannot write agents-state/fleet/codex.kills.json. Fix that, or end them (\`mfw agents status codex\` lists them). ${MADE_AGAIN}`
+		: `${who} left processes that still have the codex login (\`mfw agents status codex\` shows which). mfw tries to end them; if they stay, end them yourself on the machine mfw runs on. ${MADE_AGAIN}`;
+
+/**
+ * The fix for a start refused because a run has the codex login. It never says
+ * there is nothing to change: the run may be one only the owner can end.
+ * `unwatched`: this desk knows the run as its own, and nothing watches it.
+ */
+export function codexLoginRunFix(
+	run: LoginRun,
+	unwatched: boolean,
+): RefusalFix {
+	// Shown as mfw's own words, so only an id of mfw's own shape is in them.
+	const who = PLAIN_RUN_ID.test(run.runId)
+		? `Run ${run.runId}`
+		: "A run (its id is not a plain one)";
+	const text = run.leftover
+		? leftoverFix(who, run.unrecorded)
+		: unwatched
+			? `${who} still has the codex login and mfw no longer watches it, so only you can free it: end what is left of it on the machine mfw runs on. \`mfw agents status codex\` shows who has it. ${MADE_AGAIN}`
+			: `${who} has the codex login (\`mfw agents status codex\` shows who has it). While it works, wait for it. If nothing runs it any more, end what is left of it on the machine mfw runs on. ${MADE_AGAIN}`;
+	return { kind: "command", text };
+}
 
 /** The fix for a refusal code; never empty, even for a code added later. */
 export function refusalFix(

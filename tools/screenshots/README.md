@@ -69,13 +69,17 @@ reached spending limit, cancelled, and confirmed. Without a systemd user manager
 the last two stop at the sandbox check, after the spending check, and say so.
 
 The `plan-peek-clamp*` sections open every card's peek on the nine-card,
-ten-agent and 1,300-card desks, on a desktop at five window sizes and on two
+ten-agent and 1,300-card desks, on a desktop at six window sizes and on two
 phones (390x844 and 360x640), with the card near the top, middle and bottom of
 what scrolls it. `MFW_SHOTS_PEEK_FULL=1` sweeps all 25 pairs of widths 1280 to
 1920 and heights 657 to 800, and takes each phone through every view: the
 opening one, each fold opened (its first page), the epics, and every epic
 drilled into. The full phone run took 44 minutes on the machine it was measured
 on, so it is not part of `screenshots:ci`.
+
+`plan-drag-perf` drags the desk's divider over its whole range for two seconds
+on the ten-agent desk, with motion on, and fails at 10 or more React commits or
+150ms or more of style recalculation (`dragPerf.ts`; headless Chrome only).
 
 ## Every section is independent
 

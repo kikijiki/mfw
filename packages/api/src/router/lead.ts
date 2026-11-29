@@ -328,7 +328,8 @@ export const leadRouter = createTRPCRouter({
 		.input(
 			tzSchema
 				.extend({
-					project: z.string().min(1).max(200).optional(),
+					// a desk's name: one attached before names were limited can be long
+					project: z.string().min(1).max(4096).optional(),
 					room: z.literal(true).optional(),
 					days: z.number().int().min(1).max(SPEND_DAYS_MAX).default(7),
 				})

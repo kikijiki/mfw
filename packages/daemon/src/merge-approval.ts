@@ -1,6 +1,5 @@
 import type { TaskStatus } from "@mfw/core/types";
 import type { MergeJobState, RunKind } from "@mfw/db/schema";
-import { type Actor, isOwner } from "./auth/actor.ts";
 import { type CardSeal, readStoredSeal, sameCard } from "./card-seal.ts";
 import { type LandingChecks, readLandingChecks } from "./landing-checks.ts";
 import type { VerificationPlan } from "./tasks/types.ts";
@@ -116,10 +115,6 @@ export type CancelActor = "human" | "token" | "brain" | "host";
  * withdraws it, and an author nobody named is one of those.
  */
 export type ContentAuthor = "owner" | "reviewer" | "token" | "lead" | "unnamed";
-
-/** Whose a change is, from who is acting (`actorOf`) and nothing typed in. */
-export const contentAuthorOf = (actor: Actor): ContentAuthor =>
-	isOwner(actor) ? "owner" : actor.kind === "token" ? "token" : "lead";
 
 export const keepsApproval = (author: ContentAuthor): boolean =>
 	author === "owner" || author === "reviewer";

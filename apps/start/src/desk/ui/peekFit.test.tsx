@@ -45,6 +45,26 @@ describe("the box a peek is kept in", () => {
 		).toEqual({ left: 12, right: 1268, top: 12, bottom: 708 });
 	});
 
+	test("at the bottom it stops inside the lead's screen, with the pane's own margin", () => {
+		// 1280x800: the screen ends 24px above the window, and a peek reached 3px below it
+		const p = peekPadding(
+			{ left: 580, right: 1250 },
+			{ width: 1280, height: 800 },
+			776,
+		);
+		expect(800 - p.bottom).toBe(764);
+		expect(p.top).toBe(PEEK_MARGIN);
+	});
+
+	test("a screen that runs past the window, or ends too high to hold a peek, leaves the window as the limit", () => {
+		const view = { width: 1280, height: 800 };
+		for (const floor of [800, 900, 4000, null])
+			expect(peekPadding(null, view, floor).bottom).toBe(PEEK_MARGIN);
+		expect(peekPadding(null, view, 200).bottom).toBe(PEEK_MARGIN);
+		expect(peekPadding(null, view, 0).bottom).toBe(PEEK_MARGIN);
+		expect(800 - peekPadding(null, view, 600).bottom).toBe(588);
+	});
+
 	test("a pane too narrow for a peek does not squeeze it: the window is used", () => {
 		const b = box({ left: 900, right: 1100 }, { width: 1280, height: 720 });
 		expect(b).toEqual({ left: 12, right: 1268, top: 12, bottom: 708 });

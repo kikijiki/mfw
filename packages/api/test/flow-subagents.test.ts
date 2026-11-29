@@ -89,7 +89,11 @@ async function fixture() {
 			flowInputs: () => taskRows,
 			get: async (id: string) => taskRows.find((t) => t.id === id) ?? null,
 		},
-		registry: { get: async () => null, runDir: () => join(dir, "no-run") },
+		registry: {
+			get: async () => null,
+			runDir: () => join(dir, "no-run"),
+			heldRuns: async () => [],
+		},
 	} as unknown as ProjectServices;
 	const orchestrator = {
 		list: () => [svc],

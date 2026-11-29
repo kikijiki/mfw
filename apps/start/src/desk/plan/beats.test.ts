@@ -237,6 +237,9 @@ describe("the event to beat table", () => {
 			"task.quarantined",
 			"clarify.raised",
 			"clarify.resolved",
+			// A wait beginning or ending is no work: it moves the node, with no ripple.
+			"run.waiting",
+			"run.wait_over",
 		]);
 		for (const t of PLAN_EVENTS)
 			expect(known.has(t) || ignored.has(t)).toBe(true);

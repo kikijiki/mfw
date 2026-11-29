@@ -657,6 +657,12 @@ const ALL_DESK_SECTIONS: readonly Section[] = [
 		"relay",
 		{ action: "planStripOpen" },
 	),
+	sec(
+		"plan-drag-perf",
+		"Ten agents: a two-second drag of the divider stays within its commit and style budgets",
+		"relay",
+		{ action: "planDragPerf" },
+	),
 	sec("plan-agents-phone", "Ten agents on a phone", "relay", {
 		...phone,
 		action: "planSheet",

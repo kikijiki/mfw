@@ -258,6 +258,23 @@ export async function lifecycleFixture(options: DaemonOptions = {}) {
 		};
 	};
 
+	/** One query over HTTP, as the web client reads it. */
+	const query = async (path: string, input: object): Promise<unknown> => {
+		const sent = encodeURIComponent(
+			JSON.stringify(superjson.serialize({ project: "demo", ...input })),
+		);
+		const res = await fetch(
+			`http://127.0.0.1:${server.port}/trpc/${path}?input=${sent}`,
+		);
+		const body = (await res.json()) as {
+			result?: { data: { json: unknown } };
+			error?: { json: { message: string } };
+		};
+		if (!body.result)
+			throw new Error(`${path}: ${res.status} ${body.error?.json.message}`);
+		return body.result.data.json;
+	};
+
 	const ok = async (path: string, input: object): Promise<unknown> => {
 		const reply = await api(path, input);
 		if (reply.status !== 200)
@@ -480,6 +497,7 @@ export async function lifecycleFixture(options: DaemonOptions = {}) {
 		restart,
 		mfwb,
 		api,
+		query,
 		ok,
 		approve,
 		approveReply,

@@ -1,5 +1,6 @@
 import { readdir, readFile, readlink } from "node:fs/promises";
 import { sep } from "node:path";
+import { RUN_OWNER_ENV } from "./ownership.ts";
 
 /** A process identity, never a bare PID or a working-directory match. */
 export interface LeftoverProcess {
@@ -7,6 +8,8 @@ export interface LeftoverProcess {
 	command: string;
 	cwd: string | null;
 	runId: string;
+	/** The run folder token the process carries; null for one launched unmarked. */
+	owner: string | null;
 	bootId: string;
 	startTimeTicks: string;
 }
@@ -81,9 +84,32 @@ function sameIdentity(p: LeftoverProcess, state: ProcessState): boolean {
 	);
 }
 
-/** Cwd is diagnostic information only. Only the inherited run marker owns a process. */
+const ownerCarried = (vars: readonly string[]): string | null =>
+	vars
+		.find((v) => v.startsWith(`${RUN_OWNER_ENV}=`))
+		?.slice(RUN_OWNER_ENV.length + 1) ?? null;
+
+/** Whether a process environment is still the one that was found. */
+const stillCarries = (env: string | null, p: LeftoverProcess): boolean => {
+	const vars = env?.split("\0") ?? [];
+	return (
+		vars.includes(`MFW_RUN_ID=${p.runId}`) && ownerCarried(vars) === p.owner
+	);
+};
+
+/**
+ * Cwd is diagnostic information only. A process is this run's when it carries
+ * the run id AND the token of this run folder (`ownership.ts`): the id alone is
+ * in every copy of the project's database, and this scan sees the whole
+ * machine. One with no token at all is taken only when `owner.unmarked` says
+ * the host's own records show this folder launched the id.
+ */
 export async function findLeftoverProcesses(
-	run: { id: string; workspacePath: string | null },
+	run: {
+		id: string;
+		workspacePath: string | null;
+		owner: { token: string; unmarked: boolean };
+	},
 	source: ProcSource = linuxProcSource,
 	self: number = process.pid,
 ): Promise<LeftoverProcess[]> {
@@ -112,6 +138,9 @@ export async function findLeftoverProcesses(
 			}
 			continue;
 		}
+		const carried = ownerCarried(env.split("\0"));
+		if (carried === null ? !run.owner.unmarked : carried !== run.owner.token)
+			continue;
 		if (before.status === "absent") continue;
 		if (before.status === "unknown")
 			throw new Error(`Cannot establish identity of run process ${pid}`);
@@ -121,6 +150,7 @@ export async function findLeftoverProcesses(
 			command: command.length > 300 ? `${command.slice(0, 300)}…` : command,
 			cwd: await source.cwd(pid),
 			runId: run.id,
+			owner: carried,
 			bootId: before.bootId,
 			startTimeTicks: before.startTimeTicks,
 		};
@@ -161,7 +191,7 @@ const processSignaller: Signaller = {
 				if (!sameIdentity(p, await linuxProcSource.inspect(p.pid)))
 					return false;
 				const env = await linuxProcSource.environ(p.pid);
-				if (!env?.split("\0").includes(`MFW_RUN_ID=${p.runId}`)) return false;
+				if (!stillCarries(env, p)) return false;
 				return (
 					lib.symbols.pidfd_send_signal(
 						fd,
@@ -207,9 +237,7 @@ export async function stopProcesses(
 		if (current.status !== "live") return current.status;
 		if (!sameIdentity(p, current)) return "absent";
 		const env = await source.environ(p.pid);
-		return env?.split("\0").includes(`MFW_RUN_ID=${p.runId}`)
-			? "live"
-			: "unknown";
+		return stillCarries(env, p) ? "live" : "unknown";
 	};
 	for (const p of processes) {
 		if ((await state(p)) === "live" && (await signaller.kill(p, "SIGTERM")))

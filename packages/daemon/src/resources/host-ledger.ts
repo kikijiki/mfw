@@ -1,9 +1,11 @@
 import type { HostProbeKind } from "@mfw/core/host-observation";
 import type { HostServices } from "../../../plugin-api/src/common.ts";
+import type { DatabaseRecords } from "../database-binding.ts";
 import {
 	HostObservationService,
 	type HostObservationServiceOptions,
 } from "../host-observation-service.ts";
+import { isProjectRef } from "../project-binding.ts";
 import { ProviderHoldStore } from "../provider-holds.ts";
 import {
 	isConclusiveGpuFact,
@@ -43,6 +45,11 @@ import type {
 	ProjectIdentity,
 	Waiter,
 } from "./host-types.ts";
+import {
+	projectPoolName,
+	projectPoolPrefix,
+	unboundSemaphore,
+} from "./legacy.ts";
 import {
 	evaluateRamFormula,
 	parseIecBytes,
@@ -700,10 +707,10 @@ export class HostLedger {
 	async projectHolders(
 		projectId: string,
 		name: string,
-	): Promise<{ slot: number; lease: ResourceLease }[]> {
+	): Promise<{ slot: number; lease: ResourceLease; poolId: string }[]> {
 		const rows = await this.store.allocations(projectPoolId(projectId, name));
-		return rows.flatMap(({ lease, units }) =>
-			units.map((unit) => ({ slot: Number(unit.slice(1)), lease })),
+		return rows.flatMap(({ lease, units, poolId }) =>
+			units.map((unit) => ({ slot: Number(unit.slice(1)), lease, poolId })),
 		);
 	}
 
@@ -761,7 +768,7 @@ export class HostLedger {
 			await this.store.forceReleaseClaim(
 				holder.lease.id,
 				holder.lease.fence,
-				projectPoolId(projectId, name),
+				holder.poolId,
 				"owner",
 				"operator force-unlocked a project resource",
 			);
@@ -1275,6 +1282,115 @@ export class HostLedger {
 				detail: rest,
 			};
 		});
+	}
+
+	/** What the host recorded about project databases (`database-binding.ts`). */
+	get databaseRecords(): DatabaseRecords {
+		return this.store;
+	}
+
+	/** `store.databaseLineage`: the bindings one project database had been through to reach `ref`. */
+	databaseLineage(databaseId: string, ref: string) {
+		return this.store.databaseLineage(databaseId, ref);
+	}
+
+	/** `store.bindingRoot`: where the host knows a binding or project id to be. */
+	bindingRoot(refOrId: string): Promise<string | null> {
+		return this.store.bindingRoot(refOrId);
+	}
+
+	/** `store.leasesNaming`: every binding's record of a run or remote folder. */
+	leasesNaming(input: {
+		runId: string;
+		remote?: string;
+	}): Promise<ResourceLease[]> {
+		return this.store.leasesNaming(input);
+	}
+
+	/** `store.unboundRoot`: an earlier version's one path for `id`, not yet claimed since. */
+	unboundRoot(id: string): Promise<string | null> {
+		return this.store.unboundRoot(id);
+	}
+
+	/** The path the host already knows `identity` at, if it is another (`store.claimProject`). */
+	claimProject(input: {
+		identity: ProjectIdentity;
+		root: string;
+		configuredRoot: string;
+		displayName: string;
+		released?: string;
+	}): Promise<{ knownRoot: string | null; preBinding: boolean }> {
+		return this.store.claimProject({
+			id: input.identity.id,
+			createdAt: input.identity.createdAt,
+			root: input.root,
+			configuredRoot: input.configuredRoot,
+			displayName: input.displayName,
+			...(input.released === undefined ? {} : { released: input.released }),
+		});
+	}
+
+	/** `store.rebindProject`: what the project's own database records moves to its binding. */
+	async rebindProject(input: {
+		from: string;
+		to: string;
+		runIds: ReadonlySet<string>;
+		requestKeys: ReadonlySet<string>;
+	}): Promise<number> {
+		const moved = await this.store.rebindProject(input);
+		if (moved > 0) {
+			await this.coordinator.refresh();
+			this.coordinator.wake();
+		}
+		return moved;
+	}
+
+	/**
+	 * Leases still holding capacity that name no project binding, with the
+	 * project semaphores each holds, by name: those count against every project
+	 * pool of that name (`legacy.ts`).
+	 */
+	unboundLeases(): {
+		id: string;
+		projectId: string;
+		runId: string | null;
+		semaphores: string[];
+		other: boolean;
+	}[] {
+		const { leases, waiters } = this.coordinator.readModel();
+		return leases
+			.filter(
+				(lease) =>
+					!isProjectRef(lease.projectId) &&
+					(LIVE_LEASE_STATES as readonly string[]).includes(lease.state),
+			)
+			.map((lease) => {
+				const claims =
+					waiters.find((w) => w.id === lease.waiterId)?.claims ?? [];
+				const held = this.unitsByLease.get(lease.id);
+				const counted = claims.filter((c) => !held || held.has(c.poolId));
+				const semaphores = counted.flatMap((c) => {
+					const name = unboundSemaphore(lease.projectId, c.poolId);
+					return name === null ? [] : [name];
+				});
+				return {
+					id: lease.id,
+					projectId: lease.projectId,
+					runId: lease.runId,
+					semaphores,
+					other: semaphores.length < counted.length,
+				};
+			});
+	}
+
+	/** Whether the project `ref` has a semaphore pool of one of these names. */
+	hasSemaphore(ref: string, names: readonly string[]): boolean {
+		const prefix = projectPoolPrefix(ref);
+		return this.summaries.some(
+			(pool) =>
+				pool.poolId.startsWith(prefix) &&
+				names.includes(projectPoolName(pool.poolId) ?? ""),
+		);
 	}
 
 	async registerProject(input: {

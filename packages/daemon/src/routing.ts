@@ -745,9 +745,17 @@ export function primaryHarness(
 	task: { provider?: string | null } | null,
 	settings: RoutingSettings,
 ): string {
+	return primaryRef(task, settings).provider;
+}
+
+/** The harness of a task's own provider, or the project's, and the endpoint it is on. */
+export function primaryRef(
+	task: { provider?: string | null } | null,
+	settings: RoutingSettings,
+): { provider: string; endpoint: ResolvedEndpoint | null } {
 	if (task?.provider)
-		return resolveProviderRef(task.provider, settings.routing).provider;
-	return projectPrimary(settings).provider;
+		return resolveProviderRef(task.provider, settings.routing);
+	return projectPrimary(settings);
 }
 
 /** What the run engine routes with: live settings, machine-wide holds, priors. */

@@ -10,6 +10,7 @@ import {
 	FREE_ATTEMPTS,
 	type IssuedSession,
 	isAuthRefused,
+	UNBOUND_PROJECT,
 } from "../src/auth/service.ts";
 import { AUTH_SCHEMA_VERSION, openAuthDb } from "../src/auth/store.ts";
 import type { RelyingParty } from "../src/auth/webauthn.ts";
@@ -787,7 +788,8 @@ describe("schema", () => {
 	});
 
 	test.each([
-		["an earlier", AUTH_SCHEMA_VERSION - 1],
+		// 7 is upgraded in place, below.
+		["an earlier", AUTH_SCHEMA_VERSION - 2],
 		["a newer", AUTH_SCHEMA_VERSION + 1],
 	])("%s schema is refused with the fix", async (_, version) => {
 		auth.close();
@@ -802,6 +804,31 @@ describe("schema", () => {
 			"run `mfw auth reset --yes`",
 		);
 		auth = await AuthService.open(join(dir, "fresh.db"));
+	});
+
+	test("schema 7 is upgraded: sign-in stays, a token bound by name reaches nothing", async () => {
+		const bound = await auth.createToken({
+			name: "bound",
+			scopes: ["board:read"],
+			project: "alpha",
+		});
+		const all = await auth.createToken({
+			name: "all",
+			scopes: ["board:read"],
+		});
+		auth.close();
+		// The file as schema 7 had it.
+		const raw = createClient({ url: `file:${path}` });
+		await raw.execute("ALTER TABLE api_tokens DROP COLUMN project_ref");
+		await raw.execute("PRAGMA user_version=7");
+		raw.close();
+
+		auth = await AuthService.open(path, { now: () => clock });
+		const named = await auth.authenticateToken(bound.token);
+		expect(named?.project).toBe(UNBOUND_PROJECT);
+		expect(named?.projectRef).toBeNull();
+		expect((await auth.authenticateToken(all.token))?.project).toBeNull();
+		expect(await auth.hasOwner()).toBe(true);
 	});
 
 	test("a file holding other tables is refused, not stamped", async () => {

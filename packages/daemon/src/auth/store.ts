@@ -14,9 +14,11 @@ import { pooledTransactions } from "@mfw/db/client";
  * Secrets are never stored in the clear: the password is an argon2id hash, and
  * session and setup tokens are SHA-256 digests of 256-bit random values.
  *
- * One schema, stamped in `PRAGMA user_version`. There is no upgrade path
- * between development versions: a file at any other version is refused, and
- * the fix is to delete it (the same recovery as above).
+ * One schema, stamped in `PRAGMA user_version`. There is one upgrade step, from
+ * 7: tokens gained `project_ref`, and one bound to a project by name only gets
+ * none, so it grants nothing. A file at any other version is refused, and the
+ * fix is to delete it (the same recovery as above). An older build refuses an
+ * upgraded file, so it never reads a bound token by name.
  */
 const SCHEMA: readonly string[] = [
 	// `credential_epoch` is bumped whenever existing credentials stop being
@@ -68,6 +70,7 @@ const SCHEMA: readonly string[] = [
 		principal_id TEXT NOT NULL REFERENCES principals (id) ON DELETE CASCADE,
 		scopes TEXT NOT NULL,
 		project TEXT,
+		project_ref TEXT,
 		created_by_session TEXT,
 		created_at INTEGER NOT NULL,
 		expires_at INTEGER NOT NULL,
@@ -141,10 +144,9 @@ const SCHEMA: readonly string[] = [
 ];
 
 /**
- * The stamp of {@link SCHEMA}: the number the last development schema had, so
- * a file already at this schema opens and one from any earlier build is refused.
+ * The stamp of {@link SCHEMA}.
  */
-export const AUTH_SCHEMA_VERSION = 7;
+export const AUTH_SCHEMA_VERSION = 8;
 
 /** What every connection of auth.db needs; `journal_mode` persists in the file. */
 const AUTH_CONNECTION_PRAGMAS =
@@ -180,6 +182,20 @@ export async function openAuthDb(path: string): Promise<AuthDb> {
 				[...SCHEMA, `PRAGMA user_version=${AUTH_SCHEMA_VERSION}`],
 				"write",
 			);
+		} else if (current === 7) {
+			// In one transaction; a second process that lost the race finds 8.
+			try {
+				await client.batch(
+					[
+						"ALTER TABLE api_tokens ADD COLUMN project_ref TEXT",
+						`PRAGMA user_version=${AUTH_SCHEMA_VERSION}`,
+					],
+					"write",
+				);
+			} catch (e) {
+				const now = await client.execute("PRAGMA user_version");
+				if (Number(now.rows[0]?.user_version) !== AUTH_SCHEMA_VERSION) throw e;
+			}
 		} else if (current !== AUTH_SCHEMA_VERSION) {
 			throw new Error(
 				`${path} is at schema ${current}, not this build's ${AUTH_SCHEMA_VERSION}, and there is no upgrade between development versions. Fix: stop the server, delete ${path}, and run \`mfw auth reset --yes\``,

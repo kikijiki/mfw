@@ -343,7 +343,7 @@ describe("review.mergeJob: a job that moved on is a plain conflict", () => {
 				"task H-4 is claimed by run 01M891VE4BKFYWVPE6548N9MZD",
 			),
 			"CONFLICT",
-			"An agent is still working on that task, so I left it alone.",
+			"A run on that task is still open, so I left it alone.",
 		],
 		[
 			"the task has unlanded work",

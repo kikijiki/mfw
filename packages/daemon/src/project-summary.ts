@@ -103,6 +103,7 @@ export interface SummarySource {
 	registry: {
 		list(filter?: {
 			states?: string[];
+			atWork?: true;
 		}): Promise<readonly { id: string; kind: string; state: string }[]>;
 	};
 	workspace: {
@@ -131,6 +132,7 @@ export async function collectProjectSummary(
 			src.tasks.list(),
 			src.registry.list({
 				states: ["starting", "running", "ended", "finalizing", "merging"],
+				atWork: true,
 			}),
 			src.workspace.workspaces().catch(() => []),
 			src.inbox.list().catch(() => []),

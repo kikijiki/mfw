@@ -25,7 +25,10 @@
  */
 
 import { posix } from "node:path";
-import { FLEET_ENV_CEILING } from "@mfw/plugin-api/harness-registry";
+import {
+	FLEET_ENV_CEILING,
+	FLEET_RULES,
+} from "@mfw/plugin-api/harness-registry";
 import { ENV_DATA_SANDBOX_PATH } from "./dev-env-rules.ts";
 import { egressClientEnv } from "./egress-env.ts";
 import {
@@ -63,11 +66,17 @@ export const SANDBOX_PATHS = {
 	scratch: "/scratch",
 	caches: "/cache",
 	fleet: "/fleet",
+	/** A tmpfs holding a CLI's separate login dir, so a sibling lock works. */
+	fleetLogin: "/fleet-login",
 	egress: "/run/mfw/egress",
 	brain: "/run/mfw/brain",
 	runControl: "/mfw-run/control",
 	runOutbox: "/mfw-run/outbox",
 } as const;
+
+/** Where each CLI reads the policy an administrator of the machine set. */
+export const MANAGED_POLICY_DIRS: Readonly<Record<"claude" | "codex", string>> =
+	{ claude: "/etc/claude-code", codex: "/etc/codex" };
 
 /** The nix daemon's socket directory and store: fixed, root-owned, never configurable. */
 export const NIX_DAEMON_SOCKET_DIR = "/nix/var/nix/daemon-socket";
@@ -180,6 +189,14 @@ export function joinUnder(dir: string, rel: string): string | null {
 	return full !== dir && under(full, dir) ? full : null;
 }
 
+const FLEET_ROOT = "fleet config";
+const FLEET_RO = "fleet read-only";
+const FLEET_PRIVATE = "fleet private";
+const FLEET_LOGIN = "fleet login dir";
+const FLEET_LOGIN_FILE = "fleet login file";
+const FLEET_LENT_ROOT = "fleet config lent the login";
+const FLEET_POLICY = "fleet managed policy";
+
 interface SourceBind {
 	label: string;
 	source: string;
@@ -218,18 +235,44 @@ function profileSources(profile: SandboxProfile): SourceBind[] {
 		});
 	}
 	if (fs?.fleetConfig) {
-		const privateState = fs.fleetConfig.privateState;
+		const fleet = fs.fleetConfig;
 		out.push({
-			label: "fleet config",
-			source: fs.fleetConfig.source,
-			writable: !privateState && fs.fleetConfig.writable.length > 0,
+			label: fleet.lent ? FLEET_LENT_ROOT : FLEET_ROOT,
+			source: fleet.root,
+			writable: true,
 		});
-		if (privateState && fs.fleetConfig.writable.length > 0) {
+		if (fleet.policyDir) {
 			out.push({
-				label: "fleet private state",
-				source: privateState,
+				label: FLEET_POLICY,
+				source: fleet.policyDir,
+				writable: false,
+			});
+		}
+		if (fleet.loginDir) {
+			out.push({
+				label: FLEET_LOGIN,
+				source: fleet.loginDir,
 				writable: true,
 			});
+		}
+		for (const m of fleet.loginFiles ?? []) {
+			out.push({
+				label: `${FLEET_LOGIN_FILE} ${m.rel}`,
+				source: m.source,
+				writable: false,
+			});
+		}
+		for (const [label, mounts, writable] of [
+			[FLEET_RO, fleet.readOnly, false],
+			[FLEET_PRIVATE, fleet.private, true],
+		] as const) {
+			for (const m of mounts) {
+				out.push({
+					label: `${label} ${m.rel}`,
+					source: m.source,
+					writable,
+				});
+			}
 		}
 	}
 	if (fs?.devEnv?.dataDir) {
@@ -342,6 +385,119 @@ function protectedRoots(host: CompileHost, profile: SandboxProfile): string[] {
 		if (real) out.add(real);
 	}
 	return [...out];
+}
+
+/** Each fleet CLI's `forbidden` paths: the owner's own agent config. */
+function ownerAgentConfig(host: CompileHost): string[] {
+	const names = new Set(
+		[...FLEET_RULES.values()].flatMap((rule) => rule.forbidden),
+	);
+	const out = new Set<string>();
+	for (const name of names) {
+		const path = posix.join(host.home, name);
+		out.add(path);
+		const real = host.realpath(path);
+		if (real) out.add(real);
+	}
+	return [...out];
+}
+
+/**
+ * The shared agent area, `$MFW_HOME/agents`, holds what every later run starts
+ * from. A sandbox may take only, for its own CLI: its login dir, writable
+ * (`<cli>/login`), its named login files, read-only (`<cli>/login/<file>`), a
+ * config dir the login is lent into (`<cli>/checkout/<id>/root`), and template
+ * entries under their own names, read-only (`<cli>/template/<name>`). Nothing
+ * else there is ever mounted, so no run reaches `<cli>/refresh`, and nothing
+ * else there is ever writable, whatever the rest of the profile says.
+ */
+function checkFleetArea(
+	profile: SandboxProfile,
+	host: CompileHost,
+): CompileRefusal | null {
+	const areas = [
+		...new Set(
+			[host.mfwHome, host.realpath(host.mfwHome) ?? host.mfwHome].map((h) =>
+				posix.join(h, "agents"),
+			),
+		),
+	];
+	const fleet = profile.filesystem?.fleetConfig;
+	const logins = new Set<string>();
+	const templates = new Set<string>();
+	const loginFiles = new Set<string>();
+	if (fleet) {
+		const rule = FLEET_RULES.get(fleet.cli);
+		for (const area of areas) {
+			if (rule?.login.mode === "own-dir") {
+				logins.add(posix.join(area, fleet.cli, "login"));
+			}
+			for (const name of rule?.login.mode === "lent-file" ? rule.shared : []) {
+				const source = posix.join(area, fleet.cli, "login", name);
+				loginFiles.add(`${FLEET_LOGIN_FILE} ${name}\0${source}`);
+			}
+			for (const m of fleet.readOnly) {
+				// Under its own name: an entry may not borrow another's source.
+				const source = posix.join(area, fleet.cli, "template", m.rel);
+				templates.add(`${FLEET_RO} ${m.rel}\0${source}`);
+			}
+		}
+	}
+	const owner = ownerAgentConfig(host);
+	for (const s of profileSources(profile)) {
+		const mine = owner.find((p) => overlaps(s.source, p));
+		if (mine) {
+			return refuse(
+				"path_denied",
+				`${s.label} ${s.source} reaches the owner's own agent config ${mine}`,
+				"agents use only mfw's own agent config",
+			);
+		}
+		const isLogin =
+			s.label === FLEET_LOGIN || s.label.startsWith(`${FLEET_LOGIN_FILE} `);
+		if (isLogin) {
+			const allowed =
+				s.label === FLEET_LOGIN
+					? logins.has(s.source)
+					: loginFiles.has(`${s.label}\0${s.source}`);
+			if (!allowed) {
+				return refuse(
+					"path_denied",
+					`${s.label} ${s.source} is not this CLI's login in the agent area`,
+					"share only the login of the run's own CLI",
+				);
+			}
+			continue;
+		}
+		if (s.label === FLEET_LENT_ROOT) {
+			const lent =
+				fleet &&
+				FLEET_RULES.get(fleet.cli)?.login.mode === "lent-file" &&
+				areas.some((area) => {
+					const base = posix.join(area, fleet.cli, "checkout");
+					const rest = s.source.slice(base.length);
+					return (
+						s.source.startsWith(base) && /^\/[A-Za-z0-9-]+\/root$/.test(rest)
+					);
+				});
+			if (lent) continue;
+			return refuse(
+				"path_denied",
+				`${s.label} ${s.source} is not a checkout dir of this CLI`,
+				"lend a login only into its checkout area",
+			);
+		}
+		if (!areas.some((area) => overlaps(s.source, area))) continue;
+		// Only a read-only fleet mount's own label can be in the set.
+		if (!templates.has(`${s.label}\0${s.source}`)) {
+			return refuse(
+				"path_denied",
+				`${s.label} ${s.source} would expose the shared agent area ${s.writable ? "writable" : "beyond the run's template entries"}`,
+				"give the run its own config entries; the agent area is only a template",
+			);
+		}
+	}
+	return null;
 }
 
 /**
@@ -483,40 +639,6 @@ function checkSources(
 		}
 	}
 
-	const fleet = profile.filesystem?.fleetConfig;
-	if (fleet) {
-		for (const rel of fleet.tmpfs ?? []) {
-			const full = joinUnder(fleet.source, rel);
-			if (full === null || host.realpath(full) !== full) {
-				return refuse(
-					"path_not_canonical",
-					`fleet directory ${rel} is missing, leaves ${fleet.source} or is a symlink`,
-					"create it as a real directory",
-				);
-			}
-		}
-		for (const rel of fleet.writable) {
-			// The shared directory is the mount point, the private one the source.
-			for (const root of [fleet.source, fleet.privateState]) {
-				if (!root) continue;
-				const full = joinUnder(root, rel);
-				if (full === null) {
-					return refuse(
-						"path_denied",
-						`fleet directory ${rel} leaves ${root}`,
-						"name a directory inside the fleet config",
-					);
-				}
-				if (host.realpath(full) !== full) {
-					return refuse(
-						"path_not_canonical",
-						`fleet directory ${full} is missing or reached through a symlink`,
-						"create it as a real directory",
-					);
-				}
-			}
-		}
-	}
 	return null;
 }
 
@@ -617,6 +739,18 @@ function checkToolchain(
 				"remove the deny entry or the binary",
 			);
 		}
+		const mine = mounted.has(b.path)
+			? ownerAgentConfig(host).find(
+					(p) => overlaps(b.path, p) || overlaps(real, p),
+				)
+			: undefined;
+		if (mine) {
+			return refuse(
+				"path_denied",
+				`toolchain bind ${b.path} reaches the owner's own agent config ${mine}`,
+				"install the CLI outside the owner's agent config, for example with its package manager",
+			);
+		}
 		const hit = guarded.find((g) => under(g, b.path));
 		if (hit) {
 			return refuse(
@@ -684,7 +818,16 @@ function buildEnv(
 	if (fs?.fleetConfig) {
 		// The registry holds this to the ceiling for that CLI.
 		const fleetEnv = FLEET_ENV_CEILING.get(fs.fleetConfig.cli) as string;
-		env[fleetEnv] = `${SANDBOX_PATHS.fleet}/${fs.fleetConfig.cli}`;
+		const { cli, loginDir } = fs.fleetConfig;
+		env[fleetEnv] = `${SANDBOX_PATHS.fleet}/${cli}`;
+		const rule = FLEET_RULES.get(cli);
+		if (loginDir && rule?.login.mode === "own-dir") {
+			env[rule.login.env] = `${SANDBOX_PATHS.fleetLogin}/${cli}`;
+		}
+		if (rule?.stateDir) {
+			env[rule.stateDir.env] =
+				`${SANDBOX_PATHS.fleet}/${cli}/${rule.stateDir.path}`;
+		}
 	}
 	if (fs?.runDir) {
 		env.MFW_RUN_CONTROL = SANDBOX_PATHS.runControl;
@@ -743,6 +886,10 @@ function buildMounts(
 		before.push("--ro-bind", NIX_DAEMON_SOCKET_DIR, NIX_DAEMON_SOCKET_DIR);
 	}
 	if (fs?.scratch) before.push("--tmpfs", SANDBOX_PATHS.scratch);
+	if (fs?.fleetConfig?.loginDir) {
+		// Private and writable: a CLI also makes a lock beside its login dir.
+		before.push("--tmpfs", SANDBOX_PATHS.fleetLogin);
+	}
 
 	const after: string[] = [];
 	const mount = (
@@ -790,26 +937,54 @@ function buildMounts(
 		);
 	}
 	if (fs?.fleetConfig) {
-		const dest = `${SANDBOX_PATHS.fleet}/${fs.fleetConfig.cli}`;
-		mount("fleet config", "ro", fs.fleetConfig.source, dest);
-		// Sorted, so a parent is mounted before its children.
-		for (const rel of [...fs.fleetConfig.writable].sort()) {
+		const fleet = fs.fleetConfig;
+		const dest = `${SANDBOX_PATHS.fleet}/${fleet.cli}`;
+		mount(FLEET_ROOT, "rw", fleet.root, dest);
+		if (fleet.loginDir) {
 			after.push(
 				...pin(
-					`fleet directory ${rel}`,
+					FLEET_LOGIN,
 					true,
-					// checkSources refused any path that leaves the source.
-					joinUnder(
-						fs.fleetConfig.privateState ?? fs.fleetConfig.source,
-						rel,
-					) as string,
-					joinUnder(dest, rel) as string,
+					fleet.loginDir,
+					`${SANDBOX_PATHS.fleetLogin}/${fleet.cli}`,
 				),
 			);
 		}
-		for (const rel of [...(fs.fleetConfig.tmpfs ?? [])].sort()) {
-			after.push("--tmpfs", joinUnder(dest, rel) as string);
+		const nested = [
+			...(fleet.loginFiles ?? []).map((m) => ({
+				...m,
+				kind: "file" as const,
+				label: FLEET_LOGIN_FILE,
+				rw: false,
+			})),
+			...fleet.readOnly.map((m) => ({ ...m, label: FLEET_RO, rw: false })),
+			...fleet.private.map((m) => ({ ...m, label: FLEET_PRIVATE, rw: true })),
+		];
+		// Sorted by path, so a parent is mounted before anything inside it. The
+		// host made every mount point already. Each is local to this namespace,
+		// so the run cannot remove or rename any of them.
+		nested.sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
+		for (const m of nested) {
+			const pinned = pin(
+				`${m.label} ${m.rel}`,
+				m.rw,
+				m.source,
+				// The schema refused any path that leaves the config dir.
+				joinUnder(dest, m.rel) as string,
+			);
+			if (m.kind === "file") {
+				(pinnedBinds.at(-1) as PinnedBind).file = true;
+			}
+			after.push(...pinned);
 		}
+	}
+	if (fs?.fleetConfig?.policyDir) {
+		mount(
+			FLEET_POLICY,
+			"ro",
+			fs.fleetConfig.policyDir,
+			MANAGED_POLICY_DIRS[fs.fleetConfig.cli],
+		);
 	}
 	if (fs?.devEnv?.dataDir) {
 		mount("env data", "ro", fs.devEnv.dataDir, ENV_DATA_SANDBOX_PATH);
@@ -868,6 +1043,7 @@ export function compileBwrap(
 		checkDevEnv(profile, host) ??
 		checkSources(profile, host, deny) ??
 		checkRunDir(profile, host) ??
+		checkFleetArea(profile, host) ??
 		checkToolchain(profile, host, deny);
 	if (refusal) return refusal;
 

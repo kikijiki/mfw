@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { openProjectDb, type ProjectDbHandle } from "@mfw/db/client";
 import { EventBus } from "@mfw/db/eventlog";
 import { engineKv, events as eventsTable } from "@mfw/db/schema";
@@ -87,13 +87,15 @@ async function fixture(mergeChecks?: VerificationPlan | null): Promise<F> {
 async function mergeDone(f: F, taskId: string): Promise<void> {
 	const saved = await f.tasks.savedProjectChecks();
 	const task = await f.tasks.get(taskId);
+	const ran = checksOf(
+		(await f.tasks.savedChecks(task?.verification ?? null)).plan,
+	);
 	await recordLandedChecks(f.handle, {
 		taskId,
 		sha: (await git(["rev-parse", "HEAD"], f.root)).stdout.trim(),
-		checks: checksOf(
-			(await f.tasks.savedChecks(task?.verification ?? null)).plan,
-		),
+		checks: ran,
 		project: checksOf(saved.mergeChecks),
+		held: ran,
 	});
 	const run = await f.registry.create({
 		kind: "task",
@@ -289,9 +291,9 @@ describe("regression sweep: the red-main safety net", () => {
 	}, 30_000);
 
 	// A task latched into `sweep_regressions` used to clear only when its check
-	// passed again, so a check that can never pass in the sweep kept main red even
-	// after later sweeps classified it as not a regression.
-	test("a stale regression clears once a later sweep independently diagnoses the same failure as not a regression", async () => {
+	// passed again. A check that can never pass in the sweep is the owner's to
+	// stop requiring: a later opinion about the same failure is not a pass.
+	test("a later sweep's opinion that the same failure is no regression does not clear it: seeing it pass does", async () => {
 		const f = await fixture();
 		const t = await f.tasks.create({
 			title: "looks broken, isn't",
@@ -332,9 +334,15 @@ describe("regression sweep: the red-main safety net", () => {
 		expect(first.mainRed).toBe(true);
 
 		const second = await maint.regressionSweep();
-		expect(second.broken).toEqual([]);
-		expect(second.infra).toEqual([t.id]);
-		expect(second.mainRed).toBe(false);
+		expect(second.broken).toEqual([t.id]);
+		expect(second.mainRed).toBe(true);
+		expect(await maint.isMainRed()).toBe(true);
+		// Nothing more is asked about a check that is red already.
+		expect(call).toBe(1);
+		await writeFile(join(f.root, "feature.txt"), "x\n");
+		await git(["add", "-A"], f.root);
+		await git(["commit", "-q", "-m", "mend it"], f.root);
+		expect((await maint.regressionSweep()).mainRed).toBe(false);
 		expect(await maint.isMainRed()).toBe(false);
 		await f.cleanup();
 	}, 30_000);
@@ -719,7 +727,7 @@ describe("regression sweep: the red-main safety net", () => {
 			handle: f.handle,
 			bus: f.bus,
 			log: silentLogger(),
-			project: "demo",
+			projectKey: "demo",
 			tasks: f.tasks,
 			registry: f.registry,
 		});
@@ -1227,6 +1235,27 @@ describe("gc", () => {
 			await Bun.file(join(f.registry.runDir(old.id), "events.jsonl")).exists(),
 		).toBe(false);
 		expect((await f.registry.get(fresh.id))?.transcriptSummary).toBeNull();
+		await f.cleanup();
+	});
+
+	// A run's folder is named by its id, which comes from the database file.
+	test("a row whose id is not a run's deletes no folder", async () => {
+		const f = await fixture();
+		const old = await finishedRun(f, "old", 40);
+		const runsDir = dirname(f.registry.runDir(old.id));
+		// Everything beside the runs directory is what `..` would take.
+		const beside = join(runsDir, "..", "keep-me");
+		await writeFile(beside, "the owner's\n");
+		// An edit by hand to the file, which no constraint of ours was asked about.
+		await f.handle.client.execute("PRAGMA foreign_keys = OFF");
+		await f.handle.client.execute({
+			sql: "UPDATE runs SET id = '..', transcript_summary = '{}' WHERE id = ?",
+			args: [old.id],
+		});
+		await f.handle.client.execute("PRAGMA foreign_keys = ON");
+		const res = await f.maint.gc({ keepRuns: 0 });
+		expect(res.runDirsPruned).toBe(0);
+		expect(await Bun.file(beside).exists()).toBe(true);
 		await f.cleanup();
 	});
 

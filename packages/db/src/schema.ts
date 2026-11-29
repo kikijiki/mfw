@@ -115,6 +115,8 @@ export type TargetLifecycleState =
 	| "collecting"
 	| "disposing"
 	| "cleanup_pending"
+	/** Stopped being tracked: the machine could not be reached, and nobody has said it is gone. */
+	| "unconfirmed"
 	| "absent"
 	| "failed";
 
@@ -403,7 +405,10 @@ export const runSteps = sqliteTable(
 			.references(() => runs.id, { onDelete: "cascade" }),
 		step: text("step").notNull(),
 		seq: integer("seq").notNull(), // execution order within the run
-		status: text("status").$type<"running" | "done" | "failed">().notNull(),
+		/** `waiting`: not started, and `result` says what for. */
+		status: text("status")
+			.$type<"running" | "done" | "failed" | "waiting">()
+			.notNull(),
 		result: text("result", { mode: "json" }).$type<unknown>(),
 		error: text("error"),
 		startedAt: integer("started_at", { mode: "timestamp_ms" }).notNull(),

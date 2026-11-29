@@ -5,6 +5,7 @@ import {
 } from "@mfw/plugin-api/harness-registry";
 import type { StoredProjectConfig } from "../config.ts";
 import { HARNESS_EGRESS } from "../containment/egress-allowlists.ts";
+import { claudePinVersion } from "../containment/fleet-pin.ts";
 import {
 	BWRAP_BIND_FD_MIN_VERSION,
 	bwrapSupportsBindFd,
@@ -461,6 +462,51 @@ async function harnessChecks(
 	);
 }
 
+/** The agents' own login and config. Only a block is more than a warning. */
+async function fleetChecks(p: DoctorProbes): Promise<DoctorCheck[]> {
+	const facts = (await p.fleet?.()) ?? [];
+	return Promise.all(
+		facts.map((f) =>
+			guarded(`agents.${f.cli}`, "auth", () => {
+				if (f.blocked) {
+					return problem(
+						"warn",
+						f.blocked,
+						`stop every ${f.cli} agent, remove those entries, check the login, then run \`mfw agents clear ${f.cli}\``,
+					);
+				}
+				if ("detail" in f.login) {
+					return problem("warn", f.login.detail, f.login.fix);
+				}
+				const age = f.claudeVersion
+					? claudePinVersion(f.claudeVersion.version)
+					: null;
+				if (age && age.state !== "ok") {
+					return problem("warn", age.words, age.fix as string);
+				}
+				if (f.unknown.length > 0) {
+					return problem(
+						"warn",
+						`${f.cli} wrote paths its agent layout does not know: ${f.unknown.map((n) => JSON.stringify(n)).join(", ")}. They are discarded and reach no other run`,
+						`update mfw, or run \`mfw agents refresh ${f.cli}\` to clear this report`,
+					);
+				}
+				if (f.unpinned) {
+					return problem(
+						"warn",
+						`no account is pinned for ${f.cli}: a run can replace the login with another account's, and later runs would load that account's managed config`,
+						`run \`mfw agents pin ${f.cli} <workspace id>\`, or give ${f.cli} agents an API key`,
+					);
+				}
+				const lent = "inUse" in f.login ? f.login.inUse : undefined;
+				return ok(
+					`${f.cli} agents are logged in${lent ? ` (the login is taken now: ${lent})` : ""}`,
+				);
+			}),
+		),
+	);
+}
+
 // ----------------------------------------------------------------- egress
 
 function allowlistCheck(): Outcome {
@@ -811,5 +857,12 @@ export async function runDoctor(
 			projectChecks(p, entry, opts.omitFileNames === true),
 		),
 	);
-	return buildReport([...fixed, ...harness, egress, ...perProject.flat()]);
+	const agents = await fleetChecks(p);
+	return buildReport([
+		...fixed,
+		...harness,
+		...agents,
+		egress,
+		...perProject.flat(),
+	]);
 }

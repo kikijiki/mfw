@@ -46,6 +46,8 @@ export interface AgentReviewOpts {
 	subject: AgentReviewSubject;
 	harness: "claude-cli" | "codex-cli";
 	bin?: string;
+	/** The name the Codex login was claimed under for this review. */
+	reviewerRunId?: string;
 	/** What the reviewer role needs from the host. */
 	host?: { mfwHome: string; stateDir: string };
 	/** Test seam: the sandboxed launch. There is no unsandboxed path. */
@@ -124,6 +126,7 @@ export class AgentReviewInference implements InferenceClient {
 			const treeBefore = await treeState(clone.tree);
 			const result = await (this.opts.launch ?? runOneShotAgent)({
 				role: "reviewer",
+				...(this.opts.reviewerRunId ? { runId: this.opts.reviewerRunId } : {}),
 				cli: this.opts.harness === "codex-cli" ? "codex" : "claude",
 				tree: clone.tree,
 				projectRoot: subject.projectRoot,

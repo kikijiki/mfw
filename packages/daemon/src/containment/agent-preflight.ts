@@ -23,11 +23,16 @@ import {
 	agentToolCandidates,
 	buildRunProfile,
 	declaredAgentBinaries,
-	ensureFleetPrivateState,
 } from "./agent-profile.ts";
 import type { CompileHost } from "./compile-bwrap.ts";
 import type { DevEnvResolution } from "./dev-env-resolve.ts";
 import { EVALUATED_ENV_PATHS } from "./dev-env-sources.ts";
+import {
+	fleetLoginDir,
+	fleetRunState,
+	prepareFleetLaunch,
+} from "./fleet-config.ts";
+import { writeAccountPin } from "./fleet-pin.ts";
 import { attestSandbox } from "./probe-run.ts";
 import { ensureRunDirLayout } from "./run-dir.ts";
 
@@ -125,9 +130,20 @@ async function probeLayout(
 		const stateDir = join(project, ".mfw");
 		const runDir = join(stateDir, "runs/preflight");
 		ensureRunDirLayout(runDir);
-		const fleet = join(base, "agents/claude");
-		mkdirSync(fleet, { recursive: true, mode: 0o700 });
-		ensureFleetPrivateState(join(clone, "tree"), "claude", fleet);
+		// A made-up login, so the probe also proves the login dir mount.
+		const login = fleetLoginDir(base, "claude");
+		mkdirSync(login, { recursive: true, mode: 0o700 });
+		writeFileSync(join(login, ".credentials.json"), "preflight\n", {
+			mode: 0o600,
+		});
+		// And its account pin, which a claude login is refused without.
+		writeAccountPin(base, "claude", "00000000-0000-0000-0000-000000000000");
+		const fleet = await prepareFleetLaunch({
+			mfwHome: base,
+			cli: "claude",
+			runState: fleetRunState(join(clone, "tree"), "claude", "preflight"),
+			apiKeyAuth: false,
+		});
 		const required = ["bun", "git"];
 		let host: CompileHost;
 		try {
@@ -150,8 +166,7 @@ async function probeLayout(
 			role: "task",
 			tree: join(clone, "tree"),
 			runDir,
-			cli: "claude",
-			fleetDir: fleet,
+			fleet: fleet.mounts,
 			binaries,
 			env: {},
 		});
@@ -161,7 +176,8 @@ async function probeLayout(
 				db: handle.db,
 				runId: "preflight",
 				profile,
-				host: { ...host, mfwHome: realHome },
+				// The fixture's own agent area; the real home stays protected below.
+				host: { ...host, mfwHome: base },
 				targets: {
 					home: host.home,
 					mfwHome: realHome,

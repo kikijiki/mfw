@@ -1,3 +1,4 @@
+import { runPhase } from "@mfw/daemon/lead/run-phase";
 import type { DeskPlan, PlanNode } from "@mfw/daemon/lead/types";
 import {
 	keepPreviousData,
@@ -18,7 +19,7 @@ import { taskIdOf } from "../../lib/nodeRef";
 import { useTRPC } from "../../lib/trpc";
 import { useDeskBeats } from "../beats/useDeskBeats";
 import { glanceInput } from "../lead/glanceInput";
-import { isResizing, onResizeEnd } from "../shell/resizing";
+import { holdWhileResizing } from "../shell/resizing";
 import { ScreenHeadSlot } from "../shell/ScreenHead";
 import { linkTo } from "../shell/scaffold-links";
 import type { Screen } from "../shell/screen";
@@ -114,22 +115,20 @@ function useBox(
 	useEffect(() => {
 		const el = ref.current;
 		if (!el) return;
-		const read = () => {
-			if (isResizing()) return;
+		const read = () =>
 			setBox((b) =>
 				b && b.w === el.clientWidth && b.h === el.clientHeight
 					? b
 					: { w: el.clientWidth, h: el.clientHeight },
 			);
-		};
-		read();
-		const settled = onResizeEnd(read);
-		if (typeof ResizeObserver === "undefined") return settled;
-		const ro = new ResizeObserver(read);
+		const hold = holdWhileResizing(read);
+		hold.measure();
+		if (typeof ResizeObserver === "undefined") return hold.stop;
+		const ro = new ResizeObserver(hold.measure);
 		ro.observe(el);
 		return () => {
 			ro.disconnect();
-			settled();
+			hold.stop();
 		};
 	}, [ref]);
 	return box;
@@ -490,12 +489,14 @@ export function PlanScreen({
 	}, [focus, drawnIds, planQuery.isPlaceholderData]);
 
 	// --- the agents at work ---
-	const runs: RunLite[] = useMemo(
+	const openRuns: RunLite[] = useMemo(
 		() =>
 			(active.data ?? [])
 				.filter((r) => r.project === project && r.kind !== "brain")
 				.map((r) => ({
 					runId: r.runId,
+					state: r.state,
+					reviewWaitsOn: r.reviewWaitsOn,
 					taskId: r.taskId,
 					taskTitle: r.taskTitle,
 					label: r.label ?? "",
@@ -507,6 +508,12 @@ export function PlanScreen({
 				.sort((a, b) => a.startedAt - b.startedAt),
 		[active.data, project],
 	);
+	// Only a running run has an agent at work; the rest are listed as what they are.
+	const [runs, others] = useMemo(() => {
+		const atWork = (r: RunLite) =>
+			runPhase({ state: r.state, waits: r.reviewWaitsOn }) === "working";
+		return [openRuns.filter(atWork), openRuns.filter((r) => !atWork(r))];
+	}, [openRuns]);
 	const needNames = runs.length >= 4;
 	const epicsQuery = useQuery({
 		...trpc.lead.plan.queryOptions(
@@ -706,6 +713,7 @@ export function PlanScreen({
 			<NowRow
 				project={project}
 				runs={runs}
+				others={others}
 				groups={groups}
 				waiting={waiting}
 				engine={engine}

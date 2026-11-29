@@ -218,16 +218,32 @@ cat "${MFW_HOME:-$HOME/.local/share/mfw}/setup-token"
 Enter it and choose a password of at least 12 characters. See
 [Signing in](#signing-in) for recovery.
 
-**3. Log your agent CLI in to its fleet directory.** Sandboxed agents use a
-dedicated login under `$MFW_HOME/agents/`, never your personal one. mfw never reads
-or copies it. Use the vendor's own login:
+**3. Sign mfw's agents in.** Agents never use your own `~/.claude` or
+`~/.codex`. They have a login of their own under `$MFW_HOME/agents/`, which you
+make once. mfw checks that it exists and never opens it.
 
 ```sh
-export MFW_HOME="${MFW_HOME:-$HOME/.local/share/mfw}"
-mkdir -p -m 700 "$MFW_HOME/agents/claude" "$MFW_HOME/agents/codex"
-CLAUDE_CONFIG_DIR="$MFW_HOME/agents/claude" claude   # then sign in
-CODEX_HOME="$MFW_HOME/agents/codex" codex login
+mfw agents login claude     # opens claude: type /login, then /exit
+mfw agents login codex      # runs codex login
+mfw agents status
 ```
+
+Claude agents are pinned to the organisation you signed in with: Claude is told
+to start on no other login. For Codex on a ChatGPT login,
+`mfw agents pin codex <workspace id>` asks the same of Codex. Neither pin has
+been seen to work with a real CLI, and what they leave open is in
+[docs/agent-config.md](docs/agent-config.md#a-swapped-login). One Codex agent on
+a ChatGPT login runs at a time; with an API key there is no such limit, and no
+login a run could swap.
+
+If an earlier mfw already holds a login, move it instead of signing in again:
+
+```sh
+mfw agents migrate
+```
+
+What a run can read, write and leave behind is in
+[docs/agent-config.md](docs/agent-config.md).
 
 **4. Add a project.** Add it in the UI. The defaults run each task in a private
 clone inside the sandbox; there is nothing to switch on. A project with a dev
@@ -533,6 +549,17 @@ The full local gate (CI runs a subset, see `.github/workflows/ci-check.yml`):
 MFW_REQUIRE_LIVE_SANDBOX=1 MFW_REQUIRE_LIVE_NIX=1 MFW_REQUIRE_COMPILED=1 bun run test
 MFW_SMOKE_CHROME=1 bun run smoke:auth
 ```
+
+Changes to the desk's shell are also checked in headless Chrome with real input,
+against the built app (`cd apps/start && MFW_BASE_PATH=/ bun run build`):
+
+| Command | Checks |
+| --- | --- |
+| `bun run check:splitter` | the divider between the conversation and the screen: dragging, keys, reload, leaning in, window resizes (also under a held drag), the reading position, motion, touch |
+| `bun run check:shell` | the desk strip with 3, 7 and 20 desks, the task sheet across the phone's width, an address with no desk, the first paint with a saved layout, the spending block |
+
+Each takes `--chrome PATH` and `--only name,...`. The drag's performance budgets
+are in the desk screenshot suite (`tools/screenshots/README.md`).
 
 Without `MFW_REQUIRE_LIVE_NIX=1`, a missing direnv, mise or devenv skips only the
 cases that need it (`[dev-env-apply-live mise] skipped: mise is not on PATH: ...`).

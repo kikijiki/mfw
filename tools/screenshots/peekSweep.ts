@@ -1,8 +1,9 @@
 /**
  * Every card's peek, opened in the real app, at several window sizes, with the
  * card near the top, the middle and the bottom of what scrolls it. A peek must
- * be wholly inside the window, inside the plan's pane from side to side, and
- * every one of its links and buttons must be what a click at its centre hits.
+ * be wholly inside the window, inside the plan's pane from side to side, not
+ * below the lead's screen, and every one of its links and buttons must be what
+ * a click at its centre hits.
  */
 
 import type { Browser } from "./browser.ts";
@@ -12,6 +13,7 @@ export type Size = readonly [number, number];
 /** The sizes asked for: every width and every short height of a laptop. */
 const WIDTHS = [1280, 1366, 1536, 1440, 1920] as const;
 const HEIGHTS = [657, 720, 730, 768, 800] as const;
+// 1280x800 is where a peek once reached 3px under the screen: it is in the normal run too.
 
 /** `MFW_SHOTS_PEEK_FULL=1` sweeps every pair (25 sizes); a normal run takes each width and each height once. */
 export function desktopSizes(): Size[] {
@@ -19,6 +21,7 @@ export function desktopSizes(): Size[] {
 		return WIDTHS.flatMap((w) => HEIGHTS.map((h): Size => [w, h]));
 	return [
 		[1366, 657],
+		[1280, 800],
 		[1280, 720],
 		[1536, 730],
 		[1440, 768],
@@ -87,6 +90,8 @@ export function sweepHere(b: Browser, cards: string): Promise<SweepResult> {
 				over('right of the window', at.right - W);
 				over('left of the pane', pane.left - at.left);
 				over('right of the pane', at.right - pane.right);
+				// at the bottom: inside the lead's screen, not only the window
+				over('below the screen', at.bottom - document.querySelector('.dk-screen').getBoundingClientRect().bottom);
 				for (const c of peek.querySelectorAll('a, button')) {
 					const r = c.getBoundingClientRect();
 					const label = JSON.stringify((c.textContent || '').trim());

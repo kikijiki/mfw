@@ -8,7 +8,10 @@ import {
 	type TaskBaseline,
 	vouched,
 } from "./checks-baseline.ts";
-import type { VerificationPlan } from "./tasks/types.ts";
+import {
+	type VerificationPlan,
+	VerificationPlanSchema,
+} from "./tasks/types.ts";
 
 /**
  * What the next task of a recurring definition (`lifetime`, or a trigger's
@@ -62,6 +65,57 @@ export async function noteLandedDefinitions(
 		return;
 	await put(handle, LANDED_KEY, { at });
 }
+
+// ---------- what the next task carries ----------
+
+export type DefinitionKind = "lifetime" | "trigger";
+
+const PREFIX = "recurring:";
+
+/** How a definition is named beside the tasks that carry a check. A lifetime
+ *  definition and a trigger may have the same id, and are two places. */
+export const recurringId = (kind: DefinitionKind, defId: string): string =>
+	`${PREFIX}${kind}:${defId}`;
+
+export const isDefinition = (id: string): boolean => id.startsWith(PREFIX);
+
+/** A definition mfw makes tasks from, or could. */
+export interface RecurringDefinition {
+	kind: DefinitionKind;
+	id: string;
+	title: string;
+	/** As its file has it: not yet read as a check plan. */
+	verification: unknown;
+	/** Whether mfw makes tasks from it now: a trigger only while it is armed. */
+	live: boolean;
+	/** Its file cannot be read, so what it lists cannot be told. */
+	unreadable?: boolean;
+}
+
+/** A definition whose file the loader refused: named by its id, else by its
+ *  file. */
+export const unreadDefinition = (
+	kind: DefinitionKind,
+	file: { id: string | null; file: string },
+): RecurringDefinition => {
+	const id = file.id ?? file.file.replace(/\.md$/, "");
+	return {
+		kind,
+		id,
+		title: id,
+		verification: null,
+		live: false,
+		unreadable: true,
+	};
+};
+
+/** The checks its file lists, as a task made from it would take them. */
+export const listedPlan = (verification: unknown): VerificationPlan | null => {
+	const read = VerificationPlanSchema.nullable().safeParse(
+		verification ?? null,
+	);
+	return read.success ? read.data : null;
+};
 
 /** The previous task as a source of the next one's checks. */
 export async function recurringSource(

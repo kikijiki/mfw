@@ -38,8 +38,11 @@ const base = () => ({
 	},
 	fleet: {
 		env: "CODEX_HOME",
-		writable: ["sessions/", "cache/"],
-		readOnly: ["config.toml", "skills/"],
+		shared: [{ path: "auth.json", required: true }],
+		readOnly: [
+			{ path: "config.toml", kind: "file" },
+			{ path: "skills", kind: "dir" },
+		],
 	},
 	egress: [{ host: "chatgpt.com", port: 443, purpose: "inference" }],
 	env: {},
@@ -161,7 +164,7 @@ describe("harness manifest", () => {
 		});
 		const kinds = harnessWidenings(m).map((w) => w.kind);
 		expect(kinds).toContain("egress");
-		expect(kinds).toContain("fleet-writable");
+		expect(kinds).toContain("fleet-shared");
 		expect(kinds).toContain("fleet-readonly");
 		expect(kinds).toContain("env");
 		expect(kinds).toContain("inner-sandbox");

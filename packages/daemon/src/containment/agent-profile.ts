@@ -7,11 +7,11 @@
  * Egress exists only when the caller hands in a proxy socket directory.
  */
 
-import { lstatSync, mkdirSync } from "node:fs";
+import { lstatSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { UNATTESTED_CONFIG_MARKER } from "@mfw/plugin-api/harness";
 import { findAutonomyFlags } from "@mfw/plugin-api/harness-autonomy";
 import { builtinHarnessRegistry } from "@mfw/plugin-api/harness-registry";
+import type { FleetCli, FleetMounts } from "./fleet-config.ts";
 import type { PinnedBind } from "./pinned-binds.ts";
 import {
 	type DevEnvGrant,
@@ -19,30 +19,7 @@ import {
 	type SandboxProfile,
 } from "./profile.ts";
 
-/** Printed wherever the temporary fleet allowlist below is in force. */
-export { UNATTESTED_CONFIG_MARKER };
-
-/** The fleet dirs the sandbox profile knows (`profile.ts` holds the same closed list). */
-export type FleetCli = "claude" | "codex";
-
-const fleetWritable = (cli: FleetCli): readonly string[] =>
-	builtinHarnessRegistry().byFleetCli(cli).fleet.writable;
-
-/**
- * TEMPORARY, until P4 supplies the versioned per-CLI allowlist: the manifests
- * carry the provisional directories, marked `unattested-config`.
- *
- * Each run mounts a private, empty copy of these directories over the shared
- * ones (see {@link fleetPrivateState}): a CLI loads instructions and scripts
- * from them, so what one run writes must never reach another. Task and repair
- * runs start fresh sessions, so nothing is imported.
- */
-export const TEMPORARY_FLEET_WRITABLE: Readonly<
-	Record<FleetCli, readonly string[]>
-> = {
-	claude: fleetWritable("claude"),
-	codex: fleetWritable("codex"),
-};
+export type { FleetCli };
 
 /**
  * Ordinary tools an agent's shell commands expect. PATH is built only from
@@ -180,32 +157,12 @@ export function cloneLayout(tree: string): CloneLayout {
 	return { root, tree, gitDir };
 }
 
-/** This run's private fleet state: beside its clone, never bound as a whole. */
-export function fleetPrivateState(tree: string, cli: FleetCli): string {
-	return join(dirname(tree), "fleet-state", cli);
-}
-
-/** Create the private directories, and the mount points they need. */
-export function ensureFleetPrivateState(
-	tree: string,
-	cli: FleetCli,
-	fleetDir: string,
-	state: string = fleetPrivateState(tree, cli),
-): void {
-	for (const rel of TEMPORARY_FLEET_WRITABLE[cli]) {
-		mkdirSync(join(state, rel), { recursive: true, mode: 0o700 });
-		if (isRealDir(fleetDir)) {
-			mkdirSync(join(fleetDir, rel), { recursive: true, mode: 0o700 });
-		}
-	}
-}
-
 export interface RunProfileInput {
 	role: "task" | "repair";
 	tree: string;
 	runDir: string;
-	cli: FleetCli;
-	fleetDir: string;
+	/** This launch's agent config mounts (`prepareFleetLaunch`). */
+	fleet?: FleetMounts;
 	/** Everything the sandbox must be able to execute, including `bun` for the probe. */
 	binaries: readonly string[];
 	env: Record<string, string>;
@@ -229,16 +186,9 @@ export function buildRunProfile(input: RunProfileInput): SandboxProfile {
 			runDir: { source: input.runDir, outbox: "rw" },
 			scratch: "tmpfs",
 			toolchain: { binaries: [...new Set(input.binaries)] },
-			...(input.snapshotOnly
-				? {}
-				: {
-						fleetConfig: {
-							cli: input.cli,
-							source: input.fleetDir,
-							writable: [...TEMPORARY_FLEET_WRITABLE[input.cli]],
-							privateState: fleetPrivateState(clone.tree, input.cli),
-						},
-					}),
+			...(input.fleet && !input.snapshotOnly
+				? { fleetConfig: input.fleet }
+				: {}),
 			...(input.deny?.length ? { deny: [...input.deny] } : {}),
 			...(input.devEnv ? { devEnv: input.devEnv } : {}),
 		},

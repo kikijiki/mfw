@@ -63,6 +63,7 @@ async function fixture() {
 				name: "ci",
 				scopes,
 				project: null,
+				projectRef: null,
 			} satisfies TokenPrincipal,
 		});
 	const owner = factory({

@@ -196,6 +196,7 @@ describe("the agents at work", () => {
 		taskTitle: `Title ${task}`,
 		label: "Claude",
 		model: "claude-opus",
+		state: "running",
 		activity: "working",
 		startedAt: 1000,
 		liveCostUsd: null,
@@ -248,6 +249,8 @@ describe("the account of the plan", () => {
 		const c = countNodes(nineCards().nodes);
 		expect(c).toEqual({
 			working: 2,
+			reviewWaits: 0,
+			unfinished: 0,
 			needsYou: 1,
 			idle: 1,
 			failed: 1,

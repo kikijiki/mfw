@@ -61,6 +61,28 @@ const spend = (over: Partial<InboxItem> = {}) =>
 		},
 	);
 
+/** A held call that would put two commands on a task. */
+const reuse = () =>
+	note(
+		"brain_decision",
+		{ answer: { mode: "approve", requestId: "act2" }, requestId: "act2" },
+		{
+			kind: "held",
+			call: {
+				flavour: "tool",
+				tool: "create_tasks",
+				args: { tasks: [{ title: "one" }], rationale: "To test it" },
+				effects: {
+					rights: { actionClass: "verification_change", cause: "taint" },
+					commands: [
+						{ run: "grep -q TODO src", exit: 1 },
+						{ run: "test -d src", exit: 0 },
+					],
+				},
+			},
+		},
+	);
+
 const OK = { ok: true, why: null };
 const noop = async () => undefined;
 
@@ -104,6 +126,76 @@ describe("DeskNote: calm", () => {
 		]);
 		expect(html).not.toContain("dk-note");
 		expect(html).not.toContain("more can wait");
+	});
+});
+
+/** The buttons under the note that open the sheet, by their words. */
+const openers = (html: string) =>
+	[...html.matchAll(/<button[^>]*class="dk-lead__held"[^>]*>([^<]*)</g)].map(
+		(m) => m[1],
+	);
+
+describe("DeskNote: every note can be opened", () => {
+	const reading = (n: number) =>
+		Array.from({ length: n }, () =>
+			note("dependency_change", { severity: "info", attention: "know" }),
+		);
+
+	test("notes only to read, with nothing else waiting, have a way in", () => {
+		expect(openers(view(reading(1)))).toEqual([
+			"I have one note for you to read. Show it",
+		]);
+		expect(openers(view(reading(3)))).toEqual([
+			"I have 3 notes for you to read. Show them",
+		]);
+	});
+
+	test("beside the one note on the desk too, when nothing else opens the sheet", () => {
+		expect(openers(view([spend(), ...reading(2)]))).toEqual([
+			"I have 2 notes for you to read. Show them",
+		]);
+	});
+
+	test("one other way in is enough: the sheet it opens lists the ones to read", () => {
+		expect(openers(view([spend(), spend(), ...reading(2)]))).toEqual([
+			"One more can wait.",
+		]);
+	});
+
+	test("every kind of note that is only to read can be opened", () => {
+		for (const [kind, attention] of Object.entries(ATTENTION_BY_KIND)) {
+			if (attention === "ambient") continue;
+			// A kind is read-only by nature, or because mfw handles it by itself.
+			const item = note(kind as InboxKind, {
+				severity: "info",
+				attention: "know",
+			});
+			// A long wait for the Codex login is itself on the desk when nothing
+			// needs you: it is read with no click, so it has nothing to open.
+			if (kind === "login_wait") {
+				const shown = view([item]);
+				expect(shown, kind).toContain("dk-note");
+				expect(openers(shown), kind).toEqual([]);
+				continue;
+			}
+			expect(openers(view([item])), kind).toHaveLength(1);
+		}
+	});
+
+	test("beside a long wait shown on the desk, the others to read still have a way in", () => {
+		const wait = note("login_wait", { severity: "info", attention: "know" });
+		expect(openers(view([wait, ...reading(2)]))).toEqual([
+			"I have 2 notes for you to read. Show them",
+		]);
+	});
+
+	test("another desk's notes to read are that desk's to offer", () => {
+		const elsewhere = note("failed_run", {
+			project: "orders",
+			severity: "info",
+			attention: "know",
+		});
+		expect(openers(view([elsewhere]))).toEqual([]);
 	});
 });
 
@@ -235,6 +327,27 @@ describe("DeskNote: many notes folded", () => {
 			"harbor",
 			"orders",
 		]);
+	});
+
+	test("a desk's long name is capped everywhere the sheet gives it: its heading, a link's label, the set-aside row", () => {
+		// 600 characters, as an older version could store; no separator, so no short form is derived
+		const far = `farm${"abcdefghij".repeat(60)}`;
+		const aside = `acre${"klmnopqrst".repeat(60)}`;
+		const html = view(
+			[
+				spend(),
+				spend({ project: far }),
+				spend({ project: aside, deferred: true, attention: "know" }),
+			],
+			{ sheetOpen: true, names: ["harbor", far, aside] },
+		);
+		const words = html.replace(/\shref="[^"]*"/g, "");
+		// the longest stretch of either name drawn anywhere but an address
+		const runs = [...words.matchAll(/[a-t]{20,}/g)].map((m) => m[0].length);
+		expect(runs.length).toBeGreaterThanOrEqual(3);
+		expect(Math.max(...runs)).toBeLessThanOrEqual(40);
+		expect(words).toMatch(/<h3 class="dk-nsheet__desk">[^<]{1,40}<\/h3>/);
+		expect(words).toMatch(/aria-label="Open on “[^":”]{1,40}”: /);
 	});
 
 	test("a note that asks for an answer can be set aside, and the sheet says it was", () => {
@@ -408,6 +521,19 @@ describe("DeskNote: offline and stale", () => {
 		const items = [spend()];
 		const html = view(items, { busy: new Set([items[0]?.id ?? ""]) });
 		expect(html).toMatch(/<button[^>]*aria-busy="true"[^>]*>Yes, go ahead/);
+	});
+});
+
+describe("DeskNote: the commands a yes lets the lead use again", () => {
+	test("each is shown with the exit code it must give, outside its frame", () => {
+		const html = view([reuse()], { defaultExpanded: true });
+		const shown = html
+			.replace(/<bdi[\s\S]*?<\/bdi>/g, "")
+			.replaceAll("<!-- -->", "");
+		for (const code of [1, 0])
+			expect(shown).toContain(`It must exit with code ${code}.`);
+		expect(shown.indexOf("code 1.")).toBeLessThan(shown.indexOf("code 0."));
+		expect(html).toContain("grep -q TODO src");
 	});
 });
 

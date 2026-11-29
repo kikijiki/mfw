@@ -6,6 +6,13 @@
 
 import { mkdirSync } from "node:fs";
 import type { Browser } from "./browser.ts";
+import type { ChromeBrowser } from "./chrome.ts";
+import {
+	COUNT_COMMITS,
+	dragCost,
+	MAX_COMMITS,
+	MAX_STYLE_MS,
+} from "./dragPerf.ts";
 import {
 	DESKTOP_CARDS,
 	desktopSizes,
@@ -224,6 +231,29 @@ function cutRows(b: Browser): Promise<{ checked: number; cut: string[] }> {
 export function planActions(): Record<string, Action> {
 	return {
 		planSettle: ready,
+		// Ten agents working: a two-second drag of the divider over its whole range stays within the commit and style budgets (dragPerf.ts).
+		async planDragPerf(b) {
+			const chrome = b as unknown as ChromeBrowser;
+			if (typeof chrome.metrics !== "function")
+				return { skip: "the renderer's totals need headless Chrome" };
+			await chrome.addPreload(COUNT_COMMITS);
+			await chrome.goto(await b.eval<string>("location.href"));
+			const r = await ready(b);
+			if (r) return r;
+			await chrome.motion(true);
+			await b.settle(1_500, 12_000);
+			const cost = await dragCost(chrome);
+			console.log(
+				`  drag: ${cost.moves} moves over ${Math.round(cost.ms)}ms: ${cost.commits} React commits, style recalculation ${cost.styleMs.toFixed(0)}ms, layout ${cost.layoutMs.toFixed(0)}ms, tab counts ${cost.tabCounts.join(",")}`,
+			);
+			if (cost.tabCounts.length < 2)
+				throw new Error("drag perf: the tab row never changed what it showed");
+			if (cost.commits >= MAX_COMMITS || cost.styleMs >= MAX_STYLE_MS)
+				throw new Error(
+					`drag perf: ${cost.commits} commits (budget under ${MAX_COMMITS}), style ${cost.styleMs.toFixed(0)}ms (budget under ${MAX_STYLE_MS})`,
+				);
+			return undefined;
+		},
 		planPeekClamp: (b) => peekClamp(b, false),
 		planPeekClampPhone: (b) => peekClamp(b, true),
 		// The epics lens: nothing is cut at the bottom of what scrolls it, as it opens, at a tall and at two short windows.

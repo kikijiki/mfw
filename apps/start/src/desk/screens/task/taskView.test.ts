@@ -7,6 +7,7 @@ import {
 	kicker,
 	moreHistory,
 	moreRuns,
+	runLine,
 	runStateWord,
 	runToOpen,
 	statusPhrase,
@@ -52,6 +53,10 @@ describe("words for the board's statuses and a run's states", () => {
 		expect(runStateWord("running")).toBe("working");
 		expect(runStateWord("failed")).toBe("failed");
 		expect(runStateWord("mystery")).toBe("ended");
+		expect(runLine({ state: "finalizing", waits: null })).toBe("wrapping up");
+		expect(runLine({ state: "finalizing", waits: "brain" })).toBe(
+			"waiting to be reviewed: when mfw last tried, a turn of a lead had the Codex login, and the review starts once it is free",
+		);
 	});
 	test("a tool that reported an error says so; one that did not, or has no result yet, says nothing", () => {
 		expect(stepResult(false)).toBe("the tool reported an error");
@@ -76,6 +81,7 @@ describe("which run the header opens, and what is left to show", () => {
 						finishedAt: NOW,
 						costUsd: null,
 						live: false,
+						waits: null,
 					},
 				],
 				total: 3,

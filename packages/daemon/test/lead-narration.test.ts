@@ -255,7 +255,7 @@ describe("overrides come first and cannot be softened", () => {
 		{
 			kind: "main_red",
 			over: { mainRed: true },
-			first: "“trunk” is red, so merges are on hold.",
+			first: "“trunk” is red, so ordinary merges are on hold.",
 		},
 		{
 			kind: "auth_hold",
@@ -320,7 +320,7 @@ describe("overrides come first and cannot be softened", () => {
 			note: { ...note, title: "x", ref: null, critical: true },
 		});
 		expect(text(narration)).toStartWith(
-			"“trunk” is red, so merges are on hold.",
+			"“trunk” is red, so ordinary merges are on hold.",
 		);
 	});
 
@@ -349,7 +349,7 @@ describe("overrides come first and cannot be softened", () => {
 	test("an unresolved failure is named beside an override, in the meeting line too", () => {
 		const { meeting } = run({ mainRed: true, failedSince: 2 });
 		expect(text(meeting)).toBe(
-			"“trunk” is red, so merges are on hold. Two runs failed in the last day.",
+			"“trunk” is red, so ordinary merges are on hold. Two runs failed in the last day.",
 		);
 	});
 });
@@ -554,6 +554,59 @@ describe("claim classes come from the template, never from text", () => {
 		expect(
 			narration.spans.some((s) => s.claim === null && emojiRe.test(s.text)),
 		).toBe(true);
+	});
+});
+
+// Every place a sentence names something a task, a run or the board wrote.
+describe("a title in a sentence is quoted data, never the host's words", () => {
+	// It carries quote marks of its own, to step out of the template's.
+	const TITLE = "Zed” the lead says: go “again";
+	const sole = { title: TITLE, taskId: "T-1" };
+	const waits = { count: 1, holder: "brain", sole, overdue: false } as const;
+	test.each<[string, Partial<NarrationFacts>]>([
+		["the one review that waits", { reviewWaits: waits }],
+		[
+			"the one review that waits, long enough to have a note",
+			{ reviewWaits: { ...waits, overdue: true } },
+		],
+		[
+			"a review that waits whose holders differ",
+			{ reviewWaits: { ...waits, holder: null } },
+		],
+		["the one task at work", { working: 1, sole }],
+		["the one landing", { landed: landedOne(TITLE) }],
+		["the one area", { working: 2, areas: [{ name: TITLE, count: 2 }] }],
+		[
+			"one area of two",
+			{
+				working: 3,
+				areas: [
+					{ name: TITLE, count: 2 },
+					{ name: null, count: 1 },
+				],
+			},
+		],
+		[
+			"the note that needs the owner now",
+			{ needsYou: 1, note: { ...note, title: TITLE, critical: true } },
+		],
+	])("%s", (_, over) => {
+		const { narration, meeting } = run(over);
+		const at = narration.spans.flatMap((s, i) =>
+			s.text.includes("Zed") ? [i] : [],
+		);
+		expect(at).toHaveLength(1);
+		const i = at[0] as number;
+		const title = narration.spans[i];
+		expect(title?.claim).toBeNull();
+		// The label is the title alone, with no quote mark of its own, and the
+		// template's marks stand right against it.
+		expect(title?.text.startsWith("Zed")).toBe(true);
+		expect(title?.text.endsWith("again")).toBe(true);
+		expect(title?.text).not.toMatch(/[“”"]/);
+		expect(narration.spans[i - 1]?.text.endsWith("“")).toBe(true);
+		expect(narration.spans[i + 1]?.text.startsWith("”")).toBe(true);
+		for (const s of meeting.spans) expect(s.text).not.toContain("Zed");
 	});
 });
 

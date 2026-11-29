@@ -12,6 +12,7 @@ import {
 	DialogTitle,
 } from "~/components/ui/dialog";
 import { Textarea } from "~/components/ui/textarea";
+import { quotedName } from "~/lib/shown-name";
 import { OverBudgetConfirm } from "../../components/OverBudgetConfirm";
 import { useGo } from "../../lib/nav";
 import { useToast } from "../../lib/toast";
@@ -92,8 +93,8 @@ function ImportDialog({
 				<DialogHeader>
 					<DialogTitle>Import work from this repository</DialogTitle>
 					<DialogDescription>
-						An agent reviews {project} and proposes tasks. It does not change
-						code.
+						An agent reviews {quotedName(project)} and proposes tasks. It does
+						not change code.
 					</DialogDescription>
 				</DialogHeader>
 
@@ -181,7 +182,7 @@ function PlanDialog({
 					<DialogTitle>Plan a goal into tasks</DialogTitle>
 					<DialogDescription>
 						An agent decomposes one goal into a dependency-ordered set of tasks,
-						with specs where useful, on {project}'s board.
+						with specs where useful, on {quotedName(project)}’s board.
 					</DialogDescription>
 				</DialogHeader>
 

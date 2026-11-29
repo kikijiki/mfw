@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, readdir, rename, rm } from "node:fs/promises";
-import { join } from "node:path";
+import { lstat, mkdir, readdir, rename, rm } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import type { ProjectDbHandle } from "./client.ts";
 import { pruneEvents } from "./eventlog.ts";
 
@@ -21,6 +21,12 @@ export async function backupDb(
 	const keep = opts.keep ?? 7;
 	const day = (opts.now ?? new Date()).toISOString().slice(0, 10);
 	await mkdir(backupsDir, { recursive: true });
+	// Old snapshots are deleted here: never through a link a repository ships.
+	for (const dir of [dirname(backupsDir), backupsDir])
+		if (!(await lstat(dir)).isDirectory())
+			throw new Error(
+				`${dir} is not a plain folder, so no database snapshot is written or pruned there`,
+			);
 	const path = join(backupsDir, `mfw-${day}.db`);
 	// VACUUM INTO refuses to overwrite. Build beside the destination, then use
 	// one atomic rename so a failed refresh never destroys today's last good

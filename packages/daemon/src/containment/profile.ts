@@ -17,6 +17,7 @@
  */
 
 import { posix } from "node:path";
+import { FLEET_RULES } from "@mfw/plugin-api/harness-registry";
 import { z } from "zod";
 import {
 	DEV_ENV_LIMITS,
@@ -116,24 +117,72 @@ const CacheSection = z.strictObject({
 	access: Access,
 });
 
+const FleetRel = RelativeDir;
+
+const fleetMount = <K extends z.ZodType>(kind: K) =>
+	z.strictObject({ rel: FleetRel, source: AbsolutePath, kind });
+
+/**
+ * One launch's agent config dir (`fleet-config.ts`). `root` is the launch's own
+ * and is mounted as the CLI's config dir. `loginDir` is a CLI's separate login
+ * dir, the only shared path a run can write. A CLI that has none is either
+ * `lent` its login file, which the host moves into `root` before the launch and
+ * back after it, or, for a stored API key, gets `loginFiles`: each mounted
+ * alone into the config dir, read-only. `policyDir` is mounted read-only as the
+ * CLI's system policy directory (`fleet-pin.ts`).
+ */
 const FleetConfigSection = z
 	.strictObject({
 		cli: z.enum(["claude", "codex"]),
-		source: AbsolutePath,
-		/** Directories under `source` that stay writable; everything else is read-only. */
-		writable: z.array(RelativeDir).max(64),
-		/**
-		 * Where those directories really live for this run. They are mounted over
-		 * the shared ones, so nothing a run writes reaches another run.
-		 */
-		privateState: AbsolutePath.optional(),
-		/** Directories under `source` the CLI may use but nothing keeps. */
-		tmpfs: z.array(RelativeDir).max(64).optional(),
+		root: AbsolutePath,
+		loginDir: AbsolutePath.optional(),
+		loginFiles: z
+			.array(z.strictObject({ rel: FleetRel, source: AbsolutePath }))
+			.max(8)
+			.optional(),
+		lent: z.literal(true).optional(),
+		policyDir: AbsolutePath.optional(),
+		readOnly: z.array(fleetMount(z.enum(["file", "dir"]))).max(64),
+		/** Writable, private to this launch or run, mounted inside the root. */
+		private: z.array(fleetMount(z.enum(["file", "dir"]))).max(48),
 	})
-	.refine(
-		(f) => !f.tmpfs?.some((d) => f.writable.includes(d)),
-		"a fleet directory cannot be both persisted and tmpfs",
-	);
+	.superRefine((f, ctx) => {
+		const rule = FLEET_RULES.get(f.cli);
+		const issue = (message: string) =>
+			ctx.addIssue({ code: "custom", message });
+		if (!rule) return issue(`no layout rule for ${f.cli}`);
+		for (const rel of rule.readOnly) {
+			if (!f.readOnly.some((m) => m.rel === rel)) {
+				issue(`${rel} must be mounted read-only`);
+			}
+		}
+		if (f.loginDir && rule.login.mode !== "own-dir") {
+			issue(`${f.cli} has no separate login dir`);
+		}
+		if ((f.loginFiles || f.lent) && rule.login.mode !== "lent-file") {
+			issue(`${f.cli} shares no single login file`);
+		}
+		if (f.loginFiles && f.lent) {
+			issue("a login is lent or mounted, never both");
+		}
+		// A run that can replace this login must not choose the account of the
+		// runs after it.
+		if (f.cli === "claude" && f.loginDir && !f.policyDir) {
+			issue("a claude run with a login must carry the account pin");
+		}
+		const files = (f.loginFiles ?? []).map((m) => m.rel);
+		for (const rel of files) {
+			if (!rule.shared.has(rel)) issue(`${rel} is not a login file`);
+		}
+		const rels = [...f.readOnly, ...f.private].map((m) => m.rel);
+		const all = [...rels, ...files];
+		if (new Set(all).size !== all.length) {
+			issue("each fleet path is mounted once");
+		}
+		for (const rel of rels) {
+			if (rule.shared.has(rel)) issue(`nothing is mounted over ${rel}`);
+		}
+	});
 
 /**
  * The run directory (`run-dir.ts`). Only its `control/` (always read-only) and
@@ -252,10 +301,17 @@ const ALLOWED_ENV: ReadonlySet<string> = new Set([
 	"DISABLE_TELEMETRY",
 	"DISABLE_ERROR_REPORTING",
 	"DISABLE_AUTOUPDATER",
+	// mfw sets it for every Claude run, over anything the run's env says.
+	"DISABLE_GROWTHBOOK",
+	"CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL",
+	"CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL",
+	"CLAUDE_CODE_AUTO_CONNECT_IDE",
 	"DO_NOT_TRACK",
 	"ENABLE_CLAUDEAI_MCP_SERVERS",
 	// The run's identity, set by the engine. MFW_REPORT_PATH is a sandbox path.
 	"MFW_RUN_ID",
+	// Which run folder started the process (`ownership.ts`).
+	"MFW_RUN_OWNER",
 	"MFW_PROJECT",
 	"MFW_TASK_ID",
 	"MFW_RUN_KIND",
@@ -307,10 +363,10 @@ const LifecycleSection = z.strictObject({
 /**
  * Roles enforced read-only at the mount level (design "Role profiles"). The
  * workspace and caches are read-only. The only host paths they may write are
- * the run's own outbox, whose contents are claims, and a per-run private copy
- * of the CLI's session directories, which no other run ever mounts. Their tmpfs
- * mounts stay writable and vanish with the sandbox. Harness read-only flags are
- * only a second layer.
+ * the run's own outbox, whose contents are claims, the agent config dir's
+ * private parts, the run's transcripts, which no other run ever mounts, and the
+ * CLI's login dir. Their tmpfs mounts stay writable and vanish with the
+ * sandbox. Harness read-only flags are only a second layer.
  */
 export const READ_ONLY_ROLES: ReadonlySet<(typeof PROFILE_ROLES)[number]> =
 	new Set(["reviewer", "plan", "import", "brain", "trigger"]);
@@ -347,9 +403,6 @@ function readOnlyCeiling(fs: Filesystem, deny: Deny): void {
 			deny(["caches", i, "access"], "a writable cache");
 		}
 	});
-	if (fs?.fleetConfig?.writable.length && !fs.fleetConfig.privateState) {
-		deny(["fleetConfig", "writable"], "writable shared fleet directories");
-	}
 }
 
 /** The roles that may run with the approved dev environment applied. */
@@ -445,8 +498,8 @@ export const ProfileNarrowingSchema = z.strictObject({
 	keepCaches: z.array(z.string()).optional(),
 	/** The caches to downgrade to read-only. */
 	readOnlyCaches: z.array(z.string()).optional(),
-	/** The fleet directories that stay writable; a subset of the base. */
-	fleetWritable: z.array(RelativeDir).optional(),
+	/** Mount no login: the launch authenticates some other way. */
+	dropFleetLogin: z.literal(true).optional(),
 	deny: z.array(AbsolutePath).max(256).optional(),
 	network: z.literal("none").optional(),
 	resources: ResourcesSection.partial().optional(),
@@ -529,14 +582,10 @@ export function narrowProfile(
 		}
 	}
 
-	if (n.fleetWritable) {
-		const allowed = new Set(fs?.fleetConfig?.writable ?? []);
-		for (const dir of n.fleetWritable) {
-			if (!allowed.has(dir)) {
-				issues.push(`fleet directory ${dir} is not writable in the base`);
-			}
-		}
-		if (fs?.fleetConfig) fs.fleetConfig.writable = [...n.fleetWritable];
+	if (n.dropFleetLogin && fs?.fleetConfig) {
+		delete fs.fleetConfig.loginDir;
+		delete fs.fleetConfig.loginFiles;
+		delete fs.fleetConfig.lent;
 	}
 
 	if (n.deny?.length) {

@@ -54,9 +54,19 @@ export interface TokenPrincipal {
 	tokenId: string;
 	name: string;
 	scopes: readonly TokenScope[];
-	/** When set, the token reaches this project and no global procedure. */
+	/**
+	 * When not null, the token reaches one project and no global procedure. It
+	 * is a desk's name only once the API has resolved `projectRef` against the
+	 * attached desks (`bindTokenPrincipal`); until then it is
+	 * {@link UNBOUND_PROJECT}, which no desk is called.
+	 */
 	project: string | null;
+	/** The `projectRef` the token was issued for. A project-bound token without one reaches nothing. */
+	projectRef: string | null;
 }
+
+/** A name no desk has: stored names grant nothing by themselves. */
+export const UNBOUND_PROJECT = `\u0000unbound:${randomUUID()}`;
 
 /** Who is acting. Audit attributes by `id`. */
 export type Principal =
@@ -77,7 +87,9 @@ export interface TokenInfo {
 	id: string;
 	name: string;
 	scopes: TokenScope[];
+	/** The desk's name when the token was issued: a label, never what it matches. */
 	project: string | null;
+	projectRef: string | null;
 	createdAt: number;
 	expiresAt: number;
 	lastUsedAt: number | null;
@@ -1347,7 +1359,11 @@ export class AuthService {
 			project?: unknown;
 			ttlMs?: unknown;
 		},
-		opts: { sessionId?: string } = {},
+		opts: {
+			sessionId?: string;
+			/** What `input.project` names, from the host's own records. Without it a project token reaches nothing. */
+			projectRef?: string | null;
+		} = {},
 	): Promise<{ token: string; info: TokenInfo }> {
 		const request = normalizeTokenRequest(input);
 		if (typeof request === "string")
@@ -1370,8 +1386,8 @@ export class AuthService {
 			? "AND EXISTS (SELECT 1 FROM auth_sessions WHERE id = ? AND revoked_at IS NULL AND expires_at > ?)"
 			: "";
 		const inserted = await this.db.client.execute({
-			sql: `INSERT INTO api_tokens (id, name, token_hash, principal_id, scopes, project, created_at, expires_at, created_by_session)
-				SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?
+			sql: `INSERT INTO api_tokens (id, name, token_hash, principal_id, scopes, project, project_ref, created_at, expires_at, created_by_session)
+				SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
 				WHERE (SELECT COUNT(*) FROM api_tokens WHERE revoked_at IS NULL AND expires_at > ?) < ?
 				${sessionClause}`,
 			args: [
@@ -1381,6 +1397,7 @@ export class AuthService {
 				String(ownerId),
 				JSON.stringify(request.scopes),
 				request.project,
+				request.project === null ? null : (opts.projectRef ?? null),
 				now,
 				expiresAt,
 				opts.sessionId ?? null,
@@ -1403,6 +1420,7 @@ export class AuthService {
 				name: request.name,
 				scopes: [...request.scopes],
 				project: request.project,
+				projectRef: request.project === null ? null : (opts.projectRef ?? null),
 				createdAt: now,
 				expiresAt,
 				lastUsedAt: null,
@@ -1415,7 +1433,7 @@ export class AuthService {
 	/** Every token the owner can still see, newest first. Never a secret. */
 	async listTokens(): Promise<TokenInfo[]> {
 		const r = await this.db.client.execute(
-			`SELECT id, name, scopes, project, created_at, expires_at, last_used_at, revoked_at
+			`SELECT id, name, scopes, project, project_ref, created_at, expires_at, last_used_at, revoked_at
 				FROM api_tokens ORDER BY created_at DESC, rowid DESC`,
 		);
 		const now = this.now();
@@ -1427,6 +1445,7 @@ export class AuthService {
 				name: String(row.name),
 				scopes: parseScopes(row.scopes) ?? [],
 				project: row.project === null ? null : String(row.project),
+				projectRef: row.project_ref === null ? null : String(row.project_ref),
 				createdAt: Number(row.created_at),
 				expiresAt,
 				lastUsedAt: row.last_used_at === null ? null : Number(row.last_used_at),
@@ -1464,7 +1483,7 @@ export class AuthService {
 		if (!token) return null;
 		const now = this.now();
 		const r = await this.db.client.execute({
-			sql: `SELECT id, name, scopes, project, expires_at, last_used_at, revoked_at
+			sql: `SELECT id, name, scopes, project, project_ref, expires_at, last_used_at, revoked_at
 				FROM api_tokens WHERE token_hash = ?`,
 			args: [sha(token)],
 		});
@@ -1488,7 +1507,11 @@ export class AuthService {
 			tokenId,
 			name: String(row.name),
 			scopes,
-			project: row.project === null ? null : String(row.project),
+			project:
+				row.project === null && row.project_ref === null
+					? null
+					: UNBOUND_PROJECT,
+			projectRef: row.project_ref === null ? null : String(row.project_ref),
 		};
 	}
 

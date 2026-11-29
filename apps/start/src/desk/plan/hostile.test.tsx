@@ -327,6 +327,7 @@ function surfaces(title: string, label: string, model: string, where: string) {
 		taskTitle: title,
 		label,
 		model,
+		state: "running",
 		activity: "working",
 		startedAt: NOW,
 		liveCostUsd: 1,
@@ -335,6 +336,14 @@ function surfaces(title: string, label: string, model: string, where: string) {
 		<NowRow
 			project="harbor"
 			runs={[run]}
+			others={[
+				{
+					...run,
+					runId: "run-2",
+					state: "finalizing",
+					reviewWaitsOn: "leftover",
+				},
+			]}
 			groups={[]}
 			waiting={null}
 			engine={engine}

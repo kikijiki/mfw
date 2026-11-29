@@ -132,13 +132,19 @@ function hasAuthIntent(req: Request): boolean {
 	);
 }
 
-/** The attached project names, or null when they cannot be read. */
-async function projectNames(
-	projects: (() => Promise<string[]>) | undefined,
-): Promise<Set<string> | null> {
+/** An attached project: its name, and the reference a token for it is bound to. */
+interface AttachedProject {
+	name: string;
+	projectRef: string;
+}
+
+/** The attached projects, or null when they cannot be read. */
+async function readAttached(
+	projects: (() => Promise<AttachedProject[]>) | undefined,
+): Promise<AttachedProject[] | null> {
 	if (!projects) return null;
 	try {
-		return new Set(await projects());
+		return await projects();
 	} catch {
 		return null;
 	}
@@ -276,7 +282,7 @@ export async function handleAuthAction(
 	/** The throttle identity; injectable for tests. */
 	peer: AuthSource | undefined = throttleIdentity(req),
 	/** The attached projects, to validate a project-bound token. */
-	projects?: () => Promise<string[]>,
+	projects?: () => Promise<AttachedProject[]>,
 	/** The server's settings, for the passkey origin (tests pass their own). */
 	env: Record<string, string | undefined> = process.env,
 ): Promise<Response> {
@@ -357,15 +363,18 @@ export async function handleAuthAction(
 				message: "sign in to manage API tokens",
 			});
 		if (action === "tokens" && method === "GET") {
-			const names = await projectNames(projects);
+			const attached = await readAttached(projects);
 			const tokens = await auth.listTokens();
 			return jsonResponse(200, {
-				tokens: tokens.map((t) => ({
-					...t,
-					// It would gain access if a project of that name were attached later.
-					unbound:
-						names !== null && t.project !== null && !names.has(t.project),
-				})),
+				tokens: tokens.map(({ projectRef, ...t }) => {
+					const desk = attached?.find((p) => p.projectRef === projectRef);
+					return {
+						...t,
+						project: desk?.name ?? t.project,
+						// Its project is not attached, so it reaches nothing now.
+						unbound: attached !== null && t.project !== null && !desk,
+					};
+				}),
 			});
 		}
 		if (action === "token-audit")
@@ -384,9 +393,13 @@ export async function handleAuthAction(
 			if (typeof body.id !== "string") return badRequest();
 			return jsonResponse(200, { revoked: await auth.revokeToken(body.id) });
 		}
+		let projectRef: string | null = null;
 		if (body.project !== undefined && body.project !== null) {
-			const names = await projectNames(projects);
-			if (typeof body.project !== "string" || !names?.has(body.project))
+			const desk = (await readAttached(projects))?.find(
+				(p) => p.name === body.project,
+			);
+			projectRef = desk?.projectRef ?? null;
+			if (!desk)
 				return jsonResponse(400, {
 					error: "invalid_token_request",
 					message: "there is no project with that name",
@@ -400,9 +413,10 @@ export async function handleAuthAction(
 					project: body.project,
 					ttlMs: body.ttlMs,
 				},
-				{ sessionId: session.sessionId },
+				{ sessionId: session.sessionId, projectRef },
 			);
-			return jsonResponse(200, { token, info });
+			const { projectRef: _ref, ...shown } = info;
+			return jsonResponse(200, { token, info: shown });
 		} catch (e) {
 			if (isAuthRefused(e)) return refusal(e);
 			throw e;

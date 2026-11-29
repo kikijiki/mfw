@@ -1,9 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { loadBoardConfig } from "@mfw/board-core";
-import { openProjectDb, type ProjectDbHandle } from "@mfw/db/client";
+import type { CodexLoginHolder } from "@mfw/core/events";
+import type { openProjectDb } from "@mfw/db/client";
 import { EventBus, eventsSince, latestSeq, listEvents } from "@mfw/db/eventlog";
 import { outcomePrior } from "@mfw/db/outcomes";
 import { groupIdOf, taskAttemptOutcomes } from "@mfw/db/schema";
@@ -13,6 +15,7 @@ import { AgentHost } from "./agent-host.ts";
 import { AgentReviewInference } from "./agent-review.ts";
 import { AdapterRegistry } from "./agents/adapter.ts";
 import { DEFAULT_PROVIDER_ID, providerConfigFor } from "./agents/catalogue.ts";
+import { nameOnlyTokens } from "./auth/name-only-tokens.ts";
 import { AUTH_HOLD_REASON } from "./auth-failure.ts";
 import { assertNoForeignTasksDir } from "./board-guard.ts";
 import {
@@ -36,6 +39,7 @@ import {
 	fakeBrainRefusal,
 } from "./brain-runtime/fake-brain.ts";
 import { BrainRuntime, resolveBrainConfig } from "./brain-runtime/runtime.ts";
+import { brokenHostFiles } from "./broken-host-files.ts";
 import { BudgetService } from "./budgets.ts";
 import {
 	CheckPolicy,
@@ -44,7 +48,7 @@ import {
 } from "./check-policy.ts";
 import { registerGuardRepo } from "./claims-evidence.ts";
 import { ClarifyService, continuationTerminalError } from "./clarify.ts";
-import { CodexLane } from "./codex-lane.ts";
+import { CodexLane, grantsCarryCodexKey } from "./codex-lane.ts";
 import {
 	mfwHome as configuredMfwHome,
 	effectiveAssistance,
@@ -57,6 +61,12 @@ import {
 import { agentSandboxRefusal } from "./containment/agent-preflight.ts";
 import { createCheckSandbox } from "./containment/check-sandbox.ts";
 import {
+	codexKills,
+	codexRecordProblem,
+	codexStuck,
+	recoverCodexCheckout,
+} from "./containment/codex-checkout.ts";
+import {
 	applyEnvCard,
 	envCardArgs,
 	raiseEnvCard,
@@ -66,12 +76,21 @@ import { seedDeps } from "./containment/dev-env-deps.ts";
 import { approvalPlan } from "./containment/dev-env-plan.ts";
 import { resolveDevEnv } from "./containment/dev-env-resolve.ts";
 import { EnvTrustStore, envProtection } from "./containment/dev-env-trust.ts";
+import {
+	codexTurnRule,
+	serverCodexHomeProblem,
+} from "./containment/fleet-paths.ts";
 import { runDirLayout } from "./containment/run-dir.ts";
 import { assertRunDead } from "./containment/run-liveness.ts";
 import { ensureSocketRoot } from "./containment/socket-root.ts";
 import { sourceRunRefusal } from "./containment/source-run-guard.ts";
 import { CredentialStore, WorkloadSecretGrantStore } from "./credentials.ts";
 import { criticInferenceFor } from "./critic-inference.ts";
+import {
+	holdsEarlierDatabase,
+	isProvenNewcomer,
+	openBoundDatabase,
+} from "./database-binding.ts";
 import { ensureBoardConfig } from "./default-board-config.ts";
 import { readMemAvailable } from "./dispatch-preflight.ts";
 import { DocsService } from "./docs.ts";
@@ -85,6 +104,7 @@ import { git } from "./git.ts";
 import { GlobalDispatch } from "./global-dispatch.ts";
 import { Health } from "./health.ts";
 import { quarantineRef, sweepIncomingRefs } from "./host-git/fetch.ts";
+import { collectHostNotes, type HostNoteSources } from "./host-notes.ts";
 import type { HostObservationServiceOptions } from "./host-observation-service.ts";
 import {
 	createProductionHostProbeRuntime,
@@ -98,6 +118,7 @@ import {
 	type RegisteredHost,
 } from "./host-registry.ts";
 import type { ProbeTransport } from "./host-registry-probe.ts";
+import { remoteRunNotes } from "./host-remote-runs.ts";
 import { HostService, registryTransport } from "./host-service.ts";
 import { recordHumanAction } from "./human-actions.ts";
 import { InboxService } from "./inbox.ts";
@@ -108,6 +129,9 @@ import {
 	KernelLockError,
 } from "./kernel-lock.ts";
 import { landingVerification } from "./landing-verify.ts";
+import { deskNameKey } from "./lead/desk-name.ts";
+import { captureCardCommands } from "./lead-commands.ts";
+import { NO_LEGACY_RECORDS, readLegacyRecords } from "./legacy-runs.ts";
 import { LifecycleService } from "./lifecycle.ts";
 import { LifetimeManager } from "./lifetime.ts";
 import { createLocalExecutionTarget } from "./local-execution-target.ts";
@@ -127,15 +151,33 @@ import {
 } from "./openrouter-client.ts";
 import { OutcomeRecorder } from "./outcome-recorder.ts";
 import { hostLine, said } from "./outward.ts";
+import {
+	assertBoardStaysInside,
+	assertPlainStateDir,
+	claimedByAnother,
+	isSameFolder,
+	leaseCostFor,
+	type RunClaims,
+} from "./ownership.ts";
 import { assertAppearance } from "./project-appearance.ts";
+import {
+	canonicalRoot,
+	isProjectRef,
+	ProjectIdentitySharedError,
+	ProjectIdentityTakenError,
+	projectBinding,
+	projectRef as projectRefOf,
+	workloadSecretResolver,
+} from "./project-binding.ts";
 import {
 	type AdmissionRecord,
 	type AdmissionTransition,
 	ProjectDispatchAdmission,
 } from "./project-dispatch-admission.ts";
+import { holdAppliesTo } from "./provider-holds.ts";
 import { noteLandedDefinitions } from "./recurring-checks.ts";
 import { RepoViewService } from "./repo-view.ts";
-import { BudgetWindows } from "./resources/budget-windows.ts";
+import { BudgetWindows, type Ledger } from "./resources/budget-windows.ts";
 import {
 	OpenRouterResource,
 	openRouterPoolClient,
@@ -150,6 +192,8 @@ import { HostLedger } from "./resources/host-ledger.ts";
 import type { ProjectIdentity } from "./resources/host-types.ts";
 import {
 	readKernelBootId,
+	readProjectIdentity,
+	renewProjectIdentity,
 	stableProjectIdentity,
 } from "./resources/identity.ts";
 import {
@@ -165,6 +209,8 @@ import {
 	parseExecutionTarget,
 	placeRun,
 	primaryHarness,
+	primaryRef,
+	type RoutingDecision,
 	routingSettingsFrom,
 } from "./routing.ts";
 import { RunEngine } from "./run-engine.ts";
@@ -191,7 +237,11 @@ import type {
 import { addAgentWritableRoots } from "./sandbox.ts";
 import { Scheduler } from "./scheduler.ts";
 import { branchChangedFiles } from "./scope-watchdog.ts";
-import type { Orchestrator, ProjectServices } from "./services.ts";
+import type {
+	IdentityRefusal,
+	Orchestrator,
+	ProjectServices,
+} from "./services.ts";
 import { SessionService } from "./session.ts";
 import {
 	effectiveWatchdog,
@@ -228,6 +278,16 @@ import { WorkspaceService } from "./workspace.ts";
  * the UI. Attach reads the board off disk before returning, so no service sees
  * an unbuilt index. Shutdown stops loops but leaves live runs to be adopted next boot.
  */
+
+/** Added to a closed run's note when the board let its card go nowhere. */
+const CARD_LEFT =
+	" The board refused to move its card, so the card was left where it was, with no run claiming it.";
+
+/** What the Codex lane needs to know of a route. */
+const codexRoute = (route: Pick<RoutingDecision, "provider" | "endpoint">) => ({
+	type: providerConfigFor(route.provider).type,
+	endpoint: route.endpoint !== null,
+});
 
 export interface ProjectConfig {
 	name: string;
@@ -369,6 +429,8 @@ const DEFAULTS = PROJECT_DEFAULTS;
 
 /** Reason stored with the master stop; reported by every project's status. */
 const STOPPED_EVERYWHERE = "mfw is stopped everywhere (global stop)";
+/** How long a desk keeps saying that a spend cap made mfw delete a Pod. */
+const CAP_DELETION_SHOWN_MS = 7 * 24 * 60 * 60_000;
 
 /** Resolve the merge target once, at attach, and record it. */
 async function resolveIntegrationBranch(root: string): Promise<string> {
@@ -476,12 +538,30 @@ export async function attachProject(
 		sshTransport?: BootOptions["sshTransport"];
 		credentials?: CredentialStore;
 		workloadGrants?: WorkloadSecretGrantStore;
+		/** The folders of the other configured projects (`claimOwnIdentity`). */
+		otherRoots?: readonly string[];
 		/** Announces durable ownership identity before DB migration can fail. */
-		onProjectIdentity?: (identity: ProjectIdentity) => void;
+		onProjectIdentity?: (identity: ProjectIdentity, ref: string) => void;
+		/** The runs this project recorded under its bare id (`legacy-runs.ts`). */
+		onLegacyRuns?: (projectId: string, runIds: ReadonlySet<string>) => void;
+		/** The machine-wide records this desk's inbox speaks for (`host-notes.ts`). */
+		hostShare?: (desk: {
+			ref: string;
+			projectId: string;
+			name: string;
+		}) => Pick<
+			HostNoteSources,
+			| "leases"
+			| "unownedPods"
+			| "capProblem"
+			| "capDeleted"
+			| "lostTokens"
+			| "projects"
+		>;
 		/** Shared attach/detach/settings serialization and generation guard. */
 		lifecycle?: SettingsLifecycle;
 		/** Every attached project's ledger, for machine-scoped budgets. */
-		ledgers?: () => ProjectDbHandle[];
+		ledgers?: () => Ledger[];
 		/** Whether a sibling project owns this run id (shared tmux socket). */
 		ownedElsewhere?: (runId: string) => Promise<boolean>;
 		/** Machine-wide subscription usage, for the brain's capacity read. */
@@ -512,15 +592,36 @@ export async function attachProject(
 	// adrs/, templates/): the repository root unless `boardRoot` is set.
 	const boardRoot = cfg.boardRoot ? normalizeRoot(cfg.boardRoot) : root;
 	const boardDir = boardRoot;
+	// Before anything is written: a link there would send it somewhere else.
+	await assertPlainStateDir(root);
+	await assertBoardStaysInside(boardDir);
 	await ensureGitExclude(root, log);
 	await mkdir(mfwDir, { recursive: true });
 	const releaseLock = await acquireProjectLock(mfwDir, bootId);
 	let projectIdentity: ProjectIdentity;
 	let taskKey: string;
 	let handle: Awaited<ReturnType<typeof openProjectDb>>;
+	let legacy = NO_LEGACY_RECORDS;
+	let knewBefore = false;
+	let databaseSetAside: string | null = null;
 	try {
-		projectIdentity = await stableProjectIdentity(mfwDir);
-		opts.onProjectIdentity?.(projectIdentity);
+		const here = canonicalRoot(root);
+		const claimed = await claimOwnIdentity({
+			mfwDir,
+			root: here,
+			configuredRoot: root,
+			otherRoots: opts.otherRoots ?? [],
+			displayName: cfg.name,
+			hostResources: opts.hostResources,
+			workloadGrants: opts.workloadGrants,
+			log,
+		});
+		projectIdentity = claimed.identity;
+		const { preBinding } = claimed;
+		opts.onProjectIdentity?.(
+			projectIdentity,
+			projectRefOf(projectBinding(projectIdentity.id, here)),
+		);
 		await assertNoForeignTasksDir(boardDir);
 		// Resolved before board.yaml is written so a brand-new project's board
 		// agrees with the ids it will really mint (resolveTaskKey reads
@@ -529,7 +630,25 @@ export async function attachProject(
 		// grammar, so a mismatched default key here would quarantine every id
 		// this project writes.
 		taskKey = await resolveTaskKey(mfwDir, root, boardDir);
-		handle = await openProjectDb(mfwDir);
+		// The repository's own database, or a fresh one: never another's.
+		const opened = await openBoundDatabase({
+			mfwDir,
+			binding: projectBinding(projectIdentity.id, root),
+			preBinding,
+			records: opts.hostResources.databaseRecords,
+		});
+		handle = opened.handle;
+		databaseSetAside = opened.setAside;
+		if (opened.setAside)
+			log.warn(
+				{ project: cfg.name, setAside: opened.setAside },
+				"a database that is not this project's was set aside",
+			);
+		knewBefore = preBinding;
+		if (preBinding) {
+			legacy = await readLegacyRecords(handle, projectIdentity.id);
+			opts.onLegacyRuns?.(projectIdentity.id, legacy.runIds);
+		}
 	} catch (error) {
 		await releaseLock();
 		throw error;
@@ -567,6 +686,12 @@ export async function attachProject(
 	}
 	const plog = log.child({ project: cfg.name });
 	const bus = new EventBus();
+	/**
+	 * Keys what is granted to, held on or owned by this project, on the host:
+	 * its id and canonical path. Never the name, never the id alone.
+	 */
+	const binding = projectBinding(projectIdentity.id, root);
+	const ownRef = projectRefOf(binding);
 
 	const integrationBranch =
 		cfg.integrationBranch ?? (await resolveIntegrationBranch(root));
@@ -617,12 +742,30 @@ export async function attachProject(
 	tasks.onBoardSuspended = (on) => board.setSuspended(on);
 	// What the claim guard asks git: whether approved work that landed is still in.
 	registerGuardRepo(handle.db, root);
+	const workspaceRoot = join(opts.mfwHome, "workspaces");
 	const registry = new RunRegistry({
 		handle,
 		bus,
 		runsDir: join(mfwDir, "runs"),
+		places: { root, workspaceRoot },
 	});
-	const host = new AgentHost(plog);
+	const host = new AgentHost(plog, { projectRef: ownRef });
+	const databaseId =
+		(await opts.hostResources.databaseRecords.databaseRecord(ownRef))
+			?.databaseId ?? "";
+	// Who else this machine gave a run to: what holds a merge.
+	const runClaims: RunClaims = {
+		leasesNaming: (input) => opts.hostResources.leasesNaming(input),
+		lineage: () => opts.hostResources.databaseLineage(databaseId, ownRef),
+		rootOf: (id) => opts.hostResources.bindingRoot(id),
+	};
+	const mergeClaim = (runId: string): Promise<{ root: string | null } | null> =>
+		claimedByAnother(
+			runId,
+			runClaims,
+			{ ref: ownRef, projectId: projectIdentity.id },
+			{ root, workspaceRoot },
+		);
 	// What this project's environment approval covers: a merge changing it is ask-first.
 	const envProtected = (): ((path: string) => boolean) => {
 		try {
@@ -649,7 +792,7 @@ export async function attachProject(
 		});
 	// Every run works in a private clone under `$MFW_HOME/workspaces`.
 	configureRunWorkspace(root, {
-		workspaceRoot: join(opts.mfwHome, "workspaces"),
+		workspaceRoot,
 		// A candidate's checks run only in the attested verifier role.
 		checkRunner: createCheckSandbox({
 			db: handle.db,
@@ -699,7 +842,7 @@ export async function attachProject(
 		handle,
 		bus,
 		log: plog,
-		project: cfg.name,
+		projectKey: projectIdentity.id,
 		tasks,
 		registry,
 	});
@@ -770,7 +913,7 @@ export async function attachProject(
 				if (!opts.credentials || !opts.workloadGrants)
 					throw new Error("workload secret grant resolver is unavailable");
 				const env = await opts.workloadGrants.resolve(
-					{ projectId: projectIdentity.id, taskId: null, grantIds: [grant] },
+					{ ...binding, taskId: null, grantIds: [grant] },
 					opts.credentials,
 				);
 				return env.materializeForLaunch()[endpoint.envKey];
@@ -786,14 +929,25 @@ export async function attachProject(
 		// Agent review runs the project's current harness (read live, like the
 		// brain's own transport), read-only, in a throwaway checkout of the run
 		// branch (see agent-review.ts). Other harnesses fall back to the critic.
-		agentReview: (subject) => {
+		agentReview: (subject, reviewerRunId) => {
 			const type = liveRouting.provider.type;
 			if (type !== "claude-cli" && type !== "codex-cli") return null;
 			return new AgentReviewInference({
 				subject: { projectRoot: root, ...subject },
 				harness: type,
 				host: { mfwHome: opts.mfwHome, stateDir: mfwDir },
+				...(reviewerRunId ? { reviewerRunId } : {}),
 			});
+		},
+		// The reviewer signs in with the stored login: never an endpoint's key.
+		reviewLogin: {
+			claim: (runId) =>
+				opts.codexLane?.claimReview(
+					{ type: liveRouting.provider.type, endpoint: false },
+					runId,
+					ownRef,
+				) ?? null,
+			release: (runId) => opts.codexLane?.release(runId, ownRef),
 		},
 		registry,
 		handle,
@@ -850,6 +1004,16 @@ export async function attachProject(
 	await verifierClones?.sweep().catch((e) => {
 		plog.warn({ err: e }, "verifier clone sweep failed");
 	});
+	// A killed launcher leaves the Codex login lent out: bring it back.
+	try {
+		for (const line of recoverCodexCheckout(opts.mfwHome)) plog.warn(line);
+		const damaged = codexRecordProblem(opts.mfwHome);
+		if (damaged) {
+			plog.warn(`codex: ${damaged.says}. Fix: ${damaged.fix}`);
+		}
+	} catch (err) {
+		plog.warn({ err }, "could not recover the lent codex login");
+	}
 	await sweepRoleClones(root, (runId) => host.sessionLiveness(runId)).catch(
 		(e) => {
 			plog.warn({ err: e }, "role clone sweep failed");
@@ -861,14 +1025,15 @@ export async function attachProject(
 	const mergeQueue = new MergeQueue({
 		handle,
 		bus,
+		heldElsewhere: mergeClaim,
+		ownRunPath: (path) => registry.ownRunPath(path),
 		projectRoot: root,
 		log: plog,
 		envProtectedPaths: envProtected,
-		// `maintenance` is built later; this only runs on a settings change.
-		onProjectChecksMoved: () => maintenance.releaseRetiredChecks(),
 		// The same lookup `reverify` makes, so "has checks" means it runs them.
 		ledger: tasks.cardLedger,
 		checkPolicy,
+		ownerRequires: (checks) => tasks.stoppedChecks.ownerRequires(checks),
 		approvalTask: (taskId) => tasks.approvalTask(taskId),
 		boardTrusted: async () =>
 			!tasks.isBoardSuspended && (await board.onIntegrationBranch()),
@@ -917,6 +1082,7 @@ export async function attachProject(
 		},
 		onCancelled: async (job, cause, actor) => {
 			const run = await registry.get(job.runId);
+			let note = cancelSentence(cause);
 			if (job.taskId && run) {
 				// A claim kept only for this landing goes back with it. A card that
 				// cannot be read must not leave the run `merging`, holding a slot.
@@ -924,7 +1090,7 @@ export async function attachProject(
 					const task = await tasks.approvalTask(job.taskId);
 					if (task && task.claimedByGroupId === groupIdOf(run)) {
 						// Work that now needs the owner waits where they will see it.
-						await tasks.release(
+						const moved = await tasks.giveBack(
 							job.taskId,
 							job.runId,
 							cause === "needs_owner" && run.kind !== "repair"
@@ -932,9 +1098,9 @@ export async function attachProject(
 								: task.status === "in_progress"
 									? "ready"
 									: task.status,
-							"scheduler",
-							cancelSentence(cause),
+							note,
 						);
+						if (!moved) note += CARD_LEFT;
 					}
 				} catch (err) {
 					plog.warn(
@@ -944,7 +1110,7 @@ export async function attachProject(
 				}
 			}
 			if (run?.state === "merging") {
-				await registry.finish(job.runId, "completed", cancelSentence(cause));
+				await registry.finish(job.runId, "completed", note);
 				scheduler.wake();
 			}
 			if (actor === "human" || actor === "token") {
@@ -968,6 +1134,24 @@ export async function attachProject(
 			runOf: (runId) => registry.get(runId),
 			verification,
 		}),
+		onStranded: async (runId, taskId) => {
+			const run = await registry.get(runId);
+			if (run?.state !== "merging") return;
+			let note =
+				"mfw stopped before this run's merge was queued, so nothing was merged. Its work is kept: review it to merge it.";
+			const repair = run.kind === "repair";
+			if (taskId && !repair) {
+				const task = await tasks.approvalTask(taskId);
+				if (
+					task &&
+					task.claimedByGroupId === groupIdOf(run) &&
+					!(await tasks.giveBack(taskId, runId, "review", note))
+				)
+					note += CARD_LEFT;
+			}
+			await registry.finish(runId, repair ? "failed" : "completed", note);
+			scheduler.wake();
+		},
 		// A conflict rebases in a host-owned scratch clone.
 		...(rebaseOpts
 			? {
@@ -1099,8 +1283,7 @@ export async function attachProject(
 			: []),
 	]);
 	const budgets: BudgetService = new BudgetService({
-		heldResources: (runId) =>
-			opts.hostResources.resourcesHeldBy(projectIdentity.id, runId),
+		heldResources: (runId) => opts.hostResources.resourcesHeldBy(ownRef, runId),
 		handle,
 		bus,
 		log: plog,
@@ -1115,13 +1298,23 @@ export async function attachProject(
 		holdRun: (runId, held): Promise<void> => engine.hold(runId, held),
 		...(opts.runpod
 			? {
-					leaseCost: (ref: string) =>
-						(opts.runpod as RunPodAccountService).leaseCost(ref),
+					// The ref is a run row's word.
+					leaseCost: (leaseRef: string) =>
+						leaseCostFor(opts.runpod as RunPodAccountService, leaseRef, {
+							ref: ownRef,
+							legacy: { id: projectIdentity.id, runIds: legacy.runIds },
+						}),
 				}
 			: {}),
-		ledgers: () => opts.ledgers?.() ?? [handle],
+		ref: ownRef,
+		ledgers: () => opts.ledgers?.() ?? [{ handle, ref: ownRef }],
 		pauseBrain: (paused): Promise<void> => brainRuntime.setBudgetPause(paused),
 	});
+	// A run granted Codex's API key takes no stored login, so no turn for it.
+	const bringsOwnCodexKey = async (grantIds: readonly string[]) =>
+		grantIds.length > 0 &&
+		!!opts.workloadGrants &&
+		grantsCarryCodexKey(await opts.workloadGrants.list(), binding, grantIds);
 	// Set once the Docs service exists (after settings); the import prompt reads it lazily.
 	const docsRef: { current: DocsService | null } = { current: null };
 	const engine = new RunEngine({
@@ -1131,13 +1324,18 @@ export async function attachProject(
 		tasks,
 		host,
 		executionTargets,
-		projectId: projectIdentity.id,
+		projectId: ownRef,
+		legacyProject: { id: projectIdentity.id, runIds: legacy.runIds },
 		workloadSecretGrantIds: cfg.workloadSecretGrants ?? [],
 		resolveWorkloadSecrets: (selection) => {
 			if (!opts.credentials || !opts.workloadGrants) {
 				throw new Error("workload secret grant resolver is unavailable");
 			}
-			return opts.workloadGrants.resolveBound(selection, opts.credentials);
+			return workloadSecretResolver(
+				opts.workloadGrants,
+				opts.credentials,
+				binding,
+			)(selection);
 		},
 		resolveTaskExecutionTarget: async (task) => {
 			if (task.executionTarget !== "runpod") {
@@ -1150,11 +1348,18 @@ export async function attachProject(
 				if (!wantsSsh) {
 					// A local Codex run on a ChatGPT login holds the one slot of its
 					// CODEX_HOME, so a second one waits in the host ledger.
+					const ref =
+						task.executionTarget === "local" && opts.codexLane
+							? primaryRef(task, liveRouting)
+							: null;
 					const codexSlot =
-						task.executionTarget === "local" &&
-						opts.codexLane &&
-						primaryHarness(task, liveRouting) === "codex-cli"
-							? await opts.codexLane.requirement()
+						ref?.provider === "codex-cli" &&
+						!ref.endpoint &&
+						!(await bringsOwnCodexKey([
+							...(cfg.workloadSecretGrants ?? []),
+							...(task.workloadSecretGrants ?? []),
+						]))
+							? await opts.codexLane?.requirement()
 							: null;
 					return {
 						kind: task.executionTarget,
@@ -1217,8 +1422,32 @@ export async function attachProject(
 		projectName: cfg.name,
 		integrationBranch,
 		routing: () => liveRouting,
-		providerHolds: providerHolds.forProject(cfg.name),
+		providerHolds: providerHolds.forProject(ownRef),
 		spending: budgets,
+		loginWait: async (route, targetKind, who, grantIds) =>
+			targetKind === "local" && opts.codexLane
+				? opts.codexLane.waitReason(
+						{
+							...codexRoute(route),
+							ownKey: await bringsOwnCodexKey(grantIds),
+						},
+						who,
+					)
+				: null,
+		loginClaim: async (route, targetKind, runKind, grantIds, runId) =>
+			targetKind === "local" && opts.codexLane
+				? opts.codexLane.claim(
+						{
+							...codexRoute(route),
+							ownKey: await bringsOwnCodexKey(grantIds),
+						},
+						runKind,
+						runId,
+						ownRef,
+					)
+				: null,
+		loginRelease: (runId) => opts.codexLane?.release(runId, ownRef),
+		loginWhy: () => codexTurnRule(opts.mfwHome).why,
 		// Late-bound: the brain runtime is built below.
 		ownerPaused: async (taskId): Promise<boolean> =>
 			(await brainRuntime.executor.holds())[taskId]?.some(
@@ -1294,8 +1523,9 @@ export async function attachProject(
 	});
 	const admission = new ProjectDispatchAdmission(
 		{
-			projectId: projectIdentity.id,
+			projectId: ownRef,
 			projectName: cfg.name,
+			older: { id: projectIdentity.id, ...legacy },
 			handle,
 			bus,
 			tasks,
@@ -1309,8 +1539,11 @@ export async function attachProject(
 					: [],
 			claimFor: (id, amount) => opts.hostResources.claimFor(id, amount),
 			projectSlotsOf: (leaseId) =>
-				opts.hostResources.projectSlotsOf(projectIdentity.id, leaseId),
+				opts.hostResources.projectSlotsOf(ownRef, leaseId),
 			sessionId: (runId) => host.session(runId),
+			...(opts.codexLane
+				? { loginNow: () => (opts.codexLane as CodexLane).loginNow() }
+				: {}),
 			log: plog,
 		},
 		{ afterTransition: opts.afterAdmissionTransition },
@@ -1319,6 +1552,13 @@ export async function attachProject(
 
 	// One machine-wide observer: finalized Claude rate_limit events feed the weekly meter.
 	const claudeRateLimits = opts.claudeRateLimits ?? new RateLimitObserver();
+	// What no screen counts as an agent at work: a run the owner has to move on,
+	// and a finished one whose merge is held.
+	registry.judgeHeld(async (run) =>
+		run.state === "merging"
+			? (await mergeClaim(run.id)) !== null
+			: engine.waitsForOwner(run),
+	);
 	const stepRunner = new StepRunner({
 		claudeRateLimits,
 		handle,
@@ -1338,6 +1578,7 @@ export async function attachProject(
 			get humanReviewEnabled() {
 				return assistanceState.changeReview === "human";
 			},
+			holdReview: (ctx) => brain.holdReview(ctx),
 			critic: (ctx) => brain.critic(ctx),
 		},
 		notifier: {
@@ -1348,7 +1589,7 @@ export async function attachProject(
 		projectRoot: root,
 		verification,
 		providerHolds,
-		projectName: cfg.name,
+		projectRef: ownRef,
 		log: plog,
 		config: {
 			draftExpandMaxAttempts:
@@ -1399,6 +1640,7 @@ export async function attachProject(
 		log: plog,
 		projectRoot: root,
 		projectName: cfg.name,
+		projectId: projectIdentity.id,
 		mfwHome: opts.mfwHome,
 		actions: triggerActions,
 		notifier: {
@@ -1409,6 +1651,10 @@ export async function attachProject(
 		// `scheduler` is built later; safe because this is only called after construction.
 		holdDispatch: (untilMs, reason) => scheduler.hold(untilMs, reason),
 	});
+	tasks.recurringDefinitions = async () => [
+		...(await lifetime.definitions()),
+		...(await triggers.taskDefinitions()),
+	];
 
 	maintenance = new Maintenance({
 		handle,
@@ -1434,6 +1680,13 @@ export async function attachProject(
 			scheduler.selfRepairMainRed
 				? engine.startRegressionRepair(taskId, incidentId, detail)
 				: Promise.resolve(null),
+		// `settings` is built later; only the owner's action gets here.
+		stopCheck: async (by, key) => {
+			await tasks.stopRequiringCheck(by, key);
+			await mergeQueue.ownerStopsCheck(by, key, () =>
+				settings.dropProjectChecks(key),
+			);
+		},
 	});
 
 	// The project brain: off unless `brain.routes` is configured, and then it
@@ -1447,6 +1700,7 @@ export async function attachProject(
 	if (fakeChat)
 		plog.warn("chat is answered by the scripted fake model (MFW_FAKE_BRAIN)");
 	const brainRuntime = new BrainRuntime({
+		projectRef: ownRef,
 		handle,
 		bus,
 		registry,
@@ -1473,6 +1727,15 @@ export async function attachProject(
 			integrationBranch,
 		},
 		spending: budgets,
+		loginWait: async (route) =>
+			opts.codexLane?.waitReason(
+				{
+					...codexRoute(route),
+					ownKey: await bringsOwnCodexKey(cfg.workloadSecretGrants ?? []),
+				},
+				"brain",
+			) ?? null,
+		loginHolder: () => opts.codexLane?.holder() ?? null,
 		exec: {
 			projectRoot: root,
 			integrationBranch,
@@ -1548,7 +1811,7 @@ export async function attachProject(
 				const verify = steps.find(
 					(s) => s.step === "verify" && s.status === "done",
 				)?.result;
-				const result = await brain.critic({
+				const ctx = {
 					runId,
 					taskId: run.taskId,
 					workspacePath: run.workspacePath,
@@ -1556,6 +1819,19 @@ export async function attachProject(
 					baseSha: run.baseSha,
 					verify: (verify as never) ?? null,
 					report: null,
+				};
+				// This answers a call a lead is waiting on, and the lead may be who
+				// has the login: say so now.
+				const hold = await brain.holdReview(ctx);
+				if (hold && "waits" in hold) {
+					return {
+						status: "failed",
+						reason: `the review did not run: the codex login is taken, ${hold.waits.words}. Ask for it again once that has ended`,
+					};
+				}
+				const result = await brain.critic({
+					...ctx,
+					...(hold ? { reviewerRunId: hold.reviewerRunId } : {}),
 				});
 				return {
 					status: result.status,
@@ -1569,7 +1845,13 @@ export async function attachProject(
 			maxPlanRuns: () =>
 				cfg.maxConcurrentDraftExpansions ??
 				DEFAULTS.maxConcurrentDraftExpansions,
-			providerHolds: () => providerHolds.active(),
+			// This project's view: machine holds and its own, never another desk's.
+			providerHolds: async () =>
+				Object.fromEntries(
+					Object.entries(await providerHolds.active()).filter(([key]) =>
+						holdAppliesTo(key, ownRef),
+					),
+				),
 			subscriptionUsage: () => opts.usage?.() ?? [],
 			budgets: (): ReturnType<BudgetService["list"]> => budgets.list(),
 			budgetHold: (task): ReturnType<BudgetService["holdFor"]> =>
@@ -1651,7 +1933,12 @@ export async function attachProject(
 			return tasks.refresh();
 		},
 		boardCommit: () => board.tick(),
-		releaseSlots: (runId) => admission.releaseRun(runId),
+		releaseSlots: async (runId) => {
+			// A run that ended without its launcher taking the login drops it. Only
+			// this desk's claim: a closed copy's run has the original's id.
+			opts.codexLane?.release(runId, ownRef);
+			await admission.releaseRun(runId);
+		},
 		renewAdmission: (runId) => admission.renewRun(runId),
 		maintenance: async ({ exclusive }) => {
 			const coordinated = await verification.backgroundWork(async (signal) => {
@@ -1726,12 +2013,14 @@ export async function attachProject(
 		scheduler,
 		brain,
 		admission,
+		heldRuns: () => registry.heldRuns(),
 	});
 
 	const inbox = new InboxService({
 		handle,
 		project: cfg.name,
 		integrationBranch,
+		projectKey: projectIdentity.id,
 		tasks,
 		triggers,
 		// Read live off the scheduler, not `cfg`, so settings changes apply immediately.
@@ -1739,12 +2028,60 @@ export async function attachProject(
 		mergeQueue,
 		admission,
 		budgets,
+		hostNotes: () =>
+			collectHostNotes({
+				binding,
+				grants: opts.workloadGrants,
+				brokenFiles: () =>
+					brokenHostFiles([
+						...(opts.hosts
+							? [
+									{
+										path: join(opts.mfwHome, "hosts.json"),
+										read: () =>
+											opts.hosts?.registry.list() ?? Promise.resolve([]),
+									},
+								]
+							: []),
+						{
+							path: join(opts.mfwHome, "credentials.json"),
+							read: () => opts.credentials?.list() ?? Promise.resolve([]),
+						},
+					]),
+				remoteRuns: () =>
+					remoteRunNotes({
+						registry,
+						engine,
+						ref: ownRef,
+						leasesNaming: (input) => opts.hostResources.leasesNaming(input),
+						podLease: async (ref) =>
+							(await opts.runpod?.leaseOwner(ref)) ?? null,
+						hosts: opts.hosts,
+						codexRunId: () => opts.codexLane?.holder()?.runId ?? null,
+					}),
+				heldMerges: () => mergeQueue.heldJobs(),
+				setAside: async () =>
+					databaseSetAside !== null &&
+					(await stat(databaseSetAside).catch(() => null))
+						? databaseSetAside
+						: null,
+				...(opts.hostShare?.({
+					ref: ownRef,
+					projectId: projectIdentity.id,
+					name: cfg.name,
+				}) ?? { leases: [], unownedPods: async () => [] }),
+			}),
+		heldRuns: () => registry.heldRuns(),
+		// Late-bound: the brain runtime is built above or below, and is asked only when the inbox is read.
+		leadLoginWait: (): { holder: CodexLoginHolder; since: number } | null =>
+			brainRuntime.waitingForLogin(),
+		codexStuck: () => (opts.codexLane ? codexStuck(opts.mfwHome) : null),
+		codexRecordProblem: () =>
+			opts.codexLane ? codexRecordProblem(opts.mfwHome) : null,
+		codexKills: () => (opts.codexLane ? codexKills(opts.mfwHome) : []),
 		authHolds: async () =>
 			Object.entries(await providerHolds.activeAll())
-				.filter(
-					([key]) =>
-						!key.includes("#project:") || key.endsWith(`#project:${cfg.name}`),
-				)
+				.filter(([key]) => holdAppliesTo(key, ownRef))
 				.flatMap(([key, all]) => {
 					// A longer hold on the same account does not hide the login's.
 					const h = all.find((x) => x.reason === AUTH_HOLD_REASON);
@@ -1773,6 +2110,20 @@ export async function attachProject(
 	});
 	tasks.closeGuard = lifecycle;
 	tasks.mergeGuard = mergeQueue;
+	// Once in a project's life: what its existing cards run, for the owner.
+	tasks.onBoardRead = async (cards) => {
+		try {
+			if (!(await board.onIntegrationBranch())) return;
+			await captureCardCommands(handle, {
+				cards,
+				accepted: (await mergeQueue.projectBaseline()) !== null,
+				project: (await tasks.savedProjectChecks()).mergeChecks,
+			});
+		} catch (err) {
+			// The next reading of the board tries again.
+			plog.warn({ err }, "could not list what the cards run");
+		}
+	};
 	const workspace = new WorkspaceService({ root: root, registry });
 	const repoView = new RepoViewService({
 		root,
@@ -1783,7 +2134,7 @@ export async function attachProject(
 	const resources = new ResourceService({
 		handle,
 		bus,
-		projectId: projectIdentity.id,
+		projectId: ownRef,
 		ledger: opts.hostResources,
 	});
 	const settings = new SettingsService({
@@ -1856,9 +2207,14 @@ export async function attachProject(
 	try {
 		await opts.hostResources.registerProject({
 			identity: projectIdentity,
-			root,
+			root: binding.root,
 			displayName: cfg.name,
-			metadata: { integrationBranch },
+			metadata: {
+				integrationBranch,
+				canonicalRoot: true,
+				// Kept across restarts: a remote run from then is still this project's.
+				...(knewBefore ? { preBinding: true } : {}),
+			},
 		});
 	} catch (error) {
 		handle.close();
@@ -1866,15 +2222,25 @@ export async function attachProject(
 		throw error;
 	}
 	await resources.syncPools();
+	// Before anything is admitted or recovered: what the older ledger rows of
+	// this project's own runs hold, they hold in this project's pools.
+	if (knewBefore)
+		await opts.hostResources.rebindProject({
+			from: projectIdentity.id,
+			to: ownRef,
+			...legacy,
+		});
 	await admission.reconcile();
 	outcomes.start();
-	const releaseHostWake = opts.hostResources.subscribe(projectIdentity.id, () =>
+	const releaseHostWake = opts.hostResources.subscribe(ownRef, () =>
 		scheduler.wake(),
 	);
 
 	return {
 		name: cfg.name,
 		projectId: projectIdentity.id,
+		projectRef: ownRef,
+		legacyRunIds: legacy.runIds,
 		root: root,
 		mfwDir,
 		boardDir,
@@ -2348,6 +2714,120 @@ export function buildPrompts(
 }
 
 /**
+ * The identity this folder attaches under. An id the host knows at another path
+ * is that project's: a copy (or a move) is not it, and gets nothing of it.
+ * Where the host can prove this folder is the newcomer (`isProvenNewcomer`, and
+ * it holds a database for the project at the other path), the folder is given
+ * an identity of its own, with nothing to ask: a new identity has been granted
+ * nothing, and nothing of the other project is read or written. Where it cannot
+ * (this folder's history is not one the host made for the other, only an earlier
+ * version ever saw the other, or both paths are one folder), attaching is
+ * refused and nothing here changes: the other folder may well be the copy.
+ *
+ * An id only an earlier version attached is nobody's yet. While two folders
+ * state it, the one it registered and any configured one, neither is attached.
+ * Once the one it registered has given the id up, a folder with a database from
+ * that version is the project.
+ */
+async function claimOwnIdentity(input: {
+	mfwDir: string;
+	root: string;
+	configuredRoot: string;
+	otherRoots: readonly string[];
+	displayName: string;
+	hostResources: HostLedger;
+	workloadGrants?: WorkloadSecretGrantStore;
+	log: Logger;
+}): Promise<{ identity: ProjectIdentity; preBinding: boolean }> {
+	const { mfwDir, root, hostResources } = input;
+	let identity = await stableProjectIdentity(mfwDir);
+	const earlier = await hostResources.unboundRoot(identity.id);
+	let released: string | undefined;
+	if (earlier !== null) {
+		const sharer = await otherFolderStating(identity.id, mfwDir, [
+			...input.otherRoots,
+			earlier,
+		]);
+		if (sharer !== null) throw new ProjectIdentitySharedError(sharer);
+		if (
+			earlier !== root &&
+			earlier !== input.configuredRoot &&
+			(await hasGivenUp(earlier, identity.id)) &&
+			(await holdsEarlierDatabase(mfwDir))
+		)
+			released = earlier;
+	}
+	for (let renewed = false; ; renewed = true) {
+		// Before anything host-side hears of this project.
+		const granted = (
+			(await input.workloadGrants?.rootsFor(identity.id)) ?? []
+		).find((path) => path !== root);
+		const claim =
+			granted === undefined
+				? await hostResources.claimProject({
+						identity,
+						root,
+						configuredRoot: input.configuredRoot,
+						displayName: input.displayName,
+						...(released === undefined ? {} : { released }),
+					})
+				: { knownRoot: granted, preBinding: false };
+		const { knownRoot } = claim;
+		if (knownRoot === null) return { identity, preBinding: claim.preBinding };
+		const established = await hostResources.databaseRecords.databaseRecord(
+			projectRefOf(projectBinding(identity.id, knownRoot)),
+		);
+		// Never on a guess: which of two folders came first here says nothing
+		// about which one is the project.
+		if (
+			renewed ||
+			!established ||
+			(await isSameFolder(join(knownRoot, ".mfw"), mfwDir)) ||
+			!(await isProvenNewcomer(
+				mfwDir,
+				{ root, projectId: identity.id },
+				hostResources.databaseRecords,
+			))
+		)
+			throw new ProjectIdentityTakenError(knownRoot);
+		identity = await renewProjectIdentity(mfwDir);
+		input.log.warn(
+			{ project: input.displayName, knownRoot },
+			"this folder carried another project's identity and was given its own",
+		);
+	}
+}
+
+/** The first of `roots` that is another folder than the one of `mfwDir` and states `id`. */
+async function otherFolderStating(
+	id: string,
+	mfwDir: string,
+	roots: readonly string[],
+): Promise<string | null> {
+	for (const path of roots) {
+		const other = canonicalRoot(normalizeRoot(path));
+		if (await isSameFolder(join(other, ".mfw"), mfwDir)) continue;
+		// One that cannot be read states nothing; it gives nothing up either.
+		const stated = await readProjectIdentity(join(other, ".mfw")).catch(
+			() => null,
+		);
+		if (stated?.id === id) return other;
+	}
+	return null;
+}
+
+/** Whether the folder at `root` is there and plainly states another id than `id`, or none. */
+async function hasGivenUp(root: string, id: string): Promise<boolean> {
+	const mfwDir = join(root, ".mfw");
+	const folder = await stat(mfwDir).catch(() => null);
+	if (!folder?.isDirectory()) return false;
+	return readProjectIdentity(mfwDir).then(
+		(stated) => stated?.id !== id,
+		() => false,
+	);
+}
+
+/**
  * One daemon per project, enforced by a lifetime kernel lock. Boot clears
  * finalize claims not owned by this boot, so a second process would steal a
  * live peer's claims and double-finalize runs. The flock on the file's inode is
@@ -2410,6 +2890,9 @@ export async function boot(opts: BootOptions): Promise<Orchestrator> {
 	const home = resolve(opts.mfwHome ?? configuredMfwHome());
 	// Before anything is touched: a production launch may not ask for the scripted chat model without this boot's nonce.
 	assertFakeBrainLaunch(process.env, home);
+	// Nor may the owner's own codex, which the usage meter runs, be pointed at the agents' login.
+	const codexHome = serverCodexHomeProblem(home, process.env, homedir());
+	if (codexHome) throw new Error(codexHome);
 	// Per-run unix sockets live in a short host-owned directory. Refuse to start
 	// where none can exist, rather than fail the first sandboxed run with network.
 	ensureSocketRoot(home);
@@ -2573,16 +3056,39 @@ export async function boot(opts: BootOptions): Promise<Orchestrator> {
 		policy: opts.runpod ?? { enabled: false },
 		now: () => Date.now(),
 	});
+	/**
+	 * The runs each project recorded under its bare id before bindings
+	 * (`legacy-runs.ts`). Kept after a detach, so what that detach left behind
+	 * can still be cleaned up.
+	 */
+	const legacyOwners = new Map<string, ReadonlySet<string>>();
+	const legacyOwner = (owner: { projectId: string; runId: string }) =>
+		legacyOwners.get(owner.projectId)?.has(owner.runId) === true;
+	const rememberLegacyRuns = (id: string, runIds: ReadonlySet<string>) =>
+		legacyOwners.set(id, runIds);
 	const runpod = new RunPodAccountService({
 		mfwHome: home,
 		policy: opts.runpod ?? { enabled: false },
 		client: runpodClient,
 		core: runpodCore,
 		log: log.child({ svc: "runpod-account" }),
-		projectPolicy: (projectId) => runpodProjectPolicies.get(projectId),
+		projectPolicy: (projectId) =>
+			runpodProjectPolicies.get(projectId) ??
+			runpodProjectPolicies.get(
+				[...projects.values()].find(
+					(p) => p.projectId === projectId && p.legacyRunIds.size > 0,
+				)?.projectRef ?? "",
+			),
+		// An owner is a binding, or a run an attached project records from
+		// before bindings. Anything else is nobody's here.
+		isBoundOwner: (owner) =>
+			isProjectRef(owner.projectId) || legacyOwner(owner),
 		resolveOwner: async (owner, leaseRef, projectNameHint) => {
 			const project = [...projects.values()].find(
-				(candidate) => candidate.projectId === owner.project,
+				(candidate) =>
+					candidate.projectRef === owner.project ||
+					(candidate.projectId === owner.project &&
+						candidate.legacyRunIds.has(owner.run)),
 			);
 			if (!project) {
 				const configured = configuredRunpodOwners.get(owner.project);
@@ -2649,12 +3155,72 @@ export async function boot(opts: BootOptions): Promise<Orchestrator> {
 			};
 		},
 	});
+	/**
+	 * What one desk is told of the records no desk owns: those that touch it,
+	 * and, on one desk only, those that touch no attached desk at all, so that
+	 * nothing goes unsaid.
+	 */
+	const hostShare: NonNullable<
+		Parameters<typeof attachProject>[3]["hostShare"]
+	> = (desk) => {
+		const attached = () => [...projects.values()];
+		const first = () =>
+			attached()
+				.map((p) => p.projectRef)
+				.sort()[0];
+		const mine = <T>(
+			item: T,
+			touches: (
+				d: { ref: string; projectId: string; name: string },
+				item: T,
+			) => boolean,
+		) =>
+			touches(desk, item) ||
+			(desk.ref === first() &&
+				!attached().some((p) =>
+					touches(
+						{ ref: p.projectRef, projectId: p.projectId, name: p.name },
+						item,
+					),
+				));
+		return {
+			projects: () =>
+				attached().map((p) => ({ projectId: p.projectId, root: p.root })),
+			leases: hostResources
+				.unboundLeases()
+				.filter((lease) =>
+					mine(
+						lease,
+						(d, l) =>
+							l.projectId === d.projectId ||
+							hostResources.hasSemaphore(d.ref, l.semaphores),
+					),
+				),
+			unownedPods: async () =>
+				(await runpod.unboundPods())
+					.filter((pod) => mine(pod, (d, p) => p.project === d.projectId))
+					// No command: no attached project made these.
+					.map((pod) => ({ podId: pod.podId })),
+			capDeleted: async () =>
+				(await runpod.capDeletions(Date.now() - CAP_DELETION_SHOWN_MS)).filter(
+					(pod) => mine(pod, (d, p) => p.projectId === d.ref),
+				),
+			capProblem: () => (desk.ref === first() ? runpod.capNotEnforced() : null),
+			lostTokens: async () =>
+				(await nameOnlyTokens(home)).filter((token) =>
+					mine(token, (d, t) => deskNameKey(t.project) === deskNameKey(d.name)),
+				),
+		};
+	};
 	// One per machine, created before attach so every scheduler shares the same getter.
 	const globalDispatch = GlobalDispatch.from(
 		{ dispatchPaused: opts.dispatchPaused },
 		STOPPED_EVERYWHERE,
 		home,
 	);
+
+	/** Configured desks refused over their identity: the owner's to settle, and told to them. */
+	const identityRefusals = new Map<string, IdentityRefusal>();
 
 	for (const cfg of opts.projects) {
 		let configuredProjectId: string | null = null;
@@ -2683,8 +3249,13 @@ export async function boot(opts: BootOptions): Promise<Orchestrator> {
 				sshTransport: opts.sshTransport,
 				credentials: credentialStore,
 				workloadGrants,
+				otherRoots: opts.projects.map((p) => p.root),
 				lifecycle: settingsLifecycle(cfg.name, generation),
-				ledgers: () => [...projects.values()].map((p) => p.handle),
+				ledgers: () =>
+					[...projects.values()].map((p) => ({
+						handle: p.handle,
+						ref: p.projectRef,
+					})),
 				ownedElsewhere: async (runId) => {
 					for (const [other, svc] of projects) {
 						if (other !== cfg.name && (await svc.registry.get(runId)))
@@ -2694,19 +3265,27 @@ export async function boot(opts: BootOptions): Promise<Orchestrator> {
 				},
 				usage: () => usage.snapshot(),
 				claudeRateLimits,
-				onProjectIdentity: (identity) => {
-					configuredProjectId = identity.id;
-					configuredRunpodOwners.set(identity.id, { projectName: cfg.name });
+				hostShare,
+				onLegacyRuns: rememberLegacyRuns,
+				onProjectIdentity: (_identity, ref) => {
+					configuredProjectId = ref;
+					configuredRunpodOwners.set(ref, { projectName: cfg.name });
 				},
 			});
-			runpodProjectPolicies.set(svc.projectId, cfg.runpod);
-			await runpod.markProjectReattached(svc.projectId, cfg.name);
+			runpodProjectPolicies.set(svc.projectRef, cfg.runpod);
+			await runpod.markProjectReattached(svc.projectRef, cfg.name);
 			unavailableConfiguredProjects.delete(cfg.name);
 			projectGenerations.set(cfg.name, generation);
 			projects.set(cfg.name, svc);
 		} catch (e) {
 			// Fail loudly: never run on a half-migrated schema or a missing repo.
 			log.error({ err: e, project: cfg.name }, "project attach FAILED");
+			if (e instanceof ProjectIdentityTakenError)
+				identityRefusals.set(cfg.name, {
+					project: cfg.name,
+					folder: e.knownRoot,
+					shared: e.shared,
+				});
 			if (configuredProjectId) {
 				runpod.gate.close(
 					`RunPod owner project '${cfg.name}' is configured but unavailable`,
@@ -2723,6 +3302,8 @@ export async function boot(opts: BootOptions): Promise<Orchestrator> {
 				// What a crash left half done in the brain's outbox: adopt the spawns
 				// whose runs exist, replay the other effects.
 				() => svc.brainRuntime.executor.recover(),
+				// Calls held by an earlier version show what they would run.
+				() => svc.brainRuntime.actions.listHeldCommands(),
 				() => svc.brainRuntime.chat.recover(),
 				() => svc.brain.reconcileOrphans(),
 			],
@@ -2794,10 +3375,19 @@ export async function boot(opts: BootOptions): Promise<Orchestrator> {
 			}),
 			{ maxObservationAgeMs: null },
 		);
-		await Promise.all([runpod.start(), openrouter.start()]);
+		await Promise.all([
+			runpod.start(),
+			// Both read files the owner edits by hand. A mistake in one is said on
+			// the desks (`broken-host-files.ts`); it never stops the server.
+			openrouter.start().catch((err) => {
+				log.warn({ err }, "OpenRouter startup failed");
+			}),
+		]);
 		// Not awaited: a slow `codex` spawn must not delay boot.
 		if (opts.autostart !== false && usageOn) void usage.start();
-		await hosts.syncSlots();
+		await hosts.syncSlots().catch((err) => {
+			log.warn({ err }, "SSH hosts could not be read");
+		});
 		if (opts.autostart !== false) hosts.start();
 		await hostResources.reconcile("project_attached");
 		for (const svc of projects.values()) await spinUp(svc);
@@ -2851,6 +3441,7 @@ export async function boot(opts: BootOptions): Promise<Orchestrator> {
 			return svc;
 		},
 		list: () => [...projects.values()],
+		refusedIdentities: () => [...identityRefusals.values()],
 
 		/** Attach at runtime: validate, attach, then persist, so a failed attach never leaves a config.json entry that fails every boot. */
 		async attach(cfg) {
@@ -2878,7 +3469,8 @@ export async function boot(opts: BootOptions): Promise<Orchestrator> {
 						throw new Error(`${root} is already registered under another name`);
 					}
 				};
-				assertConfigAvailable(await loadConfig(home));
+				const configured = await loadConfig(home);
+				assertConfigAvailable(configured);
 				// `template` only shapes a new board.yaml; it is not project config.
 				const { template, ...stored } = cfg;
 				if (template && !getBoardTemplate(template)) {
@@ -2906,8 +3498,13 @@ export async function boot(opts: BootOptions): Promise<Orchestrator> {
 						sshTransport: opts.sshTransport,
 						credentials: credentialStore,
 						workloadGrants,
+						otherRoots: configured.projects.map((p) => p.root),
 						lifecycle: settingsLifecycle(name, generation),
-						ledgers: () => [...projects.values()].map((p) => p.handle),
+						ledgers: () =>
+							[...projects.values()].map((p) => ({
+								handle: p.handle,
+								ref: p.projectRef,
+							})),
 						ownedElsewhere: async (runId) => {
 							for (const [other, svc] of projects) {
 								if (other !== name && (await svc.registry.get(runId)))
@@ -2917,8 +3514,10 @@ export async function boot(opts: BootOptions): Promise<Orchestrator> {
 						},
 						usage: () => usage.snapshot(),
 						claudeRateLimits,
-						onProjectIdentity: (identity) => {
-							configuredRunpodOwners.set(identity.id, { projectName: name });
+						hostShare,
+						onLegacyRuns: rememberLegacyRuns,
+						onProjectIdentity: (_identity, ref) => {
+							configuredRunpodOwners.set(ref, { projectName: name });
 						},
 					},
 				);
@@ -2931,7 +3530,7 @@ export async function boot(opts: BootOptions): Promise<Orchestrator> {
 							"runtime attach cleanup failed",
 						);
 					});
-					configuredRunpodOwners.delete(svc.projectId);
+					configuredRunpodOwners.delete(svc.projectRef);
 					throw error;
 				}
 				try {
@@ -2947,8 +3546,8 @@ export async function boot(opts: BootOptions): Promise<Orchestrator> {
 						"could not persist the new project",
 					);
 					projects.delete(name);
-					runpodProjectPolicies.delete(svc.projectId);
-					configuredRunpodOwners.delete(svc.projectId);
+					runpodProjectPolicies.delete(svc.projectRef);
+					configuredRunpodOwners.delete(svc.projectRef);
 					unavailableConfiguredProjects.delete(name);
 					await windDown(svc).catch((cleanupError) => {
 						log.error(
@@ -2958,9 +3557,10 @@ export async function boot(opts: BootOptions): Promise<Orchestrator> {
 					});
 					throw e;
 				}
-				runpodProjectPolicies.set(svc.projectId, entry.runpod);
-				await runpod.markProjectReattached(svc.projectId, name);
+				runpodProjectPolicies.set(svc.projectRef, entry.runpod);
+				await runpod.markProjectReattached(svc.projectRef, name);
 				unavailableConfiguredProjects.delete(name);
+				identityRefusals.delete(name);
 				projectGenerations.set(name, generation);
 				projects.set(name, svc);
 				if (runpod.policy.enabled) {
@@ -2986,7 +3586,12 @@ export async function boot(opts: BootOptions): Promise<Orchestrator> {
 			return serializeProjectLifecycle(name, async () => {
 				const svc = projects.get(name);
 				const detachedProjectIds = svc
-					? [svc.projectId]
+					? [
+							svc.projectRef,
+							// What it recorded before bindings is detached with it. Pods
+							// under that id that it does not record stay nobody's.
+							...(svc.legacyRunIds.size > 0 ? [svc.projectId] : []),
+						]
 					: [...configuredRunpodOwners]
 							.filter(([, owner]) => owner.projectName === name)
 							.map(([projectId]) => projectId);
@@ -3017,9 +3622,10 @@ export async function boot(opts: BootOptions): Promise<Orchestrator> {
 				projects.delete(name);
 				projectGenerations.delete(name);
 				unavailableConfiguredProjects.delete(name);
+				identityRefusals.delete(name);
 				if (svc) {
-					runpodProjectPolicies.delete(svc.projectId);
-					configuredRunpodOwners.delete(svc.projectId);
+					runpodProjectPolicies.delete(svc.projectRef);
+					configuredRunpodOwners.delete(svc.projectRef);
 				} else if (configRemoved) {
 					for (const [projectId, owner] of configuredRunpodOwners) {
 						if (owner.projectName === name) {

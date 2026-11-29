@@ -1,5 +1,4 @@
 import type { HarnessManifestInput } from "./harness.ts";
-import { UNATTESTED_CONFIG_MARKER } from "./harness-markers.ts";
 
 /**
  * The harnesses mfw ships, as data. Every value here was moved from the
@@ -19,14 +18,27 @@ import { UNATTESTED_CONFIG_MARKER } from "./harness-markers.ts";
  * - `*.oaiusercontent.com`: optional for Codex in the experiments, and it has
  *   no exact host to list.
  *
- * The fleet `writable` lists are TEMPORARY until P4 supplies the versioned
- * per-CLI allowlist: they are the provisional directories from the sandbox
- * experiments, not attested for an authenticated CLI, and carry the
- * `unattested-config` marker. Files in the config root (`.claude.json`,
- * `auth.json`, Codex's sqlite state) stay read-only, so a CLI that must rewrite
- * them fails rather than gaining a writable config root. `plugins/store` is
- * left out because a CLI loads code from it.
+ * The fleet layouts say what each launch's config dir is made of (see
+ * `fleet-config.ts` in the daemon and docs/agent-config.md). The rule behind
+ * them: nothing one run writes may change what a later run executes or is
+ * instructed by. So only login files and their locks are shared and writable,
+ * every config dir is private to its launch;
+ * settings, instructions, skills and plugins are read-only; the rest is private
+ * to a launch or a run. The lists come from one short logged-in run of each CLI
+ * and from the names in their binaries. A layout's version is a hash of it.
  */
+
+const unverified = (
+	how: "env" | "config" | "settings" | "argv",
+	applied: boolean,
+	...names: string[]
+) =>
+	names.map((name) => ({
+		name,
+		how,
+		applied,
+		status: "unverified" as const,
+	}));
 
 /** The pi-acp release mfw launches (adapter) and installs (RunPod). */
 export const PI_ACP_VERSION = "0.0.34";
@@ -145,9 +157,85 @@ export const BUILTIN_HARNESS_MANIFESTS: readonly HarnessManifestInput[] = [
 		fleet: {
 			cli: "claude",
 			env: "CLAUDE_CONFIG_DIR",
-			writable: ["backups", "projects", "sessions"],
+			observedWith: "2.1.332",
+			// Read in 2.1.332: this variable moves `.credentials.json` and its
+			// refresh locks, and nothing that configures a run.
+			login: { mode: "own-dir", env: "CLAUDE_SECURESTORAGE_CONFIG_DIR" },
+			shared: [{ path: ".credentials.json", required: true }],
+			// Read in 2.1.332: the two lock directories it takes in its login dir,
+			// and the note beside the refresh lock.
+			locks: [
+				{ path: ".oauth_refresh.lock", kind: "empty-dir" },
+				{ path: ".oauth_refresh.lock.owner", kind: "note" },
+				{ path: ".storage-write.lock", kind: "empty-dir" },
+			],
+			readOnly: [
+				{ path: "settings.json", kind: "file", placeholder: "{}\n" },
+				{ path: "settings.local.json", kind: "file", placeholder: "{}\n" },
+				{ path: "CLAUDE.md", kind: "file" },
+				{ path: "agents", kind: "dir" },
+				{ path: "commands", kind: "dir" },
+				{ path: "hooks", kind: "dir" },
+				{ path: "output-styles", kind: "dir" },
+				{ path: "plugins", kind: "dir" },
+				{ path: "rules", kind: "dir" },
+				{ path: "skills", kind: "dir" },
+			],
+			perRun: [
+				{ path: ".claude.json", kind: "file", from: "rebuild" },
+				{ path: "cache", kind: "dir", from: "template" },
+				{ path: "plugins/store", kind: "dir", from: "template" },
+				{ path: ".claude.json.*", kind: "file", from: "empty" },
+				{ path: ".oauth_refresh.lock*", kind: "dir", from: "empty" },
+				// With an API key there is no login dir, and the CLI keeps the
+				// files of a save with its config. Both seen from the real CLI.
+				{ path: ".credentials.json.tmp.*", kind: "file", from: "empty" },
+				{ path: ".storage-write.lock", kind: "dir", from: "empty" },
+				{ path: ".cc-writes", kind: "dir", from: "empty" },
+				{ path: "backups", kind: "dir", from: "empty" },
+				{ path: "debug", kind: "dir", from: "empty" },
+				{ path: "file-history", kind: "dir", from: "empty" },
+				{ path: "history.jsonl", kind: "file", from: "empty" },
+				{ path: "image-cache", kind: "dir", from: "empty" },
+				{ path: "paste-cache", kind: "dir", from: "empty" },
+				{ path: "plans", kind: "dir", from: "empty" },
+				{ path: "session-env", kind: "dir", from: "empty" },
+				{ path: "sessions", kind: "dir", from: "empty" },
+				{ path: "shell-snapshots", kind: "dir", from: "empty" },
+				{ path: "state", kind: "dir", from: "empty" },
+				{ path: "statsig", kind: "dir", from: "empty" },
+				{ path: "tasks", kind: "dir", from: "empty" },
+				{ path: "telemetry", kind: "dir", from: "empty" },
+				{ path: "todos", kind: "dir", from: "empty" },
+			],
 			transcriptDir: "projects",
-			attestation: UNATTESTED_CONFIG_MARKER,
+			forbidden: [".claude", ".claude.json"],
+			syncOff: [
+				...unverified(
+					"env",
+					true,
+					"CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL=1",
+					"DISABLE_AUTOUPDATER=1",
+					"ENABLE_CLAUDEAI_MCP_SERVERS=false",
+					"CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL=1",
+					"CLAUDE_CODE_AUTO_CONNECT_IDE=0",
+				),
+				...unverified("settings", false, "syncClaudeAiPlugins=false"),
+				...unverified("argv", false, "--strict-mcp-config"),
+				...unverified("env", false, "CLAUDE_CODE_PLUGIN_CACHE_DIR"),
+			],
+		},
+		// No downloads or updates inside a run: those trees are read-only there.
+		// No vendor feature flags either: read in 2.1.332, both filters that keep
+		// another organisation's fetched settings out under the account pin can
+		// be switched off by one, and keep their defaults (on) with none fetched.
+		env: {
+			DISABLE_GROWTHBOOK: "1",
+			CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL: "1",
+			DISABLE_AUTOUPDATER: "1",
+			ENABLE_CLAUDEAI_MCP_SERVERS: "false",
+			CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL: "1",
+			CLAUDE_CODE_AUTO_CONNECT_IDE: "0",
 		},
 		egress: [
 			{
@@ -306,15 +394,94 @@ export const BUILTIN_HARNESS_MANIFESTS: readonly HarnessManifestInput[] = [
 		fleet: {
 			cli: "codex",
 			env: "CODEX_HOME",
-			writable: [
-				"cache",
-				"sessions",
-				"shell_snapshots",
-				"thread-writer-locks",
-				"tmp",
+			observedWith: "0.170.0",
+			// Seen with the real CLI: `auth.json` is saved by rename, which fails
+			// on a mounted file. So the file itself is lent to one run at a time.
+			login: { mode: "lent-file" },
+			shared: [{ path: "auth.json", required: true }],
+			readOnly: [
+				{
+					path: "config.toml",
+					kind: "file",
+					// Stands in when the owner wrote none: telemetry and downloads off.
+					placeholder: [
+						"check_for_update_on_startup = false",
+						"[analytics]",
+						"enabled = false",
+						"[feedback]",
+						"enabled = false",
+						"[otel]",
+						'exporter = "none"',
+						'metrics_exporter = "none"',
+						'trace_exporter = "none"',
+						"[features]",
+						"plugin_discovery_prefetch = false",
+						"remote_plugin = false",
+						"",
+					].join("\n"),
+				},
+				{ path: "hooks.json", kind: "file", placeholder: '{"hooks":{}}\n' },
+				{ path: "AGENTS.md", kind: "file" },
+				{ path: "AGENTS.override.md", kind: "file" },
+				{ path: ".env", kind: "file" },
+				{ path: "environments.toml", kind: "file" },
+				{ path: "instructions.md", kind: "file" },
+				{ path: "managed_config.toml", kind: "file" },
+				{ path: "plugins", kind: "dir" },
+				{ path: "prompts", kind: "dir" },
+				{ path: "rules", kind: "dir" },
+				{ path: "skills", kind: "dir" },
+				// Agent role files: instructions.
+				{ path: "agents", kind: "dir" },
+			],
+			perRun: [
+				{ path: ".sandbox_migration", kind: "file", from: "template" },
+				{ path: "installation_id", kind: "file", from: "template" },
+				{ path: "models_cache.json", kind: "file", from: "template" },
+				// What the CLI makes beside the login it saves: its lock files and
+				// the temporary file it renames into place.
+				{ path: "auth.json.lock", kind: "file", from: "empty" },
+				{ path: "auth.lock", kind: "file", from: "empty" },
+				{ path: ".auth-*", kind: "file", from: "empty" },
+				{ path: ".tmp", kind: "dir", from: "empty" },
+				{ path: "archived_sessions", kind: "dir", from: "empty" },
+				// Config and requirements an organisation manages. A signature on
+				// it is not relied on: it never leaves its launch.
+				{ path: "cloud-config-bundle-cache.json", kind: "file", from: "empty" },
+				// `--profile <name>` reads `<name>.config.toml`.
+				{ path: "*.config.toml", kind: "file", from: "empty" },
+				{ path: "cache", kind: "dir", from: "empty" },
+				{ path: "history.jsonl", kind: "file", from: "empty" },
+				{ path: "log", kind: "dir", from: "empty" },
+				{ path: "memories", kind: "dir", from: "empty" },
+				{ path: "shell_snapshots", kind: "dir", from: "empty" },
+				{ path: "tmp", kind: "dir", from: "empty" },
 			],
 			transcriptDir: "sessions",
-			attestation: UNATTESTED_CONFIG_MARKER,
+			// Resume may need the databases and writer locks with the rollouts, as
+			// one unit. Not verified against a real resume.
+			keep: ["sqlite", "thread-writer-locks"],
+			stateDir: { env: "CODEX_SQLITE_HOME", path: "sqlite" },
+			forbidden: [".codex"],
+			syncOff: [
+				// In the stand-in `config.toml`, so only when the template has none.
+				...unverified(
+					"config",
+					true,
+					"features.remote_plugin=false",
+					"features.plugin_discovery_prefetch=false",
+					"check_for_update_on_startup=false",
+				),
+				...unverified(
+					"argv",
+					false,
+					"-c features.plugins=false",
+					"-c features.apps=false",
+					"-c features.connectors=false",
+					"-c features.hooks=false",
+					"-c features.codex_hooks=false",
+				),
+			],
 		},
 		egress: [
 			{

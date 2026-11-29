@@ -35,6 +35,7 @@ import {
 import type { Check } from "../src/containment/host-caps.ts";
 import { parseSandboxProfile } from "../src/containment/profile.ts";
 import { git } from "../src/git.ts";
+import { fleetMounts } from "./support/fleet-mounts.ts";
 
 const pass = <T>(value: T): Check<T> => ({
 	ok: true,
@@ -128,7 +129,10 @@ describe("the env-build role's ceiling", () => {
 		expect(() =>
 			parseSandboxProfile(
 				envProfile("env-build", {
-					fleetConfig: { cli: "claude", source: `${R}/fleet`, writable: [] },
+					fleetConfig: fleetMounts("claude", {
+						launch: `${R}/fleet`,
+						template: `${R}/template`,
+					}),
 				}),
 			),
 		).toThrow("agent config");

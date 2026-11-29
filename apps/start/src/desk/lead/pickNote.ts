@@ -15,6 +15,9 @@ import {
  * critical first, then ask-first before notify-after, then the lead's held
  * call, then an agent that is waiting on you, then the rest; oldest first.
  *
+ * One kind is shown with no note to answer in its way: a long wait for the
+ * Codex login, which asks for nothing and must still be seen without a click.
+ *
  * Everything else is behind it, in three folds that the UI words differently:
  * the other notes ("N more can wait"), the ones the machine's act budget held
  * back ("I held back 2 smaller things"), and the ones only to read.
@@ -32,6 +35,8 @@ export interface PickedNotes {
 	aside: InboxItem[];
 }
 
+const isLongWait = (i: InboxItem) => i.kind === "login_wait";
+
 const byRelease = (a: InboxItem, b: InboxItem) =>
 	(a.heldRank ?? Number.MAX_SAFE_INTEGER) -
 		(b.heldRank ?? Number.MAX_SAFE_INTEGER) || compareNotes(a, b);
@@ -44,11 +49,13 @@ export function pickNote(
 	const mine = listed.filter(isWaiting);
 	const act = mine.filter((i) => i.attention === "act");
 	const open = act.filter((i) => !i.heldBack).sort(compareNotes);
+	const reading = mine.filter((i) => i.attention === "know").sort(compareNotes);
+	const wait = open[0] ? undefined : reading.find(isLongWait);
 	return {
-		note: open[0] ?? null,
+		note: open[0] ?? wait ?? null,
 		folded: open.slice(1),
 		heldBack: act.filter((i) => i.heldBack).sort(byRelease),
-		reading: mine.filter((i) => i.attention === "know").sort(compareNotes),
+		reading: reading.filter((i) => i !== wait),
 		aside: listed.filter(isSetAside).sort(compareNotes),
 	};
 }
@@ -95,6 +102,13 @@ export function heldBackLine(n: number): string {
 	return n === 1
 		? "I held back one smaller thing. Show it"
 		: `I held back ${n} smaller things. Show them`;
+}
+
+/** "I have one note for you to read. Show it" / "I have 2 notes for you to read. Show them" */
+export function readingLine(n: number): string {
+	return n === 1
+		? "I have one note for you to read. Show it"
+		: `I have ${n} notes for you to read. Show them`;
 }
 
 /** "You set one note aside. Show it" / "You set 2 notes aside. Show them" */

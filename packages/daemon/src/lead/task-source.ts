@@ -7,10 +7,12 @@ import { HostEvidence } from "../claims.ts";
 import { loadHostEvidence } from "../claims-evidence.ts";
 import type { InboxItem } from "../inbox.ts";
 import { isCancelCause } from "../merge-approval.ts";
+import { FILED_BY } from "../new-check-task.ts";
 import type { RunListFilter } from "../run-registry.ts";
 import type { TaskRecord } from "../tasks/index.ts";
 import type { PlanRun } from "./plan.ts";
 import { failedTasks } from "./plan-source.ts";
+import { reviewWaits } from "./review-waits.ts";
 import {
 	buildBody,
 	buildTask,
@@ -101,6 +103,18 @@ const str = (v: unknown): string | null =>
 
 const num = (v: unknown): number | null =>
 	typeof v === "number" && Number.isFinite(v) ? v : null;
+
+/**
+ * Who a `task.created` event says made the card. Only a card the owner made
+ * through mfw is theirs: of any other that says nothing, nobody is named.
+ */
+function creatorOf(p: Record<string, unknown>): string | null {
+	const key = str(p.createdBy);
+	if (key?.startsWith("brain:")) return "brain";
+	// The host's own filing.
+	if (key?.startsWith(FILED_BY)) return "scheduler";
+	return str(p.source) === "human" ? "human" : null;
+}
 
 /** One line of what a tool call was given: the field a person would read first, else the start of its JSON. */
 function describeInput(input: unknown): string {
@@ -202,7 +216,7 @@ export async function collectTask(
 		histTotal,
 		evidence,
 	] = await Promise.all([
-		src.registry.list({ states: LIVE_STATES }),
+		src.registry.list({ states: LIVE_STATES, atWork: true }),
 		failedTasks(db),
 		db
 			.select()
@@ -258,6 +272,13 @@ export async function collectTask(
 		if (i.project !== src.name || i.attention !== "act" || !i.taskId) continue;
 		if (!held.has(i.taskId)) held.set(i.taskId, i.id);
 	}
+	const waits = await reviewWaits(db);
+	// Only a run at work waits: a held one's last step is history.
+	const atWork = new Set(liveAll.map((r) => r.id));
+	const waitOf = (r: { id: string; state: string }) =>
+		r.state === "finalizing" && atWork.has(r.id)
+			? (waits.get(r.id) ?? null)
+			: null;
 	const live: PlanRun[] = liveAll.map((r) => ({
 		id: r.id,
 		taskId: r.taskId,
@@ -266,6 +287,7 @@ export async function collectTask(
 		label: r.label,
 		model: r.model,
 		startedAt: +r.startedAt,
+		waits: waitOf(r),
 	}));
 
 	const mine = liveAll
@@ -285,8 +307,10 @@ export async function collectTask(
 		finishedAt: null,
 		costUsd: num(r.usageLive?.costUsd),
 		question: questionOf(r.activityDetail),
+		waits: waitOf(r)?.holder ?? null,
 	}));
 	const rows: TaskRunInput[] = runRows.map((r) => ({
+		waits: waitOf(r)?.holder ?? null,
 		id: r.id,
 		label: r.label,
 		model: r.model,
@@ -343,11 +367,7 @@ export async function collectTask(
 			kind: created ? "created" : "moved",
 			from: created ? null : str(p.from),
 			to: created ? null : str(p.to),
-			actor: created
-				? str(p.source) === "brain" || str(p.source) === "token"
-					? str(p.source)
-					: "human"
-				: str(p.actor),
+			actor: created ? creatorOf(p) : str(p.actor),
 			reason: created ? null : str(p.reason),
 		};
 	});

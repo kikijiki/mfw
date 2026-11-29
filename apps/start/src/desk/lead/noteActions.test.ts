@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { InboxItem, InboxKind } from "@mfw/daemon/inbox";
 import { ATTENTION_BY_KIND } from "@mfw/daemon/inbox";
+import { describeCard } from "@mfw/daemon/lead/cards";
 import { PLAIN, PLAIN_SENTENCES } from "@mfw/daemon/lead/plain-errors";
 import { hrefOf } from "../shell/screen";
 import {
@@ -81,9 +82,39 @@ describe("screenOfNote: where Open goes", () => {
 			{ kind: "notebook" },
 		],
 		[
-			"a project-level note with nothing else opens the plan",
+			"a red main line with no task to blame opens the settings that name its checks",
 			item("main_red", { ref: "brain" }),
-			{ kind: "plan" },
+			{ kind: "desk-settings" },
+		],
+		[
+			"a project-level note with nothing else opens what has happened",
+			item("followups", { ref: "brain" }),
+			{ kind: "since" },
+		],
+		[
+			"Pods left running open the RunPod page",
+			item("host_grant", { hostTarget: "runpod", ref: "brain" }),
+			{ kind: "capacity", tab: "runpod" },
+		],
+		[
+			"leases on machine resources open the Resources page",
+			item("host_grant", { hostTarget: "resources", ref: "brain" }),
+			{ kind: "capacity", tab: "resources" },
+		],
+		[
+			"leases on a project resource open this desk's settings",
+			item("host_grant", { hostTarget: "desk-settings", ref: "brain" }),
+			{ kind: "desk-settings" },
+		],
+		[
+			"lost tokens open the settings that list them",
+			item("host_grant", { hostTarget: "settings", ref: "brain" }),
+			{ kind: "settings" },
+		],
+		[
+			"a remote run's note opens the run",
+			item("host_grant", { hostTarget: "run", runId: "R7", ref: "run:R7" }),
+			{ kind: "run", id: "R7" },
 		],
 		[
 			"a failed run falls back to its run id",
@@ -94,11 +125,41 @@ describe("screenOfNote: where Open goes", () => {
 	for (const [name, i, want] of cases)
 		test(name, () => expect(screenOfNote(i)).toEqual(want as never));
 
+	test("a button that names the plan goes there: an unreadable card's names what it opens", () => {
+		const open = describeCard(item("unreadable_card")).options.find(
+			(o) => o.id === "open",
+		);
+		expect(screenOfNote(item("unreadable_card")).kind).toBe("since");
+		expect([open?.label, open?.consequence]).toEqual([
+			"Look at it",
+			"Puts what has happened here on the lead's screen. Nothing changes.",
+		]);
+		// No kind promises the plan, which Open never goes to. The Codex login's
+		// notes are left out: theirs already did on the branch this merges into.
+		for (const kind of Object.keys(ATTENTION_BY_KIND) as InboxKind[]) {
+			if (kind === "login_wait") continue;
+			const words = describeCard(item(kind))
+				.options.filter((o) => o.id === "open")
+				.map((o) => `${o.label} ${o.consequence}`)
+				.join(" ");
+			expect([kind, /\bthe plan\b/i.test(words)]).toEqual([kind, false]);
+		}
+	});
+
 	test("every kind has a screen that turns into a URL", () => {
 		for (const kind of Object.keys(ATTENTION_BY_KIND) as InboxKind[]) {
 			const s = screenOfNote(item(kind, { taskId: "H-1", runId: "R1" }));
 			expect(hrefOf(s, "harbor")).toMatch(/^\//);
 		}
+	});
+
+	test("no kind, with or without a task or a run, 'opens' the plan the note is read on", () => {
+		for (const kind of Object.keys(ATTENTION_BY_KIND) as InboxKind[])
+			for (const over of [{}, { taskId: "H-1" }, { runId: "R1" }])
+				expect([kind, screenOfNote(item(kind, over)).kind]).not.toEqual([
+					kind,
+					"plan",
+				]);
 	});
 });
 

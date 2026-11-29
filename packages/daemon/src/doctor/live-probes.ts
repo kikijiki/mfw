@@ -10,11 +10,26 @@ import {
 } from "@mfw/db/migration-source";
 import pino from "pino";
 import { ZodError } from "zod";
+import { readCliVersion } from "../agents/detect.ts";
 import { authDbPath } from "../auth/service.ts";
 import { readBoardLayout } from "../board-layout.ts";
-import { loadConfig, type StoredProjectConfig } from "../config.ts";
+import {
+	loadConfig,
+	normalizeRoot,
+	type StoredProjectConfig,
+} from "../config.ts";
 import { resolveDevEnv } from "../containment/dev-env-resolve.ts";
 import { verifyExecPin } from "../containment/exec-pin.ts";
+import {
+	auditLoginDir,
+	checkFleetLogin,
+	FLEET_CLIS,
+	quarantineText,
+	readCodexLoginKind,
+	readFleetSightings,
+	readQuarantine,
+} from "../containment/fleet-config.ts";
+import { readAccountPin } from "../containment/fleet-pin.ts";
 import {
 	type FsInfo,
 	type HostReaders,
@@ -32,6 +47,7 @@ import { installTrustProblems } from "../containment/install-trust.ts";
 import { gitRaw } from "../git.ts";
 import { repoConfigRefusal } from "../host-git/repo-config.ts";
 import { runProc } from "../proc.ts";
+import { readProjectBinding } from "../project-binding.ts";
 import {
 	addAgentWritableRoots,
 	type PathTrustIo,
@@ -289,7 +305,9 @@ async function readTriggers(
 	if (!existsSync(dir)) return facts;
 	let records: Awaited<ReturnType<ArmingStore["load"]>>;
 	try {
-		records = await ArmingStore.at(home, entry.name).load();
+		// A repository the server never attached has no identity, so nothing is armed for it.
+		const binding = await readProjectBinding(normalizeRoot(entry.root));
+		records = binding ? await ArmingStore.at(home, binding).load() : {};
 	} catch {
 		// The loader's message can quote the file, so it is not repeated.
 		return { ...facts, error: "the file is malformed" };
@@ -421,29 +439,12 @@ export function liveDoctorProbes(o: LiveProbeOptions): DoctorProbes {
 	const toolVersion = async (
 		path: string,
 		args: string | readonly string[] = "--version",
-	) => {
-		try {
-			const res = await runProc(
-				[path, ...(typeof args === "string" ? [args] : args)],
-				{
-					cwd: "/",
-					timeoutMs: TOOL_TIMEOUT_MS,
-					maxOutputBytes: 4096,
-					// No HOME: a CLI's version flag has no reason to find its login.
-					env: {
-						PATH: dirname(path),
-						HOME: "/nonexistent",
-						NO_COLOR: "1",
-						LC_ALL: "C",
-					},
-				},
-			);
-			if (res.timedOut || res.exitCode !== 0) return undefined;
-			return /\d+\.\d+(?:\.\d+)?[a-z]?/.exec(res.stdout)?.[0];
-		} catch {
-			return undefined;
-		}
-	};
+	) =>
+		(await readCliVersion(
+			path,
+			typeof args === "string" ? [args] : args,
+			TOOL_TIMEOUT_MS,
+		)) ?? undefined;
 
 	const statPath = async (path: string): Promise<PathStat | null> => {
 		try {
@@ -571,6 +572,39 @@ export function liveDoctorProbes(o: LiveProbeOptions): DoctorProbes {
 		},
 		auth: async () => readAuth(home),
 		build: async () => readBuild(installRoot, env, home),
+		fleet: () =>
+			Promise.all(
+				FLEET_CLIS.map(async (cli) => {
+					const earlier = readQuarantine(home, cli);
+					const now = auditLoginDir(home, cli);
+					const login = checkFleetLogin(home, cli);
+					const pinned =
+						cli === "claude" &&
+						login.state === "ready" &&
+						readAccountPin(home, cli) !== null;
+					const claude = pinned ? (await tool(cli)).path : null;
+					return {
+						cli,
+						login,
+						...(pinned
+							? {
+									claudeVersion: {
+										version: claude ? await readCliVersion(claude) : null,
+									},
+								}
+							: {}),
+						unpinned:
+							cli === "codex" &&
+							readCodexLoginKind(home) !== "api-key" &&
+							readAccountPin(home, cli) === null,
+						blocked:
+							earlier || now.length > 0
+								? quarantineText(home, cli, now.length ? now : (earlier ?? []))
+								: null,
+						unknown: readFleetSightings(home, cli).map((s) => s.name),
+					};
+				}),
+			),
 		...(o.exposure ? { exposure: o.exposure } : {}),
 		project: (entry) =>
 			withDeadline(

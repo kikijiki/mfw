@@ -259,6 +259,9 @@ export async function runLauncher(
 	const code = await child.exited;
 	await Promise.allSettled([out, err]);
 	budget.save();
+	for (const line of result.finish()) {
+		process.stderr.write(`mfw sandbox: ${line}\n`);
+	}
 	if (stopped) {
 		recordOutputKill(requestPath, req);
 		die(

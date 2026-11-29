@@ -21,11 +21,11 @@ type CheckLine = CheckPlan["willRun"][number];
 
 export const CHANGED_HEADING = "The checks changed since this run was verified";
 /** With no passing verification on record, nothing is called verified. */
-export const CHANGED_SINCE_START = "The checks changed since this run started";
+const CHANGED_SINCE_START = "The checks changed since this run started";
 export const CHANGED_SINCE_ACCEPTED =
 	"The checks changed since you last accepted them";
 export const NEVER_ACCEPTED = "You have not accepted these checks";
-export const UNRECORDED_HEADING = "Read these checks before you approve";
+const UNRECORDED_HEADING = "Read these checks before you approve";
 export const UNRECORDED =
 	"mfw kept no record of the checks of this run. Read the ones below before you approve.";
 export const UNKNOWN_AUTHOR = "mfw does not know who wrote these.";

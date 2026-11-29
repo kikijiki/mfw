@@ -18,12 +18,16 @@ import {
 	agentStateOf,
 	GROUP_FROM,
 	groupSummary,
+	openRunWords,
 	type RunLite,
 } from "./planView";
 
 export interface NowRowProps {
 	project: string;
+	/** The runs with an agent at work. */
 	runs: readonly RunLite[];
+	/** Runs not over with none: waiting for a review, starting, wrapping up or landing. */
+	others?: readonly RunLite[];
 	/** Four agents or more: grouped by the epic their card is under. */
 	groups: readonly AgentGroup[];
 	/** Cards waiting on other cards, when the plan says (null: unknown, so nothing is claimed). */
@@ -52,6 +56,7 @@ const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
  */
 export function NowRow(props: NowRowProps) {
 	const { runs, groups } = props;
+	const others = props.others ?? [];
 	const [all, setAll] = useState(false);
 	const [open, setOpen] = useState<Record<string, boolean>>({});
 	const grouped = runs.length >= GROUP_FROM;
@@ -64,7 +69,7 @@ export function NowRow(props: NowRowProps) {
 		setMore(el.scrollTop + el.clientHeight < el.scrollHeight - 4);
 	}, []);
 	// biome-ignore lint/correctness/useExhaustiveDependencies: what is listed changing is the trigger
-	useEffect(readMore, [readMore, all, open, runs.length]);
+	useEffect(readMore, [readMore, all, open, runs.length, others.length]);
 	return (
 		<section className="dk-now" aria-label="Agents at work now">
 			<div
@@ -74,7 +79,9 @@ export function NowRow(props: NowRowProps) {
 				onScroll={readMore}
 			>
 				{runs.length === 0 ? (
-					<p className="dk-now__idle">Nobody is working right now.</p>
+					others.length === 0 ? (
+						<p className="dk-now__idle">Nobody is working right now.</p>
+					) : null
 				) : grouped ? (
 					<>
 						<button
@@ -148,16 +155,55 @@ export function NowRow(props: NowRowProps) {
 				) : (
 					runs.map((r) => <Row key={r.runId} run={r} {...props} />)
 				)}
+				<OtherRuns
+					project={props.project}
+					navigate={props.navigate}
+					runs={others}
+				/>
 			</div>
 			<Spend
 				spend={props.spend}
 				now={props.now ?? Date.now()}
-				running={runningUsd(runs)}
+				running={runningUsd(runs) + runningUsd(others)}
 				project={props.project}
 				navigate={props.navigate}
 			/>
 		</section>
 	);
+}
+
+/**
+ * The runs that are not over and have no agent at work: no face and no strip,
+ * only what each is doing or waiting for.
+ */
+export function OtherRuns({
+	project,
+	runs,
+	navigate,
+}: Pick<NowRowProps, "project" | "runs" | "navigate">) {
+	return runs.map((run) => (
+		<div className="dk-now__row dk-now__row--open" key={run.runId}>
+			<span className="dk-now__what">
+				<DeskLink
+					to={linkTo({ kind: "run", id: run.runId }, project)}
+					navigate={navigate}
+					className="dk-now__task"
+				>
+					{said(run.taskTitle ?? run.label)}
+				</DeskLink>
+				<span className="dk-now__act"> · {openRunWords(run)}</span>
+				{run.taskId ? (
+					<>
+						{" "}
+						<AskAbout
+							about={`task:${run.taskId}`}
+							name={run.taskTitle ?? run.label}
+						/>
+					</>
+				) : null}
+			</span>
+		</div>
+	));
 }
 
 /** The agent's name is data: in an accessible name it sits inside quotation marks, never bare ("“label”, working"). */
@@ -343,8 +389,7 @@ function Booked({ booked, running }: { booked: number; running: number }) {
 	if (running < 0.005) return null;
 	return (
 		<p className="dk-now__cap dk-now__running">
-			<Cost usd={booked} /> booked, <Cost usd={running} /> from agents still
-			running
+			<Cost usd={booked} /> booked, <Cost usd={running} /> from runs still open
 		</p>
 	);
 }

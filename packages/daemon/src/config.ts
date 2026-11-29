@@ -1,11 +1,12 @@
 import { lstat, mkdir, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { writeFileAtomic } from "@mfw/core/fsatomic";
 import { ModelId, OptionalModelId } from "@mfw/core/model-id";
 import { z } from "zod";
 import type { ProjectConfig } from "./boot.ts";
 import { EnvConfigSchema } from "./containment/dev-env-config.ts";
+import { normaliseStoredNames } from "./lead/desk-name.ts";
 import { colorProblem, iconProblem } from "./project-appearance.ts";
 import { DEFAULT_REVIEW_POLICY, type ReviewPolicy } from "./review-verdict.ts";
 import {
@@ -580,10 +581,10 @@ export async function loadConfig(home = mfwHome()): Promise<DaemonConfig> {
 	const parsed = parseConfigText(raw);
 	return {
 		...parsed,
-		projects: parsed.projects.map((p) => ({
-			...p,
-			root: normalizeRoot(p.root),
-		})),
+		projects: normaliseStoredNames(
+			parsed.projects.map((p) => ({ ...p, root: normalizeRoot(p.root) })),
+			(p) => basename(p.root),
+		),
 	};
 }
 

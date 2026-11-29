@@ -8,6 +8,7 @@ import { git } from "../../src/git.ts";
 import { silentLogger } from "../../src/log.ts";
 import type { Orchestrator, ProjectServices } from "../../src/services.ts";
 import { brainSpawn, openTurn, STUB_BRAIN } from "./brain-spawn.ts";
+import { seedFleetLogin } from "./fleet-login.ts";
 import { useHostSnapshots } from "./host-snapshot.ts";
 import { onRunTree } from "./scripted-driver.ts";
 import { TEST_TMUX_SOCKET } from "./tmux-test-socket.ts";
@@ -89,6 +90,7 @@ export async function groupFixture(
 	const controlPath = join(base, "control.json");
 	await mkdir(join(root, ".mfw"), { recursive: true });
 	await mkdir(driverDir, { recursive: true });
+	seedFleetLogin(home);
 	await git(["init", "-q", "-b", "main"], root);
 	await git(["config", "user.email", "group@test.invalid"], root);
 	await git(["config", "user.name", "group test"], root);

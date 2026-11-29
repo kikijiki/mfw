@@ -14,6 +14,8 @@ import { describeCall } from "../src/lead/cards.ts";
 const facts = (owner: boolean): RightsFacts => ({
 	ownerAuthored: () => owner,
 	knownCommands: new Set(["bun test"]),
+	approvedCommands: new Set(),
+	addsOnlyApproved: () => false,
 	changedFiles: [],
 	hasRunToLand: () => false,
 	dropsAccepted: () => false,

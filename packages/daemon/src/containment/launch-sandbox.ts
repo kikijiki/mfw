@@ -48,6 +48,7 @@ import {
 	type CompiledSandbox,
 	FIRST_PINNED_FD,
 } from "./compile-bwrap.ts";
+import { liftFd } from "./fd-lift.ts";
 import {
 	type LaunchAuthorization,
 	redeemLaunchAuthorization,
@@ -238,8 +239,8 @@ export function openSandboxFds(
 		pins.close();
 	};
 	try {
-		files.push(anonymousFile(tmpDir, compiled.seccomp));
-		files.push(anonymousFile(tmpDir, compiled.bwrapArgs));
+		files.push(liftFd(anonymousFile(tmpDir, compiled.seccomp)));
+		files.push(liftFd(anonymousFile(tmpDir, compiled.bwrapArgs)));
 	} catch (err) {
 		close();
 		throw new SandboxLaunchError(
@@ -321,7 +322,10 @@ export function launchSandbox(
 			stderr,
 			...opened.fds,
 			...sealed,
-			...(options.startPipeFd === undefined ? [] : [options.startPipeFd]),
+			// Ownership of the caller's pipe moves here, as it would to Bun.
+			...(options.startPipeFd === undefined
+				? []
+				: [liftFd(options.startPipeFd)]),
 		]);
 	} catch (err) {
 		// A spawn that throws leaves the descriptors with us.
@@ -389,6 +393,20 @@ function spawnWithFds(
 	scope: "systemd" | "none",
 	stdio: readonly (LaunchStdio | number)[],
 ) {
+	// A source inside the child's range could be overwritten before it is
+	// copied, and the sandbox would mount something else (fd-lift.ts).
+	const unsafe = stdio.findIndex(
+		(source, slot) =>
+			slot > 2 &&
+			typeof source === "number" &&
+			source !== slot &&
+			source < stdio.length,
+	);
+	if (unsafe >= 0) {
+		throw new Error(
+			`descriptor ${stdio[unsafe]} for child number ${unsafe} is inside the child's range`,
+		);
+	}
 	return Bun.spawn(argv, {
 		cwd: "/",
 		env: scopeEnv(scope),

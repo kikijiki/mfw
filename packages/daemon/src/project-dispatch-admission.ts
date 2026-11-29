@@ -8,10 +8,17 @@ import {
 	dispatchAdmissions,
 } from "@mfw/db/schema";
 import { and, desc, eq, inArray } from "drizzle-orm";
+import { codexLaneBlocked } from "./containment/codex-checkout.ts";
 import { DispatchPreflightError } from "./dispatch-preflight.ts";
 import type { ResolvedExecutionTarget } from "./execution-target.ts";
 import type { Logger } from "./log.ts";
-import { type RefusalFix, refusalFix } from "./refusal-fix.ts";
+import {
+	codexLoginRunFix,
+	LOGIN_FREE_FIX,
+	type LoginNow,
+	type RefusalFix,
+	refusalFix,
+} from "./refusal-fix.ts";
 import { projectClaim } from "./resources/claims.ts";
 import type { ResourceCoordinator } from "./resources/coordinator.ts";
 import { poolIdOf } from "./resources/host-definitions.ts";
@@ -27,7 +34,11 @@ import {
 	type RunIdentity,
 } from "./resources/types.ts";
 import type { RunEngine, TaskDispatchAdmissionPort } from "./run-engine.ts";
-import type { RunRegistry } from "./run-registry.ts";
+import {
+	endedUnconfirmed,
+	type RunRegistry,
+	type RunRow,
+} from "./run-registry.ts";
 import {
 	isSpendRefusal,
 	type StartedBy,
@@ -58,6 +69,10 @@ export type AdmissionLedger = Pick<
 	| "release"
 >;
 
+/** Why a host record an admission row names is not used. */
+const FOREIGN_RECORD =
+	"this admission names a host lease or request this machine filed for another project, so it is not touched";
+
 /** The refusal code for what stands between a claim set and its grant. */
 function blockerCode(blocker: Blocker | undefined): string {
 	switch (blocker?.code) {
@@ -73,6 +88,26 @@ function blockerCode(blocker: Blocker | undefined): string {
 		default:
 			return "capacity";
 	}
+}
+
+/** A run's states while its processes may still be at work. */
+const NOT_OVER_STATES: readonly string[] = [
+	"starting",
+	"running",
+	"ended",
+	"finalizing",
+];
+
+/**
+ * What the note of a start refused over the codex login says holds it, from
+ * who has the login now. A lane only the owner can get going again is not a
+ * login that is taken.
+ */
+function loginHold(says: string | null): string {
+	if (says === null) return "a start was refused over the codex login";
+	return codexLaneBlocked(says)
+		? `the codex login cannot be given out: ${says}`
+		: `the codex login is taken: ${says}`;
 }
 
 const OPEN_STATES: DispatchAdmissionState[] = [
@@ -126,6 +161,8 @@ export interface AdmissionIssue {
 	runId: string;
 	holdReason: string | null;
 	fix: RefusalFix;
+	/** True: both are mfw's own words over the host's records. */
+	ownWords?: true;
 	updatedAt: Date;
 }
 
@@ -173,6 +210,12 @@ export class ProjectDispatchAdmission implements TaskDispatchAdmissionPort {
 		private readonly deps: {
 			projectId: string;
 			projectName: string;
+			/** What this project's database records under its bare id (`legacy-runs.ts`). */
+			older?: {
+				id: string;
+				runIds: ReadonlySet<string>;
+				requestKeys: ReadonlySet<string>;
+			};
 			handle: ProjectDbHandle;
 			bus: EventBus;
 			tasks: TaskService;
@@ -190,6 +233,8 @@ export class ProjectDispatchAdmission implements TaskDispatchAdmissionPort {
 				leaseId: string,
 			) => Promise<{ resourceId: string; slot: number }[]>;
 			sessionId: (runId: string) => string;
+			/** The codex login as it stands (`CodexLane.loginNow`). */
+			loginNow?: () => LoginNow;
 			log: Logger;
 		},
 		private readonly options: ProjectDispatchAdmissionOptions = {},
@@ -602,7 +647,8 @@ export class ProjectDispatchAdmission implements TaskDispatchAdmissionPort {
 				try {
 					lease = await this.deps.host.activate(
 						lease,
-						this.runRef(row.runId, target.kind),
+						// As this launch prepared it: the host's own record of it.
+						this.runRef(row.runId, target.kind, run.targetLeaseRef),
 					);
 				} catch (error) {
 					const persisted = this.leaseFor(row);
@@ -632,10 +678,18 @@ export class ProjectDispatchAdmission implements TaskDispatchAdmissionPort {
 		row: AdmissionRow,
 		claims: readonly Claim[],
 	): Promise<{ row: AdmissionRow; lease: ResourceLease }> {
-		const model = this.deps.host.readModel();
+		if (this.notOwn(row) !== null) {
+			throw await this.hold(
+				row,
+				"host",
+				claims.map((item) => item.poolId),
+				"coordinator",
+				FOREIGN_RECORD,
+			);
+		}
 		let waiter = row.waiterId
-			? model.waiters.find((item) => item.id === row.waiterId)
-			: model.waiters.find((item) => item.requestKey === row.requestKey);
+			? this.ownWaiters().find((item) => item.id === row.waiterId)
+			: this.ownWaiters().find((item) => item.requestKey === row.requestKey);
 		if (!waiter) {
 			try {
 				waiter = await this.deps.host.putWaiter({
@@ -743,16 +797,54 @@ export class ProjectDispatchAdmission implements TaskDispatchAdmissionPort {
 			: code;
 	}
 
+	/**
+	 * Every id in an admission row comes from the project's database, so a host
+	 * record found by one is used only when the host filed it for this binding.
+	 */
 	private leaseFor(
 		row: AdmissionRow,
 		waiterId = row.waiterId,
 	): ResourceLease | null {
-		const model = this.deps.host.readModel();
+		const own = this.deps.host
+			.readModel()
+			.leases.filter((item) => item.projectId === this.deps.projectId);
 		return (
-			model.leases.find((item) => item.id === row.hostLeaseId) ??
-			model.leases.find((item) => item.waiterId === waiterId) ??
+			own.find((item) => item.id === row.hostLeaseId) ??
+			own.find((item) => item.waiterId === waiterId) ??
 			null
 		);
+	}
+
+	private ownWaiters(): ResourceWaiter[] {
+		return this.deps.host
+			.readModel()
+			.waiters.filter((item) => item.projectId === this.deps.projectId);
+	}
+
+	/**
+	 * What the row names on the host that is not this binding's: "older" for a
+	 * lease or request its own older records name that is already over, and
+	 * "other" for another project's, which is never touched.
+	 */
+	private notOwn(row: AdmissionRow): "older" | "other" | null {
+		const model = this.deps.host.readModel();
+		const older = this.deps.older;
+		const recorded = (projectId: string) =>
+			older !== undefined &&
+			projectId === older.id &&
+			(older.requestKeys.has(row.requestKey) || older.runIds.has(row.runId));
+		const lease = model.leases.find((item) => item.id === row.hostLeaseId);
+		const waiter = model.waiters.find((item) => item.id === row.waiterId);
+		const foreign = [lease, waiter].filter(
+			(item) => item !== undefined && item.projectId !== this.deps.projectId,
+		) as { projectId: string }[];
+		if (foreign.length === 0) return null;
+		const over =
+			(lease === undefined || isReleasedLease(lease)) &&
+			(waiter === undefined || waiter.state !== "waiting");
+		return over && foreign.every((item) => recorded(item.projectId))
+			? "older"
+			: "other";
 	}
 
 	/**
@@ -761,11 +853,16 @@ export class ProjectDispatchAdmission implements TaskDispatchAdmissionPort {
 	 * remote marker and no kernel boot id: local evidence never frees its
 	 * slot, project recovery adopts or releases it (`liveness.ts`).
 	 */
-	private runRef(runId: string, targetKind?: string): RunIdentity {
+	private runRef(
+		runId: string,
+		targetKind?: string,
+		leaseRef?: string | null,
+	): RunIdentity {
 		const model = this.deps.host.readModel();
 		const remote = targetKind === "ssh";
 		return {
 			runId,
+			...(remote && leaseRef ? { remote: leaseRef } : {}),
 			runDir: this.deps.registry.runDir(runId),
 			sessionId: remote
 				? `${REMOTE_RUN_SESSION_PREFIX}${targetKind}`
@@ -780,10 +877,26 @@ export class ProjectDispatchAdmission implements TaskDispatchAdmissionPort {
 
 	async releaseRun(runId: string, reason = "run reached a terminal state") {
 		if (await this.deps.registry.hasPendingCleanup(runId)) return;
+		const run = await this.deps.registry.get(runId);
+		if (run && (await this.heldForOwner(run))) return;
 		const row = await this.byRun(runId);
 		if (!row) return;
 		if (["released", "cancelled", "failed"].includes(row.state)) return;
 		await this.beginCompensation(row, "released", reason);
+	}
+
+	/**
+	 * A machine nobody has seen go still holds what it was admitted with: a run
+	 * ended unconfirmed, or one not over whose machine mfw cannot reach. Only
+	 * the owner's word releases it.
+	 */
+	private async heldForOwner(run: RunRow): Promise<boolean> {
+		if (run.targetAbsenceConfirmedAt) return false;
+		return (
+			endedUnconfirmed(run) ||
+			(NOT_OVER_STATES.includes(run.state) &&
+				((await this.deps.engine.outOfReach?.(run)) ?? false))
+		);
 	}
 
 	async renewRun(runId: string): Promise<void> {
@@ -832,6 +945,12 @@ export class ProjectDispatchAdmission implements TaskDispatchAdmissionPort {
 		for (const row of rows) {
 			try {
 				const run = await this.deps.registry.get(row.runId);
+				// Only the owner moves these on: what they hold is kept as it is.
+				if (run && (await this.heldForOwner(run))) {
+					if (row.state === "launched") await this.renewRun(row.runId);
+					report.adopted++;
+					continue;
+				}
 				if (row.state === "compensating") {
 					if (run?.state === "running") {
 						const lease =
@@ -869,10 +988,17 @@ export class ProjectDispatchAdmission implements TaskDispatchAdmissionPort {
 					try {
 						await this.deps.engine.launchPreparedRun({ runId: run.id });
 					} catch (error) {
-						if (!isSpendRefusal(error) && !(error instanceof TaskPausedError))
+						if (
+							!isSpendRefusal(error) &&
+							!(error instanceof TaskPausedError) &&
+							!(
+								error instanceof DispatchPreflightError &&
+								error.code === "codex_login_busy"
+							)
+						)
 							throw error;
-						// A limit reached, or the owner's pause, since: the run never
-						// starts, and the rest of the recovery goes on.
+						// A limit reached, the owner's pause, or the codex login taken,
+						// since: the run never starts, and the rest of recovery goes on.
 						await this.compensate(row.id, message(error));
 						report.compensated++;
 						continue;
@@ -966,20 +1092,20 @@ export class ProjectDispatchAdmission implements TaskDispatchAdmissionPort {
 
 	async issues(): Promise<AdmissionIssue[]> {
 		const rows = await this.openRows();
-		const issues: AdmissionIssue[] = rows
-			.filter(
-				(row) =>
-					row.holdCode != null &&
-					!["capacity", "fifo", "generation"].includes(row.holdCode),
-			)
-			.map((row) => ({
+		const held = rows.filter(
+			(row) =>
+				row.holdCode != null &&
+				!["capacity", "fifo", "generation"].includes(row.holdCode),
+		);
+		const issues: AdmissionIssue[] = await Promise.all(
+			held.map(async (row) => ({
 				id: row.id,
 				taskId: row.taskId,
 				runId: row.runId,
-				holdReason: row.holdReason,
-				fix: refusalFix(row.holdCode),
 				updatedAt: row.updatedAt,
-			}));
+				...(await this.noteOf(row)),
+			})),
+		);
 		const model = this.deps.hostModel();
 		for (const incident of model.incidents.filter(
 			(item) => item.state === "open",
@@ -1247,6 +1373,20 @@ export class ProjectDispatchAdmission implements TaskDispatchAdmissionPort {
 		reason: string,
 	): Promise<void> {
 		const lease = this.leaseFor(row);
+		if (!lease) {
+			const named = this.notOwn(row);
+			if (named !== null) {
+				// Another project's record stays as it is, held. This project's own
+				// bookkeeping closes: refusing forever would only loop. "older" is
+				// this project's own from before bindings, and already over.
+				if (named === "other")
+					this.deps.log.warn(
+						{ admissionId: row.id, runId: row.runId },
+						`not released: ${FOREIGN_RECORD}`,
+					);
+				return;
+			}
+		}
 		if (lease) {
 			if (isReleasedLease(lease)) return;
 			const slots = (await this.deps.projectSlotsOf?.(lease.id)) ?? [];
@@ -1260,7 +1400,7 @@ export class ProjectDispatchAdmission implements TaskDispatchAdmissionPort {
 		}
 		if (!row.waiterId) return;
 		const find = (): ResourceWaiter | undefined =>
-			this.deps.host.readModel().waiters.find((w) => w.id === row.waiterId);
+			this.ownWaiters().find((w) => w.id === row.waiterId);
 		const waiter = find();
 		if (!waiter) throw new Error("waiter is missing from the coordinator");
 		if (waiter.state === "waiting") {
@@ -1479,6 +1619,7 @@ export class ProjectDispatchAdmission implements TaskDispatchAdmissionPort {
 		diagnostics: Blocker[] = [],
 	): Promise<AdmissionHeldError> {
 		const key = `${scope}:${code}:${[...waitingFor].sort().join(",")}:${reason}`;
+		const fix = await this.fixFor(code, waitingFor);
 		const previous =
 			row.holdCode && row.holdReason
 				? `${scope}:${row.holdCode}:${[...waitingFor].sort().join(",")}:${row.holdReason}`
@@ -1502,7 +1643,7 @@ export class ProjectDispatchAdmission implements TaskDispatchAdmissionPort {
 						scope,
 						reason,
 						code,
-						fix: refusalFix(code, waitingFor),
+						fix,
 						diagnostics: diagnostics.map((item) => ({ ...item })),
 					},
 				});
@@ -1524,13 +1665,61 @@ export class ProjectDispatchAdmission implements TaskDispatchAdmissionPort {
 			});
 			this.deps.bus.publish(emitted);
 		}
-		return new AdmissionHeldError(
-			row.taskId,
-			scope,
-			waitingFor,
-			code,
-			reason,
-			diagnostics,
+		return Object.assign(
+			new AdmissionHeldError(
+				row.taskId,
+				scope,
+				waitingFor,
+				code,
+				reason,
+				diagnostics,
+			),
+			{ fix },
+		);
+	}
+
+	/**
+	 * What a held start's note says. For the codex login it is all mfw's own
+	 * words, from the host's record as it stands: not what the project's database
+	 * kept of the refusal, which is older and is the project's files.
+	 */
+	private async noteOf(
+		row: AdmissionRow,
+	): Promise<Pick<AdmissionIssue, "holdReason" | "fix"> & { ownWords?: true }> {
+		const now =
+			row.holdCode === "codex_login_busy" ? this.deps.loginNow?.() : undefined;
+		if (!now)
+			return { holdReason: row.holdReason, fix: refusalFix(row.holdCode) };
+		return {
+			holdReason: loginHold(now.says),
+			fix:
+				now.says === null
+					? LOGIN_FREE_FIX
+					: await this.fixFor(row.holdCode, [now.says]),
+			ownWords: true,
+		};
+	}
+
+	/** The fix for a hold, as the host stands: who has the codex login changes. */
+	private async fixFor(
+		code: string | null,
+		waitingFor: readonly string[],
+	): Promise<RefusalFix> {
+		const run = code === "codex_login_busy" ? this.deps.loginNow?.().run : null;
+		if (!run) return refusalFix(code, waitingFor);
+		return codexLoginRunFix(run, await this.unwatched(run.runId));
+	}
+
+	/**
+	 * Whether nothing watches a run this desk knows as its own: it is over, or
+	 * waits for the owner. A row recorded for another desk says nothing of what
+	 * runs it, which may be the original of a copied database, at work.
+	 */
+	private async unwatched(runId: string): Promise<boolean> {
+		const run = await this.deps.registry.get(runId);
+		if (run?.targetProjectId !== this.deps.projectId) return false;
+		return (
+			!NOT_OVER_STATES.includes(run.state) || (await this.heldForOwner(run))
 		);
 	}
 

@@ -1,4 +1,5 @@
 import type { HarnessManifest } from "./harness.ts";
+import { fleetLayoutVersion } from "./harness-registry.ts";
 
 /**
  * Renders `docs/harness-matrix.md` from the manifests. Pure and deterministic
@@ -93,22 +94,26 @@ export function renderHarnessMatrix(
 		"",
 		"## Sandbox",
 		"",
-		"Only harnesses with a fleet directory run in the agent sandbox today. A list marked `unattested-config` is provisional and has not been checked against an authenticated CLI.",
+		"Only harnesses with a fleet directory run in the agent sandbox today. Each launch gets a private config directory built from the lists below: only the login files are shared between runs, settings and instructions are read-only, and anything else a CLI writes is discarded with the launch ([the layout](agent-config.md)).",
 		"",
 		...table(
 			[
 				"Harness",
 				"Fleet dir",
-				"Writable",
-				"Attestation",
+				"Shared, read-write",
+				"Read-only",
+				"Layout",
 				"User namespace",
 				"Inner sandbox",
 			],
 			manifests.map((m) => [
 				m.displayName,
 				m.fleet.cli ? code(m.fleet.env as string) : "none",
-				codes(m.fleet.writable),
-				m.fleet.attestation ? code(m.fleet.attestation) : "n/a",
+				codes(m.fleet.shared.map((e) => e.path)),
+				codes(m.fleet.readOnly.map((e) => e.path)),
+				m.fleet.cli
+					? `${fleetLayoutVersion(m.fleet)} (${m.fleet.observedWith})`
+					: "n/a",
 				m.sandbox.needsUserns ? "needed" : "not needed",
 				m.innerSandbox?.mode
 					? `${code(m.innerSandbox.mode)} via ${m.innerSandbox.via}`

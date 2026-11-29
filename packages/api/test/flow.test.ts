@@ -93,6 +93,8 @@ async function fixture(
 		},
 		registry: {
 			get: async (id: string) => rows.find((r) => r.id === id) ?? null,
+			// No run of this fixture is held for the owner.
+			heldRuns: async () => [],
 		},
 	} as unknown as ProjectServices;
 	const orchestrator = {

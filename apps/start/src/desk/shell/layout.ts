@@ -93,6 +93,24 @@ export function sheetOpensOnMove(input: {
 	return input.phone && !input.quiet;
 }
 
+/** Did the window just cross from a desktop's width to a phone's? `was` is `null` until the window has been read once. */
+export function becamePhone(was: boolean | null, phone: boolean): boolean {
+	return was === false && phone;
+}
+
+/**
+ * A desktop window narrowed to a phone's: the screen that was docked beside the
+ * conversation is the sheet now, open as a link to it would open it (a task
+ * stays in view; the plan, the desk's front page, leaves the conversation with
+ * its strip). Not over a message the owner is writing to the lead.
+ */
+export function sheetOnBecomingPhone(input: {
+	kind: ScreenKind;
+	typing: boolean;
+}): boolean {
+	return !input.typing && sheetStartsOpen(input.kind);
+}
+
 /**
  * The phone's sheet starts open when the URL names something other than the
  * desk's own front page (a deep link to a run is a sheet over the

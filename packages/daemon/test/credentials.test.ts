@@ -163,6 +163,7 @@ describe("CredentialStore", () => {
 		await grants.put({
 			id: "agent-for-task-97",
 			projectId: "project-1",
+			root: "/repo/one",
 			taskIds: ["MFW-97"],
 			environment: "AGENT_TOKEN",
 			source: { kind: "secret", id: "agent_token" },
@@ -173,6 +174,7 @@ describe("CredentialStore", () => {
 				await grants.resolve(
 					{
 						projectId: "project-1",
+						root: "/repo/one",
 						taskId: "MFW-97",
 						grantIds: [],
 					},
@@ -183,6 +185,7 @@ describe("CredentialStore", () => {
 		const selected = await grants.resolve(
 			{
 				projectId: "project-1",
+				root: "/repo/one",
 				taskId: "MFW-97",
 				grantIds: ["agent-for-task-97"],
 			},
@@ -193,6 +196,7 @@ describe("CredentialStore", () => {
 		const firstBinding = await grants.resolveBound(
 			{
 				projectId: "project-1",
+				root: "/repo/one",
 				taskId: "MFW-97",
 				grantIds: ["agent-for-task-97"],
 			},
@@ -202,6 +206,7 @@ describe("CredentialStore", () => {
 		const rotatedBinding = await grants.resolveBound(
 			{
 				projectId: "project-1",
+				root: "/repo/one",
 				taskId: "MFW-97",
 				grantIds: ["agent-for-task-97"],
 			},
@@ -214,6 +219,7 @@ describe("CredentialStore", () => {
 			grants.resolve(
 				{
 					projectId: "project-1",
+					root: "/repo/one",
 					taskId: "MFW-98",
 					grantIds: ["agent-for-task-97"],
 				},
@@ -246,6 +252,7 @@ describe("CredentialStore", () => {
 					bypassed_writer: {
 						id: "bypassed_writer",
 						projectId: "project-1",
+						root: "/repo/one",
 						taskIds: null,
 						environment: "INNOCENT_NAME",
 						source: { kind: "provider", id: "runpod" },
@@ -257,6 +264,7 @@ describe("CredentialStore", () => {
 			grants.resolve(
 				{
 					projectId: "project-1",
+					root: "/repo/one",
 					taskId: "MFW-98",
 					grantIds: ["bypassed_writer"],
 				},

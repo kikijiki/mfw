@@ -1,3 +1,5 @@
+import type { CodexLoginHolder } from "@mfw/core/events";
+import { lastTried, runPhase } from "@mfw/daemon/lead/run-phase";
 import type { DeskNodeState, DeskPlan, PlanNode } from "@mfw/daemon/lead/types";
 import { formatDuration } from "../../lib/format";
 import type { AgentState } from "../motion";
@@ -25,7 +27,8 @@ export type NodeShape =
 	| "solid" // landed
 	| "dashed" // parked
 	| "stack" // a fold of many
-	| "progress"; // an epic or group with its ring
+	| "progress" // an epic or group with its ring
+	| "half"; // a run not over, with no agent at work
 
 export interface StateLook {
 	/** The state in two or three plain words. */
@@ -37,6 +40,13 @@ export interface StateLook {
 
 export const STATE_LOOK: Record<DeskNodeState, StateLook> = {
 	live: { word: "working", shape: "face", cue: "a face with open eyes" },
+	// A run is open with no agent counted at work: no face, and the line under
+	// the name says which it is.
+	unfinished: {
+		word: "run still open",
+		shape: "half",
+		cue: "a half-filled circle",
+	},
 	idle: {
 		word: "marked in progress, nothing running",
 		shape: "flat",
@@ -58,16 +68,17 @@ export const STATE_LOOK: Record<DeskNodeState, StateLook> = {
 const STATE_RANK: Record<DeskNodeState, number> = {
 	held: 0,
 	live: 1,
-	failed: 2,
-	review: 3,
-	idle: 4,
-	blocked: 5,
-	wait: 6,
-	drafting: 7,
-	goal: 8,
-	parked: 9,
-	goaldone: 10,
-	done: 11,
+	unfinished: 2,
+	failed: 3,
+	review: 4,
+	idle: 5,
+	blocked: 6,
+	wait: 7,
+	drafting: 8,
+	goal: 9,
+	parked: 10,
+	goaldone: 11,
+	done: 12,
 };
 export const stateRank = (s: DeskNodeState): number => STATE_RANK[s];
 
@@ -102,6 +113,18 @@ export function nodeSub(
 			const t = since(node.note.at);
 			return t ? `working, ${t}` : "working";
 		}
+		case "review_wait": {
+			const t = since(node.note.at);
+			return t
+				? `waiting for the codex login, ${t}`
+				: "waiting for the codex login";
+		}
+		case "starting":
+			return "starting";
+		case "wrapping":
+			return "mfw is wrapping up its run";
+		case "merging":
+			return "in the merge queue";
 		case "no_run":
 			return "marked in progress, nothing running";
 		case "needs_you":
@@ -376,6 +399,9 @@ export const layoutRank = (n: PlanNode): number => stateRank(n.state);
 
 export interface RunLite {
 	runId: string;
+	state: string;
+	/** Set while its review waits for the Codex login: who had it at the last try. */
+	reviewWaitsOn?: CodexLoginHolder | null;
 	taskId: string | null;
 	taskTitle: string | null;
 	label: string;
@@ -383,6 +409,26 @@ export interface RunLite {
 	activity: string | null;
 	startedAt: number;
 	liveCostUsd: number | null;
+}
+
+/** What an open run with no agent at work is doing, in the host's words. */
+export function openRunWords(
+	run: Pick<RunLite, "state" | "reviewWaitsOn">,
+): string {
+	switch (runPhase({ state: run.state, waits: run.reviewWaitsOn })) {
+		case "review_wait":
+			return run.reviewWaitsOn
+				? `waiting to be reviewed: ${lastTried(run.reviewWaitsOn)}`
+				: "waiting to be reviewed";
+		case "starting":
+			return "starting";
+		case "merging":
+			return "in the merge queue";
+		case "working":
+			return "working";
+		default:
+			return "mfw is wrapping it up";
+	}
 }
 
 /** An agent's face state from the host's activity record. Unknown or absent activity reads as working: the run is live. */
@@ -473,6 +519,10 @@ export function groupSummary(groups: readonly AgentGroup[]): string {
 
 export interface PlanCounts {
 	working: number;
+	/** Cards whose finished run waits for its review. */
+	reviewWaits: number;
+	/** Other cards with a run not over and no agent at work. */
+	unfinished: number;
 	needsYou: number;
 	idle: number;
 	failed: number;
@@ -483,6 +533,8 @@ export interface PlanCounts {
 export function countNodes(nodes: readonly PlanNode[]): PlanCounts {
 	const c: PlanCounts = {
 		working: 0,
+		reviewWaits: 0,
+		unfinished: 0,
 		needsYou: 0,
 		idle: 0,
 		failed: 0,
@@ -492,7 +544,10 @@ export function countNodes(nodes: readonly PlanNode[]): PlanCounts {
 	for (const n of nodes) {
 		if (n.kind !== "card") continue;
 		if (n.state === "live") c.working++;
-		else if (n.state === "held") c.needsYou++;
+		else if (n.state === "unfinished") {
+			if (n.note.kind === "review_wait") c.reviewWaits++;
+			else c.unfinished++;
+		} else if (n.state === "held") c.needsYou++;
 		else if (n.state === "idle") c.idle++;
 		else if (n.state === "failed") c.failed++;
 		else if (n.state === "review") c.review++;
@@ -507,6 +562,8 @@ export function countsLine(c: PlanCounts): string {
 	if (c.needsYou)
 		bits.push(`${nf(c.needsYou)} ${c.needsYou === 1 ? "needs" : "need"} you`);
 	if (c.working) bits.push(`${nf(c.working)} working`);
+	if (c.reviewWaits) bits.push(`${nf(c.reviewWaits)} waiting to be reviewed`);
+	if (c.unfinished) bits.push(`${nf(c.unfinished)} with a run still open`);
 	if (c.failed) bits.push(`${nf(c.failed)} failed`);
 	if (c.review) bits.push(`${nf(c.review)} in review`);
 	if (c.idle)

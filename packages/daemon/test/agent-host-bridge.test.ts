@@ -16,6 +16,7 @@ import { HOST_BRIDGE_MARKER } from "../src/containment/run-dir.ts";
 import { SecretEnvironment } from "../src/execution-environment.ts";
 import { wipLaunchRequestPath } from "../src/run-workspace/wip-snapshot.ts";
 import { controlRootPath, SandboxUnavailableError } from "../src/sandbox.ts";
+import { seedFleetLogin } from "./support/fleet-login.ts";
 import {
 	PermittedAgentHost,
 	type UnpermittedSpec,
@@ -47,6 +48,7 @@ beforeEach(() => {
 	mkdirSync(join(base, "project/.mfw/runs", runId), { recursive: true });
 	writeFileSync(join(base, "project/.mfw/mfw.db"), "");
 	mkdirSync(join(base, "mfw/workspaces", runId, "tree"), { recursive: true });
+	seedFleetLogin(join(base, "mfw"), "claude", "codex");
 });
 
 afterEach(() => {
@@ -278,7 +280,7 @@ describe("a host-bridged launch", () => {
 			.find((l) => l.includes("/opt/mfw/driver.ts")) as string;
 		expect(driverLine).toMatch(/^'[^']*\/env' -i "\$\{mfw_env\[@\]\}" /);
 		expect(text).toContain(
-			"export MFW_HOST_ENV_NAMES=MFW_RUN_ID,MFW_REPORT_PATH,ANTHROPIC_API_KEY",
+			"export MFW_HOST_ENV_NAMES=MFW_RUN_ID,MFW_REPORT_PATH,MFW_RUN_OWNER,ANTHROPIC_API_KEY",
 		);
 		expect(text).toContain("unset BUN_OPTIONS BUN_BE_BUN");
 		expect(text).toContain("BUN_*|NODE_*|LD_*|DYLD_*");

@@ -10,6 +10,7 @@ export const NOW = 1_700_000_000_000;
 
 const NOTE: Record<DeskNodeState, PlanNode["note"]["kind"]> = {
 	live: "running",
+	unfinished: "wrapping",
 	idle: "no_run",
 	held: "needs_you",
 	failed: "failed",

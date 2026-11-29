@@ -62,6 +62,8 @@ export const PRODUCTION_SCAFFOLD_LIST: readonly string[] = [
 	"compare",
 	"decision",
 	"node",
+	// The "arm these again" and trigger notes lead there, and no rebuilt screen arms one.
+	"triggers",
 ];
 
 /**

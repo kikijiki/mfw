@@ -90,10 +90,20 @@ function ok(stdout: string): ProcResult {
 
 /** A fake reviewer process: records its argv and cwd, then does `act`. */
 function fakeAgent(act: (cwd: string) => Promise<void> = async () => {}) {
-	const calls: { argv: string[]; cwd: string; prompt: string }[] = [];
+	const calls: {
+		argv: string[];
+		cwd: string;
+		prompt: string;
+		runId?: string | undefined;
+	}[] = [];
 	// Stands in for the sandboxed launch: the agent sees the clone as its cwd.
 	const run: typeof runOneShotAgent = async (req) => {
-		calls.push({ argv: [...req.argv], cwd: req.tree, prompt: req.prompt });
+		calls.push({
+			argv: [...req.argv],
+			cwd: req.tree,
+			prompt: req.prompt,
+			...(req.runId ? { runId: req.runId } : {}),
+		});
 		await act(req.tree);
 		return ok(JSON.stringify({ result: MERGE_REPLY, total_cost_usd: 0.01 }));
 	};
@@ -174,7 +184,10 @@ describe("AgentReviewInference", () => {
 });
 
 describe("BrainService: agent review mode", () => {
-	async function env(act?: (cwd: string) => Promise<void>) {
+	async function env(
+		act?: (cwd: string) => Promise<void>,
+		more: Partial<ConstructorParameters<typeof BrainService>[0]> = {},
+	) {
 		const r = await repo();
 		const dbDir = await mkdtemp(join(tmpdir(), "mfw-agent-review-db-"));
 		const handle = await openProjectDb(dbDir);
@@ -223,13 +236,15 @@ describe("BrainService: agent review mode", () => {
 				}),
 			},
 			review: { ...DEFAULT_REVIEW_POLICY, mode: "agent" },
-			agentReview: (s) =>
+			agentReview: (s, reviewerRunId) =>
 				new AgentReviewInference({
 					subject: { projectRoot: r.root, ...s },
 					harness: "claude-cli",
 					host: HOST,
 					launch: agent.run,
+					...(reviewerRunId ? { reviewerRunId } : {}),
 				}),
+			...more,
 		});
 		const ctx: BrainCallCtx = {
 			runId: subject.id,
@@ -268,6 +283,71 @@ describe("BrainService: agent review mode", () => {
 		expect(rows).toHaveLength(1);
 		expect(rows[0]).toMatchObject({ mode: "agent", verdict: "merge" });
 		await e.cleanup();
+	});
+
+	/** The lane, standing in: who was claimed for, and what was given back. */
+	function lane(busy: () => boolean = () => false) {
+		const claimed: string[] = [];
+		const released: string[] = [];
+		return {
+			claimed,
+			released,
+			reviewLogin: {
+				claim: (id: string) => {
+					if (busy()) return { holder: "brain" as const, words: "the lead" };
+					claimed.push(id);
+					return null;
+				},
+				release: (id: string) => void released.push(id),
+			},
+		};
+	}
+
+	test("the login is claimed before the review, handed to its launch, and given back", async () => {
+		const l = lane();
+		const e = await env(undefined, { reviewLogin: l.reviewLogin });
+		const hold = await e.brain.holdReview(e.ctx);
+		expect(hold).toEqual({ reviewerRunId: l.claimed[0] as string });
+		expect(l.claimed[0]).toStartWith("review-");
+		expect(l.released).toEqual([]);
+		const res = await e.brain.critic({ ...e.ctx, reviewerRunId: l.claimed[0] });
+		expect(res.status).toBe("ok");
+		expect(e.agent.calls[0]?.runId).toBe(l.claimed[0]);
+		expect(l.released).toEqual(l.claimed);
+		await e.cleanup();
+	});
+
+	test("a review that fails gives its claim back too", async () => {
+		const l = lane();
+		const e = await env(
+			async () => {
+				throw new Error("the reviewer died");
+			},
+			{ reviewLogin: l.reviewLogin },
+		);
+		const res = await e.brain.critic({ ...e.ctx, reviewerRunId: "review-x" });
+		expect(res.status).toBe("failed");
+		expect(l.released).toEqual(["review-x"]);
+		await e.cleanup();
+	});
+
+	test("a held login is reported, and a review that launches no agent claims nothing", async () => {
+		const l = lane(() => true);
+		const agentMode = await env(undefined, { reviewLogin: l.reviewLogin });
+		expect(await agentMode.brain.holdReview(agentMode.ctx)).toEqual({
+			waits: { holder: "brain", words: "the lead" },
+		});
+		expect(
+			await agentMode.brain.holdReview({ ...agentMode.ctx, branch: null }),
+		).toBeNull();
+		await agentMode.cleanup();
+		const critic = await env(undefined, {
+			reviewLogin: l.reviewLogin,
+			review: { ...DEFAULT_REVIEW_POLICY, mode: "critic" },
+		});
+		expect(await critic.brain.holdReview(critic.ctx)).toBeNull();
+		expect(l.claimed).toEqual([]);
+		await critic.cleanup();
 	});
 
 	test("an agent review that edits a file is discarded: no verdict, cause recorded", async () => {

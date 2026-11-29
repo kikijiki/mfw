@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import {
 	clampLeadWidth,
 	clearLeadFraction,
@@ -72,13 +74,53 @@ describe("clamping a width", () => {
 		expect(clampLeadWidth(Number.POSITIVE_INFINITY, limits)).toBe(864);
 	});
 
-	test("the default is today's (41% of the desk, 380px at least), held inside the limits", () => {
+	test("the default is the prototype's 41% where there is room, 380px at least", () => {
 		expect(defaultLeadWidth(1920)).toBe(Math.round(0.41 * (1920 - 56)));
 		expect(defaultLeadWidth(1440)).toBe(Math.round(0.41 * (1440 - 56)));
+		expect(defaultLeadWidth(1000)).toBe(387);
 		expect(defaultLeadWidth(960)).toBe(380);
-		// where today's 380px would leave the screen under 480px, the default gives way
+		expect(defaultLeadWidth(950)).toBe(380);
+		// where 380px would leave the screen under 480px, the default gives way
 		expect(defaultLeadWidth(900)).toBe(splitLimits(900).max);
 		expect(splitLimits(900).max).toBe(330);
+	});
+
+	test("the default is one continuous function of the window: no jump at any width", () => {
+		// 870 used to be 380px and 871 301px: at every width from the phone's edge up, one pixel of window moves it by at most one pixel.
+		let was = defaultLeadWidth(821);
+		for (let w = 822; w <= 3000; w++) {
+			const now = defaultLeadWidth(w);
+			expect(now - was).toBeGreaterThanOrEqual(0);
+			expect(now - was).toBeLessThanOrEqual(1);
+			was = now;
+		}
+		for (const w of [821, 850, 870, 871])
+			expect(defaultLeadWidth(w)).toBeLessThanOrEqual(301);
+		for (let w = 870; w <= 3000; w++)
+			expect(w - DESK_CHROME_X - defaultLeadWidth(w)).toBeGreaterThanOrEqual(
+				SCREEN_MIN,
+			);
+	});
+
+	test("the stylesheet's own default is the same formula, so the first paint is the settled one", () => {
+		const css = readFileSync(join(import.meta.dir, "shell.css"), "utf8");
+		const columns =
+			/\.dk-desk__main \{[^}]*?grid-template-columns:\s*([^;]+);/.exec(
+				css,
+			)?.[1];
+		expect(columns?.replace(/\s+/g, " ")).toBe(
+			"max( 300px, min(max(380px, round(nearest, 41vw - 22.96px, 1px)), 100vw - 570px) ) 1fr",
+		);
+		// the same numbers, evaluated: 41vw - 22.96px is 41% of (100vw - 56px), and 570 is the desk's own 90px and the screen's 480. Where the share ends in .5 the two ways of writing it may round apart by that one pixel.
+		for (let w = 821; w <= 3000; w++) {
+			const css = Math.max(
+				300,
+				Math.min(Math.max(380, Math.round(0.41 * w - 22.96)), w - 570),
+			);
+			expect(Math.abs(css - defaultLeadWidth(w))).toBeLessThanOrEqual(1);
+			if (Math.abs(((0.41 * (w - 56)) % 1) - 0.5) > 1e-6)
+				expect(css).toBe(defaultLeadWidth(w));
+		}
 	});
 
 	test("a saved fraction is a share of the window, clamped to what fits now", () => {

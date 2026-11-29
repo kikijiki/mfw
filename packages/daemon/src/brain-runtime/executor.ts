@@ -15,6 +15,7 @@ import {
 } from "@mfw/db/schema";
 import { and, asc, eq, inArray } from "drizzle-orm";
 import { evidenceOrNone } from "../claims-evidence.ts";
+import { CodexLoginBusyError } from "../containment/codex-checkout.ts";
 import { DispatchPreflightError } from "../dispatch-preflight.ts";
 import { eachIsolated } from "../isolated.ts";
 import type { Logger } from "../log.ts";
@@ -542,10 +543,8 @@ export class BrainActionExecutor {
 			}
 			const taskId = String((row.args as Record<string, unknown>).taskId);
 			if (todo.length === 0) {
-				// Everything already took effect: nothing to launch, only to record.
-				await this.settle(row, "applied", {
-					effects: { launched: fx.runIds },
-				});
+				// Nothing left to launch: only what came of it to record.
+				await this.settleLaunched(row, fx.runIds);
 				continue;
 			}
 			out.push({
@@ -557,6 +556,63 @@ export class BrainActionExecutor {
 			});
 		}
 		return out;
+	}
+
+	/**
+	 * Record what a spawn's launches came to. It is applied only when a run of it
+	 * started: a row that ended without its agent ever running (a launch that
+	 * failed, or lost the codex login) is not work under way.
+	 */
+	private async settleLaunched(
+		row: BrainAction,
+		runIds: readonly string[],
+		why?: string,
+		extra: Record<string, unknown> = {},
+	): Promise<LaunchOutcome> {
+		const rows = await Promise.all(
+			runIds.map((id) => this.deps.registry.get(id)),
+		);
+		const notStarted = runIds.filter(
+			(_, i) => rows[i]?.outcome === "start_failed",
+		);
+		if (notStarted.length === runIds.length) {
+			const error = `nothing started: ${why ?? "every run ended before its agent ran"}. Spawn it again to retry`;
+			await this.settle(row, "failed", { error });
+			return { outcome: "failed", error };
+		}
+		const launched = runIds.filter((id) => !notStarted.includes(id));
+		await this.settle(row, "applied", {
+			effects: {
+				launched,
+				...(notStarted.length > 0 ? { notStarted } : {}),
+				...extra,
+			},
+		});
+		return { outcome: "applied", runIds: launched };
+	}
+
+	/**
+	 * A launch that did not go through. "Held" means the same start works later,
+	 * under the same ids, which is only true while no run of it has ended.
+	 */
+	private async refusedLaunch(
+		row: BrainAction,
+		runIds: readonly string[],
+		runId: string,
+		e: unknown,
+	): Promise<LaunchOutcome> {
+		const error = e instanceof Error ? e.message : String(e);
+		const held = heldReason(e);
+		const ended =
+			(await this.deps.registry.get(runId))?.outcome === "start_failed";
+		if (held && !ended) return { outcome: "held", ...held };
+		this.deps.log.warn(
+			{ err: e, actionId: row.id, runId },
+			"brain spawn failed to launch",
+		);
+		if (ended) return this.settleLaunched(row, runIds, error);
+		await this.settle(row, "failed", { error });
+		return { outcome: "failed", error };
 	}
 
 	/**
@@ -585,20 +641,11 @@ export class BrainActionExecutor {
 			try {
 				await this.deps.engine.startGroupRun(spec);
 			} catch (e) {
-				const held = heldReason(e);
-				if (held) return { outcome: "held", ...held };
-				const error = e instanceof Error ? e.message : String(e);
-				this.deps.log.warn(
-					{ err: e, actionId, runId },
-					"brain spawn failed to launch",
-				);
-				await this.settle(row, "failed", { error });
-				return { outcome: "failed", error };
+				return this.refusedLaunch(row, fx.runIds, runId, e);
 			}
 			await this.deps.crashAt?.("spawn.after_launch");
 		}
-		await this.settle(row, "applied", { effects: { launched: fx.runIds } });
-		return { outcome: "applied", runIds: fx.runIds };
+		return this.settleLaunched(row, fx.runIds);
 	}
 
 	/** An `import`-role spawn: the engine's import run under the pre-minted id. Its proposal settles `plan_output`. */
@@ -609,8 +656,7 @@ export class BrainActionExecutor {
 		const runId = fx.runIds[0] as string;
 		const existing = await this.deps.registry.get(runId);
 		if (existing && existing.state !== "starting") {
-			await this.settle(row, "applied", { effects: { launched: fx.runIds } });
-			return { outcome: "applied", runIds: fx.runIds };
+			return this.settleLaunched(row, fx.runIds);
 		}
 		const a = row.args as Record<string, unknown>;
 		const startImport = this.deps.engine.startImport;
@@ -627,15 +673,10 @@ export class BrainActionExecutor {
 				originRef: `brain:${row.id}`,
 			});
 		} catch (e) {
-			const held = heldReason(e);
-			if (held) return { outcome: "held", ...held };
-			const error = e instanceof Error ? e.message : String(e);
-			await this.settle(row, "failed", { error });
-			return { outcome: "failed", error };
+			return this.refusedLaunch(row, fx.runIds, runId, e);
 		}
 		await this.deps.crashAt?.("spawn.after_launch");
-		await this.settle(row, "applied", { effects: { launched: fx.runIds } });
-		return { outcome: "applied", runIds: fx.runIds };
+		return this.settleLaunched(row, fx.runIds);
 	}
 
 	/**
@@ -651,8 +692,7 @@ export class BrainActionExecutor {
 		const runId = fx.runIds[0] as string;
 		const existing = await this.deps.registry.get(runId);
 		if (existing && existing.state !== "starting") {
-			await this.settle(row, "applied", { effects: { launched: fx.runIds } });
-			return { outcome: "applied", runIds: fx.runIds };
+			return this.settleLaunched(row, fx.runIds);
 		}
 		const a = row.args as Record<string, unknown>;
 		const task = await this.deps.tasks.get(String(a.taskId));
@@ -677,19 +717,10 @@ export class BrainActionExecutor {
 				originRef: `brain:${row.id}`,
 			});
 		} catch (e) {
-			const held = heldReason(e);
-			if (held) return { outcome: "held", ...held };
-			const error = e instanceof Error ? e.message : String(e);
-			this.deps.log.warn(
-				{ err: e, actionId: row.id, runId },
-				"brain plan run failed to launch",
-			);
-			await this.settle(row, "failed", { error });
-			return { outcome: "failed", error };
+			return this.refusedLaunch(row, fx.runIds, runId, e);
 		}
 		await this.deps.crashAt?.("spawn.after_launch");
-		await this.settle(row, "applied", { effects: { launched: fx.runIds } });
-		return { outcome: "applied", runIds: fx.runIds };
+		return this.settleLaunched(row, fx.runIds);
 	}
 
 	private specsFor(row: BrainAction, fx: SpawnEffects): GroupRunSpec[] {
@@ -1569,10 +1600,13 @@ export class BrainActionExecutor {
 				const allThere =
 					rows.length > 0 && rows.every((r) => r && r.state !== "starting");
 				if (allThere) {
-					await this.settle(row, "applied", {
-						effects: { launched: fx?.runIds ?? [], adopted: true },
-					});
-					adopted++;
+					const out = await this.settleLaunched(
+						row,
+						fx?.runIds ?? [],
+						undefined,
+						{ adopted: true },
+					);
+					if (out.outcome === "applied") adopted++;
 				} else pending++;
 				return;
 			}
@@ -1647,6 +1681,9 @@ function heldReason(e: unknown): {
 	}
 	if (e instanceof GlobalStopError) {
 		return { kind: "stopped", reason: e.message };
+	}
+	if (e instanceof CodexLoginBusyError) {
+		return { kind: "resource", reason: e.message };
 	}
 	return null;
 }

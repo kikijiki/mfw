@@ -22,8 +22,14 @@ import {
 import { liveCompileHost } from "./agent-launch-host.ts";
 import type { FleetCli } from "./agent-profile.ts";
 import { drainTail } from "./check-runner.ts";
+import { releaseCodexClaim, reserveCodexLogin } from "./codex-checkout.ts";
 import { harnessAllowlist, harnessEgressEnv } from "./egress-allowlists.ts";
 import { prepareRunEgress } from "./egress-run.ts";
+import {
+	claimFleetLogin,
+	FleetConfigError,
+	takesNoStoredLogin,
+} from "./fleet-config.ts";
 import { EGRESS_PROXY_BESIDE, hostCommand, hostEntry } from "./host-script.ts";
 import { ensureRunDirLayout } from "./run-dir.ts";
 
@@ -32,6 +38,8 @@ const PROXY_START_MS = 20_000;
 export interface OneShotAgentRequest {
 	role: "reviewer";
 	cli: FleetCli;
+	/** The name a claim on the Codex login was made under, when one was. */
+	runId?: string;
 	/** A private clone's tree, mounted read-only. */
 	tree: string;
 	projectRoot: string;
@@ -48,6 +56,35 @@ export interface OneShotAgentRequest {
 		configPath: string,
 		socketPath: string,
 	) => Promise<() => Promise<void>>;
+}
+
+const LOGIN_POLL_MS = 1_000;
+
+/**
+ * Wait for the Codex login, for as long as the call itself may take, keeping
+ * new tasks from taking it first. Found free, it is claimed for this call, so
+ * that nothing takes it before the launch does.
+ */
+async function waitForCodexLogin(
+	mfwHome: string,
+	runId: string,
+	timeoutMs: number,
+	signal?: AbortSignal,
+): Promise<void> {
+	const until = Date.now() + timeoutMs;
+	for (;;) {
+		try {
+			claimFleetLogin(mfwHome, "codex", { what: "reviewer", runId });
+			return;
+		} catch (err) {
+			if (!(err instanceof FleetConfigError)) throw err;
+			if (signal?.aborted || Date.now() >= until) {
+				throw new SandboxUnavailableError(`${err.message}. Fix: ${err.fix}`);
+			}
+		}
+		reserveCodexLogin(mfwHome, "reviewer");
+		await Bun.sleep(LOGIN_POLL_MS);
+	}
 }
 
 /** Past the proxy's own hard exit deadline. */
@@ -100,12 +137,29 @@ export async function startRealProxy(
 export async function runOneShotAgent(
 	req: OneShotAgentRequest,
 ): Promise<ProcResult> {
-	const runId = `review-${randomUUID()}`;
+	const runId = req.runId ?? `review-${randomUUID()}`;
 	const steps: LauncherSteps = req.steps ?? {
 		...realLaunchSteps,
 		compileHost: liveCompileHost,
 	};
 	const mfwHome = realpathSync(req.mfwHome);
+	if (req.cli === "codex" && !takesNoStoredLogin(req.cli, [], req.argv)) {
+		await waitForCodexLogin(mfwHome, runId, req.timeoutMs, req.signal);
+	}
+	try {
+		return await runClaimedAgent(req, runId, steps, mfwHome);
+	} finally {
+		// The launch took the claim over; a call that never got there drops it.
+		releaseCodexClaim(mfwHome, runId);
+	}
+}
+
+async function runClaimedAgent(
+	req: OneShotAgentRequest,
+	runId: string,
+	steps: LauncherSteps,
+	mfwHome: string,
+): Promise<ProcResult> {
 	const stateDir = realpathSync(req.stateDir);
 	mkdirSync(join(stateDir, "runs"), { recursive: true, mode: 0o700 });
 	const runDir = join(stateDir, "runs", runId);
@@ -142,7 +196,7 @@ export async function runOneShotAgent(
 			...steps,
 			db: handle.db,
 			secretValue: () => undefined,
-			warn: () => {},
+			warn: (line) => console.warn(`mfw sandbox: ${line}`),
 		});
 		if (!launched.ok) {
 			throw new SandboxUnavailableError(
@@ -185,6 +239,10 @@ export async function runOneShotAgent(
 		} finally {
 			clearTimeout(timer);
 			req.signal?.removeEventListener("abort", kill);
+			// Recorded for `mfw agents status`; a one-shot has no run log.
+			await launched.child.exited;
+			for (const line of launched.finish())
+				console.warn(`mfw sandbox: ${line}`);
 		}
 	} finally {
 		// Stop, wait, record, and only then delete: the counters are host-observed

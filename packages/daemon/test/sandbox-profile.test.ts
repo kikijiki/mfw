@@ -10,6 +10,7 @@ import {
 	parseSandboxProfile,
 	type SandboxProfile,
 } from "../src/containment/profile.ts";
+import { fleetMounts } from "./support/fleet-mounts.ts";
 
 const base = (): SandboxProfile =>
 	parseSandboxProfile({
@@ -22,11 +23,10 @@ const base = (): SandboxProfile =>
 				{ name: "cargo", source: "/r/cargo", access: "rw" },
 				{ name: "npm", source: "/r/npm", access: "rw" },
 			],
-			fleetConfig: {
-				cli: "codex",
-				source: "/r/fleet",
-				writable: ["sessions", "cache"],
-			},
+			fleetConfig: fleetMounts("codex", {
+				launch: "/r/launch",
+				template: "/r/fleet",
+			}),
 		},
 		process: { env: { CI: "1", NO_COLOR: "2" } },
 		network: { mode: "proxy", socketDir: "/r/egress" },
@@ -111,13 +111,125 @@ describe("schema", () => {
 		"a//b",
 		"-flag",
 		"a/-b",
-	])("rejects the fleet directory %j", (dir) =>
+	])("rejects the fleet path %j", (rel) => {
+		const fleet = fleetMounts("codex", { launch: "/l", template: "/f" });
+		fleet.private.push({ rel, source: "/l/x", kind: "dir" });
+		rejects({ ...minimal, filesystem: { fleetConfig: fleet } });
+	});
+
+	test.each([
+		["claude", "settings.json"],
+		["claude", "plugins"],
+		["codex", "config.toml"],
+	] as const)("%s may not make %s writable", (cli, rel) => {
+		const fleet = fleetMounts(cli, { launch: "/l", template: "/f" });
+		fleet.readOnly = fleet.readOnly.filter((m) => m.rel !== rel);
+		fleet.private.push({ rel, source: "/l/x", kind: "file" });
+		rejects({ ...minimal, filesystem: { fleetConfig: fleet } });
+	});
+
+	test("claude shares no single login file", () => {
+		const fleet = fleetMounts("claude", { launch: "/l", template: "/f" });
 		rejects({
 			...minimal,
 			filesystem: {
-				fleetConfig: { cli: "codex", source: "/f", writable: [dir] },
+				fleetConfig: {
+					...fleet,
+					loginFiles: [{ rel: ".credentials.json", source: "/x" }],
+				},
 			},
-		}));
+		});
+	});
+
+	test("a config root cannot be declared shared", () => {
+		const fleet = fleetMounts("codex", { launch: "/l", template: "/f" });
+		rejects({
+			...minimal,
+			filesystem: { fleetConfig: { ...fleet, sharedRoot: true } },
+		});
+	});
+
+	test("codex shares only its login and lock files", () => {
+		for (const rel of ["config.toml.bak", "agents.json", "state_5.sqlite"]) {
+			const fleet = fleetMounts("codex", { launch: "/l", template: "/f" });
+			fleet.loginFiles?.push({ rel, source: `/f-login/${rel}` });
+			rejects({ ...minimal, filesystem: { fleetConfig: fleet } });
+		}
+	});
+
+	test("codex has no separate login dir", () => {
+		const fleet = fleetMounts("codex", { launch: "/l", template: "/f" });
+		rejects({
+			...minimal,
+			filesystem: { fleetConfig: { ...fleet, loginDir: "/f-login" } },
+		});
+	});
+
+	test("a claude login is refused without the account pin", () => {
+		const fleet = fleetMounts("claude", { launch: "/l", template: "/f" });
+		delete fleet.policyDir;
+		rejects({ ...minimal, filesystem: { fleetConfig: fleet } });
+	});
+
+	test("a login is never both lent and mounted, and claude's is never lent", () => {
+		const codex = fleetMounts("codex", { launch: "/l", template: "/f" });
+		rejects({
+			...minimal,
+			filesystem: { fleetConfig: { ...codex, lent: true } },
+		});
+		const claude = fleetMounts("claude", { launch: "/l", template: "/f" });
+		rejects({
+			...minimal,
+			filesystem: { fleetConfig: { ...claude, lent: true } },
+		});
+	});
+
+	test.each(["auth.json"])("nothing is mounted over the shared %s", (rel) => {
+		const fleet = fleetMounts("codex", { launch: "/l", template: "/f" });
+		fleet.private.push({ rel, source: "/l/x", kind: "file" });
+		rejects({ ...minimal, filesystem: { fleetConfig: fleet } });
+	});
+
+	// Written out here, not read from the rule, so a shorter rule fails.
+	test.each([
+		...[
+			"settings.json",
+			"settings.local.json",
+			"CLAUDE.md",
+			"agents",
+			"commands",
+			"hooks",
+			"output-styles",
+			"plugins",
+			"rules",
+			"skills",
+		].map((rel) => ["claude", rel] as const),
+		...[
+			"config.toml",
+			"hooks.json",
+			"AGENTS.md",
+			"AGENTS.override.md",
+			".env",
+			"environments.toml",
+			"instructions.md",
+			"managed_config.toml",
+			"plugins",
+			"prompts",
+			"rules",
+			"skills",
+		].map((rel) => ["codex", rel] as const),
+	])("%s must mount %s read-only", (cli, rel) => {
+		const fleet = fleetMounts(cli, { launch: "/l", template: "/f" });
+		expect(fleet.readOnly.some((m) => m.rel === rel)).toBe(true);
+		fleet.readOnly = fleet.readOnly.filter((m) => m.rel !== rel);
+		rejects({ ...minimal, filesystem: { fleetConfig: fleet } });
+	});
+
+	test("rejects one path mounted twice", () => {
+		const fleet = fleetMounts("claude", { launch: "/l", template: "/f" });
+		fleet.private.push({ rel: "skills", source: "/l/skills", kind: "dir" });
+		rejects({ ...minimal, filesystem: { fleetConfig: fleet } });
+	});
 
 	test.each([
 		"PATH",
@@ -245,7 +357,10 @@ describe("role ceilings", () => {
 		workspace: { source: "/r/work", gitDir: "/r/git", access: "ro" },
 		scratch: "tmpfs",
 		caches: [{ name: "cargo", source: "/r/cargo", access: "ro" }],
-		fleetConfig: { cli: "codex", source: "/r/fleet", writable: [] },
+		fleetConfig: fleetMounts("codex", {
+			launch: "/r/launch",
+			template: "/r/fleet",
+		}),
 	};
 	const withRole = (role: string, filesystem: unknown = roFs) => ({
 		version: 1,
@@ -265,7 +380,9 @@ describe("role ceilings", () => {
 	] as const)("%s may hold every writable grant", (role) => {
 		const p = parseSandboxProfile({ ...base(), role });
 		expect(p.filesystem?.workspace?.access).toBe("rw");
-		expect(p.filesystem?.fleetConfig?.writable).toEqual(["sessions", "cache"]);
+		expect(p.filesystem?.fleetConfig?.loginFiles?.map((f) => f.rel)).toEqual([
+			"auth.json",
+		]);
 	});
 
 	// Narrowed by P7: these roles run the candidate's code.
@@ -306,21 +423,12 @@ describe("role ceilings", () => {
 			);
 		});
 
-		test("rejects writable fleet directories", () => {
-			rejects(
-				withRole(role, {
-					...roFs,
-					fleetConfig: { ...roFs.fleetConfig, writable: ["sessions"] },
-				}),
-			);
-		});
-
 		test("a narrowing cannot widen it", () => {
 			const p = parseSandboxProfile(withRole(role));
 			for (const input of [
 				{ workspaceAccess: "rw" },
 				{ role: "task" },
-				{ fleetWritable: ["sessions"] },
+				{ dropFleetLogin: false },
 				{ readOnlyCaches: ["other"] },
 			]) {
 				expect(() => narrowProfile(p, input)).toThrow(ProfileRejectedError);
@@ -328,11 +436,9 @@ describe("role ceilings", () => {
 			const narrowed = narrowProfile(p, {
 				workspaceAccess: "ro",
 				readOnlyCaches: ["cargo"],
-				fleetWritable: [],
 			});
 			expect(narrowed.role).toBe(role);
 			expect(narrowed.filesystem?.workspace?.access).toBe("ro");
-			expect(narrowed.filesystem?.fleetConfig?.writable).toEqual([]);
 		});
 
 		test("a cast cannot carry a writable grant past a re-parse", () => {
@@ -355,7 +461,6 @@ describe("role ceilings", () => {
 		const n = narrowProfile(base(), {
 			workspaceAccess: "ro",
 			readOnlyCaches: ["cargo", "npm"],
-			fleetWritable: [],
 		});
 		expect(parseSandboxProfile({ ...n, role: "reviewer" }).role).toBe(
 			"reviewer",
@@ -364,6 +469,22 @@ describe("role ceilings", () => {
 });
 
 describe("narrowProfile", () => {
+	test("drops a login, as a directory or as single files", () => {
+		const claude = parseSandboxProfile({
+			...minimal,
+			filesystem: {
+				fleetConfig: fleetMounts("claude", { launch: "/l", template: "/f" }),
+			},
+		});
+		expect(claude.filesystem?.fleetConfig?.loginDir).toBe("/f-login");
+		expect(
+			narrowProfile(claude, { dropFleetLogin: true }).filesystem?.fleetConfig
+				?.loginDir,
+		).toBeUndefined();
+		const codex = narrowProfile(base(), { dropFleetLogin: true });
+		expect(codex.filesystem?.fleetConfig?.loginFiles).toBeUndefined();
+	});
+
 	test("empty config changes nothing and the base is not mutated", () => {
 		const b = base();
 		const before = structuredClone(b);
@@ -378,7 +499,6 @@ describe("narrowProfile", () => {
 			dropScratch: true,
 			keepCaches: ["npm"],
 			readOnlyCaches: ["npm"],
-			fleetWritable: ["sessions"],
 			deny: ["/r/secret"],
 			network: "none",
 			resources: { tasksMax: 10, memoryMax: "512M" },
@@ -389,7 +509,6 @@ describe("narrowProfile", () => {
 		expect(n.filesystem?.caches).toEqual([
 			{ name: "npm", source: "/r/npm", access: "ro" },
 		]);
-		expect(n.filesystem?.fleetConfig?.writable).toEqual(["sessions"]);
 		expect(n.filesystem?.deny).toEqual(["/r/secret"]);
 		expect(n.network).toEqual({ mode: "none" });
 		expect(n.resources).toEqual({ tasksMax: 10, memoryMax: "512M" });

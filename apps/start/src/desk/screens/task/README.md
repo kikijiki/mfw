@@ -10,7 +10,7 @@ The task screen, read (LEAD-PLAN P1.9): what the lead's screen shows for `/p/<pr
 | `lead.taskBody({project, id})` | the body and spec, cleaned and cut at 60,000 characters, only when the owner opens the description |
 | `lead.plan({lens: "around", around: id})` | the cards near it, drawn with the plan's own `RouteSvg` / `PhonePath` |
 
-All three are owner-only (`token-access.ts`). The live channel makes `lead.task` be read again (`touchesTask`, batched over 300 ms); nothing here opens its own subscription.
+All three are owner-only (`token-access.ts`). The live channel makes `lead.task` be read again, and the nearby `lead.plan` too (`taskScreenReads`, batched over 300 ms); nothing here opens its own subscription.
 
 ## Files
 

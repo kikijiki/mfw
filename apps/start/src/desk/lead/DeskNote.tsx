@@ -6,7 +6,7 @@ import type {
 } from "@mfw/daemon/lead/cards";
 import { quoteData } from "@mfw/daemon/lead/quote-data";
 import { useQuery } from "@tanstack/react-query";
-import { useEffect, useId, useMemo, useState } from "react";
+import { type ReactNode, useEffect, useId, useMemo, useState } from "react";
 import { useLive } from "../../lib/live";
 import { useTRPC } from "../../lib/trpc";
 import { DeskLink } from "../shell/DeskLink";
@@ -34,8 +34,11 @@ import {
 	type PickedNotes,
 	pickNote,
 	promote,
+	readingLine,
 } from "./pickNote";
+import { Revealed } from "./Revealed";
 import { addReceipt } from "./receiptStore";
+import { StopRequiring } from "./StopRequiring";
 
 /** Who wrote a quoted piece of text, said in words next to it. */
 const BY_WORDS: Record<CardQuote["by"], string> = {
@@ -43,6 +46,7 @@ const BY_WORDS: Record<CardQuote["by"], string> = {
 	lead: "the lead wrote this, unverified",
 	repo: "from the project’s files",
 	host: "mfw wrote this from its records",
+	record: "copied from a record, not mfw’s words",
 };
 
 /**
@@ -57,6 +61,44 @@ export function QuoteBlock({ quote }: { quote: CardQuote }) {
 				{quote.label} <span>{`(${BY_WORDS[quote.by]})`}</span>
 			</figcaption>
 			<blockquote>{quote.text}</blockquote>
+		</figure>
+	);
+}
+
+const COMMAND_LABEL = "A command you have not approved";
+const COMMAND_CUT =
+	"Too long to show whole. A yes does not cover its reuse: the lead asks when it uses it again.";
+
+/**
+ * A command a held call would put on a task: what the owner's yes is to, so it
+ * is whole, with no scroll of its own, and every character that is not plain
+ * ASCII is named by its code. Written by the lead, and framed as its quote.
+ */
+function CommandBlock({
+	command,
+}: {
+	command: NonNullable<DecisionCard["commands"]>[number];
+}) {
+	return (
+		<figure className="dk-quote dk-command" data-by="lead">
+			<figcaption>
+				{COMMAND_LABEL} <span>{`(${BY_WORDS.lead})`}</span>
+				{/* Outside the frame, where no command can write it. */}
+				<span data-testid="note-command-exit">
+					{` It must exit with code ${command.exit}.`}
+				</span>
+			</figcaption>
+			<blockquote>
+				<bdi dir="ltr" data-testid="note-command">
+					“<Revealed value={command.value} />”
+				</bdi>
+			</blockquote>
+			{command.whole ? null : (
+				<p>
+					{`${command.more} more characters are not shown. `}
+					{COMMAND_CUT}
+				</p>
+			)}
 		</figure>
 	);
 }
@@ -152,6 +194,8 @@ interface NoteCardProps {
 		input?: { text?: string; amount?: number },
 	) => Promise<string | null>;
 	defaultExpanded?: boolean;
+	/** What the red branch's note can be stopped for (`StopRequiring`). */
+	stop?: ReactNode;
 }
 
 /**
@@ -168,6 +212,7 @@ export function NoteCard({
 	navigate,
 	onPress,
 	defaultExpanded = false,
+	stop,
 }: NoteCardProps) {
 	const [expanded, setExpanded] = useState(defaultExpanded);
 	const [text, setText] = useState("");
@@ -248,10 +293,16 @@ export function NoteCard({
 				</form>
 			) : null}
 			{amountFirst ? <p className="dk-note__body">{card.why}</p> : null}
+			{card.commands?.map((command, i) => (
+				// The list is read whole and never reordered.
+				// biome-ignore lint/suspicious/noArrayIndexKey: two cut ones may read alike
+				<CommandBlock key={i} command={command} />
+			))}
 			{card.quotes.map((q) => (
 				<QuoteBlock key={`${q.label}:${q.text}`} quote={q} />
 			))}
 			<Facts facts={card.facts.filter((f) => !f.first)} />
+			{stop}
 
 			{card.leadReason ? (
 				<p className="dk-leadreason">
@@ -390,7 +441,11 @@ export function NoteCard({
 				from={<span>{card.from}</span>}
 				details={details}
 				actions={actions}
-				{...(amountFirst ? { className: "dk-note--amount" } : {})}
+				{...(amountFirst
+					? { className: "dk-note--amount" }
+					: card.commands
+						? { className: "dk-note--command" }
+						: {})}
 			>
 				{amountFirst ? null : card.why}
 			</Note>
@@ -432,6 +487,8 @@ export interface DeskNoteViewProps {
 	bringBack: NoteActions["bringBack"];
 	sheetOpen: boolean;
 	onSheetOpen: (open: boolean) => void;
+	/** The red branch's note's own action, which reads the daemon itself. */
+	renderStop?: (item: InboxItem) => ReactNode;
 	/** Test seams. */
 	defaultExpanded?: boolean;
 	sheetPortal?: boolean;
@@ -456,6 +513,12 @@ export function DeskNoteView(props: DeskNoteViewProps) {
 	} = props;
 	const { note, folded, heldBack } = picked;
 	const aside = picked.aside.length;
+	// The sheet lists the notes to read; when no other line opens it, this one
+	// does, so no note is ever on a desk with no way to it.
+	const reading =
+		heldBack.length === 0 && folded.length === 0 && aside === 0
+			? picked.reading.length
+			: 0;
 	const [notBack, setNotBack] = useState<string | null>(null);
 
 	// The daemon records it first; only then is the note shown as waiting.
@@ -496,6 +559,9 @@ export function DeskNoteView(props: DeskNoteViewProps) {
 					navigate={navigate}
 					onPress={onPress}
 					{...(props.defaultExpanded ? { defaultExpanded: true } : {})}
+					{...(note.redFor?.length && props.renderStop
+						? { stop: props.renderStop(note) }
+						: {})}
 				/>
 			) : null}
 			{heldBack.length > 0 ? (
@@ -514,6 +580,15 @@ export function DeskNoteView(props: DeskNoteViewProps) {
 					onClick={() => props.onSheetOpen(true)}
 				>
 					{foldedLine(folded.length)}
+				</button>
+			) : null}
+			{reading > 0 ? (
+				<button
+					type="button"
+					className="dk-lead__held"
+					onClick={() => props.onSheetOpen(true)}
+				>
+					{readingLine(reading)}
 				</button>
 			) : null}
 			{/* A note set aside may be the only one: this line is then the way back to it. */}
@@ -609,6 +684,9 @@ export function DeskNote({
 				bringBack={actions.bringBack}
 				sheetOpen={sheetOpen}
 				onSheetOpen={setSheetOpen}
+				renderStop={(item) => (
+					<StopRequiring item={item} offline={!canAnswer.ok} />
+				)}
 			/>
 		</>
 	);

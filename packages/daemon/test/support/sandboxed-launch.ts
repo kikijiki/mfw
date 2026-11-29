@@ -2,6 +2,7 @@ import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { openProjectDb } from "@mfw/db/client";
 import type { LaunchSpec } from "../../src/agent-host.ts";
+import { seedFleetLogin } from "./fleet-login.ts";
 import type { UnpermittedSpec } from "./launch-permit.ts";
 
 /**
@@ -25,7 +26,7 @@ export async function sandboxedLaunchLayout(
 	const runDir = join(stateDir, "runs", runId);
 	const mfwHome = join(base, "mfw-home");
 	await mkdir(runDir, { recursive: true });
-	await mkdir(join(mfwHome, "agents", "claude"), { recursive: true });
+	seedFleetLogin(mfwHome);
 	(await openProjectDb(stateDir)).close();
 	return {
 		runDir,

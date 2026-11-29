@@ -32,6 +32,8 @@ const clock = { t: 1_000_000_000_000 };
 let publish: (event: StoredEvent) => void = () => {};
 let subscribers = 0;
 
+const PROJECT_REF = "a".repeat(64);
+
 const project = {
 	events: { since: async () => [], latestSeq: async () => 0 },
 	bus: {
@@ -47,7 +49,7 @@ const project = {
 const orchestrator = (async () => ({
 	bootId: "boot",
 	startedAt: 0,
-	list: () => [],
+	list: () => [{ name: "p", projectRef: PROJECT_REF }],
 	get: () => project,
 })) as unknown as () => Promise<Orchestrator>;
 
@@ -281,11 +283,10 @@ describe("reopening after a deliberate close", () => {
 
 describe("live.stream ends with an API token", () => {
 	const mint = () =>
-		auth.createToken({
-			name: "t",
-			scopes: ["status:read", "board:read"],
-			project: "p",
-		});
+		auth.createToken(
+			{ name: "t", scopes: ["status:read", "board:read"], project: "p" },
+			{ projectRef: PROJECT_REF },
+		);
 
 	test("revoking the token", async () => {
 		const t = await mint();

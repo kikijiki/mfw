@@ -117,10 +117,11 @@ beforeEach(async () => {
 		log: silentLogger(),
 		projectRoot: root,
 		projectName: "demo",
+		projectId: "demo-id",
 		mfwHome: home,
 		actions: new TriggerActionRegistry().register("script", wrapped),
 	});
-	arming = ArmingStore.at(home, "demo");
+	arming = ArmingStore.at(home, { projectId: "demo-id", root });
 });
 
 afterEach(async () => {

@@ -33,6 +33,7 @@ describe("attention classes", () => {
 		"failed_run",
 		"merge_parked",
 		"trigger_disarmed",
+		"host_grant",
 		"trigger_failed",
 		"push_refused",
 		"sweep_infra",
@@ -57,6 +58,8 @@ describe("attention classes", () => {
 		"checks_kept",
 		"new_check_failing",
 		"default_check",
+		"repair_task_idle",
+		"login_wait",
 	];
 	const SEVERITIES: InboxSeverity[] = ["critical", "attention", "info"];
 

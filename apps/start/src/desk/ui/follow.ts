@@ -35,6 +35,8 @@ interface Anchor {
 	key: string | number;
 	/** `scrollTop` minus the item's offset at the time. */
 	delta: number;
+	/** The item's height then: a change of width rewraps it, and the reader stays as far through it. */
+	height: number;
 }
 
 function anchorAt(
@@ -52,9 +54,14 @@ function anchorAt(
 	}
 	const i = Math.min(lo, keys.length - 1);
 	const key = keys[i];
+	const from = offsets[i] ?? 0;
 	return key === undefined
 		? null
-		: { key, delta: scrollTop - (offsets[i] ?? 0) };
+		: {
+				key,
+				delta: scrollTop - from,
+				height: (offsets[i + 1] ?? from) - from,
+			};
 }
 
 /**
@@ -133,5 +140,14 @@ function anchorTop(
 	offsets: ArrayLike<number>,
 ): number | null {
 	const i = keys.indexOf(anchor.key);
-	return i < 0 ? null : (offsets[i] ?? 0) + anchor.delta;
+	if (i < 0) return null;
+	const from = offsets[i] ?? 0;
+	const height = (offsets[i + 1] ?? from) - from;
+	const { delta } = anchor;
+	// Inside the item and the item rewrapped: the same share of it is above the view.
+	const through =
+		delta > 0 && delta < anchor.height && height > 0 && height !== anchor.height
+			? (delta * height) / anchor.height
+			: delta;
+	return from + through;
 }

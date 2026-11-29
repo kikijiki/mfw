@@ -8,8 +8,10 @@ import { parseAgentEvents } from "@mfw/daemon/agents/events";
 import { actorOf, requireOwner, statusActorOf } from "@mfw/daemon/auth/actor";
 import { recordHumanAction, taskOfRun } from "@mfw/daemon/human-actions";
 import { PLAIN } from "@mfw/daemon/lead/plain-errors";
+import { type ReviewWait, reviewWaits } from "@mfw/daemon/lead/review-waits";
 import { rerouteRun } from "@mfw/daemon/reroute";
 import { parseRoutingRecord } from "@mfw/daemon/routing";
+import { RunNotUnconfirmedError } from "@mfw/daemon/run-engine";
 import { pauseRun } from "@mfw/daemon/run-pause";
 import { runPipsByTask } from "@mfw/daemon/run-pips";
 import type { ProjectServices } from "@mfw/daemon/services";
@@ -42,6 +44,12 @@ async function answeredApproval(run: () => Promise<void>): Promise<void> {
 	}
 }
 
+/** A call about a run this project does not record is the caller's mistake, said plainly. */
+async function requireRun(svc: ProjectServices, runId: string): Promise<void> {
+	if (!(await svc.registry.get(runId)))
+		throw new TRPCError({ code: "NOT_FOUND", message: PLAIN.runGone });
+}
+
 /** What the UI shows of a run's routing decision: where it ran and why. Null on pre-routing rows. */
 function routeOf(row: { routing: Record<string, unknown> | null }): {
 	key: string;
@@ -71,15 +79,29 @@ export const runsRouter = createTRPCRouter({
 			const rows = (
 				await svc.registry.list({
 					states: ["starting", "running", "ended", "finalizing", "merging"],
+					atWork: true,
 				})
 			).filter((row) => row.kind !== "brain");
 			const titles = titlesFor(svc, rows);
+			// Only a finalizing run can be waiting for its review.
+			const finalizing = rows.filter((r) => r.state === "finalizing");
+			const waits =
+				finalizing.length > 0
+					? await reviewWaits(
+							svc.handle.db,
+							finalizing.map((r) => r.id),
+						)
+					: new Map<string, ReviewWait>();
 			out.push(
 				...rows.map((r) => ({
 					project: svc.name,
 					runId: r.id,
 					kind: r.kind,
 					state: r.state,
+					// Only while its review waits for the Codex login: who had it at the last try.
+					...(waits.has(r.id)
+						? { reviewWaitsOn: waits.get(r.id)?.holder }
+						: {}),
 					label: r.label,
 					model: r.model,
 					providerId: r.providerId,
@@ -164,7 +186,8 @@ export const runsRouter = createTRPCRouter({
 		.query(async ({ ctx, input }) => {
 			const perProject = await Promise.all(
 				ctx.orchestrator.list().map(async (svc) => {
-					const rows = (await svc.registry.list())
+					// The agents list: a held run is on its desk's note, not here.
+					const rows = (await svc.registry.list({ atWork: true }))
 						.filter((row) => input.includeInternal || row.kind !== "brain")
 						.sort(activeFirst)
 						.slice(0, input.limit);
@@ -244,11 +267,68 @@ export const runsRouter = createTRPCRouter({
 		.input(z.object({ runId: z.string() }))
 		.use(tokenTaskRunOnly)
 		.mutation(async ({ ctx, input }) => {
+			await requireRun(ctx.svc, input.runId);
 			await ctx.svc.engine.stop(input.runId);
 			ctx.svc.supervisor.wake(); // finalize promptly, never inline
 			await recordHumanAction(ctx.svc, {
 				by: actorOf(ctx.principal),
 				action: "runs.stop",
+				runId: input.runId,
+				taskId: await taskOfRun(ctx.svc, input.runId),
+			});
+			return { ok: true };
+		}),
+
+	/**
+	 * Stop tracking a run whose remote machine is out of reach: nothing is
+	 * contacted, and a run mfw can reach is refused (`runs.stop` is for those).
+	 */
+	endRemoteUnconfirmed: projectProcedure
+		.input(z.object({ runId: z.string().min(1).max(200) }))
+		.mutation(async ({ ctx, input }) => {
+			await requireRun(ctx.svc, input.runId);
+			try {
+				await ctx.svc.engine.endRemoteUnconfirmed(input.runId);
+			} catch (error) {
+				if (error instanceof RunNotUnconfirmedError)
+					throw new TRPCError({
+						code: "PRECONDITION_FAILED",
+						message: "that run's machine is not out of reach",
+					});
+				throw error;
+			}
+			ctx.svc.supervisor.wake();
+			await recordHumanAction(ctx.svc, {
+				by: actorOf(ctx.principal),
+				action: "runs.stop",
+				runId: input.runId,
+				taskId: await taskOfRun(ctx.svc, input.runId),
+			});
+			return { ok: true };
+		}),
+
+	/**
+	 * The owner's word that the machine of a run ended unconfirmed is gone: the
+	 * run is finalized and what it holds is released (`RunEngine.confirmRemoteGone`).
+	 */
+	confirmRemoteGone: projectProcedure
+		.input(z.object({ runId: z.string().min(1).max(200) }))
+		.mutation(async ({ ctx, input }) => {
+			await requireRun(ctx.svc, input.runId);
+			try {
+				await ctx.svc.engine.confirmRemoteGone(input.runId);
+			} catch (error) {
+				if (error instanceof RunNotUnconfirmedError)
+					throw new TRPCError({
+						code: "PRECONDITION_FAILED",
+						message: "that run is not waiting for its machine to be confirmed",
+					});
+				throw error;
+			}
+			ctx.svc.supervisor.wake();
+			await recordHumanAction(ctx.svc, {
+				by: actorOf(ctx.principal),
+				action: "runs.confirmRemoteGone",
 				runId: input.runId,
 				taskId: await taskOfRun(ctx.svc, input.runId),
 			});
@@ -262,6 +342,7 @@ export const runsRouter = createTRPCRouter({
 	pause: projectProcedure
 		.input(z.object({ runId: z.string() }))
 		.mutation(async ({ ctx, input }) => {
+			await requireRun(ctx.svc, input.runId);
 			const out = await pauseRun(
 				{
 					registry: ctx.svc.registry,
@@ -285,17 +366,19 @@ export const runsRouter = createTRPCRouter({
 	/** Saves the run's workspace and branch to `wip/<task>-<run>`, then removes both. PRECONDITION_FAILED (`RunLiveError`) while the run is live. */
 	discard: projectProcedure
 		.input(z.object({ runId: z.string() }))
-		.mutation(({ ctx, input }) =>
-			ctx.svc.lifecycle.discardRun(
+		.mutation(async ({ ctx, input }) => {
+			await requireRun(ctx.svc, input.runId);
+			return ctx.svc.lifecycle.discardRun(
 				input.runId,
 				statusActorOf(actorOf(ctx.principal)),
-			),
-		),
+			);
+		}),
 
 	/** Rejects with PRECONDITION_FAILED unless the run's driver verified it drains the steer channel. */
 	steer: projectProcedure
 		.input(z.object({ runId: z.string(), message: z.string().min(1) }))
 		.mutation(async ({ ctx, input }) => {
+			await requireRun(ctx.svc, input.runId);
 			await ctx.svc.engine.steer(input.runId, input.message);
 			await recordHumanAction(ctx.svc, {
 				by: actorOf(ctx.principal),

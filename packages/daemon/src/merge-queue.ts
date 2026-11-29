@@ -4,6 +4,7 @@ import { ulid } from "@mfw/db/ids";
 import {
 	brainActions,
 	engineKv,
+	events,
 	groupIdOf,
 	type MergeJobState,
 	mergeJobs,
@@ -28,7 +29,12 @@ import { type Actor, requireOwner } from "./auth/actor.ts";
 import { automaticLanding, type LandingDecision } from "./automatic-landing.ts";
 import { readProtectedBoardPaths } from "./board-layout.ts";
 import { CardLedger } from "./card-ledger.ts";
-import { type CheckPolicy, combinedWith, stableJson } from "./check-policy.ts";
+import {
+	type CheckPolicy,
+	combinedWith,
+	policyDigest,
+	stableJson,
+} from "./check-policy.ts";
 import {
 	acceptedProject,
 	approvedBaseline,
@@ -53,8 +59,12 @@ import {
 } from "./checks-baseline.ts";
 import {
 	forgetRetiredProofs,
+	notePassedOn,
+	passedOn,
+	passedOnKey,
 	projectCheckSet,
 	recordLandedChecks,
+	taskCheckSet,
 } from "./checks-on-main.ts";
 import { git } from "./git.ts";
 import { quarantineRef } from "./host-git/fetch.ts";
@@ -70,6 +80,7 @@ import { repoConfigRefusal } from "./host-git/repo-config.ts";
 import { combinedPlan, type LandingChecks } from "./landing-checks.ts";
 import { LandingGate } from "./landing-gate.ts";
 import { alreadyLandedSentence, PLAIN } from "./lead/plain-errors.ts";
+import { type LandingNow, recovery } from "./lead/red-hold.ts";
 import type { Logger } from "./log.ts";
 import { ESCALATE_AFTER_SWEEPS } from "./maintenance.ts";
 import {
@@ -116,6 +127,7 @@ import {
 	TASK_CHECK_KEPT_FAILED,
 	WAITS,
 } from "./run-checks.ts";
+import { planWithout, stopKey } from "./stopped-checks.ts";
 import type { VerificationPlan } from "./tasks/types.ts";
 import { UnreadableCardError } from "./unreadable-card.ts";
 
@@ -180,6 +192,12 @@ const MAX_UNEXPECTED_ERRORS = 3;
 const SET_ASIDE =
 	"mfw hit an unexpected error several times in a row while landing this, and set it aside";
 
+/**
+ * How long a run may be `merging` with no job before the queue takes it for
+ * lost: the state is written a moment before the job is.
+ */
+const JOB_DUE_MS = 5 * 60_000;
+
 export interface MergeJobView {
 	id: number;
 	runId: string;
@@ -192,6 +210,15 @@ export interface MergeJobView {
 }
 
 export interface MergeQueueDeps {
+	/**
+	 * The other repository this machine's records give a job's run to
+	 * (`claimedByAnother`), or null. Such a job is never settled, merged or
+	 * pushed: a copy would publish to the remote it shares with the original.
+	 * Nothing else holds finished work, and `heldJobs` names every one held.
+	 */
+	heldElsewhere?: (runId: string) => Promise<{ root: string | null } | null>;
+	/** A run folder a project recorded, or null when it is not this repository's. */
+	ownRunPath?: (path: string | null) => string | null;
 	handle: ProjectDbHandle;
 	bus: EventBus;
 	projectRoot: string;
@@ -240,6 +267,11 @@ export interface MergeQueueDeps {
 		cause: CancelCause,
 		actor: CancelActor,
 	) => Promise<void>;
+	/**
+	 * A run left `merging` with no job to end it: close it and hand its work to
+	 * a person. Nothing is merged.
+	 */
+	onStranded?: (runId: string, taskId: string | null) => Promise<void>;
 	/**
 	 * Run the approved checks on the rebased branch. `checks` is the snapshot
 	 * the approval carries and all there is to run (`landing-verify.ts`): the
@@ -312,9 +344,9 @@ export interface MergeQueueDeps {
 	 * before a run is recorded); other jobs stay queued.
 	 */
 	selfRepairMainRed?: () => boolean;
-	/** Told after the project's checks changed through the daemon, so that what
-	 *  rested on a check that is gone can be let go at once. */
-	onProjectChecksMoved?: () => Promise<void>;
+	/** Told what the owner wrote or accepted as checks, so that one they had
+	 *  stopped requiring is an ordinary one again. */
+	ownerRequires?: (checks: readonly Check[]) => Promise<void>;
 }
 
 /** The checks saved now that `ran` does not hold. */
@@ -396,6 +428,9 @@ export interface ProjectChecksView {
 	changes: { by: ChangedBy; at: number | null }[];
 	/** Merges waiting for the owner's one answer about the project. */
 	waiting: number;
+	/** The accepted check prefix is not the saved one: old and new cannot run
+	 *  side by side. */
+	prefixChanged: boolean;
 }
 
 /** What became of a request to queue a run's work. */
@@ -565,9 +600,7 @@ export class MergeQueue {
 				) {
 					// A replay of the host's own enqueue never revives a withdrawn
 					// job; a person's new approval replaces it with a new job.
-					if (!job.ownerApproved) {
-						return existing.state === "cancelled" ? existing : null;
-					}
+					if (!job.ownerApproved) return existing;
 					await tx.delete(mergeJobs).where(eq(mergeJobs.id, existing.id));
 				}
 				const inserted = await tx
@@ -684,7 +717,12 @@ export class MergeQueue {
 			});
 			this.deps.bus.publish(queued.splice(0));
 			// The replayed step marked its run `merging` again: close it again.
-			if (dead) await this.afterCancel(dead, "run_gone", "host");
+			if (dead)
+				await this.afterCancel(
+					dead,
+					dead.state === "abandoned" ? "abandoned" : "run_gone",
+					"host",
+				);
 		};
 		// Nor a change to what the task asks for: it waits its turn.
 		await (job.taskId ? this.gate.serial(job.taskId, record) : record());
@@ -890,19 +928,63 @@ export class MergeQueue {
 		);
 	}
 
-	/** The owner retired a check from this task: it leaves the floor, whether
-	 *  or not the card still held it (`TaskService.retireCheck`). */
-	async retireTaskCheck(taskId: string, check: Check): Promise<void> {
-		const key = checkKey(check);
+	/** The owner took the command `key` names off this task (`stopKey`): it
+	 *  leaves the floor, whether or not the card still held it. */
+	async retireTaskCheck(taskId: string, key: string): Promise<void> {
 		await this.updateStored(taskBaselineKey(taskId), (stored) => {
 			if (stored === undefined) return null;
 			const baseline = readTaskBaseline(stored);
 			if (baseline.unreadable) return null;
+			const gone = new Set(
+				baseline.required.filter((c) => stopKey(c) === key).map(checkKey),
+			);
 			return {
 				...baseline,
-				required: baseline.required.filter((c) => checkKey(c) !== key),
-				unvouched: baseline.unvouched.filter((k) => k !== key),
+				required: baseline.required.filter((c) => !gone.has(checkKey(c))),
+				unvouched: baseline.unvouched.filter((k) => !gone.has(k)),
 			};
+		});
+	}
+
+	/**
+	 * The OWNER stops requiring the command `key` names: it leaves the project's
+	 * checks, accepted (here) and saved (`saveProject` writes the settings
+	 * without it), and every approval still waiting. Nothing else changes in any
+	 * of them, and nothing is accepted by it that was not accepted before.
+	 */
+	async ownerStopsCheck(
+		by: Actor,
+		key: string,
+		saveProject: () => Promise<unknown>,
+	): Promise<void> {
+		requireOwner(by);
+		const drop = new Set([key]);
+		// First: until the file follows, what runs is both, which is stricter.
+		await this.updateProjectBaseline((baseline) => {
+			if (!baseline) return null;
+			const checks = {
+				...baseline.checks,
+				mergeChecks: planWithout(baseline.checks.mergeChecks, drop),
+			};
+			return { ...baseline, checks, digest: policyDigest(checks) };
+		});
+		await this.projectSettingsChange("owner", saveProject);
+		await this.ledger.exclusive(async () => {
+			const waiting = await this.deps.handle.db
+				.select({ runId: mergeJobs.runId })
+				.from(mergeJobs)
+				.where(inArray(mergeJobs.state, [...WAITING]));
+			for (const { runId } of waiting) {
+				const approval = await this.approvalRecord(runId);
+				const plan = approval?.checks?.plan;
+				if (!approval?.checks || !plan) continue;
+				const rest = planWithout(plan, drop);
+				if (rest === plan) continue;
+				const checks = { ...approval.checks, plan: rest };
+				await this.deps.handle.withTx((tx) =>
+					writeApproval(tx, { ...approval, checks }),
+				);
+			}
 		});
 	}
 
@@ -929,6 +1011,7 @@ export class MergeQueue {
 		await this.updateTaskBaseline(taskId, noTaskBaseline, (baseline) =>
 			approvedBaseline(baseline, task.taskPlan),
 		);
+		await this.deps.ownerRequires?.(checksOf(task.taskPlan));
 	}
 
 	/** Everything a person's view of a run's checks is built from, read now. */
@@ -980,6 +1063,9 @@ export class MergeQueue {
 						? baseline.changes.map((c) => ({ by: c.by, at: c.at }))
 						: [{ by: "outside", at: null }],
 			waiting,
+			prefixChanged:
+				baseline !== null &&
+				baseline.checks.checkPrefix !== now.fileChecks.checkPrefix,
 		};
 	}
 
@@ -994,20 +1080,21 @@ export class MergeQueue {
 		const now = await this.deps.checkPolicy.standing();
 		if (seen !== now.file) throw new ChecksMovedError();
 		await this.updateProjectBaseline(() => acceptedProject(now.fileChecks));
-		await this.projectChecksMoved();
+		await this.deps.ownerRequires?.(checksOf(now.fileChecks.mergeChecks));
+		await this.checksRetired();
 	}
 
 	/**
-	 * The project's checks, saved or accepted, may be others now. What was known
-	 * of one that is gone is forgotten at once, and so is a red main that only
-	 * such a check was holding.
+	 * Checks may have been retired, or the project's, saved or accepted, may be
+	 * others now. That one which is gone ever passed is forgotten at once. A red
+	 * branch is not touched: only the sweep and the owner's own stop of a check
+	 * end that (`Maintenance`).
 	 */
-	private async projectChecksMoved(): Promise<void> {
+	async checksRetired(): Promise<void> {
 		try {
 			const { fileChecks } = await this.deps.checkPolicy.standing();
 			const project = await projectCheckSet(this.deps.handle.db, fileChecks);
 			await forgetRetiredProofs(this.deps.handle, project);
-			await this.deps.onProjectChecksMoved?.();
 		} catch (err) {
 			// The next sweep does the same.
 			this.deps.log.warn({ err }, "could not follow the new project checks");
@@ -1112,7 +1199,11 @@ export class MergeQueue {
 				});
 			},
 		);
-		await this.projectChecksMoved();
+		if (by === "owner" && wrote.mergeChecks) {
+			const { fileChecks } = await this.deps.checkPolicy.standing();
+			await this.deps.ownerRequires?.(checksOf(fileChecks.mergeChecks));
+		}
+		await this.checksRetired();
 		await this.cancelWithdrawn();
 		return out;
 	}
@@ -1642,7 +1733,12 @@ export class MergeQueue {
 	): Promise<boolean> {
 		const row = await this.jobRow(job.id);
 		if (!row || isTerminalJob(row.state)) return false;
-		if ((await this.landedAs(row)) !== null) {
+		// A held job's landing is never recorded here, so ending it is the one
+		// way out of it even when git shows the commit on this target.
+		if (
+			!(await this.deps.heldElsewhere?.(row.runId)) &&
+			(await this.landedAs(row)) !== null
+		) {
 			await this.settle(job.id);
 			return false;
 		}
@@ -1825,7 +1921,7 @@ export class MergeQueue {
 	 */
 	private async settle(jobId: number): Promise<string | null> {
 		const seen = await this.jobRow(jobId);
-		if (!seen) return null;
+		if (!seen || (await this.deps.heldElsewhere?.(seen.runId))) return null;
 		const unsettled =
 			seen.state === "merged"
 				? (await this.openLanding(seen.runId)) !== null
@@ -1914,6 +2010,7 @@ export class MergeQueue {
 		this.finishing.add(job.id);
 		try {
 			if (!open.announced) await this.announce(job, open, baseSha);
+			await this.noteLanded(job, open.sha);
 			// `onMerged` runs before the push: it moves the task to `done`, itself a
 			// board commit, and pushing first left the remote one commit behind. If
 			// it throws, the next merge or `publishBranch` sweep carries both.
@@ -1921,7 +2018,12 @@ export class MergeQueue {
 			const closed = await this.deps.handle.withTx(async (tx) => {
 				await tx
 					.delete(engineKv)
-					.where(eq(engineKv.key, landingKey(job.runId)));
+					.where(
+						inArray(engineKv.key, [
+							landingKey(job.runId),
+							passedOnKey(job.runId),
+						]),
+					);
 				return progress(tx, job, "closed");
 			});
 			// An open screen reads the job and the task again, together.
@@ -1979,6 +2081,7 @@ export class MergeQueue {
 	/** The part of `reconcile` every tick needs: it judges its own job itself. */
 	private async followGit(): Promise<void> {
 		await this.settleAll();
+		await this.closeStrandedRuns(false);
 		await this.requeueOrphans();
 	}
 
@@ -2090,6 +2193,10 @@ export class MergeQueue {
 		// Judged and cancelled in one turn: an owner's edit half written, with
 		// the approval not yet following it, is never what is judged.
 		const judge = async () => {
+			// A job another repository was given is not the host's to withdraw:
+			// it stays until a person ends it (`heldJobs`).
+			if (actor === "host" && (await this.deps.heldElsewhere?.(job.runId)))
+				return false;
 			const verdict = await this.approvalOf(job.id);
 			if (verdict.holds) return false;
 			return this.cancel(job, verdict.cause, actor);
@@ -2141,18 +2248,14 @@ export class MergeQueue {
 		// First, and also while paused: what landed is recorded whatever main is.
 		await this.followGit();
 		const red = await this.mainRed();
-		const repairAllowed =
-			red.red && !red.escalated && this.deps.selfRepairMainRed?.();
-		const repairRunId = repairAllowed ? red.repairRunId : undefined;
-		const repairTaskId =
-			repairAllowed && !repairRunId ? red.causeTaskId : undefined;
-		if (red.red && !repairRunId && !repairTaskId) return "paused";
+		const through = red.red ? this.admitted(red) : null;
+		if (red.red && !through) return "paused";
 		// The repair job is picked out of FIFO order so an older job cannot
 		// deadlock main_red.
 		// A job found waiting for the owner's answer is passed over in the same
 		// pass: it never keeps another from landing.
 		for (;;) {
-			const job = await this.nextJob(repairTaskId, repairRunId);
+			const job = await this.nextJob(through ?? undefined);
 			// Red with no repair job ready is paused, not drained.
 			if (red.red && !job) return "paused";
 			if (!job) return "idle";
@@ -2279,10 +2382,10 @@ export class MergeQueue {
 		);
 	}
 
-	private async nextJob(
-		onlyTaskId?: string,
-		onlyRunId?: string,
-	): Promise<MergeJobView | null> {
+	private async nextJob(only?: {
+		run?: string;
+		task?: string;
+	}): Promise<MergeJobView | null> {
 		const rows = await this.deps.handle.db
 			.select({
 				id: mergeJobs.id,
@@ -2297,21 +2400,52 @@ export class MergeQueue {
 			.from(mergeJobs)
 			.leftJoin(runs, eq(runs.id, mergeJobs.runId))
 			.where(
-				onlyRunId
-					? and(eq(mergeJobs.state, "queued"), eq(mergeJobs.runId, onlyRunId))
-					: onlyTaskId
-						? and(
-								eq(mergeJobs.state, "queued"),
-								eq(mergeJobs.taskId, onlyTaskId),
-							)
-						: eq(mergeJobs.state, "queued"),
+				and(
+					eq(mergeJobs.state, "queued"),
+					only?.run ? eq(mergeJobs.runId, only.run) : undefined,
+					only?.task ? eq(mergeJobs.taskId, only.task) : undefined,
+				),
 			)
 			.orderBy(asc(mergeJobs.enqueuedAt));
 		// First in, first out, except that a job put back waits for the others.
+		// One whose run another repository holds, and one still waiting for the
+		// owner's answer, are passed over.
 		const at = (job: { id: number }) => this.putBackAt.get(job.id) ?? 0;
 		for (const job of rows.sort((a, b) => at(a) - at(b)))
-			if (!(await this.stillWaits(job))) return job;
+			if (
+				!(await this.deps.heldElsewhere?.(job.runId)) &&
+				!(await this.stillWaits(job))
+			)
+				return this.bound(job);
 		return null;
+	}
+
+	/** The job as it may be worked on: its rebase never runs in another's folder. */
+	private bound(job: MergeJobView): MergeJobView {
+		return this.deps.ownRunPath
+			? { ...job, workspacePath: this.deps.ownRunPath(job.workspacePath) }
+			: job;
+	}
+
+	/** The jobs still open that this queue will not work on, for the desk to say. */
+	async heldJobs(): Promise<
+		{ jobId: number; runId: string; sha: string | null; root: string | null }[]
+	> {
+		const rows = await this.deps.handle.db
+			.select({
+				jobId: mergeJobs.id,
+				runId: mergeJobs.runId,
+				sha: mergeJobs.verifiedSha,
+			})
+			.from(mergeJobs)
+			.where(stillOpen())
+			.orderBy(asc(mergeJobs.enqueuedAt));
+		const held = [];
+		for (const row of rows) {
+			const claim = await this.deps.heldElsewhere?.(row.runId);
+			if (claim) held.push({ ...row, root: claim.root });
+		}
+		return held;
 	}
 
 	/** Whether no person approved this job on the review screen. */
@@ -3027,7 +3161,6 @@ export class MergeQueue {
 			? await this.gate.land(job.taskId, land)
 			: await land();
 		if (result === "merged") {
-			await this.noteLanded(job, sha, checked);
 			await this.noteKept(job, kept);
 			await this.publish(job);
 		}
@@ -3037,21 +3170,25 @@ export class MergeQueue {
 	/**
 	 * What the regression sweep may later hold this landing to: the checks that
 	 * passed on its merge commit (`checks-on-main.ts`). Without a verification
-	 * of that commit nothing passed there.
+	 * of that commit nothing passed there, and nothing was noted for it.
 	 */
-	private async noteLanded(
-		job: MergeJobView,
-		sha: string,
-		checked: LandingChecks,
-	): Promise<void> {
-		if (!this.deps.verifyMerge) return;
+	private async noteLanded(job: MergeJobView, sha: string): Promise<void> {
 		try {
+			const checks = await passedOn(this.deps.handle.db, job.runId, sha);
+			if (!checks) return;
 			const { fileChecks } = await this.deps.checkPolicy.standing();
+			const db = this.deps.handle.db;
+			const project = await projectCheckSet(db, fileChecks);
+			const task = job.taskId ? await this.deps.approvalTask(job.taskId) : null;
 			await recordLandedChecks(this.deps.handle, {
 				taskId: job.taskId,
 				sha,
-				checks: checksOf(checked.plan),
-				project: await projectCheckSet(this.deps.handle.db, fileChecks),
+				checks,
+				project,
+				held:
+					job.taskId && task
+						? await taskCheckSet(db, project, job.taskId, task.taskPlan)
+						: project,
 			});
 		} catch (err) {
 			this.deps.log.warn({ err, job: job.id }, "could not note what passed");
@@ -3089,6 +3226,12 @@ export class MergeQueue {
 	): Promise<LandResult> {
 		const refused = await this.refusalAtLanding(job, candidate, checked);
 		if (refused) return refused;
+		// Only a verification of the merge commit says anything passed on it.
+		if (this.deps.verifyMerge)
+			await notePassedOn(this.deps.handle, job.runId, {
+				sha,
+				checks: checksOf(checked.plan),
+			});
 		// Not checked out in the primary: compare-and-swap the ref.
 		// Checked out: `merge --ff-only` in the primary, which moves ref, index
 		// and workspace together and refuses rather than clobbering. A refusal
@@ -3180,15 +3323,37 @@ export class MergeQueue {
 		return now.ask !== null || stableJson(now.run) !== stableJson(checked);
 	}
 
+	/** What a red main lets through now, by the one rule the notes about it
+	 *  say too (`recovery`); null: nothing. */
+	private admitted(
+		red: Awaited<ReturnType<MergeQueue["mainRed"]>>,
+	): ReturnType<typeof recovery> {
+		return recovery(red, this.deps.selfRepairMainRed?.() === true);
+	}
+
 	/** The one job a red main lets through: its own repair. */
 	private async redAdmits(
 		red: Awaited<ReturnType<MergeQueue["mainRed"]>>,
 		job: MergeJobView,
 	): Promise<boolean> {
-		if (red.escalated || !this.deps.selfRepairMainRed?.()) return false;
-		return red.repairRunId
-			? red.repairRunId === job.runId
-			: red.causeTaskId !== undefined && red.causeTaskId === job.taskId;
+		const through = this.admitted(red);
+		if (through === null) return false;
+		return "run" in through
+			? through.run === job.runId
+			: through.task === job.taskId;
+	}
+
+	/**
+	 * What a merge of ordinary work, with no checks of its own, faces now, by
+	 * the two rules the queue admits by: whether the branch is red (then only
+	 * `admitted` gets through), and whether a landing nobody clicked asks the
+	 * owner first (`automaticLanding`). Every note that says whether work
+	 * lands says it from this.
+	 */
+	async landingNow(): Promise<LandingNow> {
+		const red = await this.mainRed();
+		const { ask } = await this.decide(null, null);
+		return { red: red.red, asks: ask?.scope === "project" ? ask.why : null };
 	}
 
 	/**
@@ -3575,6 +3740,7 @@ export class MergeQueue {
 	async sendToReady(jobId: number): Promise<void> {
 		await this.refuseLanded(jobId);
 		const job = await this.requireParked(jobId);
+		// The run is closed first: while it holds the task, the task cannot move.
 		await this.markAbandoned(job);
 		if (job.taskId) await this.deps.sendTaskToReady?.(job);
 	}
@@ -3611,7 +3777,7 @@ export class MergeQueue {
 		if (!job) throw new Error(`unknown merge job ${jobId}`);
 		if (job.state !== "parked")
 			throw new Error(`merge job ${jobId} is not parked (state: ${job.state})`);
-		return {
+		return this.bound({
 			id: job.id,
 			runId: job.runId,
 			taskId: job.taskId,
@@ -3620,9 +3786,13 @@ export class MergeQueue {
 			workspacePath: job.workspacePath,
 			attempt: job.attempt,
 			parkRetries: job.parkRetries,
-		};
+		});
 	}
 
+	/**
+	 * The one writer of `abandoned`. Like every end of a job it closes what the
+	 * job held, its run first of all.
+	 */
 	private async markAbandoned(job: MergeJobView): Promise<void> {
 		const stored = await this.deps.handle.withTx(async (tx) => {
 			const ended = await tx
@@ -3641,12 +3811,117 @@ export class MergeQueue {
 		});
 		this.deps.bus.publish([stored]);
 		this.deps.log.warn({ job: job.id }, "merge job abandoned");
+		await this.afterCancel(job, "abandoned", "host");
 	}
 
-	/** Boot reconciliation: record what landed, then requeue in-flight jobs. */
+	/** Boot reconciliation: record what landed, close what a crash or an earlier version left open, then requeue in-flight jobs. */
 	async resetInFlight(): Promise<number> {
 		await this.settleAll();
+		await this.closeStrandedRuns(true);
 		return this.requeueOrphans();
+	}
+
+	/**
+	 * A run that is `merging` has a job that can still land it. One that does
+	 * not is closed here, whatever left it so: it would keep its task and a
+	 * place among the running agents for ever, with nothing on any screen. A job
+	 * that ended is closed as it ended. With no job at all, or one that ended
+	 * before the run went back to `merging`, nothing is merged and a person is
+	 * handed the work; while the server runs, that waits `JOB_DUE_MS`, since the
+	 * job may be about to be written.
+	 */
+	private async closeStrandedRuns(atBoot: boolean): Promise<void> {
+		const rows = await this.deps.handle.db
+			.select({
+				runId: runs.id,
+				runTaskId: runs.taskId,
+				startedAt: runs.startedAt,
+				job: mergeJobs,
+			})
+			.from(runs)
+			.leftJoin(mergeJobs, eq(mergeJobs.runId, runs.id))
+			.where(eq(runs.state, "merging"));
+		for (const { runId, runTaskId, startedAt, job } of rows) {
+			try {
+				if (job && !isTerminalJob(job.state)) continue;
+				// A landing still open is `settleAll`'s to finish.
+				if (job?.state === "merged" && (await this.openLanding(runId)))
+					continue;
+				const { entered, ended } = await this.mergeHistory(runId);
+				if (job && (!entered || (ended !== null && ended > entered.seq))) {
+					await this.closeAsEnded(job);
+					continue;
+				}
+				const since = entered?.at ?? startedAt.getTime();
+				if (!atBoot && Date.now() - since < JOB_DUE_MS) continue;
+				await this.deps.onStranded?.(runId, job?.taskId ?? runTaskId);
+			} catch (err) {
+				this.deps.log.error({ err, runId }, "could not close a stranded run");
+			}
+		}
+	}
+
+	private async closeAsEnded(
+		job: typeof mergeJobs.$inferSelect,
+	): Promise<void> {
+		this.deps.log.warn(
+			{ job: job.id, runId: job.runId, state: job.state },
+			"closing a run its ended merge job left open",
+		);
+		if (job.state === "merged") {
+			await this.deps.onMerged(
+				this.bound({ ...job, workspacePath: null }),
+				job.verifiedSha ?? "",
+			);
+			return;
+		}
+		await this.afterCancel(
+			job,
+			job.state === "abandoned"
+				? "abandoned"
+				: (causeOfSentence(job.error) ?? "run_gone"),
+			"host",
+		);
+	}
+
+	/** When the run last became `merging`, and the event that last ended a job of it. */
+	private async mergeHistory(runId: string): Promise<{
+		entered: { seq: number; at: number } | null;
+		ended: number | null;
+	}> {
+		const rows = await this.deps.handle.db
+			.select({
+				seq: events.seq,
+				ts: events.ts,
+				type: events.type,
+				payload: events.payload,
+			})
+			.from(events)
+			.where(
+				and(
+					eq(events.runId, runId),
+					inArray(events.type, [
+						"run.state_changed",
+						"merge.cancelled",
+						"merge.abandoned",
+						"merge.completed",
+					]),
+				),
+			)
+			.orderBy(desc(events.seq));
+		const entry = rows.find((e) => {
+			const p = e.payload as { from?: unknown; to?: unknown };
+			// Finalization says `merging` again once its job is written.
+			return (
+				e.type === "run.state_changed" &&
+				p.to === "merging" &&
+				p.from !== "merging"
+			);
+		});
+		return {
+			entered: entry ? { seq: entry.seq, at: entry.ts.getTime() } : null,
+			ended: rows.find((e) => e.type !== "run.state_changed")?.seq ?? null,
+		};
 	}
 }
 

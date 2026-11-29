@@ -680,7 +680,7 @@ describe("StepRunner v2: finalization end to end", () => {
 					return { scope: "project", key, until: hold.until };
 				},
 			},
-			projectName: "demo",
+			projectRef: "demo",
 		});
 		const wt = await addWorkspace(env.root, "limited-endpoint");
 		const runId = ulid();
@@ -740,7 +740,7 @@ describe("StepRunner v2: finalization end to end", () => {
 					return { scope: "project", key, until: hold.until };
 				},
 			},
-			projectName: "demo",
+			projectRef: "demo",
 		});
 		const wt = await addWorkspace(env.root, "auth-failed");
 		const runId = ulid();
@@ -783,7 +783,7 @@ describe("StepRunner v2: finalization end to end", () => {
 					return { scope: "project", key, until: hold.until };
 				},
 			},
-			projectName: "demo",
+			projectRef: "demo",
 		});
 		const run = await seedRun(env, {
 			kind: "plan",
@@ -1936,6 +1936,7 @@ describe("processes a task run left running", () => {
 			cwd: wt.path,
 			runId,
 			bootId: "boot",
+			owner: null,
 			startTimeTicks: "42",
 		};
 		env.leftovers.push(leftover);
@@ -2066,6 +2067,7 @@ describe("durable cleanup", () => {
 			cwd: wt.path,
 			runId,
 			bootId: "boot",
+			owner: null,
 			startTimeTicks: "42",
 		};
 		env.leftovers.push(process);
@@ -2120,6 +2122,34 @@ describe("durable cleanup", () => {
 			"reap_leftovers",
 		)) as { processes: LeftoverProcess[] };
 		expect(reaped.processes).toEqual([process]);
+		await env.cleanup();
+	});
+
+	test("no process the journal names is signalled unless this scan finds it", async () => {
+		const { env, run, process } = await backgroundRun();
+		// The journal is the project's database, which a copy brings along.
+		await env.registry.beginStep(run.id, "reap_leftovers");
+		await env.registry.saveStepGuard(run.id, "reap_leftovers", {
+			processes: [{ ...process, pid: 777_777, runId: "someone-elses" }],
+		});
+		const signalled: number[] = [];
+		const runner = env.makeRunner({
+			leftovers: {
+				find: async () => [],
+				stop: async (list) => {
+					signalled.push(...list.map((p) => p.pid));
+					return {
+						stopped: [],
+						killed: [],
+						absent: [],
+						live: [],
+						unknown: [],
+					};
+				},
+			},
+		});
+		await runner.finalize(run.id);
+		expect(signalled).toEqual([]);
 		await env.cleanup();
 	});
 
@@ -2207,6 +2237,7 @@ describe("durable cleanup", () => {
 			command: "writer",
 			cwd: wt.path,
 			runId: run.id,
+			owner: null,
 			bootId: "boot",
 			startTimeTicks: "42",
 		});
@@ -2589,6 +2620,116 @@ describe("StepRunner: review verdicts", () => {
 			["handles errors", false],
 		]);
 		await env.cleanup();
+	});
+});
+
+/** A review whose agent needs the one login another consumer has. */
+describe("StepRunner: a review that has to wait", () => {
+	async function waitingReview(brain: Partial<BrainPort>) {
+		const env = await makeEnv();
+		const runner = env.makeRunner({
+			brain: { ...env.brain, enabled: true, criticEnabled: true, ...brain },
+		});
+		const wt = await addWorkspace(env.root, `rw-${ulid().slice(-6)}`);
+		await commitIn(wt.path, "a.txt", "work\n");
+		const runId = ulid();
+		const t = await env.tasks.create({
+			title: "work that waits for its review",
+			status: "ready",
+			verification: PASSING_DOD,
+		});
+		expect(await env.tasks.tryClaim(t.id, runId, 60_000)).toBe(true);
+		const run = await seedRun(env, {
+			kind: "task",
+			runId,
+			taskId: t.id,
+			wt,
+			events: doneEvent("done"),
+			exit: "exit:0",
+			report: { summary: "did it" },
+		});
+		const waits = async () =>
+			(await eventsSince(env.handle.db, 0, 5000))
+				.filter((e) => e.type === "run.waiting")
+				.map((e) => e.payload);
+		const criticStep = async () =>
+			(await env.registry.steps(run.id)).find((s) => s.step === "critic");
+		return { env, runner, run, taskId: t.id, waits, criticStep };
+	}
+
+	test("is left for a later pass, says why once per holder, then runs under the claim it was given", async () => {
+		let holder: "brain" | "agent" | null = "brain";
+		const reviewed: (string | undefined)[] = [];
+		/** What the desk had been told when the review began. */
+		let toldAtStart: string[] = [];
+		const w: Awaited<ReturnType<typeof waitingReview>> = await waitingReview({
+			holdReview: async () =>
+				holder
+					? { waits: { holder, words: `${holder} words` } }
+					: { reviewerRunId: "review-claimed" },
+			critic: async (ctx) => {
+				reviewed.push(ctx.reviewerRunId);
+				toldAtStart = (await eventsSince(w.env.handle.db, 0, 5000))
+					.map((e) => e.type)
+					.filter((t) => t === "run.waiting" || t === "run.wait_over");
+				return { status: "ok", flagged: false, verdict: "merge", round: 1 };
+			},
+		});
+
+		for (let i = 0; i < 3; i++) {
+			expect(await w.runner.finalize(w.run.id)).toEqual({
+				waitingFor: "brain",
+			});
+		}
+		expect(reviewed).toEqual([]);
+		expect((await w.env.registry.get(w.run.id))?.state).toBe("finalizing");
+		expect((await w.env.tasks.get(w.taskId))?.status).toBe("in_progress");
+		expect(await w.criticStep()).toMatchObject({
+			status: "waiting",
+			error: null,
+			result: {
+				waitingFor: "codex_login",
+				holder: "brain",
+				says: "the review waits for the codex login: brain words. It runs on its own once the login is free",
+			},
+		});
+		expect(await w.waits()).toEqual([
+			{ step: "critic", on: "codex_login", holder: "brain" },
+		]);
+
+		holder = "agent";
+		await w.runner.finalize(w.run.id);
+		await w.runner.finalize(w.run.id);
+		expect(
+			(await w.waits()).map((p) => (p as { holder: string }).holder),
+		).toEqual(["brain", "agent"]);
+
+		holder = null;
+		expect(await w.runner.finalize(w.run.id)).toBeNull();
+		expect(reviewed).toEqual(["review-claimed"]);
+		// Said over before the review runs, which can take a long while: nothing
+		// else would make the app look again until it ends.
+		expect(toldAtStart).toEqual([
+			"run.waiting",
+			"run.waiting",
+			"run.wait_over",
+		]);
+		expect(await w.criticStep()).toMatchObject({ status: "done", error: null });
+		expect((await w.env.registry.get(w.run.id))?.state).toBe("merging");
+		await w.env.cleanup();
+	});
+
+	test("a wait that cannot be read is no wait: the review runs and gives its own reason", async () => {
+		const w = await waitingReview({
+			holdReview: async () => {
+				throw new Error("the checkout record cannot be read");
+			},
+			critic: async () => ({ status: "failed", reason: "cannot read it" }),
+		});
+		expect(await w.runner.finalize(w.run.id)).toBeNull();
+		expect(await w.criticStep()).toMatchObject({ status: "done" });
+		expect(await w.waits()).toEqual([]);
+		await w.env.cleanup();
 	});
 });
 

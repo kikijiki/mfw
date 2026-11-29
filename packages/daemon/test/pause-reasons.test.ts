@@ -50,6 +50,7 @@ async function harness(budgets: StoredBudgets) {
 			log: silentLogger(),
 			mfwHome: home,
 			project: "unit",
+			ref: "unit",
 			holds: stores.holds,
 			windows: stores.windows,
 			registry: unit.registry,

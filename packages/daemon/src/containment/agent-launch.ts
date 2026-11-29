@@ -33,12 +33,11 @@ import {
 	buildRunProfile,
 	cloneLayout,
 	declaredAgentBinaries,
-	ensureFleetPrivateState,
 	findLaunchSecret,
 	findWritableBindParent,
-	UNATTESTED_CONFIG_MARKER,
 } from "./agent-profile.ts";
 import { authorizeAutonomousLaunch } from "./attestation-gate.ts";
+import { releaseCodexClaim } from "./codex-checkout.ts";
 import {
 	type CompileHost,
 	compileBwrap,
@@ -50,7 +49,20 @@ import {
 	devEnvSection,
 	loadDevEnv,
 } from "./dev-env-cached.ts";
+import { harnessFleetEnv } from "./egress-allowlists.ts";
 import { EGRESS_SOCKET_NAME } from "./egress-run.ts";
+import {
+	discardFleetLaunch,
+	type FleetConfigCode,
+	FleetConfigError,
+	type FleetLaunch,
+	finishFleetLaunch,
+	fleetAreaDir,
+	fleetRunState,
+	lendFleetLogin,
+	prepareFleetLaunch,
+	takesNoStoredLogin,
+} from "./fleet-config.ts";
 import { EGRESS_RELAY, hostScriptText } from "./host-script.ts";
 import { launchSandbox } from "./launch-sandbox.ts";
 import { attestSandbox } from "./probe-run.ts";
@@ -102,7 +114,8 @@ export type AgentLaunchRefusalCode =
 	| "probe_refused"
 	| "probe_failed"
 	| "not_authorized"
-	| "dev_env_missing";
+	| "dev_env_missing"
+	| FleetConfigCode;
 
 export interface AgentLaunchRefusal {
 	ok: false;
@@ -160,19 +173,29 @@ export function protectedPaths(
 	];
 }
 
-/** Where a run may bind from: its clone, its run dir, the fleet dirs, its proxy. */
+/** Where a run may bind from: its clone, its run dir, the agent area, its proxy. */
 export function launchRoots(req: AgentLaunchRequest): string[] {
 	return [
 		dirname(req.tree),
 		req.runDir,
-		join(req.mfwHome, "agents"),
+		// Only single template entries and login files: the compiler holds this.
+		fleetAreaDir(req.mfwHome),
 		...(req.egressSocketDir ? [dirname(req.egressSocketDir)] : []),
 		...(req.brainSocketDir ? [dirname(req.brainSocketDir)] : []),
 	];
 }
 
 export type AgentLaunchResult =
-	| { ok: true; child: ReturnType<typeof launchSandbox>; attestationId: string }
+	| {
+			ok: true;
+			child: ReturnType<typeof launchSandbox>;
+			attestationId: string;
+			/**
+			 * Call once the child has exited: reports what the CLI wrote outside its
+			 * layout and deletes the launch's private config dir.
+			 */
+			finish(): string[];
+	  }
 	| AgentLaunchRefusal;
 
 const RELAY_FILE = "egress-relay.ts";
@@ -211,6 +234,38 @@ export async function launchAgentSandbox(
 	req: AgentLaunchRequest,
 	requestedArgv: readonly string[],
 	deps: AgentLaunchDeps,
+): Promise<AgentLaunchResult> {
+	const made: { fleet?: FleetLaunch } = {};
+	let started = false;
+	try {
+		const result = await launchWithFleet(req, requestedArgv, deps, made);
+		started = result.ok;
+		return result;
+	} finally {
+		// A refused launch wrote nothing worth reporting.
+		if (!started && made.fleet) discardFleetLaunch(made.fleet);
+		// Nor will it take the login the run claimed on its way here. Only a
+		// launch that would have taken it had one: a run id alone gives up nothing.
+		if (
+			!started &&
+			req.purpose !== "wip-snapshot" &&
+			req.cli === "codex" &&
+			!takesNoStoredLogin(
+				req.cli,
+				[...Object.keys(req.env), ...req.secretNames],
+				requestedArgv,
+			)
+		) {
+			releaseCodexClaim(req.mfwHome, req.runId);
+		}
+	}
+}
+
+async function launchWithFleet(
+	req: AgentLaunchRequest,
+	requestedArgv: readonly string[],
+	deps: AgentLaunchDeps,
+	made: { fleet?: FleetLaunch },
 ): Promise<AgentLaunchResult> {
 	// A snapshot launch runs only the helper, whatever argv the caller passed.
 	const snapshot = req.purpose === "wip-snapshot";
@@ -295,11 +350,17 @@ export async function launchAgentSandbox(
 	try {
 		cloneLayout(req.tree);
 		if (!snapshot) {
-			ensureFleetPrivateState(
-				req.tree,
-				req.cli,
-				join(req.mfwHome, "agents", req.cli),
-			);
+			made.fleet = await prepareFleetLaunch({
+				mfwHome: req.mfwHome,
+				cli: req.cli,
+				runState: fleetRunState(req.tree, req.cli, req.runId),
+				apiKeyAuth: takesNoStoredLogin(
+					req.cli,
+					[...Object.keys(req.env), ...req.secretNames],
+					argv,
+				),
+				runId: req.runId,
+			});
 		}
 		const looked = await deps.compileHost(req, agentToolCandidates(required), [
 			...launchRoots(req),
@@ -317,6 +378,8 @@ export async function launchAgentSandbox(
 		};
 		const env = {
 			...req.env,
+			// Over the run's own env: what a launch needs of its CLI is the host's.
+			...(snapshot ? {} : harnessFleetEnv(req.cli)),
 			// A brain turn keeps its session's name, or `--resume` finds nothing.
 			...(req.cli === "claude" && !snapshot && req.role !== "brain"
 				? { CLAUDE_CODE_PROJECT_DIR_NAME: `mfw-run-${req.runId}` }
@@ -327,7 +390,6 @@ export async function launchAgentSandbox(
 			tree: req.tree,
 			runDir: req.runDir,
 			cli: req.cli,
-			fleetDir: join(req.mfwHome, "agents", req.cli),
 			binaries,
 			env,
 		};
@@ -335,6 +397,7 @@ export async function launchAgentSandbox(
 			? buildReadOnlyAgentProfile({
 					...common,
 					role: req.role,
+					fleet: (made.fleet as FleetLaunch).mounts,
 					...(req.egressSocketDir
 						? { egressSocketDir: req.egressSocketDir }
 						: {}),
@@ -347,9 +410,13 @@ export async function launchAgentSandbox(
 						? { egressSocketDir: req.egressSocketDir }
 						: {}),
 					...(snapshot ? { snapshotOnly: true } : {}),
+					...(made.fleet ? { fleet: made.fleet.mounts } : {}),
 					...(devEnv ? { devEnv: devEnvSection(req.mfwHome, devEnv) } : {}),
 				});
 	} catch (err) {
+		if (err instanceof FleetConfigError) {
+			return refuse(err.code, err.message, err.fix);
+		}
 		if (err instanceof AgentProfileError) {
 			return refuse("workspace_not_clone", err.message, err.fix);
 		}
@@ -435,10 +502,6 @@ export async function launchAgentSandbox(
 			"keep every bind source's parent out of the sandbox's writable binds",
 		);
 	}
-	deps.warn(
-		`${UNATTESTED_CONFIG_MARKER}: run ${req.runId} uses the temporary ${req.cli} fleet allowlist`,
-	);
-
 	const attested = await deps.attest({
 		db: deps.db,
 		runId: req.runId,
@@ -475,6 +538,20 @@ export async function launchAgentSandbox(
 	});
 	if (!gate.ok) return refuse("not_authorized", gate.reason, gate.fix);
 
+	// Last: only a launch that passed everything else is lent a login.
+	if (made.fleet) {
+		try {
+			const lines = lendFleetLogin(made.fleet, {
+				what: loginHolder(req.role),
+				runId: req.runId,
+			});
+			for (const line of lines) deps.warn(line);
+		} catch (err) {
+			if (!(err instanceof FleetConfigError)) throw err;
+			return refuse(err.code, err.message, err.fix);
+		}
+	}
+
 	const child =
 		gate.authorization === null
 			? deps.launch(compiled, {
@@ -485,8 +562,22 @@ export async function launchAgentSandbox(
 					approvalMode: "autonomous",
 					authorization: gate.authorization,
 				});
-	return { ok: true, child, attestationId: attested.attestationId };
+	const fleet = made.fleet;
+	return {
+		ok: true,
+		child,
+		attestationId: attested.attestationId,
+		finish: () => (fleet ? finishFleetLaunch(req.mfwHome, req.cli, fleet) : []),
+	};
 }
+
+const loginHolder = (role: AgentLaunchRequest["role"]) =>
+	role === "task" ||
+	role === "repair" ||
+	role === "brain" ||
+	role === "reviewer"
+		? role
+		: "agent";
 
 /** The real home, for the live launcher. */
 export const realHome = (): string => homedir();

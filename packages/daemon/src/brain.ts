@@ -17,6 +17,7 @@ import type {
 	BrainCallCtx,
 	BrainPort,
 	CriticResult,
+	ReviewHold,
 } from "./finalize/step-runner.ts";
 import { gitRaw } from "./git.ts";
 import { affectedPaths, parseDiffPaths } from "./git-diff-paths.ts";
@@ -516,10 +517,21 @@ export interface BrainServiceDeps {
 	 * own checkout). Absent, or null for this subject (the current harness
 	 * has no agent transport) = the critic reviews.
 	 */
-	agentReview?: (subject: {
-		branch: string;
-		runWorkspace: string | null;
-	}) => InferenceClient | null;
+	/**
+	 * The turn an agent reviewer takes for a login that serves one at a time:
+	 * claimed under the name its launch will carry, or who has it instead.
+	 */
+	reviewLogin?: {
+		claim(
+			reviewerRunId: string,
+		): Extract<ReviewHold, { waits: unknown }>["waits"] | null;
+		release(reviewerRunId: string): void;
+	};
+	/** Builds the agent reviewer; null when this harness cannot be one. */
+	agentReview?: (
+		subject: { branch: string; runWorkspace: string | null },
+		reviewerRunId?: string,
+	) => InferenceClient | null;
 	/** Budget for one agent review (it reads code and may run tests). */
 	agentReviewTimeoutMs?: number;
 	/** The spending chokepoint (`spend-gate.ts`). Required: every model call asks it. */
@@ -635,27 +647,57 @@ export class BrainService implements BrainPort {
 	 * fails closed with cause `reviewer_not_independent`. A usable verdict is
 	 * floored (`floorVerdict`) and recorded in `review_verdicts`.
 	 */
-	async critic(ctx: BrainCallCtx): Promise<CriticResult> {
+	/**
+	 * Claim the login an agent reviewer would need, before the review step
+	 * begins; null when this review launches no agent that takes a turn.
+	 */
+	async holdReview(ctx: BrainCallCtx): Promise<ReviewHold | null> {
+		const login = this.deps.reviewLogin;
+		if (!login) return null;
+		const { agentInference } = await this.reviewPlan(ctx);
+		if (!agentInference) return null;
+		const reviewerRunId = `review-${ulid()}`;
+		const waits = login.claim(reviewerRunId);
+		return waits ? { waits } : { reviewerRunId };
+	}
+
+	/** What a review of `ctx` is: the task, and the agent that does it, if one. */
+	private async reviewPlan(ctx: BrainCallCtx) {
 		const policy = this.deps.review ?? DEFAULT_REVIEW_POLICY;
-		const subjectRun = await this.deps.registry
-			.get(ctx.runId)
-			.catch(() => null);
 		const task = ctx.taskId
 			? await Promise.resolve(this.deps.tasks?.get(ctx.taskId)).catch(
 					() => null,
 				)
 			: null;
-		const round = (task?.reviewRound ?? 0) + 1;
 		const wantsAgent =
 			policy.mode === "agent" ||
 			(task?.labels ?? []).includes(AGENT_REVIEW_LABEL);
 		const agentInference =
 			wantsAgent && ctx.branch
-				? (this.deps.agentReview?.({
-						branch: ctx.branch,
-						runWorkspace: ctx.workspacePath,
-					}) ?? null)
+				? (this.deps.agentReview?.(
+						{ branch: ctx.branch, runWorkspace: ctx.workspacePath },
+						ctx.reviewerRunId,
+					) ?? null)
 				: null;
+		return { policy, task, wantsAgent, agentInference };
+	}
+
+	async critic(ctx: BrainCallCtx): Promise<CriticResult> {
+		try {
+			return await this.runReview(ctx);
+		} finally {
+			// The launch took the claim over; a review that launched none drops it.
+			if (ctx.reviewerRunId) this.deps.reviewLogin?.release(ctx.reviewerRunId);
+		}
+	}
+
+	private async runReview(ctx: BrainCallCtx): Promise<CriticResult> {
+		const subjectRun = await this.deps.registry
+			.get(ctx.runId)
+			.catch(() => null);
+		const { policy, task, wantsAgent, agentInference } =
+			await this.reviewPlan(ctx);
+		const round = (task?.reviewRound ?? 0) + 1;
 		const mode: ReviewMode = agentInference ? "agent" : "critic";
 		if (wantsAgent && mode !== "agent") {
 			this.log.warn(

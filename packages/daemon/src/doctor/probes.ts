@@ -99,7 +99,25 @@ export interface ProjectFacts {
 	triggers: TriggerFacts;
 }
 
+/** One fleet CLI's agent config, from metadata alone. */
+export interface FleetFacts {
+	cli: string;
+	login:
+		| { state: "ready"; inUse?: string }
+		| { state: string; detail: string; fix: string };
+	/** Claude's version, asked only when there is a pinned login to protect. */
+	claudeVersion?: { version: string | null };
+	/** A stored login a run could swap, with no account pinned to stop it. */
+	unpinned?: boolean;
+	/** Why new agents of this CLI are blocked, or null. */
+	blocked: string | null;
+	/** Paths a CLI wrote that its layout does not know. */
+	unknown: string[];
+}
+
 export interface DoctorProbes {
+	/** Optional: absent means the checks are skipped. */
+	fleet?: () => Promise<FleetFacts[]>;
 	env: Record<string, string | undefined>;
 	home: string;
 	uid: number;

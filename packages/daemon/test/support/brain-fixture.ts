@@ -12,6 +12,7 @@ import type { StoredBrainConfig } from "../../src/config.ts";
 import { git } from "../../src/git.ts";
 import { silentLogger } from "../../src/log.ts";
 import type { Orchestrator, ProjectServices } from "../../src/services.ts";
+import { seedFleetLogin } from "./fleet-login.ts";
 import { useHostSnapshots } from "./host-snapshot.ts";
 import { TEST_TMUX_SOCKET } from "./tmux-test-socket.ts";
 
@@ -64,6 +65,7 @@ export async function brainFixture(
 ): Promise<BrainFixture> {
 	const base = await mkdtemp(join(tmpdir(), "mfw-test-brain-"));
 	const home = join(base, "home");
+	seedFleetLogin(home);
 	const root = join(base, "project");
 	const store = join(base, "store");
 	await mkdir(join(root, ".mfw"), { recursive: true });

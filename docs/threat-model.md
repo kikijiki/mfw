@@ -165,7 +165,9 @@ and the job ends `cancelled`, when:
 - **A task's check follows that task**, and the tasks split from it, merged out
   of it, filed under it or found by its runs. **It does not follow the work:**
   the lead can create an unlinked task for the same work, and that task does not
-  carry the check. To protect work however it is filed, make the check a project
+  carry the check. The task mfw files when a landed task's check has never
+  passed is such an unlinked task (see "The regression sweep and a red
+  branch"). To protect work however it is filed, make the check a project
   check.
 - **The default project check, "the diff is not empty", protects almost
   nothing.** It says only that something changed. Until you add your test
@@ -240,15 +242,24 @@ lead's failure count. Only a card the owner creates through mfw is written
 `source: human`; the daemon reads the field with no default, whatever the
 project's `board.yaml` gives it (`readsNoSource`, `tasks/types.ts`). Two limits:
 a card that itself writes `source: human` is still believed about who wrote it
-(never about its checks, which only the host's own record can accept), and
-`mfwb` on an older `board.yaml`, whose default is `human`, drops that line when
+(never about its checks, which only the host's own record can accept: its
+commands are not ones the lead already knows either), and
+the board's command line, on an older `board.yaml` whose default is `human`, drops that line when
 it rewrites a card, which then reads as nobody's.
 
 **Retiring a task check.** The editor of an epic, or of any task with tasks
 under it, lists every check it and they are held to, also one taken off a card
 and still required. **Retire this check here and below** (`tasks.retireCheck`,
 owner only) takes it off each of those cards and floors, so new children no
-longer get it. A merge already approved still runs it.
+longer get it. A merge already approved still runs it. A task made from these
+and not filed under them, a follow-up for one, keeps it.
+
+The project's settings list every task and recurring definition that carries a
+task check failing on the integration branch, each to be retired on its own.
+From a recurring definition, **Leave it off its next tasks** writes the
+retiring beside the definition, never into its file: tasks made from it from
+then on go without the check, until the checks the file lists are seen to have
+changed. Then the file's list counts in full again.
 
 **Lineage** (`inheritedChecks`). A task made by anyone but the owner from other
 tasks (split, merge, a child under a task, a follow-up of a task's run, the next
@@ -384,15 +395,52 @@ the queue gains an input that is not classified.
 | Whether the board is believed (`boardTrusted`) | live | only stops the scan's cancellations; the final check reads the card files regardless |
 | The committer's name, and publishing (`push`) | live | neither decides what lands; publishing happens after, to the approved URL only |
 | A card that cannot be read | withdraws | the job is cancelled (`card_unreadable`); never read as no checks or as a deleted task |
-| `at`, `bus`, `log`, `ledger`, `onCancelled`, `onMerged`, `onParked`, `onLandedPaths`, `onProjectChecksMoved`, `reclaimTask`, `sendTaskToReady` | none | a time stamp, plumbing and where results go. The board's own rules judge `done` after the landing |
+| Whose repository a job's run belongs to, and its run folder (`heldElsewhere`, `ownRunPath`) | live | this machine's own records. They can only hold a job (never settled, merged or pushed from a copy) or keep its rebase out of another repository's folder; neither lands anything |
+| `at`, `bus`, `log`, `ledger`, `onCancelled`, `onMerged`, `onParked`, `onLandedPaths`, `onStranded`, `ownerRequires`, `reclaimTask`, `sendTaskToReady` | none | a time stamp, plumbing and where results go. The board's own rules judge `done` after the landing |
 
 #### The regression sweep and a red branch
 
 The sweep runs on the integration tip what an unattended landing would run now:
-the saved checks and the accepted ones (`checks-on-main.ts`, `maintenance.ts`).
-A retired check is in neither, so nothing runs it; a red branch that only such a
-check was holding is released when the owner's change is made, without waiting
-for a sweep.
+the saved checks and the accepted ones (`checks-on-main.ts`, `maintenance.ts`),
+and every check the branch is red for, whoever holds it or nobody.
+
+**What ends a red branch.** Two things, and no other:
+
+1. **The sweep sees the failing check pass on the integration tip.** It runs it
+   with the check prefix the owner accepted (never accepted: the prefix it went
+   red under), so no other change of the settings file makes a check pass. A run
+   that crashed or timed out, one that also fails where it last passed, and one
+   the AI's second opinion calls flaky are not passes.
+2. **The owner's "Stop requiring this check"**, on the red branch's note
+   (`tasks.stopRequiring`, owner only; no token, lead or run reaches it).
+
+Nothing the lead, a token, a run, the repository or the settings file does ends
+it, and neither does archiving, deleting, splitting, merging, editing or
+retiring on tasks, an unreadable card or definition, a restart or an upgrade.
+Who holds a check decides what is shown, never whether the branch is red.
+`packages/api/test/red-lifecycle.test.ts` tries every lead tool, every route a
+token may write through and every step that finishes a run; one added without a
+case fails there. The lead may put the failing check on new tasks while the
+branch is red without asking: those tasks must pass it like any, it changes
+nothing about what lifts the pause, and one stop of the check covers them all.
+
+- **What "Stop requiring" ends** (`stopped-checks.ts`). The exact command with
+  its expected exit code, in every place that has it then: the project's saved
+  and accepted checks, every card and floor in any column, every waiting
+  approval, every recurring definition and every card that cannot be read. The
+  owner is shown the whole command and the full list and count first. No other
+  check changes, and nothing is accepted that was not. A card that cannot be
+  read and a definition's file are not written: the host keeps that they go
+  without it, for the card until a write of its checks through mfw, for a
+  definition while its file lists the check as it did then (read-only readings
+  never change that).
+- **Afterwards the check is new wherever it is written again, and required
+  there.** Copies made from the places it was stopped in do not get it back. The
+  owner writing or accepting it makes it an ordinary check again. The lead cannot
+  add it (refused), a draft expansion is applied without it, and a token cannot
+  send checks at all. Anything else that lists it, a card edited by hand or a new
+  definition, is held to it; if it then turns the branch red, the note says the
+  owner had stopped it.
 
 - **A check mfw has seen pass on the branch** (on a landing's merge commit, or
   in an earlier sweep) and that now fails may be a regression. It is run again at
@@ -400,13 +448,65 @@ for a sweep.
   problem. Otherwise the branch goes red and merges pause, as before. A cause is
   named, and self-repair started, only when exactly one merge came after that
   commit. A task is listed as broken only for a check its own landing ran.
+  What passed on a merge commit is written down before the branch moves, so a
+  landing finished after a crash is seen like any other.
+- **After an upgrade** from a version that kept regressions by task, the sweep
+  turns each row into the checks it names among what that task is held to
+  (`earlier-sweep-records.ts`) and tracks them. A row naming a check it cannot
+  find (the task is gone, or the check no longer written anywhere) stays as a
+  row and keeps the branch red; the same "Stop requiring" action drops it. A
+  check that passes at the last tip the old sweep passed on counts as seen
+  passing there. So a red branch stays red, and a regression it had not yet
+  noticed is still one.
 - **A check never seen passing** is new, or changed. No landed task can be
-  responsible, so none is blamed, the branch is not marked red and nothing is
-  paused. The owner gets one note. With self-repair on, one ordinary task is
-  filed to make the branch pass it, with the check on its card, and no second one
-  while it is open. Every landing still runs the new check, so until the branch
-  passes it, a merge lands only if its own result does. That is the cost of a
-  check that is stricter than the branch.
+  responsible, so none is blamed and the branch is not marked red for it. The
+  owner gets one note. Every automatic landing still runs a new **project**
+  check, so until the branch passes it, a merge lands only if its own result
+  does; the note says so, and a mistyped one is removed in the project's
+  settings. A landed **task's** new check binds only the tasks and recurring
+  definitions that carry it.
+- **What is kept about such a check** (`unmet-checks.ts`) is a digest and who
+  carried it, not the check. Whether it is still required is read each time it
+  is needed: from the saved and accepted project checks, else from everything
+  that carries it then (`TaskService.carriedChecks`). That is every task not
+  archived, by the landing gate's own union of its card and floor, and every
+  recurring definition mfw makes tasks from (`.mfw/lifetime/`, and armed
+  `create_task` triggers), for what its next task would be held to. So a
+  follow-up, a child, a part of a split or merge, or a definition keeps it
+  required after the task it was first seen on is archived or has it retired,
+  and the notes, the settings' list and the gate read the same thing. A card
+  that cannot be read forgets nothing. Every sweep runs these checks again,
+  whoever carries them, until it sees them pass or nothing requires them; a
+  task that has not landed adds only that check to the sweep, never its other
+  ones. This record gates no merge and starts and stops no work.
+- **The task mfw files for them is an ordinary task** (`new-check-task.ts`),
+  with self-repair on. **It carries no requirement.** A merge of it must pass
+  what any merge must: the project's checks, and any check put on that task
+  itself. **It is not held to the landed task's check it was filed for**, and
+  neither are tasks split from it, merged out of it, filed under it or found by
+  its runs. Whether that check passes is told by the sweep, never by the task
+  closing. Its text, written once, names the checks as data and says this. Once
+  filed, mfw does not move, close, replace, rewrite or stop it: not when its
+  checks pass or are retired, and not when another check fails. When it is open
+  and none of its checks is awaited any more, a note says so; an agent may
+  still be started on it until someone archives it.
+- **The bound.** At most one such task is open. A check is written on one such
+  task only, once, while it stays required and unpassed: a merged, closed or
+  deleted one is not filed again for it, and the note says that. A check that
+  appears while the task is open gets one after it closes.
+- **A red branch holds it like all work.** What gets through is one rule
+  (`recovery`, `lead/red-hold.ts`), the merge queue's and the notes': the
+  recorded repair run, else the work of the one task the break was traced to,
+  and nothing with self-repair off or once the failure has stayed for several
+  sweeps. It is never what the branch waits for: it is filed only for checks
+  with no passing record, and only a check with one can turn the branch red.
+- **A red branch and a project check never seen passing** (a typo, say) hold
+  merges twice over: every merge has to pass that check, the admitted repair
+  too. Taking only it out does not lift the pause; where the red branch admits
+  nothing, it lets nothing through either. Stopping only what the branch is red
+  for lifts the pause, and every merge still has to pass the new check. Both
+  notes name both checks and say which of these holds, read from the live state
+  each time (`lead/red-hold.ts`).
 - A project check that is taken away and put back is new again.
 
 ### 7. What the host executes
@@ -422,8 +522,51 @@ for a sweep.
 | Built migrations | applied from the build, hash-checked at each open. A compiled `mfw` applies only its embedded copy, with the same check | `packages/db/src/migration-source.ts`, `tools/build-migrations.ts`, `tools/compile.ts` |
 | Native addon | the libsql addon is embedded in `mfw`, hash-checked and loaded from a fresh private directory, then removed | `packages/cli/src/native-addon.ts` |
 | Source-run guard | a server run from source refuses to manage its own checkout | `packages/daemon/src/containment/source-run-guard.ts` |
-| Trigger arming | a repository trigger is inert until the owner arms it. The record lives outside every repository | `packages/daemon/src/triggers/arming.ts` |
+| Trigger arming | a repository trigger is inert until the owner arms it. The record lives outside every repository, one file per project identity and repository path (never the project's name), and a file stating another is read as unarmed | `packages/daemon/src/triggers/arming.ts`, `packages/daemon/src/project-binding.ts` |
+| Project identity | the id comes from a file in the repository, so nothing is granted or owned by the id alone: grants, leases, pools, tokens and RunPod Pods are filed under id and real path. A folder carrying an id the host holds a database for at another path is given an id of its own, which has been granted nothing, only where the host can show it is the newcomer: its database is one the host itself made for that id at another path, or it holds no mfw history. Which of two folders the host saw first proves nothing. Otherwise, or where both paths are one folder, attaching is refused and the folder keeps its id and database. An id only an earlier version attached is nobody's yet: while the folder that version registered last and another configured one both state it, neither is attached, the identity and database of both stay as they are, and Home says which the other folder is. Once the registered one has given the id up, a folder with a database from that version is the project. A folder neither registered last nor configured is not looked for (**open**: where the registered one is a copy and the original is not configured, nothing the machine kept points at the original, so the copy takes the identity and the host's records of it, and nothing says so; [install.md](install.md) says what to do before upgrading). A record naming no path grants nothing and is never used to stop, delete or adopt a Pod | `packages/daemon/src/project-binding.ts`, `packages/daemon/test/project-identity.test.ts`, `shared-identity-upgrade.test.ts`, `packages/daemon/test/runpod-unbound.test.ts` |
+| Only the owner says which project a secret grant belongs to | mfw never changes a grant's project id or a path a grant names. `mfw grants regrant` writes one thing: the path of a grant that names none, for a configured repository carrying that id that the host's own ledger knows at that path, after the owner types yes, with the paths looked at again right before the write and a grant that changed meanwhile refused. A grant that matches no attached project (an id and a path, both) is told: by the command, and on the desk of a project with its id, or on every desk where no attached project has it. Both say which grant it is, what stops, and the file the owner edits; they offer no edit that hands it to a project, give no reason, and say to give a secret only to the project meant to hold it, never to a copy. The command prints each id and path as the file writes it, in ASCII with every other character escaped. A desk's note shows them only to know a grant by, says to take no value from it, and keeps its own file name and command as written | `packages/daemon/src/grants-cli.ts`, `stranded-grants.ts`, `host-notes.ts`, `packages/daemon/test/stranded-grants.test.ts` |
+| Project database | it belongs to ONE identity and path. The host records, outside every repository, every database it created or took, by the random id it wrote into it. A database that does not carry the current one is moved aside unread, never deleted, and the project starts fresh. A database without an id is taken once, at a path the host knew before databases had ids. Only the owner takes one back (`mfw adopt-database`, at a terminal, with the server stopped); one this host has no record of needs a longer typed answer. Where the host knows the repository's id at another path, adoption gives the repository a new one, after the answer. A database the host has since filed under another binding was copied before that, and is not taken back | `packages/daemon/src/database-binding.ts`, `packages/daemon/test/foreign-database.test.ts`, `adopt-recovery.test.ts` |
+| A run that is not this repository's | a database an earlier version let a copy keep still names the original's runs. A run that is not over is held (never watched, finalized, stopped, swept, read or contacted) when it was recorded for another binding, when a folder it records is outside the repository and its own run clones (links followed), or when a live tmux session under its id was started in another folder. A process is signalled only if it carries this run folder's token; one launched before tokens, only where the host's own launch records give this folder, and no other, the id. A launch is refused over another folder's session | `packages/daemon/src/ownership.ts`, `leftover-processes.ts`, `agent-host.ts`, `packages/daemon/test/foreign-runs.test.ts` |
+| A held run is never silent | finished work waiting to merge is held only when the host's own records give its run to another repository: a lease under a binding this database had not been through on its way to this one, or a run clone marked for another repository. A machine or clone merely out of reach, and anything the database says of itself, hold no merge. Every held run and held merge is a note on its desk with an action that ends the hold. Every way a merge job ends closes its run. A run still left merging with nothing to merge is closed by the server: as its merge ended, where one did; where none was queued, at the next server start or once it has been merging for five minutes, with a task it still claims handed to review. Where the board's rules refuse a closed run's card its move, the card goes to review, or stays with no claim: the run closes either way. Stop is refused for a run with a merge pending, also one that only looks foreign. A held run is not counted or listed as at work: not on the desk, in the lists of live runs, in the flow tree's live figures, in health (which counts it as held) or in what the lead is given as live. It still keeps its task claim and its place among the desk's runs, histories show the state last recorded, and the lead's reads of them mark it held. A hold ended this way contacts, stops and changes nothing outside the desk | `packages/daemon/src/ownership.ts` (`claimedByAnother`), `merge-queue.ts`, `host-remote-runs.ts`, `packages/daemon/test/held-runs.test.ts`, `packages/api/test/held-run-counts.test.ts`, `merge-job-ends.test.ts` |
+| Held runs and the one Codex login | the login is the machine's and a run is one binding's. A held run waits for no login: a step it left waiting puts no login note and is counted in no wait. A wait is not a hold, and nothing that waits is counted as at work. A held run of this desk that the host's record gives the login to says so on its note; closing it does not give the login back, which comes back only once no process of that run is left. A start refused after that raises a note that names the run and `mfw agents status codex`, and says the owner has to end it where this desk knows the run as its own and nothing watches it. A run id says nothing about whose a claim on the login is, since a copied database carries the original's: the host's record of a claim states the desk that made it, and no other desk renews it, takes it or gives it up, before or after the owner closes its own run of that id. A claim that states no desk (an earlier version's) is no desk's to take or give up while it lives. A refused start's note is mfw's own words over the host's record as it stands, and is labelled so; a run id goes into it only in the shape mfw makes. A launch that takes no stored login gives up no claim. A RunPod Pod's cleanup record is filed only against a host lease of the Pod's own project, never one found by run id alone. The login's own cleanup signals only processes that mount the folder this home lent, going by the host's record and nothing a project says, and adopting a database moves neither that record nor a lent login. A grant counts as bringing Codex's own key only where it states this project's id and path, as only such a grant is given to a run | `packages/daemon/src/containment/codex-checkout.ts`, `codex-lane.ts`, `containment/agent-launch.ts`, `resources/runpod-bridge.ts`, `refusal-fix.ts`, `host-remote-runs.ts`, `inbox.ts`, `packages/daemon/test/held-login.test.ts`, `codex-checkout.test.ts`, `agent-launch.test.ts`, `runpod-core-bridge.test.ts`, `codex-wait.test.ts` |
+| Host records named by ids from that database | a lease, waiter, Pod lease or SSH reference or folder is used only when the host's record shows it is this binding's. The lead's stored conversation, spend charges, project budget windows and budget holds are filed under the binding, so an id shared with another database reaches nothing of it. A raise also lifts the budget hold an earlier version filed under the desk's name. Left open: provider rate-limit reports are as before, and reopen-command approvals are still keyed by repository path, so a different repository put at that path inherits those whose task id and definition match | `project-dispatch-admission.ts`, `ssh-execution-target.ts`, `runpod-execution-target.ts`, `containment/brain-transcript.ts`, `resources/budget-windows.ts`, `packages/daemon/test/binding-lookups.test.ts` |
+| Some links in a repository | at attach, mfw refuses `.mfw` unless it is a real folder, a link in the folders it keeps its own files in there (`state`, `locks`, `backups`, `.board` at any depth; the direct entries of `runs`, `brain` and `set-aside`), a committed `config.yaml`, `AGENTS.md`, `lifetime` or `triggers` entry that links out of the repository, and a link out of the board folder at `board.yaml`, `tasks`, `adrs` or an entry directly in `tasks/`. The `.mfw` check runs again before a database is moved or adopted and before run folders or backups are pruned; the board check does not run again. **This does not keep the host inside the repository** (R31). A swap made between a check and the move by a program running as the owner outside the sandbox is not defended against | `packages/daemon/src/ownership.ts`, `packages/daemon/test/state-folder.test.ts` |
+| New ways to act | a scan of the daemon, board, core, database and API sources lists, by file, signals, deletes and moves, writes and copies, tmux sessions by name, `ssh` command lines, pushes, reads of a run's stored folder past the registry, and the ownership checks themselves. A new call of those kinds, one aimed at something else, or a check that is gone fails until someone records whose it is. It reads text: it does not see a call under another name or through an object, anything inside a shell or remote script, file reads, `mkdir`, `chmod`, writes through an open handle, git commands other than a push, a target spelled the same whose value changed, or the web app, CLI and tools sources, and it cannot tell whether a recorded reason is true | `packages/daemon/test/ownership-guards.test.ts` |
 | Execution pin | an armed command is tied to its commit's whole tree and runs from a sealed checkout | `packages/daemon/src/containment/exec-pin.ts`, `packages/daemon/src/triggers/script-action.ts` |
+
+**What the host reads back before it deletes, moves or signals.** No sandbox can
+write these records; the checks are against damage and hand edits. Each is
+believed only in the shape mfw writes, or nothing is touched. This list is from
+reading every delete, move and signal in the daemon once; no test keeps it
+complete.
+
+| Record | What it names | What is accepted | Code |
+| --- | --- | --- | --- |
+| Codex lane record | processes to end, the folder the login leaves and that is deleted, where a bad entry is moved | every field as written; the folder only as this home's `checkout/<uuid>/root`, under any spelling that leads to this home; the id only a uuid ([agent-config.md](agent-config.md#how-the-loan-is-kept-safe)) | `codex-checkout.ts` |
+| Egress proxy config | the socket folder it deletes, the index and counters it writes over | the socket and index named for that run and that home, the counters beside the config | `egress-run.ts` |
+| Egress index | a proxy to end | a pid with its start time; never pid 1 or mfw itself. The folder deleted comes from the file's name | `egress-run.ts` |
+| Remote runtime's pid | a process group to end | a pid above 1 whose recorded start time no live process contradicts; else no signal, and no kill is recorded | `runpod-remote-runtime.ts` |
+| Kept dependencies | paths copied into a clone, deleted there if the copy fails | plain paths below the tree | `dev-env-deps.ts` |
+| Run rows (database) | a run's folder that cleanup deletes; a parent's report that a continuation deletes | a run id; a folder proven this project's clone | `maintenance.ts`, `run-engine.ts` |
+
+**The agents' own config** ([agent-config.md](agent-config.md)). Nothing one run
+writes into it may change what a later run executes or is instructed by. A
+project's own files in a work tree are outside it: landing a change to
+`.claude/`, `.codex/`, `.mcp.json`, `CLAUDE.md` or `AGENTS.md` takes the
+ask-first gate above, and runs that continue or review the same work see it
+before that ([agent-config.md](agent-config.md#a-swapped-login)).
+
+| Control | Mechanism | Code |
+| --- | --- | --- |
+| Not your config | `~/.claude`, `~/.claude.json` and `~/.codex` are never mounted; the compiler refuses a bind that reaches them, from a profile or from the toolchain | `packages/daemon/src/containment/compile-bwrap.ts` |
+| Per-run config | settings, instructions, skills and plugins are read-only, with an empty stand-in for any missing one; the rest is new each launch; only a run's transcripts (for Codex also its databases and writer locks) carry over, to that run alone | `packages/daemon/src/containment/fleet-config.ts` |
+| Shared login | every config dir is private to its launch. The only shared writable place is Claude's login directory. Codex's `auth.json` is lent to one run at a time: moved into its config dir, and back once no process of the run is left; a stored API key is mounted read-only. No other part of the agent area can be bound writable, and the template update's own sign-in can never be mounted | `compile-bwrap.ts`, `codex-checkout.ts` |
+| Account pin | a run with a login gets a read-only managed policy naming the account it must belong to; the CLI's own check is meant to refuse a login a run swapped in. Required for Claude; for Codex only when the owner gives the workspace id. Read in the binaries and vendor docs, not seen from a real CLI; what it leaves open is R28 and R29 | `fleet-pin.ts`, `profile.ts` |
+| Host access | the host resolves every name in a directory a run can write inside the open directory, following no link, and runs no CLI on such a file | `pinned-fs.ts` |
+| Template changes | made with a sign-in no run sees, on a copy; shown file by file with hashes, executable content marked, and applied only on the owner's yes | `fleet-cli.ts`, `fleet-template.ts` |
+| Probe | a real write on every read-only entry must fail, and the writable mounts must be exactly the expected ones | `probe-child.ts`, `probe-evaluate.ts` |
+| Audit | the login directory is checked by metadata before and after each launch against exact names and types; anything else blocks new launches until the owner clears it | `fleet-config.ts` |
+| Descriptors | what a sandbox mounts is held on descriptor numbers above the child's range, so a spawn cannot swap one mount source for another | `fd-lift.ts`, `launch-sandbox.ts` |
 
 ### 8. The brain
 
@@ -449,13 +592,50 @@ table version 2). The strictest class of a call decides.
 | Class | When | Untainted turn | Tainted turn |
 | --- | --- | --- | --- |
 | `board_edit` | every `update_task` | decides, tells | decides, tells |
-| `verification_change` | the task is the owner's, or the patch adds a command no trusted task runs | decides, tells | asks first |
+| `verification_change` | the task is the owner's (unless all the patch does is add commands the owner approved for reuse), or the patch adds a command that is not in an accepted check, not on the edited task and not approved for reuse | decides, tells | asks first |
 | `checks_after_run` | any change of the checks, the removal of one or all included, while the task is not done or archived and has a task run that is live or was verified | **asks first** | **asks first** |
 
 `checks_after_run` does not depend on who wrote the task or what the turn read:
 once there is work, what judges it is the owner's call. The owner approving that
 card applies the change as the lead's: it still does not let the work already
 verified merge without a person (see "What an approval to merge guarantees").
+
+#### Commands the lead may reuse
+
+A held call shows each command it would put on a task that is not known yet,
+whole, every character that is not plain ASCII named by its code, with the exit
+code it expects. The owner's yes records each exact string **with that exit
+code**, in the same transaction that moves the card, in the project's database
+in the daemon's folder (`lead-commands.ts`): no card, agent or repository
+content can write it. From then on the identical command, byte for byte and
+expecting the same exit code, is not asked about again, and every other held
+call that waited only for those is answered by the same yes. The same command
+expected to end otherwise is another check. A command too long to show whole is
+shown cut, how much is left out is said outside it, and it is not recorded. A
+call held before commands were kept with it gets its list at the next start, by
+the same rule. The owner sees the records in the project's settings and takes
+any back (`settings.withdrawLeadCommand`, owner only).
+
+This is not what makes a command **known**: a command in a check the owner
+accepted, or already on the edited task, is known whatever exit code a call
+names, as before.
+
+A record means only that the lead may use the command. It adds no required
+check, accepts nothing for automatic merging and moves no floor: only the rule
+for the lead's own calls reads it.
+
+**After an upgrade** from a version that kept no such records, the commands on
+the cards the project already had are listed once, where the owner accepts the
+project's checks, and that one answer can record them (**Accept these checks,
+and let the lead reuse these commands**, or **Accept the checks only**). The
+list is taken at the first reading of the board, only for a project whose checks
+were never accepted, and is never added to: a card that arrives later is not on
+it. The accept names a hash of everything shown and, to approve any command,
+the digest of the listed commands; there is no default, so a call that does not
+say, from an older open tab or a script, is refused. Who a card says wrote it is
+never read, so read the list: a command an agent put on a card is on it too.
+Adding a project in the app lists nothing. If the checks were accepted by saving
+them in the settings instead, the list stays on the same panel until answered.
 
 #### The words the claim guard marks
 
@@ -850,8 +1030,8 @@ namespace, which reaches loopback (R21).
   its own gets past none of your pauses, stops or limits
   ([Who is acting](#who-is-acting)). Revoke with
   `mfw auth token revoke`.
-- **Agent CLI login:** see R2. The response is to log that fleet directory out
-  with the vendor's tools.
+- **Agent CLI login:** see R2 and R16. Revoke the session with the vendor, then
+  `mfw agents login <cli>`.
 
 ### A malicious provider or plugin
 
@@ -920,6 +1100,18 @@ only the chokepoint can construct, and redeems it before anything else: it works
 once, for the run it was issued to. A new launch path without one does not
 type-check, and one forced past the types is refused when it runs
 (`packages/daemon/test/launch-permit.test.ts`).
+
+While `config.json` cannot be read, no start is allowed, and what is already
+live goes on being counted against the limits as the file last gave them.
+
+**The RunPod account's hard caps can cost you a healthy Pod.** mfw deletes only
+Pods it may delete. If another owner's Pods (ones mfw leaves alone, for example
+because no attached project owns them or their price is not mfw's to act on) put
+the account over its Pod count or hourly price, mfw deletes its own newest Pod,
+even one that is working, until the account is within the caps or none of its own
+are left. The desk then says which Pod it deleted, when, and why, for seven days
+or until you dismiss the note. If the caps still cannot be met, the desk says
+they are not being enforced.
 
 A machine-wide budget's figure counts every desk on the machine. Wherever one
 desk shows it (the spending screen, the plan's meter, the pause note), the words
@@ -1001,7 +1193,7 @@ is acceptable for your setup.
 | # | Risk | Effect | What limits it today |
 | --- | --- | --- | --- |
 | R1 | **Shared loopback outside the sandbox.** Sandboxed runs have a private network namespace. Host triggers, notify commands and other local processes do not | Password guessing, sign-in lockout, and forged clients if a loopback proxy is trusted | One loopback throttle bucket, `mfw auth unlock`, the private unix socket |
-| R2 | **The fleet login is readable by agents.** A run needs its CLI's token and can use it against allowed hosts | Vendor account use or theft of that login | Dedicated fleet directory, egress allowlist, logging out the fleet login |
+| R2 | **The fleet login is readable by agents.** A run needs its CLI's token and can use it against allowed hosts | Vendor account use or theft of that login | The egress allowlist is the control. A login of the agents' own, which you can revoke |
 | R3 | **Uploads to allowed hosts are bounded, not blocked.** Vendor APIs accept other accounts' keys, and read-only roles have egress too | Code or the token can leave, up to the budget | Per-run budgets (1 GiB and 2 GiB, not calibrated), host-observed ledger |
 | R4 | **The TLS check stops at the hello.** A `Host` header inside TLS is invisible | A shared CDN might route a matching hello to another site | SNI must match, exact host list. Not tested against real CDNs |
 | R5 | **Codex's own sandbox is not a boundary here.** The bridge asks for `workspace-write`, and the outer sandbox disables nested user namespaces, which made Codex's shell calls fail in earlier experiments | Codex task runs may not work, and its inner sandbox adds no protection | `bwrap` is the boundary, and results are verified on the host. Not retested with a real CLI |
@@ -1015,7 +1207,7 @@ is acceptable for your setup.
 | R13 | **The Tailscale path is untested** against a real `tailscale serve` | A proxy mismatch could break sign-in or forwarded-address handling | Strict header parsing, `tools/tailscale-serve-check.sh` |
 | R14 | **A check proves only what it runs.** Candidate code can detect the sandbox and behave differently | A passing check is not proof of safety | Host-observed exit codes, ask-first paths |
 | R15 | **Browser origin.** Script on the mfw origin could read the request key, and a sibling HTTPS port on the same name can sign you out | Session misuse, or a nuisance sign-out | CSP, nothing rendered as raw HTML, and a dedicated origin ([exposure.md](exposure.md)) |
-| R16 | **The fleet write allowlist is provisional** (`unattested-config`) and has not been audited against authenticated CLIs. Files in the config root are read-only, which may stop a CLI saving a refreshed login | Runs may fail on login refresh | Per-run private session directories |
+| R16 | **A hostile run can change the shared login.** It needs write access so a refreshed token is kept. It can corrupt, remove or replace it, and mfw never reads the file | Later runs stop until you log in again | Dedicated login, metadata audit, the account pin (R28, R29), logging in again and revoking the old session |
 | R17 | **Token rate limits live in memory** and reset on restart | A short extra burst after a restart | Scopes, expiry, audit log |
 | R18 | **A compiled bun executable cannot refuse its runtime variables.** `BUN_OPTIONS` preloads code before `mfw`'s own code runs, `BUN_BE_BUN` turns `mfw` into a plain bun, and `LD_PRELOAD` loads a library into it. Bun offers no build option to turn them off | Code runs with the rights of whoever started `mfw` with them set | Every host spawn gets the allowlisted environment, so the daemon never passes them. The one exposure left is a process the daemon does not start, such as your own shell or a unit you wrote running `mfw` with one set: that code runs with your own rights |
 | R19 | **The install manifest is unsigned, and checked then used by path.** It proves the parts belong together, not who made them, and a file renamed between its hash and its start is not caught. Server code loaded lazily is trusted once the server has started | Someone who can write the install can replace any part of it | The location check: root-owned or Nix-store installs only, or the owner's explicit acceptance of the prefix |
@@ -1027,6 +1219,10 @@ is acceptable for your setup.
 | R25 | **A pause waits for a turn boundary.** Nothing is cut off mid-step, and most harnesses report cost only when a turn ends | The turn in progress can spend past the cap before the run holds, and a one-turn run may have ended before its cost is known | The wall-clock watchdog bounds a turn, new work is held, and the note offers to stop the run now |
 | R26 | **Under-reporting is invisible.** A tool that reports less than it spent, or nothing, is counted as it says | A cap trips late or never | Provider-side limits on the account. Host-measured charges where they exist |
 | R27 | **Many runs can still add up.** Each new run gets its own share, and what a run reports past it is outside the shared limit | Two forging runs at the default share fill a shared budget, and the total reported can pass it | Each one pauses and asks first; the total reported is shown; lower `runShare` |
+| R28 | **A swapped Claude login can still reach runs.** A live run takes up the new token, and fetches that account's managed settings again every hour (whether it also does so at once is not established). The post-fetch filter that compares them with the pin lets them through when it cannot judge the token; the signature filter acts only on signed answers. A starting run fetches too, and starts `SessionStart` hooks just before its startup check ends | A live run's remaining prompts may go to another account. That account's hooks, environment or helpers could reach a run if the filters fail; whether an attacker can make them fail is unknown | Later runs are refused by the startup check. Both filters are on by default, and runs fetch no vendor feature flags that could turn them off; **whether a project's own settings can turn flags back on is unknown.** An API key leaves no login to swap. Run length is not a limit on this: the 45-minute default wall limit is not enforced for Claude logins (a project can raise it or turn it off, and time held at a spending pause is not counted). All of it read in the binary, none seen from the real CLI ([agent-config.md](agent-config.md#a-swapped-login)) |
+| R29 | **A swapped Codex login is not stopped without a workspace pin**, and whether the pin holds against a forged `auth.json` is unknown | A later Codex run could send its work under another account and load that workspace's managed config | `mfw agents pin codex`, or an API key, which shares no login at all. `status` and the doctor warn that there is no pin. `status` also shows a **hint**, not detection, when the lent file came back changed: a genuine refresh looks the same ([agent-config.md](agent-config.md#how-the-loan-is-kept-safe)) |
+| R30 | **The agent config layouts are only partly checked against the real CLIs**: sign-ins and one prompt each. Not a token refresh, the account pin or the lent Codex login | Runs may fail on a login refresh or on a read-only tree | Every unknown path is named; a login that cannot be used fails closed |
+| R31 | **A repository can lead the host's board and repository reads outside itself (open).** The paths `board.yaml` names are not checked (a type's folder may leave the repository); links deeper in a board (a task's `files/` folder, `spec.md`, `templates/`) are followed; a link that arrives after attach, as by `git pull`, is not looked for until one of the rechecks above, and never on the board; and the repository viewer of a copied repository can list and read the original's linked git worktrees | A repository you attach or pull can make the host read, write and delete board files outside it, put an outside file into a task's prompt, and show another checkout's uncommitted files | None in mfw yet. Attach and pull only repositories whose `board.yaml` and board folder you would trust with your files; after copying a repository that has linked worktrees, delete `.git/worktrees` in the copy, never in the original (`git worktree prune` keeps the entries) |
 
 ## Not yet verified
 

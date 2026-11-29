@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import type { ContentAuthor } from "../merge-approval.ts";
 import type { Principal } from "./service.ts";
 
 /**
@@ -83,6 +84,11 @@ export function isOwner(actor: unknown): actor is OwnerActor {
 		(actor as Actor).kind === "owner"
 	);
 }
+
+/** Whose a change to a task or to the checks is: what the board and the merge
+ *  queue record, from the actor and nothing a caller typed. */
+export const contentAuthorOf = (actor: Actor): ContentAuthor =>
+	isOwner(actor) ? "owner" : actor.kind === "token" ? "token" : "lead";
 
 /** The action is the owner's alone, and this actor is not the owner. */
 export class OwnerOnlyError extends Error {

@@ -242,6 +242,85 @@ await Bun.write(runDir + "/events.jsonl", JSON.stringify({ type: "done" }) + "\\
 	};
 }
 
+describe("what a run's row says of its remote machine", () => {
+	const marker = (ref: string | null) => (ref as string).slice(-32);
+
+	test("a folder that is not this run's own is never read or deleted", async () => {
+		const f = await fixture();
+		const hex = marker(f.prepared.globalLeaseRef);
+		const hostile = [
+			"/./workspace",
+			"//./workspace",
+			"/usr/workspace",
+			"/home/workspace",
+			"/workspace",
+			`/${hex}/workspace`,
+			`/home/agent/.mfw-runs/../../../${hex}/workspace`,
+			`/home/agent/./${hex}/workspace`,
+			`/home//${hex}/workspace`,
+			`relative/${hex}/workspace`,
+			`/home/agent/.mfw-runs/${hex}/../workspace`,
+			`/home/agent/.mfw-runs/${"a".repeat(32)}/workspace`,
+			`/home/agent/.mfw-runs/${hex}x/workspace`,
+			"/home/agent/.mfw-runs/..",
+		];
+		for (const executionPath of hostile) {
+			const ref = {
+				...f.ref,
+				workspace: { ...f.prepared.workspace, executionPath },
+			};
+			f.transport.commands.length = 0;
+			await expect(f.target.dispose(ref)).rejects.toThrow("not its own");
+			await expect(f.target.observe(ref)).rejects.toThrow("not its own");
+			expect(f.transport.commands).toEqual([]);
+		}
+	});
+
+	test("a reference that is not this run's own reaches no host", async () => {
+		const f = await fixture();
+		for (const globalLeaseRef of [
+			`ssh.box-a.${"b".repeat(32)}`,
+			(f.prepared.globalLeaseRef as string).replace("box-a", "box-b"),
+		]) {
+			const ref = { ...f.ref, globalLeaseRef };
+			for (const act of [
+				() => f.target.dispose(ref),
+				() => f.target.observe(ref),
+				() => f.target.control(ref, { type: "kill", reason: "manual" }),
+				() => f.target.collect(ref),
+			])
+				await expect(act()).rejects.toThrow();
+			expect(f.transport.commands).toEqual([]);
+		}
+	});
+
+	test("another run's reference is refused even when the folder recorded agrees with it", async () => {
+		const f = await fixture();
+		const theirs = "b".repeat(32);
+		// A copied row names the other run's marker in both places.
+		const ref = {
+			...f.ref,
+			globalLeaseRef: `ssh.box-a.${theirs}`,
+			workspace: {
+				...f.prepared.workspace,
+				executionPath: f.prepared.workspace.executionPath.replace(
+					marker(f.prepared.globalLeaseRef),
+					theirs,
+				),
+			},
+		};
+		f.transport.commands.length = 0;
+		for (const act of [
+			() => f.target.dispose(ref),
+			() => f.target.observe(ref),
+			() => f.target.control(ref, { type: "kill", reason: "manual" }),
+			() => f.target.collect(ref),
+		])
+			await expect(act()).rejects.toThrow("reference that is not its own");
+		expect(f.transport.commands).toEqual([]);
+	});
+});
+
 describe("ACP bridge shipping", () => {
 	test("the ACP bridge bundles with the SDK inlined", async () => {
 		const bridge = fileURLToPath(

@@ -420,6 +420,7 @@ describe("lead.plan access", () => {
 		name: "t",
 		scopes: ["board:read"] as never,
 		project: null,
+		projectRef: null,
 	};
 	test("owner-only in the manifest", () => {
 		expect(OWNER_ONLY_PROCEDURES.has("lead.plan")).toBe(true);

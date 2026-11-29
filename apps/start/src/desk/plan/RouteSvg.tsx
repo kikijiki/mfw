@@ -318,6 +318,12 @@ export function NodeMark({ node }: { node: PlanNode }): ReactNode {
 				</>
 			) : null}
 			{shape === "bar" ? <path className="dk-pn__cross" d="M-5 0L5 0" /> : null}
+			{shape === "half" ? (
+				<path
+					className="dk-pn__half"
+					d={`M0 ${3 - r} A ${r - 3} ${r - 3} 0 0 1 0 ${r - 3} Z`}
+				/>
+			) : null}
 			{shape === "solid" ? (
 				<path className="dk-pn__tick" d="M-4 0.5 L-1 3.5 L4.5 -3" />
 			) : null}

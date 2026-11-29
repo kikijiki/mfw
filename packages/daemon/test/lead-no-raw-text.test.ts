@@ -65,7 +65,24 @@ const FILES = [
 	"apps/start/src/lib/live.ts",
 	"apps/start/src/lib/shownData.ts",
 	"packages/daemon/src/checks-on-main.ts",
+	"packages/daemon/src/new-check-task.ts",
+	// the checks never seen passing, and the commands the lead may reuse
+	"packages/daemon/src/unmet-checks.ts",
+	"packages/daemon/src/lead-commands.ts",
+	"apps/start/src/features/settings/LeadCommandsCard.tsx",
+	"packages/daemon/src/earlier-sweep-records.ts",
 	"apps/start/src/features/settings/ChecksProtection.tsx",
+	"apps/start/src/features/settings/HeldChecksCard.tsx",
+	"apps/start/src/features/tasks/HeldChecksPanel.tsx",
+	// a desk's name as the older screens draw it and quote it
+	"apps/start/src/lib/shown-name.ts",
+	// what the host's own records say on a desk's inbox
+	"packages/daemon/src/host-notes.ts",
+	"packages/daemon/src/host-remote-runs.ts",
+	"packages/daemon/src/grant-file.ts",
+	"packages/daemon/src/stranded-grants.ts",
+	// the run page's completion steps: what a step recorded, and why one waits
+	"apps/start/src/features/transcript/RunJournal.tsx",
 	// the confirm of a start past a spending limit, and what is said about holds
 	"apps/start/src/components/OverBudgetConfirm.tsx",
 	"apps/start/src/lib/over-budget.ts",
@@ -90,7 +107,7 @@ const ROOTS = /^(item|args|call|facts|row|note|quote|issue|input|raw)\b/;
 const NOT_TEXT =
 	/===|!==|\?\s|\.length|\bNumber\(|\bMath\.|\bnum\(|\bstrings\(|\bArray\./;
 const SAFE =
-	/^(h\.)?(quoteData|sanitizeData|quoteBlock|providerName|budgetName|deskName|plural|numberWord|amount|dollars|when|cap)\(/;
+	/^(h\.)?(quoteData|sanitizeData|quoteBlock|providerName|budgetName|quoteName|deskName|plural|numberWord|amount|dollars|when|cap)\(/;
 /** A bare value or a field of one, the way a raw string is handed on. */
 const RAW_VALUE = /^[A-Za-z_][\w]*(\??\.[A-Za-z_]\w*)*$/;
 
@@ -189,6 +206,51 @@ const REVIEWED: [string, string | RegExp, string][] = [
 		"a command's own characters for the owner to read: plain ASCII, or a glyph with its code after it; callers quote and sanitise it in sentences",
 	],
 	[
+		"packages/daemon/src/host-notes.ts",
+		/^(pods|leases)\.length$|^problem\.at\?\.(line|column) \?\? 0$/,
+		"counts and a line and column number",
+	],
+	[
+		"packages/daemon/src/host-notes.ts",
+		"d.label",
+		"a host-written label of a datum; the text beside it goes into quotation marks, through quoteData unless it is a host-built command",
+	],
+	[
+		"packages/daemon/src/host-notes.ts",
+		'd.command ? d.text : quoteData(d.text, d.whole ? WHOLE_DATUM : 600, "repo")',
+		"cut longer only for a datum flagged whole (what says which thing is meant, such as an id or a path), and sanitised the same; raw only for a datum flagged as a command, which only the remote-run note sets, on what sshStopCommand or podRemoveCommand built from parts that match their allowlists (no quotation mark of the frame, no control or invisible character); quoteData would drop the command's own shell quotes (remote-commands.test.ts)",
+	],
+	[
+		"packages/daemon/src/host-notes.ts",
+		"podId",
+		"a Pod id inside a command, only when it is one plain word; the command is quoted record data",
+	],
+	[
+		"packages/daemon/src/host-notes.ts",
+		"p.podId",
+		"a deleted Pod's id inside a record datum: the card draws it in a quote frame through quote(), and the plain detail quotes it through quoteData",
+	],
+	[
+		"packages/daemon/src/host-remote-runs.ts",
+		/^(lease\.podId|run\.targetLeaseRef \?\? "none"|hostId)$/,
+		"parts of a remote run's `where` or `claimed`, which are only ever datum text: the card draws each in a quote frame through quote(), and the plain detail quotes it through quoteData",
+	],
+	[
+		"packages/daemon/src/lead/desk-name.ts",
+		"base",
+		"a stored desk name being numbered at config load; it is the desk's name itself, which every screen sanitises where it draws it",
+	],
+	[
+		"packages/daemon/src/lead/desk-name.ts",
+		"key",
+		"a prefix compared with the desks' names to match an address; never drawn",
+	],
+	[
+		"packages/daemon/src/lead/quote-data.ts",
+		"sliceWhole(text, Math.max(0, max - 1)).trimEnd()",
+		"inside the sanitiser's own cap: it cuts text its callers have already sanitised",
+	],
+	[
 		"apps/start/src/desk/motion/AgentMark.tsx",
 		"who",
 		"the name (or harness word) its caller passes: NowRow passes agentNameOf and dataLabel, both through the shared sanitizer and the name quoted by `said`; the catalog passes fixed words",
@@ -224,6 +286,51 @@ const REVIEWED: [string, string | RegExp, string][] = [
 		"a task id inside the engine_kv key of the checks a task's landing ran, never drawn",
 	],
 	[
+		"packages/daemon/src/checks-on-main.ts",
+		'taskBaselineKey("")',
+		"the fixed prefix of the engine_kv keys of the tasks' check baselines, a query pattern never drawn",
+	],
+	[
+		"packages/daemon/src/checks-on-main.ts",
+		"runId",
+		"a run id inside the engine_kv key of what passed on a merge commit about to land, never drawn",
+	],
+	[
+		"packages/daemon/src/new-check-task.ts",
+		"branch",
+		"the integration branch inside a task's description: board data, shown wherever a task's own description is",
+	],
+	[
+		"packages/daemon/src/new-check-task.ts",
+		"value: const value = revealHidden(sliceCodePoints(line.value, SHOWN_WHOLE));",
+		"a check going into a task's description, as an indented code block with every character that is not plain ASCII written out as its code. The line is reviewed whole: without `revealHidden` it is another line, and fails",
+	],
+	[
+		"packages/daemon/src/new-check-task.ts",
+		"value: const cut = Array.from(line.value).length - SHOWN_WHOLE;",
+		"how many characters of the check are not shown, a number",
+	],
+	[
+		"apps/start/src/desk/lead/StopRequiring.tsx",
+		"value: “<Revealed value={line.value} />”",
+		"the whole check the owner is asked to stop, inside its quote frame, drawn by Revealed: every character that is not plain ASCII is named by its code",
+	],
+	[
+		"apps/start/src/desk/lead/DeskNote.tsx",
+		"command.exit",
+		"the exit code a held command expects, kept only when it is an integer, said outside the command's frame",
+	],
+	[
+		"apps/start/src/desk/lead/DeskNote.tsx",
+		"command.more",
+		"how many characters of a long command are not shown, a number the host counts",
+	],
+	[
+		"apps/start/src/features/settings/ProjectChecksCard.tsx",
+		"command.moreCards",
+		"a count the host made of the cards past those it names",
+	],
+	[
 		"apps/start/src/lib/live.ts",
 		"taskId",
 		"a task id inside a key of the in-memory set of cards to read again, never drawn",
@@ -250,7 +357,7 @@ const REVIEWED: [string, string | RegExp, string][] = [
 	],
 	[
 		"packages/daemon/src/lead/narration.ts",
-		/^(f\.sole\.taskId|first\.taskId)$/,
+		/^(f\.sole\.taskId|first\.taskId|w\.sole\.taskId)$/,
 		"a task id inside a `task:<id>` ref, which Builder.span drops unless NODE_REF accepts it",
 	],
 
@@ -270,11 +377,6 @@ const REVIEWED: [string, string | RegExp, string][] = [
 		"a choice between two fixed phrases, made by a flag in the call",
 	],
 	["apps/start/src/desk/lead/presence.ts", "input.actItems", "a number"],
-	[
-		"apps/start/src/desk/lead/roomLine.ts",
-		/^stuck\.length === 1/,
-		"a choice between two fixed phrases",
-	],
 	[
 		"apps/start/src/desk/shell/screen.ts",
 		"base",
@@ -314,6 +416,11 @@ const REVIEWED: [string, string | RegExp, string][] = [
 		"packages/daemon/src/lead/since.ts",
 		'target ?? ""',
 		"part of the key that groups events into moments, never drawn",
+	],
+	[
+		"packages/daemon/src/lead/cards.ts",
+		/^facts\.(from|pids\.join\(", "\))$/,
+		"process numbers the host read from /proc and its own words for a kind of holder, inside text handed to quote()",
 	],
 	[
 		"packages/daemon/src/lead/cards.ts",
@@ -358,17 +465,17 @@ const REVIEWED: [string, string | RegExp, string][] = [
 	[
 		"apps/start/src/desk/lead/LeadSide.tsx",
 		"name",
-		"deskName() of the owner's own project name, never agent text",
+		"deskLabel() of the owner's own project name (sanitised and capped), never agent text",
 	],
 	[
 		"apps/start/src/desk/lead/NotesSheet.tsx",
 		"name",
-		"deskName() of the owner's own project name, never agent text",
+		"deskLabel() of the owner's own project name (sanitised and capped), never agent text",
 	],
 	[
-		"apps/start/src/desk/lead/roomLine.ts",
-		/^joinNames\(/,
-		"desk names are the owner's project names",
+		"apps/start/src/desk/shell/ScreenFrame.tsx",
+		"deskFullName(project)",
+		"the tab row's accessible name: the owner's project name, sanitised and capped at 120 characters (deskLabel.ts)",
 	],
 	[
 		"apps/start/src/desk/shell/deskStrip.ts",
@@ -376,9 +483,19 @@ const REVIEWED: [string, string | RegExp, string][] = [
 		"the owner's project name",
 	],
 	[
-		"apps/start/src/desk/shell/Chrome.tsx",
+		"apps/start/src/desk/shell/ChromeStrip.tsx",
 		"t.label",
 		"the strip's own words for a desk's state (host templates)",
+	],
+	[
+		"apps/start/src/desk/shell/ChromeStrip.tsx",
+		"full",
+		"deskFullName() (sanitised, capped at 120) of the owner's own project name, in the desk tab's screen-reader words after its short form",
+	],
+	[
+		"apps/start/src/desk/shell/NoDeskScreen.tsx",
+		"t.label",
+		"the strip's own words for a desk's state (host templates); the name from the address goes through quoteData into a <q> frame",
 	],
 	[
 		"apps/start/src/desk/shell/Chrome.tsx",
@@ -536,6 +653,11 @@ const REVIEWED: [string, string | RegExp, string][] = [
 		"apps/start/src/desk/plan/PhonePath.tsx",
 		"n.id",
 		"a host node id, shown beside 'card' as the card's number and used as a React key",
+	],
+	[
+		"apps/start/src/desk/plan/NodePeek.tsx",
+		"lastTried(node.note.holder)",
+		"host words alone (run-phase.ts) for a holder from a closed list, which the plan's schema holds to that list",
 	],
 	[
 		"apps/start/src/desk/plan/NodePeek.tsx",
@@ -778,6 +900,24 @@ describe("every mutation on the desk says its own failure", () => {
 			.filter(([, text]) => /\bhumanizeError\b/.test(text))
 			.map(([file]) => file);
 		expect(users).toEqual([]);
+	});
+});
+
+describe("the scan covers the run page's completion steps", () => {
+	const file = "apps/start/src/features/transcript/RunJournal.tsx";
+	test("a step's record without the sanitizer in its tooltip is caught", () => {
+		const real = readFileSync(join(ROOT, file), "utf8");
+		const clean = scanText(file, real).map((h) => h.expr);
+		const raw = real.replace(
+			"quoteData(raw, RECORD_MAX) || ",
+			"step.error ?? ",
+		);
+		expect(raw).not.toBe(real);
+		const hole = (name: string) => ["$", `{s.${name}}`].join("");
+		const added = scanText(file, raw.replace(hole("record"), hole("error")))
+			.map((h) => h.expr)
+			.filter((e) => !clean.includes(e));
+		expect(added).toContain("s.error");
 	});
 });
 

@@ -9,11 +9,19 @@ import {
 	PROTECTS,
 } from "../settings/ChecksProtection";
 import {
+	HeldChecksCardView,
+	type HeldHolders,
+	HOLDERS_TITLE,
+	moreLine,
+} from "../settings/HeldChecksCard";
+import {
+	FAILING_LINE,
 	HELD_SCOPE,
 	HELD_TITLE,
 	type HeldCheck,
 	HeldChecksView,
 	holdersLine,
+	RECURRING_WORDS,
 	RETIRE_CANCEL,
 	RETIRE_CONFIRM,
 	RETIRE_LABEL,
@@ -94,6 +102,17 @@ describe("the panel that retires a held check", () => {
 		expect(text(html)).toContain("A host sentence.");
 	});
 
+	test("one that does not pass on the branch is said to, outside its frame, and is not folded away", () => {
+		const failing = render([check({ below: 0, failing: true })]);
+		expect(failing).toMatch(/<details[^>]*\sopen=""/);
+		expect(text(failing.replace(/<bdi[\s\S]*?<\/bdi>/g, ""))).toContain(
+			FAILING_LINE,
+		);
+		const other = render([check()]);
+		expect(other).not.toMatch(/<details[^>]*\sopen=""/);
+		expect(text(other)).not.toContain(FAILING_LINE);
+	});
+
 	test("is drawn for an epic and for a task with checks held below it", () => {
 		expect(showsHeldChecks("epic", [check({ below: 0 })])).toBe(true);
 		expect(showsHeldChecks("implementation", [check()])).toBe(true);
@@ -101,6 +120,80 @@ describe("the panel that retires a held check", () => {
 			false,
 		);
 		expect(showsHeldChecks("epic", [])).toBe(false);
+	});
+});
+
+describe("the settings section that retires them", () => {
+	const draw = (view: HeldHolders, failedId: string | null = null) =>
+		renderToStaticMarkup(
+			<HeldChecksCardView
+				view={view}
+				armed={{ id: "T-2", key: "k1" }}
+				pending={false}
+				failed={
+					failedId ? { id: failedId, sentence: "A host sentence." } : null
+				}
+				onArm={() => {}}
+				onRetire={() => {}}
+			/>,
+		);
+	const two: HeldHolders = {
+		holders: [
+			{ id: "T-1", title: HOSTILE, checks: [check()] },
+			{ id: "T-2", title: "second", checks: [check()] },
+		],
+		more: 3,
+	};
+
+	test("names each task as quoted data, arms only the one pressed, and says what is not listed", () => {
+		const html = draw(two, "T-1");
+		expect(text(html)).toContain(HOLDERS_TITLE);
+		expect(text(html)).toContain(moreLine(3));
+		expect(text(html).split(RETIRE_CONFIRM).length - 1).toBe(1);
+		expect(text(html).split("A host sentence.").length - 1).toBe(1);
+		expect(RAW.test(html)).toBe(false);
+		expect(html).not.toContain("<img");
+		expect(html.replace(/<bdi[\s\S]*?<\/bdi>/g, "")).not.toContain(
+			"Already verified",
+		);
+	});
+
+	test("a recurring definition is named as one, and says what retiring from it does", () => {
+		const html = renderToStaticMarkup(
+			<HeldChecksCardView
+				view={{
+					holders: [
+						{
+							id: "recurring:nightly",
+							title: HOSTILE,
+							recurring: true,
+							checks: [check({ below: 0, failing: true })],
+						},
+					],
+					more: 0,
+				}}
+				armed={null}
+				pending={false}
+				failed={null}
+				onArm={() => {}}
+				onRetire={() => {}}
+			/>,
+		);
+		const host = text(html.replace(/<bdi[\s\S]*?<\/bdi>/g, ""));
+		expect(host).toContain("Recurring definition");
+		for (const said of Object.values(RECURRING_WORDS))
+			expect(host).toContain(said);
+		// A task's words would be wrong here: it holds nothing and has no tree.
+		for (const said of [HELD_TITLE, HELD_SCOPE, RETIRE_LABEL])
+			expect(host).not.toContain(said);
+		expect(host).not.toContain("Held by this task.");
+		expect(RAW.test(html)).toBe(false);
+		expect(html).not.toContain("<img");
+		expect(host).not.toContain("Already verified");
+	});
+
+	test("is not drawn with nothing to retire", () => {
+		expect(draw({ holders: [], more: 0 })).toBe("");
 	});
 });
 

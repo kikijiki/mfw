@@ -3,7 +3,7 @@ import { access, lstat } from "node:fs/promises";
 import { join } from "node:path";
 import { normalizeOwnsPattern, validateOwnsPattern } from "@mfw/board";
 import type { BackgroundJob } from "@mfw/core/activity";
-import type { SettleClass } from "@mfw/core/events";
+import type { CodexLoginHolder, SettleClass } from "@mfw/core/events";
 import type { TaskStatus } from "@mfw/core/types";
 import type { ProjectDbHandle } from "@mfw/db/client";
 import { appendEvent, type EventBus } from "@mfw/db/eventlog";
@@ -39,6 +39,7 @@ import { updateInfraState } from "../maintenance.ts";
 import type { Enqueued } from "../merge-queue.ts";
 import type { NotificationType, NotifyDetail } from "../notify.ts";
 import { hostLine, said } from "../outward.ts";
+import { runOwnerToken } from "../ownership.ts";
 import { MAX_REPORTED_HOLD_MS } from "../provider-holds.ts";
 import { detectRateLimit } from "../rate-limit.ts";
 import type {
@@ -163,6 +164,8 @@ export interface BrainCallCtx {
 	baseSha: string | null;
 	verify: VerificationResult | null;
 	report: unknown;
+	/** What `holdReview` claimed the login under, for the reviewer's launch. */
+	reviewerRunId?: string;
 }
 
 export interface CriticResult {
@@ -197,7 +200,23 @@ export interface BrainPort {
 	readonly criticEnabled?: boolean;
 	/** Semantic acceptance is decided by a human instead of an assisted review. */
 	readonly humanReviewEnabled?: boolean;
+	/**
+	 * Asked before the review step, to take what its reviewer needs. When
+	 * another consumer has it, the step is left for a later pass: the
+	 * supervisor is never held behind someone it may have to stop.
+	 */
+	holdReview?(ctx: BrainCallCtx): Promise<ReviewHold | null>;
 	critic(ctx: BrainCallCtx): Promise<CriticResult>;
+}
+
+/** Who has what a review needs; or the name its reviewer must launch under. */
+export type ReviewHold =
+	| { waits: { holder: CodexLoginHolder; words: string } }
+	| { reviewerRunId: string };
+
+/** What `finalize` leaves when its next step cannot start yet. */
+interface FinalizeWait {
+	waitingFor: CodexLoginHolder;
 }
 
 /** The one call finalization makes into the clarify gate. */
@@ -234,7 +253,14 @@ export interface StepRunnerDeps {
 		/** The checks a passing verify step ran, kept with the run. */
 		recordVerifiedChecks(runId: string, ran: LandingChecks): Promise<void>;
 	};
-	host: { readExit(runDir: string): Promise<RunExit> };
+	host: {
+		readExit(runDir: string): Promise<RunExit>;
+		/** Without it only processes marked with the run folder's token are taken. */
+		processOwner?(
+			runDir: string,
+			runId: string,
+		): Promise<{ token: string; unmarked: boolean }>;
+	};
 	brain: BrainPort;
 	notifier: {
 		notify(kind: NotificationType, detail: NotifyDetail): Promise<void>;
@@ -261,8 +287,8 @@ export interface StepRunnerDeps {
 			},
 		): Promise<{ scope: "project" | "machine"; key: string; until: number }>;
 	};
-	/** Project name recorded on a provider hold (which project hit the limit). */
-	projectName?: string;
+	/** Which project hit the limit, as `projectRef`: a hold on one project is keyed by it. */
+	projectRef?: string;
 	log: Logger;
 	config: {
 		/** Failed expansion runs a `draft` task tolerates before the
@@ -647,7 +673,7 @@ export class StepRunner {
 	private readonly log: Logger;
 	private readonly tail: RunEventTail;
 	/** In-process single-flight. */
-	private readonly inflight = new Map<string, Promise<void>>();
+	private readonly inflight = new Map<string, Promise<FinalizeWait | null>>();
 
 	constructor(deps: StepRunnerDeps) {
 		this.deps = deps;
@@ -659,9 +685,10 @@ export class StepRunner {
 			);
 	}
 
-	/** Drive the run's finalization to a Terminal (or a parked step failure).
+	/** Drive the run's finalization to a Terminal (or a parked step failure),
+	 *  or to a step that has to wait, which is returned.
 	 *  A second concurrent entrant awaits the in-flight finalization. */
-	finalize(runId: string): Promise<void> {
+	finalize(runId: string): Promise<FinalizeWait | null> {
 		const existing = this.inflight.get(runId);
 		if (existing) return existing;
 		const p = this.drive(runId).finally(() => {
@@ -671,14 +698,14 @@ export class StepRunner {
 		return p;
 	}
 
-	private async drive(runId: string): Promise<void> {
+	private async drive(runId: string): Promise<FinalizeWait | null> {
 		const log = this.log.child({ runId });
 		const first = await this.deps.registry.get(runId);
 		if (!first) {
 			log.warn("finalize called for unknown run");
-			return;
+			return null;
 		}
-		if (SETTLED_STATES.has(first.state)) return;
+		if (SETTLED_STATES.has(first.state)) return null;
 		// classify needs the pre-finalization state to tell start_failed from
 		// interrupted; capture it before any transition.
 		const initialState = first.state;
@@ -697,15 +724,78 @@ export class StepRunner {
 				} else {
 					await this.deps.registry.finish(runId, d.state, d.note);
 				}
-				return;
+				return null;
 			}
 			log.debug({ step: d.step, row: d.row }, "finalize step");
-			const ok = await this.executeStep(built, d, initialState, log);
-			if (!ok) return;
+			let reviewerRunId: string | undefined;
+			if (d.step === "critic") {
+				const hold = await this.holdReview(built);
+				if (hold && "waits" in hold) {
+					await this.noteReviewWait(built, hold.waits);
+					return { waitingFor: hold.waits.holder };
+				}
+				reviewerRunId = hold?.reviewerRunId;
+			}
+			const ok = await this.executeStep(
+				built,
+				d,
+				initialState,
+				log,
+				reviewerRunId,
+			);
+			if (!ok) return null;
 		}
 		const msg = `finalize exceeded ${MAX_DIRECTIVES} directives (machine/journal disagreement)`;
 		log.error(msg);
 		await this.park(first, "loop", msg);
+		return null;
+	}
+
+	/** A hold that cannot be read is none: the review then says why it fails. */
+	private async holdReview(built: Built): Promise<ReviewHold | null> {
+		try {
+			return (
+				(await this.deps.brain.holdReview?.(this.reviewCtx(built))) ?? null
+			);
+		} catch (e) {
+			this.log.warn(
+				{ runId: built.run.id, err: String(e) },
+				"could not take what the review needs",
+			);
+			return null;
+		}
+	}
+
+	/** Journal what the review waits for, and announce it once per holder. */
+	private async noteReviewWait(
+		built: Built,
+		waits: { holder: CodexLoginHolder; words: string },
+	): Promise<void> {
+		const { run } = built;
+		const before = (await this.deps.registry.steps(run.id)).find(
+			(s) => s.step === "critic",
+		);
+		const earlier =
+			before?.status === "waiting"
+				? (before.result as { holder?: unknown; since?: unknown } | null)
+				: null;
+		if (earlier?.holder === waits.holder) return;
+		await this.deps.registry.waitStep(run.id, "critic", {
+			waitingFor: "codex_login",
+			holder: waits.holder,
+			// A change of holder is the same wait: how long it has been stands.
+			since: typeof earlier?.since === "number" ? earlier.since : Date.now(),
+			says: `the review waits for the codex login: ${waits.words}. It runs on its own once the login is free`,
+		});
+		const stored = await this.deps.handle.withTx((tx) =>
+			appendEvent(tx, {
+				type: "run.waiting",
+				runId: run.id,
+				...(run.taskId ? { taskId: run.taskId } : {}),
+				payload: { step: "critic", on: "codex_login", holder: waits.holder },
+			}),
+		);
+		this.deps.bus.publish([stored]);
 	}
 
 	/** Execute one directive. Returns false when this finalization must stop
@@ -715,18 +805,27 @@ export class StepRunner {
 		d: Directive,
 		initialState: RunState,
 		log: Logger,
+		reviewerRunId?: string,
 	): Promise<boolean> {
 		const { run } = built;
 		// Journal status BEFORE beginStep resets it: a prior `failed` row means
 		// this execution is already the retry.
 		const priorFailed = built.statuses.get(d.step) === "failed";
+		const waited = built.statuses.get(d.step) === "waiting";
 		const begin = await this.deps.registry.beginStep(run.id, d.step);
 		if (begin.resumed === "done") {
 			// Side effect already completed, fold the stored result on rebuild.
 			return true;
 		}
+		if (waited) await this.noteWaitOver(run);
 		try {
-			const result = await this.perform(built, d, begin, initialState);
+			const result = await this.perform(
+				built,
+				d,
+				begin,
+				initialState,
+				reviewerRunId,
+			);
 			await this.deps.registry.finishStep(run.id, d.step, result);
 			await this.audit(run.id, d.step, true, auditDetail(d.step, result));
 			return true;
@@ -741,6 +840,22 @@ export class StepRunner {
 			if (priorFailed) await this.park(run, d.step, msg);
 			return false;
 		}
+	}
+
+	/**
+	 * Said once the step has begun, so what reads it again finds no wait: a
+	 * review can take long, and nothing else is said until it ends.
+	 */
+	private async noteWaitOver(run: RunRow): Promise<void> {
+		const stored = await this.deps.handle.withTx((tx) =>
+			appendEvent(tx, {
+				type: "run.wait_over",
+				runId: run.id,
+				...(run.taskId ? { taskId: run.taskId } : {}),
+				payload: { step: "critic", on: "codex_login" },
+			}),
+		);
+		this.deps.bus.publish([stored]);
 	}
 
 	/** Twice-consecutive step failure: park the run and hand the task to a human (no silent retry loop). */
@@ -996,6 +1111,7 @@ export class StepRunner {
 		d: Directive,
 		begin: BeginStepResult,
 		initialState: RunState,
+		reviewerRunId?: string,
 	): Promise<unknown> {
 		switch (d.step) {
 			case "classify":
@@ -1011,7 +1127,7 @@ export class StepRunner {
 			case "verify":
 				return this.verifyStep(built);
 			case "critic":
-				return this.brainCall(built, "critic");
+				return this.brainCall(built, "critic", reviewerRunId);
 			case "parse_plan":
 				return this.parsePlan(built);
 			case "record_question":
@@ -1290,7 +1406,7 @@ export class StepRunner {
 			const placed = await this.deps.providerHolds.report(key, {
 				...value,
 				runId: built.run.id,
-				project: this.deps.projectName ?? "(unnamed)",
+				project: this.deps.projectRef ?? "(unnamed)",
 				// Two projects agreeing on a login failure earns the full owner hold.
 				...(auth ? { confirmedUntil: now + AUTH_HOLD_MS } : {}),
 			});
@@ -1484,9 +1600,9 @@ export class StepRunner {
 	}
 
 	/** Judge steps never throw; failure is a journaled `failed` status the machine turns into a settle (T14) or a human gate (I5). */
-	private async brainCall(built: Built, point: "critic"): Promise<unknown> {
+	private reviewCtx(built: Built): BrainCallCtx {
 		const { run } = built;
-		const ctx: BrainCallCtx = {
+		return {
 			runId: run.id,
 			taskId: run.taskId,
 			workspacePath: run.workspacePath,
@@ -1495,6 +1611,18 @@ export class StepRunner {
 			verify:
 				(built.results.get("verify") as VerificationResult | undefined) ?? null,
 			report: foldReport(built.results.get("ingest_report"))?.raw ?? null,
+		};
+	}
+
+	private async brainCall(
+		built: Built,
+		point: "critic",
+		reviewerRunId?: string,
+	): Promise<unknown> {
+		const { run } = built;
+		const ctx: BrainCallCtx = {
+			...this.reviewCtx(built),
+			...(reviewerRunId ? { reviewerRunId } : {}),
 		};
 		try {
 			switch (point) {
@@ -1634,7 +1762,18 @@ export class StepRunner {
 		begin: BeginStepResult,
 	): Promise<unknown> {
 		const leftovers = this.deps.leftovers ?? {
-			find: (run: RunRow) => findLeftoverProcesses(run),
+			find: async (run: RunRow) => {
+				const runDir = this.deps.registry.runDir(run.id);
+				const owner = (await this.deps.host.processOwner?.(runDir, run.id)) ?? {
+					token: runOwnerToken(runDir),
+					unmarked: false,
+				};
+				return findLeftoverProcesses({
+					id: run.id,
+					workspacePath: run.workspacePath,
+					owner,
+				});
+			},
 			stop: (list: readonly LeftoverProcess[]) => stopProcesses(list),
 		};
 		const prior = begin.result as { processes?: LeftoverProcess[] } | null;
@@ -1659,7 +1798,9 @@ export class StepRunner {
 			await this.deps.registry.saveStepGuard(built.run.id, "reap_leftovers", {
 				processes,
 			});
-			const targets = attempt === 0 ? processes : found;
+			// Only what this scan found: the journal is the project's database
+			// speaking, and no process it names is signalled on its word.
+			const targets = found;
 			const result: CleanupResult = targets.length
 				? await leftovers.stop(targets)
 				: { stopped: [], killed: [], absent: [], live: [], unknown: [] };

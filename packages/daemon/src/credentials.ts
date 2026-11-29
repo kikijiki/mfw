@@ -5,6 +5,16 @@ import { dirname, join } from "node:path";
 import { writeFileAtomic } from "@mfw/core/fsatomic";
 import { z } from "zod";
 import { SecretEnvironment } from "./execution-environment.ts";
+import {
+	type GrantFile,
+	type GrantFileProblem,
+	grantProblemSentence,
+	readGrantFile,
+	SecretGrantSchema,
+	unreadableGrantFile,
+	type WorkloadSecretGrant,
+} from "./grant-file.ts";
+import { boundTo, type ProjectBinding } from "./project-binding.ts";
 import { serializeFileMutation } from "./serialized-file-mutation.ts";
 
 /** Provider API keys live in `~/.local/share/mfw/credentials.json` (chmod 600, tmp+rename), never in the DB. */
@@ -201,29 +211,7 @@ export class CredentialStore {
 	}
 }
 
-const SecretGrantSchema = z.object({
-	id: z.string().regex(/^[A-Za-z0-9._-]+$/),
-	projectId: z.string().min(1),
-	/** `null` grants any task, but a run must still select this grant by id. */
-	taskIds: z.array(z.string().min(1)).nullable(),
-	environment: z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/),
-	source: z.discriminatedUnion("kind", [
-		z.object({ kind: z.literal("secret"), id: z.string().min(1) }),
-		z.object({ kind: z.literal("provider"), id: z.string().min(1) }),
-	]),
-});
-
-const SecretGrantFileSchema = z.object({
-	version: z.literal(1),
-	grants: z.record(z.string(), SecretGrantSchema),
-});
-
-export type WorkloadSecretGrant = z.infer<typeof SecretGrantSchema>;
-
-const EMPTY_GRANTS: z.infer<typeof SecretGrantFileSchema> = {
-	version: 1,
-	grants: {},
-};
+export type { WorkloadSecretGrant } from "./grant-file.ts";
 
 function namesRunPodControlPlaneCredential(value: string): boolean {
 	return value.toLowerCase().startsWith("runpod");
@@ -252,50 +240,83 @@ export class WorkloadSecretGrantStore {
 		);
 	}
 
-	private async loadFile(): Promise<z.infer<typeof SecretGrantFileSchema>> {
+	/** Never throws: a file that cannot be used grants nothing (`grant-file.ts`). */
+	private async loadFile(): Promise<GrantFile & { cause?: unknown }> {
 		let raw: string;
 		try {
 			raw = await readFile(this.path, "utf8");
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-				return structuredClone(EMPTY_GRANTS);
+				return { grants: {}, problem: null };
 			}
-			throw error;
+			return { ...unreadableGrantFile(), cause: error };
 		}
-		try {
-			return SecretGrantFileSchema.parse(JSON.parse(raw));
-		} catch (error) {
-			throw new Error(
-				`workload secret grant file is malformed: ${error instanceof Error ? error.message : String(error)}`,
-			);
-		}
+		return readGrantFile(raw);
 	}
 
 	private async saveFile(
-		file: z.infer<typeof SecretGrantFileSchema>,
+		grants: Record<string, WorkloadSecretGrant>,
 	): Promise<void> {
 		await mkdir(dirname(this.path), { recursive: true, mode: 0o700 });
-		await writeFileAtomic(this.path, `${JSON.stringify(file, null, "\t")}\n`, {
-			mode: 0o600,
-		});
+		await writeFileAtomic(
+			this.path,
+			`${JSON.stringify({ version: 1, grants }, null, "\t")}\n`,
+			{ mode: 0o600 },
+		);
 	}
 
-	private read<T>(
-		reader: (file: z.infer<typeof SecretGrantFileSchema>) => T | Promise<T>,
-	): Promise<T> {
+	private read<T>(reader: (file: GrantFile) => T | Promise<T>): Promise<T> {
 		return serializeFileMutation(this.path, async () =>
 			reader(await this.loadFile()),
 		);
 	}
 
 	private mutate<T>(
-		mutation: (file: z.infer<typeof SecretGrantFileSchema>) => T | Promise<T>,
+		mutation: (grants: Record<string, WorkloadSecretGrant>) => T | Promise<T>,
 	): Promise<T> {
 		return serializeFileMutation(this.path, async () => {
 			const file = await this.loadFile();
-			const result = await mutation(file);
-			await this.saveFile(file);
+			// Rewriting it would drop whatever could not be read.
+			if (file.cause) throw file.cause;
+			if (file.problem)
+				throw new Error(
+					`${grantProblemSentence(file.problem)} Fix ${this.path} first; mfw will not rewrite it.`,
+				);
+			const result = await mutation(file.grants);
+			await this.saveFile(file.grants);
 			return result;
+		});
+	}
+
+	/** What is wrong with the file, or null. */
+	async problem(): Promise<GrantFileProblem | null> {
+		return this.read((file) => file.problem);
+	}
+
+	get filePath(): string {
+		return this.path;
+	}
+
+	/**
+	 * Write `root` into grants that state none, each only if it still reads
+	 * exactly as the owner was shown it (`grants-cli.ts`).
+	 */
+	async addRoots(
+		shown: readonly { grant: WorkloadSecretGrant; root: string }[],
+	): Promise<void> {
+		await this.mutate((grants) => {
+			for (const { grant, root } of shown) {
+				const current = grants[grant.id];
+				if (
+					!current ||
+					current.root !== undefined ||
+					JSON.stringify(current) !== JSON.stringify(grant)
+				)
+					throw new Error(
+						`the grant '${grant.id}' changed since it was shown; nothing was written`,
+					);
+				grants[grant.id] = { ...current, root };
+			}
 		});
 	}
 
@@ -310,21 +331,39 @@ export class WorkloadSecretGrantStore {
 	async put(grant: WorkloadSecretGrant): Promise<void> {
 		const parsed = SecretGrantSchema.parse(grant);
 		assertWorkloadGrantCredentialBoundary(parsed);
-		await this.mutate((file) => {
-			file.grants[parsed.id] = parsed;
+		await this.mutate((grants) => {
+			grants[parsed.id] = parsed;
 		});
 	}
 
 	async remove(id: string): Promise<void> {
-		await this.mutate((file) => {
-			delete file.grants[id];
+		await this.mutate((grants) => {
+			delete grants[id];
 		});
+	}
+
+	/** The grants naming `binding`'s id that are not its own, so grant nothing: to be given again. */
+	async notBoundTo(binding: ProjectBinding): Promise<string[]> {
+		return (await this.list())
+			.filter(
+				(grant) =>
+					grant.projectId === binding.projectId && !boundTo(grant, binding),
+			)
+			.map((grant) => grant.id);
+	}
+
+	/** The repository paths grants state for `projectId`: paths the host knows the id at. */
+	async rootsFor(projectId: string): Promise<string[]> {
+		return (await this.list()).flatMap((grant) =>
+			grant.projectId === projectId && grant.root !== undefined
+				? [grant.root]
+				: [],
+		);
 	}
 
 	/** Resolve only the grants selected by this invocation. Missing, cross-project/task, duplicate-env and missing-value cases fail closed, without values in errors. */
 	async resolve(
-		selection: {
-			projectId: string;
+		selection: ProjectBinding & {
 			taskId: string | null;
 			grantIds: readonly string[];
 		},
@@ -334,8 +373,7 @@ export class WorkloadSecretGrantStore {
 	}
 
 	async resolveBound(
-		selection: {
-			projectId: string;
+		selection: ProjectBinding & {
 			taskId: string | null;
 			grantIds: readonly string[];
 		},
@@ -347,11 +385,13 @@ export class WorkloadSecretGrantStore {
 		for (const grantId of [...new Set(selection.grantIds)].sort()) {
 			const grant = file.grants[grantId];
 			if (!grant)
-				throw new Error(`workload secret grant '${grantId}' is missing`);
-			assertWorkloadGrantCredentialBoundary(grant);
-			if (grant.projectId !== selection.projectId) {
 				throw new Error(
-					`workload secret grant '${grantId}' is not approved for this project`,
+					`workload secret grant '${grantId}' is missing${file.problem ? `. ${grantProblemSentence(file.problem)}` : ""}`,
+				);
+			assertWorkloadGrantCredentialBoundary(grant);
+			if (!boundTo(grant, selection)) {
+				throw new Error(
+					`workload secret grant '${grantId}' is not approved for this project: it must state this project's id and "root": "${selection.root}"`,
 				);
 			}
 			if (

@@ -29,6 +29,35 @@ function drawn(offsets: number[], keys: string[], scrollTop: number) {
 	return { box, pin };
 }
 
+describe("a change of width rewraps the rows", () => {
+	const keys = ["a", "b", "c"];
+	test("the row being read keeps the reader as far through it, however tall it became", () => {
+		// 40px into "b", which is 100px tall
+		const { box, pin } = drawn([0, 200, 300, 700], keys, 240);
+		pin.scrolled(box);
+		// narrower: every row is taller
+		pin.content(box, true, keys, [0, 320, 520, 1100]);
+		expect(box.scrollTop).toBe(320 + 80);
+		// and wider again, back to the pixel
+		pin.content(box, true, keys, [0, 200, 300, 700]);
+		expect(box.scrollTop).toBe(240);
+	});
+
+	test("rows changing above the one being read move the view by exactly that much", () => {
+		const { box, pin } = drawn([0, 200, 300, 700], keys, 240);
+		pin.scrolled(box);
+		pin.content(box, true, keys, [0, 260, 360, 760]);
+		expect(box.scrollTop).toBe(300);
+	});
+
+	test("a view above the first row's end, or past a row's end, is not stretched", () => {
+		const { box, pin } = drawn([0, 100, 200, 800], keys, 0);
+		pin.scrolled(box);
+		pin.content(box, true, keys, [0, 180, 300, 900]);
+		expect(box.scrollTop).toBe(0);
+	});
+});
+
 describe("the view moves by itself only while following", () => {
 	test("following: to the end, wherever the content grew to", () => {
 		const box = m(4400);

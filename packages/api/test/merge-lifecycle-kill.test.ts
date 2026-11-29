@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { utimes } from "node:fs/promises";
 import { join } from "node:path";
 import { git, gitOk } from "@mfw/daemon/git";
+import { acquireKernelLock } from "../../daemon/src/kernel-lock.ts";
 import { causeOfSentence } from "../../daemon/src/merge-approval.ts";
 import type { ChildConfig, KillPoint } from "./merge-lifecycle-child.ts";
 import { failAt } from "./merge-lifecycle-faults.ts";
@@ -61,6 +62,13 @@ async function killedAt(point: KillPoint): Promise<void> {
 		child.kill("SIGKILL");
 		await child.exited;
 		expect(child.signalCode).toBe("SIGKILL");
+		// Its lock goes with it a moment later: the helper that holds it ends
+		// when it sees the pipe close. Queue for the lock, as nothing else does.
+		const free = await acquireKernelLock(join(f.home, "server.lock"), {
+			wait: true,
+			timeoutMs: 30_000,
+		});
+		await free.release();
 	});
 }
 

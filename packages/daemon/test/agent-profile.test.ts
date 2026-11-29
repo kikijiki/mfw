@@ -18,11 +18,10 @@ import {
 	cloneLayout,
 	findLaunchSecret,
 	findWritableBindParent,
-	TEMPORARY_FLEET_WRITABLE,
-	UNATTESTED_CONFIG_MARKER,
 } from "../src/containment/agent-profile.ts";
 import type { PinnedBind } from "../src/containment/pinned-binds.ts";
 import { parseSandboxProfile } from "../src/containment/profile.ts";
+import { fleetMounts } from "./support/fleet-mounts.ts";
 
 let base: string;
 
@@ -73,8 +72,10 @@ describe("buildRunProfile", () => {
 		role: "task" as const,
 		tree: clone(),
 		runDir: join(base, "runs/r1"),
-		cli: "claude" as const,
-		fleetDir: join(base, "agents/claude"),
+		fleet: fleetMounts("claude", {
+			launch: join(base, "launch"),
+			template: join(base, "agents/claude/template"),
+		}),
 		binaries: ["bun", "git", "claude"],
 		env: { MFW_RUN_ID: "r1" },
 	});
@@ -91,12 +92,12 @@ describe("buildRunProfile", () => {
 		expect(() => parseSandboxProfile(p)).not.toThrow();
 	});
 
-	test("uses the temporary allowlist, under its loud marker", () => {
-		const p = buildRunProfile(input());
-		expect(p.filesystem?.fleetConfig?.writable).toEqual([
-			...TEMPORARY_FLEET_WRITABLE.claude,
-		]);
-		expect(UNATTESTED_CONFIG_MARKER).toBe("unattested-config");
+	test("mounts exactly the launch's agent config", () => {
+		const given = input();
+		expect(buildRunProfile(given).filesystem?.fleetConfig).toEqual(given.fleet);
+		expect(
+			buildRunProfile({ ...given, snapshotOnly: true }).filesystem?.fleetConfig,
+		).toBeUndefined();
 	});
 
 	test("takes egress only from the proxy seam", () => {

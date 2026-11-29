@@ -15,12 +15,16 @@ import {
 	type CompiledSandbox,
 	type CompileHost,
 	compileBwrap,
+	FIRST_PINNED_FD,
 } from "../src/containment/compile-bwrap.ts";
+import { CHILD_FD_CEILING } from "../src/containment/fd-lift.ts";
 import type { Check } from "../src/containment/host-caps.ts";
 import {
 	launchSandbox,
+	openSandboxFds,
 	SandboxLaunchError,
 } from "../src/containment/launch-sandbox.ts";
+import { sealProbeRuntime } from "../src/containment/probe-runtime.ts";
 import { parseSandboxProfile } from "../src/containment/profile.ts";
 import { discoverToolchain } from "../src/containment/toolchain.ts";
 import {
@@ -98,7 +102,10 @@ afterEach(() => {
 	rmSync(root, { recursive: true, force: true });
 });
 
-function compile(script: string): CompiledSandbox {
+function compile(
+	script: string | readonly string[],
+	caches: readonly { name: string; source: string; access: "ro" }[] = [],
+): CompiledSandbox {
 	const host: CompileHost = {
 		caps: {
 			userns: pass({ unprivileged: true } as never),
@@ -137,9 +144,10 @@ function compile(script: string): CompiledSandbox {
 			filesystem: {
 				workspace: { source: work, access: "rw" },
 				toolchain: { binaries: TOOLS },
+				...(caches.length ? { caches: [...caches] } : {}),
 			},
 		}),
-		["sh", "-c", script],
+		typeof script === "string" ? ["sh", "-c", script] : [...script],
 		host,
 	);
 	if (!r.ok) throw new Error(`compile refused: ${r.reason}`);
@@ -244,6 +252,70 @@ describe.skipIf(skip !== null)("launchSandbox under bwrap", () => {
 	test("runs the command with its stdio on pipes", async () => {
 		const r = await run(await guarded("echo out; echo err >&2"));
 		expect(r).toEqual({ out: "out\n", err: "err\n", code: 0 });
+	});
+
+	// Regression: Bun places numeric stdio entries one after another, so a
+	// source numbered inside the child's range is overwritten before it is
+	// copied. The sealed probe runtime is opened before the pins and numbered
+	// after them, so with enough mounts the child found a pinned directory
+	// where its runtime should be. The command here runs from those
+	// descriptors, as the probe does.
+	test("a descriptor opened before many pins still reaches the sandbox", async () => {
+		const caches = Array.from({ length: 30 }, (_, i) => {
+			const source = join(root, `mfw/runs/r1/cache-${i}`);
+			mkdirSync(source, { recursive: true });
+			writeFileSync(join(source, "id"), `${i}\n`);
+			return { name: `c${i}`, source, access: "ro" as const };
+		});
+		const read = `const fs = require("node:fs"); for (let i = 0; i < 30; i++) process.stdout.write(fs.readFileSync("/cache/c" + i + "/id", "utf8"));`;
+		const runtime = sealProbeRuntime();
+		try {
+			const first =
+				FIRST_PINNED_FD + compile("true", caches).pinnedBinds.length;
+			const child = launchSandbox(
+				compile(
+					runtime.command(first, [
+						"--cwd=/",
+						"--config=/dev/null",
+						"--no-env-file",
+						"-e",
+						read,
+					]),
+					caches,
+				),
+				{
+					approvalMode: "interactive",
+					scope: "none",
+					sealedProbeFds: runtime.fds,
+				},
+			);
+			(child.stdin as unknown as { end(): void }).end();
+			const [out, err, code] = await Promise.all([
+				new Response(child.stdout as unknown as ReadableStream).text(),
+				new Response(child.stderr as unknown as ReadableStream).text(),
+				child.exited,
+			]);
+			expect({ err, code }).toEqual({ err: "", code: 0 });
+			// And every pin is the directory it names.
+			expect(out.trim().split("\n")).toEqual(caches.map((_, i) => String(i)));
+		} finally {
+			runtime.close();
+		}
+	});
+
+	// The property the run above depends on, checked whatever numbers this
+	// process happens to hand out.
+	test("everything a sandbox inherits is numbered above the child's range", () => {
+		const runtime = sealProbeRuntime();
+		const opened = openSandboxFds(compile("true"));
+		try {
+			for (const fd of [...runtime.fds, ...(opened.fds as number[])]) {
+				expect(fd).toBeGreaterThanOrEqual(CHILD_FD_CEILING);
+			}
+		} finally {
+			opened.close();
+			runtime.close();
+		}
 	});
 
 	test("an inherited extra descriptor does not reach the sandbox", async () => {

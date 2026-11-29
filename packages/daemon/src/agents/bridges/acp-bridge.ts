@@ -85,6 +85,7 @@ import {
 	textInput,
 	writeEnvelope,
 } from "../app-server-protocol.ts";
+import { serveDriver } from "../bridge-lifecycle.ts";
 
 const profile = profileFor(process.env.MFW_ACP_AGENT);
 const policy = parsePolicy(process.env.MFW_ACP_POLICY);
@@ -984,7 +985,7 @@ function terminateAgent(): Promise<void> {
 			await Promise.race([goneFlag, Bun.sleep(ms).then(() => false)]);
 		if (await exitedWithin(500)) return;
 		child.kill("SIGTERM");
-		if (await exitedWithin(2000)) return;
+		if (await exitedWithin(1500)) return;
 		child.kill("SIGKILL");
 		await exitedWithin(1000);
 	})();
@@ -1008,21 +1009,28 @@ async function readLines(
 		}
 	}
 }
-await readLines(Bun.stdin.stream(), async (line) => {
-	const envelope = parseAppServerEnvelope(line);
-	if (!envelope) {
-		process.stderr.write("acp bridge: invalid canonical envelope\n");
-		return;
-	}
-	if ("id" in envelope && !("method" in envelope)) {
-		const pending = pendingCanonical.get(envelope.id);
-		if (pending) {
-			pendingCanonical.delete(envelope.id);
-			pending(envelope);
+await serveDriver({
+	isRequest: (line) => {
+		const envelope = parseAppServerEnvelope(line);
+		return !!envelope && "method" in envelope;
+	},
+	handle: async (line) => {
+		const envelope = parseAppServerEnvelope(line);
+		if (!envelope) {
+			process.stderr.write("acp bridge: invalid canonical envelope\n");
+			return;
 		}
-		return;
-	}
-	if ("id" in envelope && "method" in envelope) await handleCanonical(envelope);
+		if ("id" in envelope && !("method" in envelope)) {
+			const pending = pendingCanonical.get(envelope.id);
+			if (pending) {
+				pendingCanonical.delete(envelope.id);
+				pending(envelope);
+			}
+			return;
+		}
+		if ("id" in envelope && "method" in envelope) {
+			await handleCanonical(envelope);
+		}
+	},
+	cleanup: terminateAgent,
 });
-await terminateAgent();
-process.exit(0);

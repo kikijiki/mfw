@@ -1,3 +1,4 @@
+import type { CodexLoginHolder } from "@mfw/core/events";
 import type { ProjectDb } from "@mfw/db/client";
 import { decisions, runs } from "@mfw/db/schema";
 import { and, desc, eq, inArray, isNotNull, max } from "drizzle-orm";
@@ -129,12 +130,22 @@ export interface BrainSummary {
 	error: string | null;
 	/** Every reason the lead is on hold (`lead-holds.ts`). */
 	holds: LeadHoldReason[];
+	/** A turn is due and another Codex has the one login: who, and since when. */
+	waitingForLogin?: LoginWaiting | null;
+}
+
+interface LoginWaiting {
+	holder: CodexLoginHolder;
+	since: number;
+	/** False: mfw cannot say what kind of login it is. */
+	chatgpt: boolean;
 }
 
 /** Fold `BrainRuntime.view()` into the summary; pure. */
 export function summarizeBrain(view: {
 	enabled: boolean;
 	holds?: LeadHoldReason[];
+	waitingForLogin?: LoginWaiting | null;
 	session: {
 		status: string;
 		generation: number;
@@ -182,5 +193,15 @@ export function summarizeBrain(view: {
 		failures: s.consecutiveFailures,
 		error: state === "failed" ? (s.lastTurn?.error ?? null) : null,
 		holds,
+		// Said of a lead that would otherwise be free to act. No run id goes out.
+		...(state === "idle" && view.waitingForLogin
+			? {
+					waitingForLogin: {
+						holder: view.waitingForLogin.holder,
+						since: view.waitingForLogin.since,
+						chatgpt: view.waitingForLogin.chatgpt,
+					},
+				}
+			: {}),
 	};
 }

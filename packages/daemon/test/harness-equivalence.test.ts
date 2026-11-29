@@ -26,6 +26,7 @@ import {
 	WRAPPER_ARGV,
 } from "./fixtures/autonomy-bypass-corpus.ts";
 import { captureHarnessMaps } from "./fixtures/harness-maps-snapshot.ts";
+import { fleetMounts } from "./support/fleet-mounts.ts";
 
 interface CatalogueRow {
 	id: string;
@@ -53,7 +54,6 @@ interface Golden extends Record<string, unknown> {
 	catalogue: CatalogueRow[];
 	remote: Record<string, { binary: string; authPaths: string[] }>;
 	configPaths: Record<string, string[]>;
-	fleetWritable: Record<string, string[]>;
 	brainTranscriptDir: Record<string, string>;
 	egress: Record<
 		string,
@@ -138,9 +138,7 @@ describe("each manifest holds the old map's value", () => {
 	for (const cli of ["claude", "codex"])
 		test(`${cli}: fleet, egress and telemetry`, () => {
 			const m = registry.byFleetCli(cli);
-			expect(m.fleet.writable).toEqual(golden.fleetWritable[cli] as string[]);
 			expect(m.fleet.transcriptDir).toBe(golden.brainTranscriptDir[cli]);
-			expect(m.fleet.attestation).toBe("unattested-config");
 			expect<unknown>(m.egress).toEqual(golden.egress[cli]?.entries);
 			expect<unknown>(m.telemetryOff?.env).toEqual(
 				golden.egress[cli]?.telemetryOffEnv,
@@ -226,12 +224,16 @@ describe("the manifests agree with the code they describe", () => {
 });
 
 describe("a hostile manifest stops at the existing gates too", () => {
-	const fleetConfig = (writable: string[]) => ({
+	const hostile = (rel: string, cli = "claude") => ({
 		version: 1,
 		role: "task",
 		home: "synthetic",
 		filesystem: {
-			fleetConfig: { cli: "claude", source: "/fixture/fleet", writable },
+			fleetConfig: {
+				...fleetMounts("claude", { launch: "/l", template: "/f" }),
+				cli,
+				private: [{ rel, source: "/l/x", kind: "dir" }],
+			},
 		},
 	});
 
@@ -243,14 +245,13 @@ describe("a hostile manifest stops at the existing gates too", () => {
 		"a/../b",
 		"-x",
 		"sessions/",
-	])("the sandbox profile refuses the fleet dir %s", (dir) => {
-		expect(() => parseSandboxProfile(fleetConfig([dir]))).toThrow();
+	])("the sandbox profile refuses the fleet path %s", (rel) => {
+		expect(() => parseSandboxProfile(hostile(rel))).toThrow();
 	});
 
 	test("the sandbox profile refuses a fleet CLI it does not know", () => {
-		const profile = fleetConfig(["sessions"]);
-		profile.filesystem.fleetConfig.cli = "home";
-		expect(() => parseSandboxProfile(profile)).toThrow();
+		expect(() => parseSandboxProfile(hostile("projects"))).not.toThrow();
+		expect(() => parseSandboxProfile(hostile("projects", "home"))).toThrow();
 	});
 
 	test.each([

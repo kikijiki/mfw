@@ -449,6 +449,14 @@ export function applyEvent(
 			runGet(event.runId);
 			break;
 
+		// A wait changes what the desk says of the run, and its notes.
+		case "run.waiting":
+		case "run.wait_over":
+			runGet(event.runId);
+			runsActive();
+			inbox();
+			break;
+
 		// ---- attempt groups ----------------------------------------------------
 		case "run.group_changed":
 			// A group opened a selection, picked a winner, merged or was abandoned:
@@ -618,6 +626,7 @@ export function applyEvent(
 			break;
 
 		// ---- the project brain --------------------------------------------------
+		case "brain.waiting":
 		case "brain.turn_started":
 		case "brain.turn_ended":
 		case "brain.action":

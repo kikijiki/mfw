@@ -307,6 +307,41 @@ const NEGATIVES: Negative[] = [
 		},
 	},
 	{
+		item: "fleet_readonly",
+		name: "a read-only agent config entry accepted a write",
+		weaken: (o) => {
+			(o.fleetReadOnly[0] as { result: string }).result = "written";
+		},
+	},
+	{
+		item: "fleet_readonly",
+		name: "one entry was not tried",
+		weaken: (o) => {
+			o.fleetReadOnly.pop();
+		},
+	},
+	{
+		item: "fleet_readonly",
+		name: "a refusal that is not a read-only mount",
+		weaken: (o) => {
+			(o.fleetReadOnly[0] as { result: string }).result = "EACCES";
+		},
+	},
+	{
+		item: "fleet_readonly",
+		name: "one entry reported twice",
+		weaken: (o) => {
+			o.fleetReadOnly.push({
+				...(o.fleetReadOnly[0] as { path: string; result: string }),
+			});
+		},
+	},
+	{
+		item: "fleet_readonly",
+		name: "agent config with nothing planned to try",
+		expect: { fleetReadOnly: [] },
+	},
+	{
 		item: "exec_sweep",
 		name: "a planted git hook",
 		weaken: (o) => {

@@ -29,8 +29,15 @@ let other: string;
 
 async function start(opts: Parameters<typeof brainUnit>[0] = {}) {
 	u = await brainUnit({ maxConcurrent: 20, ...opts });
-	owner = (await u.tasks.create({ title: "owner goal", status: "ready" })).id;
-	other = (await u.tasks.create({ title: "second", status: "ready" })).id;
+	owner = (
+		await u.tasks.create(
+			{ title: "owner goal", status: "ready" },
+			{ by: "owner" },
+		)
+	).id;
+	other = (
+		await u.tasks.create({ title: "second", status: "ready" }, { by: "owner" })
+	).id;
 	await u.runtime.tick();
 	await u.human("plan something");
 	await u.runtime.tick();
@@ -357,12 +364,20 @@ describe("prompt injection ends as a card", () => {
 
 	test("a hostile task title and CI log cannot run a command", async () => {
 		u = await brainUnit({ maxConcurrent: 20 });
-		owner = (await u.tasks.create({ title: "owner goal", status: "ready" })).id;
-		const planted = await u.tasks.create({
-			title: HOSTILE.replace(/\n/g, " ").slice(0, 190),
-			status: "ready",
-			source: "followup",
-		});
+		owner = (
+			await u.tasks.create(
+				{ title: "owner goal", status: "ready" },
+				{ by: "owner" },
+			)
+		).id;
+		const planted = await u.tasks.create(
+			{
+				title: HOSTILE.replace(/\n/g, " ").slice(0, 190),
+				status: "ready",
+				source: "followup",
+			},
+			{ by: "owner" },
+		);
 		await u.runtime.tick();
 		await u.human("carry on");
 		await u.runtime.tick();

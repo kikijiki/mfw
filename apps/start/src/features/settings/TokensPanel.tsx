@@ -195,8 +195,8 @@ export function TokensPanel() {
 								<span className="text-muted-foreground">
 									{t.status} · {t.scopes.join(", ")} ·{" "}
 									{t.project ?? "all projects"}
-									{t.unbound ? " (project not found)" : ""} · expires{" "}
-									{new Date(t.expiresAt).toLocaleString()}
+									{t.unbound ? " (reaches nothing: make a new token)" : ""} ·
+									expires {new Date(t.expiresAt).toLocaleString()}
 								</span>
 							</span>
 							{t.status === "active" && (

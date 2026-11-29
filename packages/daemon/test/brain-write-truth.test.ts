@@ -50,11 +50,14 @@ async function make(
 	u: BrainUnit,
 	input: Partial<Parameters<BrainUnit["tasks"]["create"]>[0]> = {},
 ) {
-	const made = await u.tasks.create({
-		title: "A card",
-		status: "backlog",
-		...input,
-	});
+	const made = await u.tasks.create(
+		{
+			title: "A card",
+			status: "backlog",
+			...input,
+		},
+		{ by: "owner" },
+	);
 	return stored(u, made.id);
 }
 

@@ -56,6 +56,7 @@ function fixture() {
 		name: "ci",
 		scopes: ["runs:act", "status:read"],
 		project: null,
+		projectRef: null,
 	} satisfies TokenPrincipal);
 	const owner = callerFor(orchestrator, {
 		kind: "owner",

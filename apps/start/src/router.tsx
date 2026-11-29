@@ -5,8 +5,10 @@ import { createServerOnlyFn } from "@tanstack/react-start";
 import { getRequest } from "@tanstack/react-start/server";
 import { createTRPCOptionsProxy } from "@trpc/tanstack-react-query";
 import SuperJSON from "superjson";
+import { keepUrlEncoding } from "~/lib/canonical-href";
 import "~/lib/csp-safe";
 import { makeTRPCClient, TRPCProvider } from "~/lib/trpc";
+import { loadRenderedOldView } from "./desk/shell/OldView";
 import {
 	scaffoldEnabled,
 	scaffoldRequestedByEnv,
@@ -48,14 +50,19 @@ export function getRouter() {
 		ssr: { nonce: import.meta.env.SSR ? requestNonce() : undefined },
 		// Whether `/_scaffold/...` exists is decided by the server's environment; the browser repeats it.
 		dehydrate: () => ({ scaffold: scaffoldEnabled() }),
-		hydrate: (data: { scaffold?: boolean } | undefined) =>
-			setScaffoldFromServer(data?.scaffold === true),
+		// Awaited before React takes the server's page over.
+		hydrate: async (data: { scaffold?: boolean } | undefined) => {
+			setScaffoldFromServer(data?.scaffold === true);
+			await loadRenderedOldView(document);
+		},
 		Wrap: (props) => (
 			<TRPCProvider trpcClient={trpcClient} queryClient={queryClient}>
 				{props.children}
 			</TRPCProvider>
 		),
 	});
+	// Or an address with `"`, `<` or `{` in it redirects for ever.
+	keepUrlEncoding(router);
 	setupRouterSsrQueryIntegration({ router, queryClient });
 	return router;
 }

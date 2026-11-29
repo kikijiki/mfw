@@ -167,6 +167,7 @@ describe("lead.spend: who may call it, and what the room may sum", () => {
 		name: "t",
 		scopes: TOKEN_SCOPES,
 		project,
+		projectRef: project === null ? null : `ref:${project}`,
 	});
 
 	test("owner-only in the manifest: no token scope reaches it", () => {

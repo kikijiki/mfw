@@ -1,11 +1,25 @@
-import { mkdir, readFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { writeFileAtomic } from "@mfw/core/fsatomic";
 import { z } from "zod";
 import { type ExecPin, ExecPinSchema } from "../containment/exec-pin.ts";
+import {
+	type ProjectBinding,
+	projectBinding,
+	projectRef,
+} from "../project-binding.ts";
 
 /**
- * The arming store, `~/.local/share/mfw/triggers/<project>.json`.
+ * The arming store, `$MFW_HOME/triggers/by-project/<projectRef>.json`, one file
+ * per project binding (`project-binding.ts`). The file also states the id and
+ * repository path it belongs to; one that says anything else is not trusted, and
+ * every trigger reads as unarmed. Arming carries secret grants, so a file is
+ * never shared and its owner is never guessed.
+ *
+ * Earlier versions kept `triggers/<project name>.json`. Those files are never
+ * read as arming: two names could share one, and a renamed project lost or
+ * gained another's. They only tell the owner what may need arming again
+ * ({@link ArmingStore.untrustedIds}).
  *
  * A trigger definition in the repository is inert until an operator arms it
  * here, in the daemon's home outside every repository. Arming pins the
@@ -66,14 +80,34 @@ const RecordSchema = z.object({
 
 const FileSchema = z.record(z.string(), RecordSchema);
 
+const EnvelopeSchema = z.object({
+	version: z.literal(2),
+	projectId: z.string().min(1),
+	root: z.string().min(1),
+	triggers: FileSchema,
+	/** Ids the owner has armed here, so a later disarm raises no "arm again" note. */
+	settled: z.array(z.string()).default([]),
+});
+type Envelope = z.infer<typeof EnvelopeSchema>;
+
 export type ArmingRecord = z.infer<typeof RecordSchema>;
 export type DisarmReason = z.infer<typeof DisarmSchema>["reason"];
 export type ArmingFile = Record<string, ArmingRecord>;
 
-/** Store path; the project name is sanitized so it cannot escape the directory. */
-export function armingPath(mfwHome: string, project: string): string {
-	const safe = project.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 100) || "_";
-	return join(mfwHome, "triggers", `${safe}.json`);
+/** Store path: fixed-length hex, so it cannot escape the directory and no two bindings share it. */
+export function armingPath(mfwHome: string, binding: ProjectBinding): string {
+	return join(mfwHome, "triggers", "by-project", `${projectRef(binding)}.json`);
+}
+
+/** The ids an untrusted file names. Nothing else in it is ever read. */
+async function namedIds(path: string, key?: "triggers"): Promise<string[]> {
+	try {
+		const parsed: unknown = JSON.parse(await readFile(path, "utf8"));
+		const map = key ? (parsed as Record<string, unknown>)?.[key] : parsed;
+		return map && typeof map === "object" ? Object.keys(map) : [];
+	} catch {
+		return [];
+	}
 }
 
 /**
@@ -96,21 +130,34 @@ function serialized<T>(path: string, fn: () => Promise<T>): Promise<T> {
 }
 
 export class ArmingStore {
-	constructor(private readonly path: string) {}
+	private readonly path: string;
+	private readonly binding: ProjectBinding;
 
-	static at(mfwHome: string, project: string): ArmingStore {
-		return new ArmingStore(armingPath(mfwHome, project));
+	constructor(
+		private readonly mfwHome: string,
+		given: ProjectBinding,
+	) {
+		this.binding = projectBinding(given.projectId, given.root);
+		this.path = armingPath(mfwHome, this.binding);
 	}
 
-	async load(): Promise<ArmingFile> {
+	static at(mfwHome: string, binding: ProjectBinding): ArmingStore {
+		return new ArmingStore(mfwHome, binding);
+	}
+
+	/** The file as it stands: this project's, someone else's, or absent. */
+	private async read(): Promise<
+		{ own: Envelope; foreign: false } | { own: null; foreign: boolean }
+	> {
 		let raw: string;
 		try {
 			raw = await readFile(this.path, "utf8");
 		} catch {
-			return {}; // nothing armed in this project yet
+			return { own: null, foreign: false }; // nothing armed in this project yet
 		}
+		let envelope: Envelope;
 		try {
-			return FileSchema.parse(JSON.parse(raw));
+			envelope = EnvelopeSchema.parse(JSON.parse(raw));
 		} catch (e) {
 			// Fail loudly like credentials.json; treating it as empty would
 			// silently disarm every trigger.
@@ -120,13 +167,77 @@ export class ArmingStore {
 				}`,
 			);
 		}
+		return envelope.projectId === this.binding.projectId &&
+			envelope.root === this.binding.root
+			? { own: envelope, foreign: false }
+			: { own: null, foreign: true };
 	}
 
-	private async save(file: ArmingFile): Promise<void> {
+	async load(): Promise<ArmingFile> {
+		return (await this.read()).own?.triggers ?? {};
+	}
+
+	/**
+	 * Trigger ids named by arming data this project does not trust (a file at
+	 * its path that says it is another's, or a name-keyed file of an earlier
+	 * version) that the owner has not armed here since. Whose they were is not
+	 * known: it says what to look at, and grants nothing.
+	 */
+	async untrustedIds(): Promise<string[]> {
+		return (await this.untrusted()).ids;
+	}
+
+	/** {@link untrustedIds}, with when the newest of those files was last written. */
+	async untrusted(): Promise<{ ids: string[]; at: number }> {
+		const { own, foreign } = await this.read();
+		const sources: { path: string; key?: "triggers" }[] = foreign
+			? [{ path: this.path, key: "triggers" }]
+			: [];
+		const dir = join(this.mfwHome, "triggers");
+		for (const entry of await readdir(dir, { withFileTypes: true }).catch(
+			() => [],
+		)) {
+			if (entry.isFile() && entry.name.endsWith(".json"))
+				sources.push({ path: join(dir, entry.name) });
+		}
+		const named = new Set<string>();
+		let at = 0;
+		for (const source of sources) {
+			for (const id of await namedIds(source.path, source.key)) named.add(id);
+			at = Math.max(
+				at,
+				(await stat(source.path).catch(() => null))?.mtimeMs ?? 0,
+			);
+		}
+		const settled = new Set(own?.settled ?? []);
+		return {
+			ids: [...named]
+				.filter((id) => !settled.has(id) && !own?.triggers[id])
+				.sort(),
+			at: Math.floor(at),
+		};
+	}
+
+	/** This project's file to change, or an empty one. Saving replaces a file that is not ours. */
+	private async open(): Promise<Envelope> {
+		return (
+			(await this.read()).own ?? {
+				version: 2,
+				projectId: this.binding.projectId,
+				root: this.binding.root,
+				triggers: {},
+				settled: [],
+			}
+		);
+	}
+
+	private async save(envelope: Envelope): Promise<void> {
 		await mkdir(dirname(this.path), { recursive: true, mode: 0o700 });
-		await writeFileAtomic(this.path, `${JSON.stringify(file, null, "\t")}\n`, {
-			mode: 0o600,
-		});
+		await writeFileAtomic(
+			this.path,
+			`${JSON.stringify(envelope, null, "\t")}\n`,
+			{ mode: 0o600 },
+		);
 	}
 
 	/** Pin `hash` and grant `secrets`. Re-arming clears any disarm stamp. */
@@ -141,7 +252,7 @@ export class ArmingStore {
 		} = {},
 	): Promise<ArmingRecord> {
 		return serialized(this.path, async () => {
-			const file = await this.load();
+			const envelope = await this.open();
 			const record: ArmingRecord = {
 				hash,
 				...(opts.definition === undefined
@@ -152,8 +263,9 @@ export class ArmingStore {
 				secrets: opts.secrets ?? [],
 				...(opts.execPin ? { execPin: opts.execPin } : {}),
 			};
-			file[defId] = record;
-			await this.save(file);
+			envelope.triggers[defId] = record;
+			if (!envelope.settled.includes(defId)) envelope.settled.push(defId);
+			await this.save(envelope);
 			return record;
 		});
 	}
@@ -162,11 +274,11 @@ export class ArmingStore {
 	 * established that the pinned hash equals the current definition's. */
 	async rememberDefinition(defId: string, definition: string): Promise<void> {
 		return serialized(this.path, async () => {
-			const file = await this.load();
-			const record = file[defId];
+			const envelope = await this.open();
+			const record = envelope.triggers[defId];
 			if (!record || record.definition !== undefined) return;
 			record.definition = definition;
-			await this.save(file);
+			await this.save(envelope);
 		});
 	}
 
@@ -174,10 +286,10 @@ export class ArmingStore {
 	 *  "present, not armed" rather than "something changed under you". */
 	async disarm(defId: string): Promise<void> {
 		return serialized(this.path, async () => {
-			const file = await this.load();
-			if (!(defId in file)) return;
-			delete file[defId];
-			await this.save(file);
+			const envelope = await this.open();
+			if (!(defId in envelope.triggers)) return;
+			delete envelope.triggers[defId];
+			await this.save(envelope);
 		});
 	}
 
@@ -189,8 +301,8 @@ export class ArmingStore {
 		foundHash?: string,
 	): Promise<{ changed: boolean; record: ArmingRecord | null }> {
 		return serialized(this.path, async () => {
-			const file = await this.load();
-			const record = file[defId];
+			const envelope = await this.open();
+			const record = envelope.triggers[defId];
 			if (!record) return { changed: false, record: null };
 			if (
 				record.disarmed?.reason === reason &&
@@ -199,7 +311,7 @@ export class ArmingStore {
 				return { changed: false, record };
 			}
 			record.disarmed = { at: Date.now(), reason, foundHash };
-			await this.save(file);
+			await this.save(envelope);
 			return { changed: true, record };
 		});
 	}
@@ -212,11 +324,11 @@ export class ArmingStore {
 		holdDispatch: boolean,
 	): Promise<void> {
 		return serialized(this.path, async () => {
-			const file = await this.load();
-			const record = file[defId];
+			const envelope = await this.open();
+			const record = envelope.triggers[defId];
 			if (!record) return;
 			record.failing = { at: Date.now(), detail, holdDispatch };
-			await this.save(file);
+			await this.save(envelope);
 		});
 	}
 
@@ -224,11 +336,11 @@ export class ArmingStore {
 	 *  one is not sticky. */
 	async clearFailing(defId: string): Promise<void> {
 		return serialized(this.path, async () => {
-			const file = await this.load();
-			const record = file[defId];
+			const envelope = await this.open();
+			const record = envelope.triggers[defId];
 			if (!record?.failing) return;
 			record.failing = undefined;
-			await this.save(file);
+			await this.save(envelope);
 		});
 	}
 }

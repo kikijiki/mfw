@@ -11,10 +11,10 @@ import {
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { openProjectDb, type ProjectDbHandle } from "@mfw/db/client";
-import { TEMPORARY_FLEET_WRITABLE } from "../src/containment/agent-profile.ts";
 import { runOneShotAgent } from "../src/containment/oneshot-agent.ts";
 import { socketRoot } from "../src/containment/socket-root.ts";
 import { type CageConfig, cagedSteps } from "./support/caged-launch.ts";
+import { seedFleetLogin } from "./support/fleet-login.ts";
 import { liveGate } from "./support/live-gate.ts";
 
 /**
@@ -73,9 +73,7 @@ describe.skipIf(skip !== null)("the reviewer's egress", () => {
 		const bin = join(home, ".local/bin");
 		mkdirSync(bin, { recursive: true });
 		mfwHome = join(base, "m");
-		for (const rel of TEMPORARY_FLEET_WRITABLE.claude) {
-			mkdirSync(join(mfwHome, "agents/claude", rel), { recursive: true });
-		}
+		seedFleetLogin(mfwHome);
 		const clone = join(mfwHome, "workspaces/ro-fixture");
 		tree = join(clone, "tree");
 		mkdirSync(tree, { recursive: true });

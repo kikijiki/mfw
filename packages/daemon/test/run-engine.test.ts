@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { appendFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openProjectDb } from "@mfw/db/client";
@@ -36,6 +36,7 @@ import { RunRegistry } from "../src/run-registry.ts";
 import { TaskOwnershipHeldError } from "../src/tasks/index.ts";
 import { makeTasks } from "./fixtures/board.ts";
 import { useCheckClones } from "./support/check-clones.ts";
+import { seedFleetLogin } from "./support/fleet-login.ts";
 import { noSpendingLimit } from "./support/no-spending-limit.ts";
 import { OWNER } from "./support/owner.ts";
 import { onRunTree } from "./support/scripted-driver.ts";
@@ -127,7 +128,7 @@ async function fixture(
 	const driverPath = join(root, "fake-driver.ts");
 	await writeFile(driverPath, onRunTree(FAKE_DRIVER, `${root}-workspaces`));
 	const mfwHome = `${root}-home`;
-	await mkdir(join(mfwHome, "agents", "claude"), { recursive: true });
+	seedFleetLogin(mfwHome, "claude", "codex");
 	adapters.driverOverride = driverPath;
 	adapters.buildArgv = () => ["true"];
 
@@ -1239,6 +1240,34 @@ describe("RunEngine v2", () => {
 		).toBe(false);
 		f.handle.close();
 		await rm(f.root, { recursive: true, force: true });
+	}, 20_000);
+
+	// The parent's folder comes from the database file.
+	test("a parent row that names no run workspace has no report deleted there", async () => {
+		const f = await fixture();
+		const { taskId, runId } = await settledParent(f, "moved");
+		const elsewhere = await mkdtemp(join(tmpdir(), "mfw-not-a-clone-"));
+		const theirs = join(elsewhere, "MFW_REPORT.json");
+		await writeFile(theirs, "the owner's\n");
+		await f.handle.client.execute({
+			sql: "UPDATE runs SET workspace_path = ? WHERE id = ?",
+			args: [elsewhere, runId],
+		});
+		await f.engine
+			.startGroupRun({
+				runId: ulid(),
+				taskId,
+				groupId: ulid(),
+				groupKind: "single",
+				role: "implement",
+				actionId: "act-4",
+				workspace: { mode: "continue", runId },
+			})
+			.catch(() => {});
+		expect(existsSync(theirs)).toBe(true);
+		f.handle.close();
+		await rm(f.root, { recursive: true, force: true });
+		await rm(elsewhere, { recursive: true, force: true });
 	}, 20_000);
 
 	test("a continue: spawn for a task a human has since moved out of ready starts nothing", async () => {

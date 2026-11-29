@@ -15,7 +15,7 @@ import {
 import {
 	armProxyHardExit,
 	ownsRunEgressEndpoints,
-	RunEgressConfigSchema,
+	parseRunEgressConfig,
 	recordProxyProcess,
 	removeRunEgressEndpoints,
 } from "./egress-run.ts";
@@ -51,8 +51,9 @@ export async function runEgressProxyProcess(
 	configPath: string,
 	network: ProxyNetworkSeam = {},
 ): Promise<void> {
-	const config = RunEgressConfigSchema.parse(
-		JSON.parse(readFileSync(configPath, "utf8")),
+	const config = parseRunEgressConfig(
+		configPath,
+		readFileSync(configPath, "utf8"),
 	);
 	// A relaunch of the run adds to its earlier counters.
 	const counters = new EgressCounters(

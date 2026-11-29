@@ -44,6 +44,7 @@ const service = () =>
 		log: { warn: () => {}, info: () => {} },
 		mfwHome: home,
 		project: "a",
+		ref: "a",
 		stored: {
 			agents: {
 				"claude-cli": { window: "day", limitUsd: 50 },
@@ -57,7 +58,7 @@ const service = () =>
 		registry: { list: async () => [] },
 		stopRun: async () => {},
 		holdRun: async () => {},
-		ledgers: () => [handle],
+		ledgers: () => [{ handle, ref: "a" }],
 		now: () => NOW,
 		minIntervalMs: 0,
 	} as never);

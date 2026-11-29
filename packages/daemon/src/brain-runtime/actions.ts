@@ -24,6 +24,8 @@ import { spendTotals } from "@mfw/db/spend";
 import { and, asc, desc, eq, ne, sql } from "drizzle-orm";
 import { z } from "zod";
 import { type Actor, requireOwner } from "../auth/actor.ts";
+import { checksOf, missing } from "../checks-baseline.ts";
+import { acceptedChecks } from "../checks-on-main.ts";
 import {
 	guardWithRecords,
 	latestEventSeq,
@@ -32,7 +34,9 @@ import {
 import { ENV_ALLOW_TOOL } from "../containment/dev-env-card.ts";
 import { recordHumanAction } from "../human-actions.ts";
 import { finishHumanOverride, recordHumanOverride } from "../human-override.ts";
+import { type CommandRun, heldRuns, runKey } from "../landing-checks.ts";
 import { PLAIN } from "../lead/plain-errors.ts";
+import { approvedCommands, rememberCommands } from "../lead-commands.ts";
 import { TaskUnmergedError } from "../lifecycle.ts";
 import type { Logger } from "../log.ts";
 import {
@@ -70,14 +74,11 @@ import {
 	type RightsDecision,
 	type RightsFacts,
 	type RightsTable,
+	unknownCommands,
 	verificationCommands,
 } from "./decision-rights.ts";
 import type { BrainActionExecutor, TaskHold } from "./executor.ts";
-import {
-	knownNonOwnerTask,
-	sessionProvenance,
-	taskProvenance,
-} from "./provenance.ts";
+import { knownNonOwnerTask, sessionProvenance } from "./provenance.ts";
 import type { BrainReadService, BrainWorld } from "./reads.ts";
 import {
 	markRefusal,
@@ -574,6 +575,35 @@ function breakerRejection(s: ActBreakerState): Verdict {
 	);
 }
 
+/**
+ * Whether all an `update_task` does to a task's checks is add to them, each
+ * addition a command the owner said the lead may use.
+ */
+function addsOnlyApproved(
+	card: TaskWithRefs | undefined,
+	tool: ActTool,
+	args: Record<string, unknown>,
+	approved: ReadonlySet<string>,
+): boolean {
+	if (tool !== "update_task" || !card || approved.size === 0) return false;
+	const resolved = resolveUpdate(
+		card,
+		(args.patch ?? {}) as Record<string, unknown>,
+	);
+	const next = resolved.ok ? resolved.edit.verification : undefined;
+	if (next === undefined) return false;
+	const before = checksOf(card.verification);
+	const added = missing(checksOf(next), before);
+	return (
+		missing(before, checksOf(next)).length === 0 &&
+		added.length > 0 &&
+		added.every(
+			(c) =>
+				"run" in c && approved.has(runKey({ run: c.run, exit: c.expect_exit })),
+		)
+	);
+}
+
 /** What the model is told about a held call. */
 function heldResult(
 	actionId: string,
@@ -694,9 +724,14 @@ export class BrainActionService {
 				: inline
 					? "applied"
 					: "accepted";
-		// A held action mints its ids when the owner approves it.
+		// A held action mints its ids when the owner approves it. The commands
+		// nobody knows are kept with it: the card shows them, and a yes is to them.
 		const effects = hold
-			? { rights, ...(await this.approvedContent(tool, args, rights)) }
+			? {
+					rights,
+					commands: evaluated.commands ?? [],
+					...(await this.approvedContent(tool, args, rights)),
+				}
 			: verdict.ok && !inline
 				? await this.effectsFor(tool as ActTool, args)
 				: null;
@@ -917,6 +952,15 @@ export class BrainActionService {
 		args: Record<string, unknown>,
 		turnRunId: string | null,
 	): Promise<RightsDecision> {
+		return (await this.judge(tool, args, turnRunId)).rights;
+	}
+
+	/** The right for a call, and the commands in it that nobody knows. */
+	private async judge(
+		tool: ActTool,
+		args: Record<string, unknown>,
+		turnRunId: string | null,
+	): Promise<{ rights: RightsDecision; commands: CommandRun[] }> {
 		const sessionId = turnRunId
 			? await this.deps.executor.sessionOf(turnRunId)
 			: (
@@ -928,11 +972,15 @@ export class BrainActionService {
 		const provenance = sessionId
 			? await sessionProvenance(this.deps.handle, sessionId)
 			: [];
-		return decide(
-			classifyAction(tool, args, await this.rightsFacts(tool, args)),
-			provenance,
-			this.deps.rights ?? DEFAULT_RIGHTS,
-		);
+		const facts = await this.rightsFacts(tool, args);
+		return {
+			rights: decide(
+				classifyAction(tool, args, facts),
+				provenance,
+				this.deps.rights ?? DEFAULT_RIGHTS,
+			),
+			commands: unknownCommands(tool, args, facts),
+		};
 	}
 
 	private async rightsFacts(
@@ -941,8 +989,9 @@ export class BrainActionService {
 	): Promise<RightsFacts> {
 		const all = await this.deps.tasks.list();
 		const nonOwner = new Set(all.filter(knownNonOwnerTask).map((t) => t.id));
-		const trusted = all.filter(
-			(t) => taskProvenance(t) === "owner_board" || t.id === args.id,
+		const accepted = await acceptedChecks(
+			this.deps.handle.db,
+			all.map((t) => t.id),
 		);
 		let changedFiles: string[] | null = [];
 		if (tool === "select_winner") {
@@ -952,6 +1001,13 @@ export class BrainActionService {
 					? await this.deps.world.changedFiles(run).catch(() => null)
 					: null;
 		}
+		const approved = await approvedCommands(this.deps.handle.db);
+		const adds = addsOnlyApproved(
+			all.find((t) => t.id === args.id),
+			tool,
+			args,
+			approved,
+		);
 		const toLand =
 			typeof args.id === "string" && (await this.hasRunToLand(args.id));
 		const archived =
@@ -963,9 +1019,16 @@ export class BrainActionService {
 			dropsAccepted: (id) => drops && id === archived,
 			ownerAuthored: (id) => !nonOwner.has(id),
 			hasRunToLand: (id) => toLand && id === args.id,
-			knownCommands: new Set(
-				trusted.flatMap((t) => verificationCommands(t.verification)),
-			),
+			approvedCommands: approved,
+			addsOnlyApproved: (id) => adds && id === args.id,
+			// What the owner accepted, by the host's own record, and what the
+			// edited task already runs. A card's `source:` line teaches none.
+			knownCommands: new Set([
+				...verificationCommands({ checks: accepted }),
+				...all
+					.filter((t) => t.id === args.id)
+					.flatMap((t) => verificationCommands(t.verification)),
+			]),
 			changedFiles,
 		};
 	}
@@ -1037,6 +1100,41 @@ export class BrainActionService {
 	}
 
 	/**
+	 * A call held before its commands were kept with it gets them now, by the
+	 * rule that holds a call today: its card then shows what the owner's yes is
+	 * to, and the yes is remembered like any other. Called at boot.
+	 */
+	async listHeldCommands(): Promise<void> {
+		for (const row of await this.heldActions()) {
+			const effects = (row.effects ?? {}) as Record<string, unknown>;
+			const kept = effects.commands;
+			if (Array.isArray(kept) && heldRuns(effects).length === kept.length)
+				continue;
+			try {
+				const { commands } = await this.judge(
+					row.tool as ActTool,
+					row.args,
+					row.turnRunId,
+				);
+				await this.deps.handle.withTx((tx) =>
+					tx
+						.update(brainActions)
+						.set({ effects: { ...effects, commands } })
+						.where(
+							and(eq(brainActions.id, row.id), eq(brainActions.status, "held")),
+						),
+				);
+			} catch (err) {
+				// Its card shows no command, and a yes then remembers none.
+				this.deps.log.warn(
+					{ err, actionId: row.id },
+					"could not list what a held call would run",
+				);
+			}
+		}
+	}
+
+	/**
 	 * The owner's answer on a decision card. Exactly once: the `held` to
 	 * `accepted` transition is a compare-and-set, so a double click or a retry
 	 * finds the action resolved and starts nothing. An approved action passes
@@ -1052,6 +1150,50 @@ export class BrainActionService {
 		reason?: string;
 	}): Promise<HeldResolution> {
 		requireOwner(input.by);
+		const answered = await this.answerInTurn(input);
+		if (input.approve && !answered.alreadyResolved)
+			await this.releaseCovered(input.by);
+		return answered;
+	}
+
+	/**
+	 * One yes releases every call that waited for it: each held call whose
+	 * unknown commands are all approved now is judged again by the same rule,
+	 * and one that no longer needs the owner is answered by that yes. One held
+	 * for another reason stays.
+	 */
+	private async releaseCovered(by: Actor): Promise<void> {
+		const approved = await approvedCommands(this.deps.handle.db);
+		for (const row of await this.heldActions()) {
+			const asked = heldRuns(row.effects);
+			if (asked.length === 0 || !asked.every((c) => approved.has(runKey(c))))
+				continue;
+			try {
+				const rights = await this.rightsFor(
+					row.tool as ActTool,
+					row.args,
+					row.turnRunId,
+				);
+				if (rights.right === "ask_first") continue;
+				await this.answerInTurn({
+					by,
+					actionId: row.id,
+					approve: true,
+					reason: "you approved the same commands on another card",
+				});
+			} catch (err) {
+				// It stays on its card for the owner to answer.
+				this.deps.log.warn({ err, actionId: row.id }, "held call not released");
+			}
+		}
+	}
+
+	private async answerInTurn(input: {
+		by: Actor;
+		actionId: string;
+		approve: boolean;
+		reason?: string;
+	}): Promise<HeldResolution> {
 		// One answer at a time for a card: an approval saves what it approves BEFORE the card moves, so two answers side by side could save one and move the card by the other. The one that waits finds the card answered.
 		const before = this.answering.get(input.actionId) ?? Promise.resolve();
 		const mine = before
@@ -1292,6 +1434,9 @@ export class BrainActionService {
 					cur.id,
 				);
 			}
+			// With the move, so the owner's yes is never taken and then forgotten.
+			if (approved)
+				await rememberCommands(tx, heldRuns(cur.effects), "card", nowMs);
 			const resolution = { by: "owner", approved, reason, at: nowMs };
 			const effects = {
 				...(cur.effects ?? {}),
@@ -1582,8 +1727,9 @@ export class BrainActionService {
 	): Promise<{
 		verdict: Verdict;
 		args: Record<string, unknown>;
-		/** Set on a valid call of a live turn. */
+		/** Set on a valid call of a live turn, with the unknown commands in it. */
 		rights?: RightsDecision;
+		commands?: CommandRun[];
 	}> {
 		const breaker = await this.breaker.status();
 		if (breaker.open) {
@@ -1631,7 +1777,7 @@ export class BrainActionService {
 			args,
 			verdict,
 			...(verdict.ok && turnRunId
-				? { rights: await this.rightsFor(tool, args, turnRunId) }
+				? await this.judge(tool, args, turnRunId)
 				: {}),
 		};
 	}

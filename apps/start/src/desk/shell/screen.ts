@@ -15,6 +15,7 @@
  * set, and only while scaffolds are enabled; otherwise it is an unknown path.
  */
 
+import { deskNameKey } from "@mfw/daemon/lead/desk-name";
 import { href, type NodeSearch, parseNodeSearch } from "~/routes";
 import { type ParsedNodeRef, parseNodeRef } from "../../lib/nodeRef";
 import { scaffoldEnabled } from "./scaffold-flag";
@@ -121,6 +122,8 @@ export interface Place {
 	screen: Screen;
 	/** True at `/_scaffold/...`: the screen shows the old page, temporarily. */
 	scaffold: boolean;
+	/** How the address spells the desk's name, when that is not `project`. Whether it may mean that desk depends on the desks there are (`deskForAddress`). */
+	spelled?: string;
 }
 
 export type SearchInput = Record<string, unknown> | string | null | undefined;
@@ -253,6 +256,7 @@ export function placeOf(pathname: string, search?: SearchInput): Place {
 		project,
 		screen,
 		scaffold,
+		...(project !== null && parts[1] !== project ? { spelled: parts[1] } : {}),
 	});
 
 	const [head, second, ...rest] = parts;
@@ -270,7 +274,8 @@ export function placeOf(pathname: string, search?: SearchInput): Place {
 	}
 	if (head !== "p" || second === undefined) return NOT_FOUND;
 
-	const project = second;
+	// However the address spaces the name, it is that desk: the server and the browser must read it alike.
+	const project = deskNameKey(second);
 	const [section, arg, ...more] = rest;
 	const on = (screen: Screen) => at(screen, project);
 	if (section === undefined) return on(planOf(s));

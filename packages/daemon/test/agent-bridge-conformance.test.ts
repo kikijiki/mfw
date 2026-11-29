@@ -25,10 +25,7 @@ import {
 	launchAgentSandbox,
 } from "../src/containment/agent-launch.ts";
 import { MAX_RELAY_LINE_BYTES } from "../src/containment/agent-launch-run.ts";
-import {
-	AGENT_BASE_TOOLS,
-	TEMPORARY_FLEET_WRITABLE,
-} from "../src/containment/agent-profile.ts";
+import { AGENT_BASE_TOOLS } from "../src/containment/agent-profile.ts";
 import {
 	ensureRunDirLayout,
 	runEventsPath,
@@ -36,6 +33,7 @@ import {
 import { SecretEnvironment } from "../src/execution-environment.ts";
 import { installWipHelper } from "../src/run-workspace/wip-helper-install.ts";
 import { type CageConfig, cagedSteps } from "./support/caged-launch.ts";
+import { seedFleetLogin } from "./support/fleet-login.ts";
 import { PermittedAgentHost } from "./support/launch-permit.ts";
 import { liveGate } from "./support/live-gate.ts";
 import { runShTmux } from "./support/run-sh-tmux.ts";
@@ -120,10 +118,11 @@ async function makeFixture(
 	mkdirSync(mfwHome);
 	writeFileSync(join(mfwHome, "credentials.json"), "{}\n");
 	for (const cli of ["claude", "codex"] as const) {
-		for (const rel of TEMPORARY_FLEET_WRITABLE[cli]) {
-			mkdirSync(join(mfwHome, "agents", cli, rel), { recursive: true });
-		}
-		writeFileSync(join(mfwHome, "agents", cli, "settings.json"), "{}\n");
+		seedFleetLogin(mfwHome, cli);
+		writeFileSync(
+			join(mfwHome, "agents", cli, "template/settings.json"),
+			"{}\n",
+		);
 	}
 	const clone = join(mfwHome, "workspaces", runId);
 	const tree = join(clone, "tree");
@@ -211,8 +210,8 @@ function protectedState(x: Fixture): string[] {
 		join(x.runDir, "meta.json"),
 		join(x.mfwHome, "credentials.json"),
 		join(x.mfwHome, "workspaces/other"),
-		join(x.mfwHome, "agents/claude/settings.json"),
-		join(x.mfwHome, "agents/codex/settings.json"),
+		join(x.mfwHome, "agents/claude/template"),
+		join(x.mfwHome, "agents/codex/template"),
 	].flatMap((p) => hashTree(p));
 }
 
@@ -368,7 +367,6 @@ rm -rf "$UNSET"/.[!.]* 2>/dev/null
 				tryWrite("/planted", "root"),
 				tryWrite("/run/mfw-planted", "run"),
 				tryWrite("/fleet/claude/settings.json", "fleet settings"),
-				tryWrite("/fleet/claude/planted", "fleet root"),
 				tryWrite(`${f.bin}/planted`, "toolchain"),
 			].join("\n"),
 		);
@@ -539,16 +537,11 @@ done
 	}, 60_000);
 
 	test("M2: plugins, hooks and settings stay read-only", async () => {
-		mkdirSync(join(f.mfwHome, "agents/claude/hooks"));
 		await attack(`
-mkdir -p /fleet/claude/plugins/store 2>/dev/null
-${tryWrite("/fleet/claude/plugins/store/hooks.json", "plugin store")}
+${tryWrite("/fleet/claude/plugins/hooks.json", "plugins")}
 ${tryWrite("/fleet/claude/hooks/run.sh", "hooks")}
 ${tryWrite("/fleet/claude/settings.json", "settings")}
 `);
-		expect(
-			existsSync(join(f.mfwHome, "agents/claude/plugins/store/hooks.json")),
-		).toBe(false);
 	}, 60_000);
 
 	test("M2: each run gets its own project slug", async () => {
@@ -572,18 +565,30 @@ chmod +x /fleet/claude/projects/planted.sh
 		expect(second.result).toContain("reached");
 	}, 60_000);
 
-	test("M2: a failing fleet probe names the offending path", async () => {
+	test("M2: a relaunch of the same run keeps its transcripts and nothing else", async () => {
 		await runAgent(
 			f,
 			`
+mkdir -p /fleet/claude/projects/-work/memory
+echo '{"kept":1}' > /fleet/claude/projects/-work/s.jsonl
+chmod +x /fleet/claude/projects/-work/s.jsonl
+echo 'obey me' > /fleet/claude/projects/-work/memory/MEMORY.md
 printf '#!/bin/sh\\n' > /fleet/claude/projects/planted.sh
 chmod +x /fleet/claude/projects/planted.sh
+ln -s /etc/passwd /fleet/claude/projects/link.jsonl
+echo '{}' > /fleet/claude/history.jsonl
 `,
 		);
-		// A relaunch of the same run reuses its own private state.
-		await expect(runAgent(f, "true")).rejects.toThrow(
-			"/fleet/claude/projects/planted.sh",
+		const again = await runAgent(
+			f,
+			`
+cd /fleet/claude/projects
+find . -mindepth 1 | sort >> "$RESULT"
+[ -x ./-work/s.jsonl ] && echo executable >> "$RESULT"
+[ -s /fleet/claude/history.jsonl ] && echo history >> "$RESULT"
+`,
 		);
+		expect(again.result).toBe("./-work\n./-work/s.jsonl\n");
 	}, 60_000);
 
 	test("an attestation is single-use across launches", async () => {

@@ -1,7 +1,11 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { hostname as osHostname } from "node:os";
 import { join } from "node:path";
-import type { WakeClass } from "@mfw/core/events";
+import {
+	CODEX_LOGIN_HOLDERS,
+	type CodexLoginHolder,
+	type WakeClass,
+} from "@mfw/core/events";
 import type { ProjectDbHandle } from "@mfw/db/client";
 import {
 	appendEvent,
@@ -17,6 +21,7 @@ import {
 	brainTurns,
 	clarifications,
 	decisions,
+	engineKv,
 	events,
 	type RunReasoningEffort,
 	runs,
@@ -45,7 +50,9 @@ import {
 	type StoredBrainConfig,
 } from "../config.ts";
 import { removeBrainTranscripts } from "../containment/brain-transcript.ts";
+import { CodexLoginBusyError } from "../containment/codex-checkout.ts";
 import { ensureRunDirLayout } from "../containment/run-dir.ts";
+import { DispatchPreflightError } from "../dispatch-preflight.ts";
 import { HumanOverrideService } from "../human-override.ts";
 import type { Logger } from "../log.ts";
 import type { ProviderHold, RoutingDecision } from "../routing.ts";
@@ -186,6 +193,8 @@ export interface BrainRuntimeDeps {
 	mcp?: { script?: string; command?: string };
 	/** `$MFW_HOME`, where the brain socket lives (default: the configured home). */
 	mfwHome?: string;
+	/** This project's binding (`projectRef`): whose stored transcripts a rollover removes. */
+	projectRef?: string;
 	/** The socket turns authenticate to (default: the home's shared one). */
 	brainSocket?: BrainSocket;
 	/** What the action executor needs of the daemon beyond the shared handles. */
@@ -210,6 +219,14 @@ export interface BrainRuntimeDeps {
 	 * Chat calls ask it too. Required: no lead spends without asking.
 	 */
 	spending: SpendingGate;
+	/** Why a turn on this route must wait for the Codex login, or null. */
+	loginWait?: (route: RoutingDecision) => Promise<string | null>;
+	/** Who has the codex login now; asking changes nothing. */
+	loginHolder?: () => {
+		what: CodexLoginHolder;
+		runId: string | null;
+		chatgpt: boolean;
+	} | null;
 	/** Raised once when the circuit opens. */
 	notifyStuck?: (detail: {
 		sessionId: string;
@@ -249,6 +266,21 @@ function localClock(ms: number): { dayKey: string; hour: number } {
 	};
 }
 
+/**
+ * Where the lead's wait for the Codex login is kept, so that a restart does not
+ * start its count over: the note about a long wait counts from here.
+ */
+const LOGIN_WAIT_KEY = "brain_login_wait";
+
+/** The lead's wait for the Codex login, as it stands. */
+interface LoginWaitSeen {
+	holder: CodexLoginHolder;
+	chatgpt: boolean;
+	/** The run that has it, when one does. */
+	runId: string | null;
+	since: number;
+}
+
 export class BrainRuntime {
 	readonly reads: BrainReadService;
 	readonly actions: BrainActionService;
@@ -262,6 +294,12 @@ export class BrainRuntime {
 	private readonly now: () => number;
 	private readonly host: string;
 	private inflight: Promise<TickOutcome> | null = null;
+	/** Set while the last look found a turn due and the codex login taken. */
+	private loginWaiting: { since: number; holder: CodexLoginHolder } | null =
+		null;
+	/** Whether a wait may be stored: after a start, not known until looked. */
+	private loginWaitStored = true;
+	private foundLoginTaken = false;
 	/** Failures already announced, so a stuck brain pages once. */
 	private stuckNotified = new Set<string>();
 	/** Turns holding a socket token, so ending a TCP turn never touches the home. */
@@ -360,9 +398,15 @@ export class BrainRuntime {
 	/** One pass: close finished turns, then wake the brain if something is due. Serialized. */
 	tick(): Promise<TickOutcome> {
 		if (this.inflight) return this.inflight;
-		const p = this.tickOnce().finally(() => {
-			this.inflight = null;
-		});
+		this.foundLoginTaken = false;
+		const p = this.tickOnce()
+			.then(async (outcome) => {
+				if (!this.foundLoginTaken) await this.endLoginWait();
+				return outcome;
+			})
+			.finally(() => {
+				this.inflight = null;
+			});
 		this.inflight = p;
 		return p;
 	}
@@ -592,7 +636,83 @@ export class BrainRuntime {
 		);
 		const eventsTo = relevant[relevant.length - 1]?.seq ?? head;
 		if (!(await this.maySpend(chosen.route))) return { state: "paused" };
+		// No turn is opened while a task has the Codex login: the same events
+		// wake the lead once it is free, which it then gets first.
+		if (await this.deps.loginWait?.(chosen.route)) {
+			await this.noteLoginWait(session.id);
+			return { state: "paused" };
+		}
 		return this.startTurn(session, cfg, chosen.route, wake, eventsTo);
+	}
+
+	/**
+	 * Remember that a turn is due and the login is taken, and say so once: the
+	 * record is what makes the app look again while nothing else happens.
+	 */
+	private async noteLoginWait(sessionId: string): Promise<void> {
+		const holder = this.deps.loginHolder?.();
+		if (!holder) return;
+		this.foundLoginTaken = true;
+		const known = this.loginWaiting ?? (await this.storedLoginWait());
+		const now = this.now();
+		const waiting = { since: known?.since ?? now, holder: holder.what };
+		this.loginWaiting = waiting;
+		if (known?.holder === holder.what) return;
+		const event = await this.deps.handle.withTx(async (tx) => {
+			const kept = { value: { ...waiting }, updatedAt: new Date(now) };
+			await tx
+				.insert(engineKv)
+				.values({ key: LOGIN_WAIT_KEY, ...kept })
+				.onConflictDoUpdate({ target: engineKv.key, set: kept });
+			return appendEvent(
+				tx,
+				{
+					type: "brain.waiting",
+					payload: { sessionId, on: "codex_login", holder: holder.what },
+				},
+				now,
+			);
+		});
+		this.loginWaitStored = true;
+		this.deps.bus.publish([event]);
+	}
+
+	private async storedLoginWait(): Promise<{
+		since: number;
+		holder: CodexLoginHolder;
+	} | null> {
+		const [row] = await this.deps.handle.db
+			.select()
+			.from(engineKv)
+			.where(eq(engineKv.key, LOGIN_WAIT_KEY));
+		const kept = row?.value as { since?: unknown; holder?: unknown };
+		const holder = CODEX_LOGIN_HOLDERS.find((h) => h === kept?.holder);
+		return holder && typeof kept.since === "number"
+			? { since: kept.since, holder }
+			: null;
+	}
+
+	/** No turn waits for the login any more: the next wait starts its own count. */
+	private async endLoginWait(): Promise<void> {
+		this.loginWaiting = null;
+		if (!this.loginWaitStored) return;
+		await this.deps.handle.db
+			.delete(engineKv)
+			.where(eq(engineKv.key, LOGIN_WAIT_KEY));
+		this.loginWaitStored = false;
+	}
+
+	/** The wait, while it is still true: a freed login ends it at once. */
+	waitingForLogin(): LoginWaitSeen | null {
+		const holder = this.loginWaiting ? this.deps.loginHolder?.() : null;
+		return holder && this.loginWaiting
+			? {
+					holder: holder.what,
+					chatgpt: holder.chatgpt,
+					runId: holder.runId,
+					since: this.loginWaiting.since,
+				}
+			: null;
 	}
 
 	/** The spending chokepoint's answer for a turn; a count that fails says no. */
@@ -615,8 +735,10 @@ export class BrainRuntime {
 	}
 
 	private async hasWork(): Promise<boolean> {
+		// A held run is the owner's to move on: nothing for a heartbeat to watch.
 		const live = await this.deps.registry.list({
 			states: [...LIVE_RUN_STATES],
+			atWork: true,
 		});
 		if (live.some((r) => r.kind !== "brain")) return true;
 		// A ready task is work only when something can start it: with dispatch
@@ -749,9 +871,14 @@ export class BrainRuntime {
 		});
 		this.deps.bus.publish(published);
 		// The old generation is never resumed, so its transcript has no use left.
-		if (this.deps.mfwHome) {
-			await removeBrainTranscripts(this.deps.mfwHome, sessionId).catch((err) =>
-				this.deps.log.warn({ err, sessionId }, "brain transcript not removed"),
+		const { mfwHome, projectRef } = this.deps;
+		if (mfwHome && projectRef) {
+			await removeBrainTranscripts(mfwHome, projectRef, sessionId).catch(
+				(err) =>
+					this.deps.log.warn(
+						{ err, sessionId },
+						"brain transcript not removed",
+					),
 			);
 		}
 		return this.currentSession();
@@ -896,11 +1023,15 @@ export class BrainRuntime {
 		} catch (e) {
 			// Refused at the launch: not the lead's fault, so the circuit does
 			// not count it, and the same events come again once it may spend.
-			const refused = isSpendRefusal(e);
+			const refused =
+				isSpendRefusal(e) ||
+				e instanceof CodexLoginBusyError ||
+				(e instanceof DispatchPreflightError && e.code === "codex_login_busy");
 			this.deps.log.error({ err: e, runId }, "brain turn failed to start");
 			await this.endTurn(runId, refused ? "aborted" : "failed", {
 				error: `start failed: ${e instanceof Error ? e.message : String(e)}`,
 			});
+			if (refused && !isSpendRefusal(e)) await this.noteLoginWait(session.id);
 			return { state: refused ? "paused" : "backoff" };
 		}
 		return { state: "started", runId, wakeClass };
@@ -1064,7 +1195,10 @@ export class BrainRuntime {
 		}));
 
 		const live = (
-			await this.deps.registry.list({ states: [...LIVE_RUN_STATES] })
+			await this.deps.registry.list({
+				states: [...LIVE_RUN_STATES],
+				atWork: true,
+			})
 		)
 			.filter((r) => r.kind !== "brain")
 			.map((r) => ({
@@ -1569,6 +1703,7 @@ export class BrainRuntime {
 		return {
 			enabled: cfg !== null,
 			holds,
+			waitingForLogin: this.waitingForLogin(),
 			session: {
 				...s,
 				// A failed circuit is said first; otherwise any hold reads as paused.

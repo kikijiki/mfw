@@ -17,10 +17,7 @@ import {
 	type AgentLaunchRequest,
 	launchAgentSandbox,
 } from "../src/containment/agent-launch.ts";
-import {
-	AGENT_BASE_TOOLS,
-	TEMPORARY_FLEET_WRITABLE,
-} from "../src/containment/agent-profile.ts";
+import { AGENT_BASE_TOOLS } from "../src/containment/agent-profile.ts";
 import {
 	createConnectionGate,
 	type EgressLogEntry,
@@ -33,6 +30,7 @@ import {
 } from "../src/containment/egress-run.ts";
 import { ensureRunDirLayout } from "../src/containment/run-dir.ts";
 import { type CageConfig, cagedSteps } from "./support/caged-launch.ts";
+import { seedFleetLogin } from "./support/fleet-login.ts";
 import { liveGate } from "./support/live-gate.ts";
 import { clientHello } from "./support/tls-hello.ts";
 
@@ -379,11 +377,7 @@ describe.skipIf(skip !== null)("egress through the real launch path", () => {
 		mkdirSync(bin, { recursive: true });
 		mfwHome = join(base, "mfw");
 		mkdirSync(mfwHome, { mode: 0o700 });
-		for (const cli of ["claude", "codex"] as const) {
-			for (const rel of TEMPORARY_FLEET_WRITABLE[cli]) {
-				mkdirSync(join(mfwHome, "agents", cli, rel), { recursive: true });
-			}
-		}
+		seedFleetLogin(mfwHome, "claude", "codex");
 		project = join(base, "project");
 		mkdirSync(project);
 		stateDir = join(project, ".mfw");

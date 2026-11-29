@@ -61,10 +61,10 @@ import {
 	moreHistory,
 	moreRuns,
 	RUNS_PAGE,
-	runStateWord,
+	runLine,
 	runToOpen,
 	stepResult,
-	touchesTask,
+	taskScreenReads,
 } from "./taskView";
 
 /** The spec's renderer is loaded only when the owner opens the spec. */
@@ -139,15 +139,26 @@ export function TaskScreen({ project, id, navigate }: TaskScreenProps) {
 		placeholderData: keepPreviousData,
 	});
 
-	// Read again when the host says something about this card or a run; a burst is one read.
+	// Read again when the host says something about this card or a run, and the map of the cards near it when it says something that moves a map; a burst is one read.
 	const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
 	const { onEnvelope } = live;
 	useEffect(() => {
+		let due = { card: false, near: false };
 		const off = onEnvelope(({ project: p, event }) => {
-			if (p !== project || !touchesTask(event, id) || timer.current) return;
+			if (p !== project) return;
+			const reads = taskScreenReads(event, id);
+			due = { card: due.card || reads.card, near: due.near || reads.near };
+			if (timer.current || !(due.card || due.near)) return;
 			timer.current = setTimeout(() => {
 				timer.current = null;
-				void queryClient.invalidateQueries(trpc.lead.task.pathFilter());
+				const { card, near } = due;
+				due = { card: false, near: false };
+				if (card)
+					void queryClient.invalidateQueries(trpc.lead.task.pathFilter());
+				if (near)
+					void queryClient.invalidateQueries(
+						trpc.lead.plan.queryFilter(nearInput(project, id)),
+					);
 			}, 300);
 		});
 		return () => {
@@ -729,7 +740,7 @@ function Runs({
 								) : null}
 							</span>
 							<span className="dk-trun__meta">
-								{runStateWord(r.state)} · <RelativeTime value={r.startedAt} />
+								{runLine(r)} · <RelativeTime value={r.startedAt} />
 								{r.costUsd != null && r.costUsd > 0 ? (
 									<>
 										{" · "}

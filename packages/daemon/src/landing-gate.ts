@@ -69,6 +69,39 @@ export class LandingGate {
 		});
 	}
 
+	/**
+	 * `change` for several tasks as one section: refused before anything while
+	 * one of them is landing, and no landing of any of them starts until it ends.
+	 * All are taken at once, when every one is free: it never waits for one
+	 * while holding another, so it cannot deadlock with a section that holds one
+	 * of them and asks for a second, in whatever order. `ids` is read again
+	 * after each wait: the set may have grown meanwhile.
+	 */
+	async changeAll<T>(
+		ids: () => readonly string[],
+		fn: (ids: readonly string[]) => Promise<T>,
+	): Promise<T> {
+		for (;;) {
+			const all = ids();
+			const wanted = [...new Set(all)].filter((id) => !this.holds(id));
+			for (const id of wanted) this.assertNotLanding(id);
+			const busy = wanted.flatMap((id) => this.tails.get(id) ?? []);
+			if (busy.length > 0) {
+				await Promise.all(busy);
+				continue;
+			}
+			// Nothing is awaited from the look to the last one taken: each is
+			// reserved before the first section runs.
+			return wanted.reduce<() => Promise<T>>(
+				(inner, id) => {
+					const taken = this.reserve(id);
+					return () => taken(inner);
+				},
+				() => fn(all),
+			)();
+		}
+	}
+
 	async land<T>(taskId: string, fn: () => Promise<T>): Promise<T> {
 		return this.serial(taskId, async () => {
 			const outer = this.landing.has(taskId);
@@ -87,7 +120,15 @@ export class LandingGate {
 		return this.holds(taskId) ? fn() : this.exclusive(taskId, fn);
 	}
 
-	private async exclusive<T>(taskId: string, fn: () => Promise<T>): Promise<T> {
+	private exclusive<T>(taskId: string, fn: () => Promise<T>): Promise<T> {
+		return this.reserve(taskId)(fn);
+	}
+
+	/**
+	 * Take the next place in a task's queue, at once. The function it returns
+	 * runs a section when that place comes up, and must be called.
+	 */
+	private reserve(taskId: string): <T>(fn: () => Promise<T>) => Promise<T> {
 		const before = this.tails.get(taskId) ?? Promise.resolve();
 		let release!: () => void;
 		const mine = new Promise<void>((resolve) => {
@@ -95,14 +136,16 @@ export class LandingGate {
 		});
 		const tail = before.then(() => mine);
 		this.tails.set(taskId, tail);
-		await before;
-		const hold: Hold = { taskId, live: true };
-		try {
-			return await this.held.run([...(this.held.getStore() ?? []), hold], fn);
-		} finally {
-			hold.live = false;
-			release();
-			if (this.tails.get(taskId) === tail) this.tails.delete(taskId);
-		}
+		return async (fn) => {
+			await before;
+			const hold: Hold = { taskId, live: true };
+			try {
+				return await this.held.run([...(this.held.getStore() ?? []), hold], fn);
+			} finally {
+				hold.live = false;
+				release();
+				if (this.tails.get(taskId) === tail) this.tails.delete(taskId);
+			}
+		};
 	}
 }

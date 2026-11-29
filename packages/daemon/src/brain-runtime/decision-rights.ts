@@ -1,4 +1,5 @@
 import { builtinHarnessRegistry } from "@mfw/plugin-api/harness-registry";
+import { type CommandRun, runKey } from "../landing-checks.ts";
 import type { ActTool } from "./actions.ts";
 
 /**
@@ -110,7 +111,7 @@ export const DEFAULT_RIGHTS: RightsTable = {
 	checks_after_run: tells,
 	// Putting away an open task that has checks the owner accepted: the one way
 	// to be rid of them without them, so it is theirs to say. A split or a
-	// merge is not this: the new tasks carry every check.
+	// merge of that task is not this: the tasks made from it carry its checks.
 	checks_dropped: asks,
 };
 
@@ -118,8 +119,15 @@ export const DEFAULT_RIGHTS: RightsTable = {
 export interface RightsFacts {
 	/** False only for a task known to be written by the brain or an agent. */
 	ownerAuthored(taskId: string): boolean;
-	/** `run` commands already trusted: on owner tasks, or on the edited task. */
+	/** `run` commands already known: in a check the owner accepted, by the
+	 *  host's own record, or on the edited task. */
 	knownCommands: ReadonlySet<string>;
+	/** What the owner said the lead may use again, each as a `runKey`: the
+	 *  command byte for byte with its expected exit code (`lead-commands.ts`). */
+	approvedCommands: ReadonlySet<string>;
+	/** `update_task`: whether all the patch does to the checks is add some,
+	 *  each a command the owner said the lead may use. */
+	addsOnlyApproved(taskId: string): boolean;
 	/**
 	 * Whether the task has a run whose work could still land: one that is live,
 	 * or one that was verified and has not merged.
@@ -324,8 +332,66 @@ function patchedChecks(patch: Record<string, unknown>): unknown[] | null {
 	];
 }
 
-function hasNewCommand(v: unknown, facts: RightsFacts): boolean {
-	return verificationCommands(v).some((c) => !facts.knownCommands.has(c));
+/** The commands of a plan exactly as written, each with the exit code it
+ *  expects: 0 when it names none, as the schema reads it. */
+function writtenRuns(v: unknown): CommandRun[] {
+	const checks = (v as { checks?: unknown } | null | undefined)?.checks;
+	if (!Array.isArray(checks)) return [];
+	return checks.flatMap((c) => {
+		const { run, expect_exit } = (c ?? {}) as {
+			run?: unknown;
+			expect_exit?: unknown;
+		};
+		return typeof run === "string"
+			? [{ run, exit: typeof expect_exit === "number" ? expect_exit : 0 }]
+			: [];
+	});
+}
+
+function unknownIn(v: unknown, facts: RightsFacts): CommandRun[] {
+	return writtenRuns(v).filter(
+		(c) =>
+			!facts.approvedCommands.has(runKey(c)) &&
+			!facts.knownCommands.has(c.run.trim()),
+	);
+}
+
+const hasNewCommand = (v: unknown, facts: RightsFacts): boolean =>
+	unknownIn(v, facts).length > 0;
+
+/**
+ * The commands a call would put on a task that are not known: what the owner is
+ * shown when the call is held, and what their yes lets the lead use again.
+ */
+export function unknownCommands(
+	tool: ActTool,
+	args: Record<string, unknown>,
+	facts: RightsFacts,
+): CommandRun[] {
+	const plans = (): unknown[] => {
+		switch (tool) {
+			case "create_tasks":
+				return (args.tasks as { verification?: unknown }[]).map(
+					(t) => t.verification,
+				);
+			case "update_task": {
+				const checks = patchedChecks(
+					(args.patch ?? {}) as Record<string, unknown>,
+				);
+				return checks === null ? [] : [{ checks }];
+			}
+			case "split_task":
+				return (args.into as { verification?: unknown }[]).map(
+					(t) => t.verification,
+				);
+			case "merge_tasks":
+				return [(args.into as { verification?: unknown }).verification];
+			default:
+				return [];
+		}
+	};
+	const runs = plans().flatMap((plan) => unknownIn(plan, facts));
+	return [...new Map(runs.map((c) => [runKey(c), c])).values()];
 }
 
 function newTaskClasses(
@@ -383,7 +449,10 @@ export function classifyAction(
 			const checks = patchedChecks(patch);
 			if (
 				checks !== null &&
-				(owner(args.id) || hasNewCommand({ checks }, facts))
+				// Adding commands the owner approved to their own task is the reuse
+				// they said yes to; anything else done to its checks is theirs.
+				((owner(args.id) && !facts.addsOnlyApproved(String(args.id))) ||
+					hasNewCommand({ checks }, facts))
 			) {
 				out.push("verification_change");
 			}

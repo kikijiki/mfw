@@ -380,6 +380,7 @@ describe("only what actorOf made is the owner", () => {
 				name: "ci",
 				scopes: ["runs:act", "board:write"],
 				project: null,
+				projectRef: null,
 			}),
 			actorOf({
 				kind: "brain",
@@ -402,6 +403,7 @@ describe("only what actorOf made is the owner", () => {
 			name: "ci",
 			scopes: [],
 			project: null,
+			projectRef: null,
 		});
 		expect(() => {
 			(token as { kind: string }).kind = "owner";

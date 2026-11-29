@@ -54,6 +54,11 @@ import type { SubagentFold } from "./agents/activity.ts";
 import { isBrainTurnRun } from "./brain-runtime/turn-run.ts";
 import { runEventsPath } from "./containment/run-dir.ts";
 import { readRegularFile } from "./containment/safe-file.ts";
+import {
+	assertSafeName,
+	isOwnRunPath,
+	type RepositoryPlaces,
+} from "./ownership.ts";
 import { type RunChecks, runChecksKey } from "./run-checks.ts";
 import {
 	type RunProvenanceView,
@@ -69,7 +74,13 @@ import type { ResultImportEvent } from "./run-workspace/clone-impl.ts";
  * fans out on the bus after commit.
  */
 
-export type RunRow = typeof runs.$inferSelect;
+export type RunRow = typeof runs.$inferSelect & {
+	/**
+	 * The row recorded a folder that is not this repository's (`ownership.ts`).
+	 * The path is left out of what is read, so nothing here can use it.
+	 */
+	foreignFolder?: true;
+};
 export type RunGroupRow = typeof runGroups.$inferSelect;
 export type StepRow = typeof runSteps.$inferSelect;
 export type TargetJournalRow = typeof runTargetJournal.$inferSelect;
@@ -121,6 +132,17 @@ export const CLAIM_HOLDING_RUN_STATES: readonly RunState[] = [
 	"finalizing",
 	"merging",
 ];
+
+/**
+ * A run whose remote machine mfw could not reach, ended without anyone having
+ * seen the machine go (`RunEngine.endUnconfirmed`). It is not finalized, and
+ * keeps its claim and what it holds, until the owner says the machine is gone.
+ */
+export const endedUnconfirmed = (run: {
+	targetLifecycleState: string;
+	targetAbsenceConfirmedAt: Date | null;
+}): boolean =>
+	run.targetLifecycleState === "unconfirmed" && !run.targetAbsenceConfirmedAt;
 
 export interface NewRunSpec {
 	/** Caller-minted ULID (guarded child spawns journal it pre-effect); minted here when absent. */
@@ -205,6 +227,11 @@ export interface RunListFilter {
 	states?: RunState[];
 	kinds?: RunKind[];
 	taskId?: string;
+	/**
+	 * Only runs that may be said to be at work: none mfw holds for the owner
+	 * (`judgeHeld`). Every screen's count and sentence about agents asks this.
+	 */
+	atWork?: true;
 }
 
 /**
@@ -256,6 +283,8 @@ export interface RunRegistryDeps {
 	handle: ProjectDbHandle;
 	bus: EventBus;
 	runsDir: string;
+	/** What this repository may act on. The server always gives it. */
+	places?: RepositoryPlaces;
 }
 
 /** The L1 facts a transition carries, tagged, in the transition's own tx. */
@@ -315,8 +344,10 @@ export class RunRegistry {
 	private readonly handle: ProjectDbHandle;
 	private readonly bus: EventBus;
 	private readonly runsDir: string;
+	private readonly places: RepositoryPlaces | null;
 
 	constructor(deps: RunRegistryDeps) {
+		this.places = deps.places ?? null;
 		this.handle = deps.handle;
 		this.bus = deps.bus;
 		this.runsDir = deps.runsDir;
@@ -330,6 +361,34 @@ export class RunRegistry {
 		const res = await this.handle.withTx((tx) => fn(tx, pending));
 		this.bus.publish(pending);
 		return res;
+	}
+
+	/** A stored path of a run, or null when it is not this repository's. */
+	ownRunPath(path: string | null): string | null {
+		if (path === null || !this.places) return path;
+		return isOwnRunPath(path, this.places) ? path : null;
+	}
+
+	/** Every row leaves the registry through here. */
+	private bounded(stored: RunRow): RunRow {
+		const row = normalizeRunRow(stored);
+		const workspacePath = this.ownRunPath(row.workspacePath);
+		// A remote machine's own path is on that machine, not on this one.
+		const targetExecutionPath =
+			row.executionTarget === "local"
+				? this.ownRunPath(row.targetExecutionPath)
+				: row.targetExecutionPath;
+		if (
+			workspacePath === row.workspacePath &&
+			targetExecutionPath === row.targetExecutionPath
+		)
+			return row;
+		return {
+			...row,
+			workspacePath,
+			targetExecutionPath,
+			foreignFolder: true,
+		};
 	}
 
 	// ---------- lifecycle ----------
@@ -469,7 +528,7 @@ export class RunRegistry {
 					now,
 				),
 			);
-			return normalizeRunRow(row);
+			return this.bounded(row);
 		});
 	}
 
@@ -573,7 +632,7 @@ export class RunRegistry {
 			.select()
 			.from(runs)
 			.where(eq(runs.id, runId));
-		return row ? normalizeRunRow(row) : null;
+		return row ? this.bounded(row) : null;
 	}
 
 	async list(filter: RunListFilter = {}): Promise<RunRow[]> {
@@ -587,7 +646,30 @@ export class RunRegistry {
 			.from(runs)
 			.where(conds.length ? and(...conds) : undefined)
 			.orderBy(asc(runs.startedAt), asc(runs.id));
-		return rows.map(normalizeRunRow);
+		const found = rows.map((r) => this.bounded(r));
+		if (!filter.atWork) return found;
+		const waits = await Promise.all(found.map((row) => this.waits(row)));
+		return found.filter((_, i) => !waits[i]);
+	}
+
+	private held: ((run: RunRow) => Promise<boolean>) | null = null;
+
+	/** Who says a run is held for the owner: boot, once the engine is built. */
+	judgeHeld(held: (run: RunRow) => Promise<boolean>): void {
+		this.held = held;
+	}
+
+	/** Whether mfw holds this run for the owner. Only a run that is not over can be held. One it cannot judge it does not: a count never hides an agent. */
+	async waits(run: RunRow): Promise<boolean> {
+		if (!CLAIM_HOLDING_RUN_STATES.includes(run.state)) return false;
+		return (await this.held?.(run).catch(() => false)) ?? false;
+	}
+
+	/** The runs mfw holds for the owner now: in no live view or count, each still taking its place. */
+	async heldRuns(): Promise<RunRow[]> {
+		const open = await this.list({ states: [...CLAIM_HOLDING_RUN_STATES] });
+		const waits = await Promise.all(open.map((row) => this.waits(row)));
+		return open.filter((_, i) => waits[i]);
 	}
 
 	// ---- attempt groups (0017) ----
@@ -637,7 +719,7 @@ export class RunRegistry {
 				),
 			)
 			.orderBy(asc(runs.startedAt), asc(runs.id));
-		return rows.map(normalizeRunRow);
+		return rows.map((r) => this.bounded(r));
 	}
 
 	async setGroup(
@@ -723,7 +805,7 @@ export class RunRegistry {
 					},
 				}),
 			);
-			return normalizeRunRow(row);
+			return this.bounded(row);
 		});
 	}
 
@@ -820,6 +902,19 @@ export class RunRegistry {
 				throw new Error(`step insert returned no row: ${runId}/${step}`);
 			return { row, resumed: null };
 		});
+	}
+
+	/**
+	 * Say that a step not yet begun waits, and for what. `beginStep` takes the
+	 * row over like any other unfinished one; a `done` row is left alone.
+	 */
+	async waitStep(runId: string, step: string, result: unknown): Promise<void> {
+		const row = await this.beginStep(runId, step);
+		if (row.resumed === "done") return;
+		await this.handle.db
+			.update(runSteps)
+			.set({ status: "waiting", result })
+			.where(and(eq(runSteps.runId, runId), eq(runSteps.step, step)));
 	}
 
 	/** Persist replay intent without claiming the side effect completed. */
@@ -1302,7 +1397,7 @@ export class RunRegistry {
 	// ---------- run dir access ----------
 
 	runDir(runId: string): string {
-		return join(this.runsDir, runId);
+		return join(this.runsDir, assertSafeName("run id", runId));
 	}
 
 	/** Byte-offset read for UI polling: never loads more than the delta.

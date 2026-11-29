@@ -99,16 +99,19 @@ export function socketBase(options: SocketRootOptions = {}): string {
 	);
 }
 
+/** The name of a home's directory under any socket base. */
+export const socketHomeName = (mfwHome: string): string =>
+	createHash("sha256")
+		.update(resolve(mfwHome))
+		.digest("hex")
+		.slice(0, HOME_DIR_CHARS);
+
 /** The per-home socket directory. A pure computation: nothing is created. */
 export function socketRoot(
 	mfwHome: string,
 	options: SocketRootOptions = {},
 ): string {
-	const id = createHash("sha256")
-		.update(resolve(mfwHome))
-		.digest("hex")
-		.slice(0, HOME_DIR_CHARS);
-	return join(socketBase(options), id);
+	return join(socketBase(options), socketHomeName(mfwHome));
 }
 
 /** Refuse a socket path `bind(2)` would reject, with the fix. */

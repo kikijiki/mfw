@@ -179,7 +179,10 @@ const OWNER = { kind: "owner", id: "o1", sessionId: "s1" } as const;
 
 const acceptProject = async () => {
 	const shown = await f.svc.mergeQueue.projectChecks();
-	await f.ok("settings.acceptProjectChecks", { hash: shown.hash });
+	await f.ok("settings.acceptProjectChecks", {
+		hash: shown.hash,
+		approveCommands: null,
+	});
 	await drainAll();
 };
 
@@ -696,6 +699,7 @@ describe("the project's checks: asked once, for every task, by their own action"
 		f = await lifecycleFixture({ projectNeverAccepted: true });
 		const reply = await f.api("settings.acceptProjectChecks", {
 			hash: "0".repeat(64),
+			approveCommands: null,
 		});
 		expect(reply.status).toBe(409);
 		expect(await f.svc.mergeQueue.projectBaseline()).toBeNull();

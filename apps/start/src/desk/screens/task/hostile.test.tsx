@@ -137,6 +137,7 @@ function world(a: string, b: string, c: string): DeskTask {
 		finishedAt: null,
 		costUsd: 1,
 		live: i === 0,
+		waits: i % 2 ? null : ("brain" as const),
 	});
 	return deskTask({
 		task: {

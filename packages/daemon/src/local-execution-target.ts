@@ -23,6 +23,8 @@ import {
 export interface LocalExecutionHost {
 	launch(spec: LaunchSpec): Promise<void>;
 	isAlive(runId: string): Promise<boolean>;
+	ownsSession?(runDir: string, runId: string): Promise<boolean>;
+	sessionElsewhere?(runDir: string, runId: string): Promise<boolean>;
 	readExit(runDir: string): Promise<RunExit>;
 	appendControl(
 		runDir: string,
@@ -191,9 +193,17 @@ export class LocalExecutionTarget implements ExecutionTarget {
 				observedShape: LOCAL_OBSERVED_SHAPE,
 			};
 		}
-		return (await this.deps.host.isAlive(ref.owner.runId))
+		return (await this.aliveHere(ref))
 			? { state: "running", observedShape: LOCAL_OBSERVED_SHAPE }
 			: { state: "absent", observedShape: LOCAL_OBSERVED_SHAPE };
+	}
+
+	/** Alive, and started from this run's own folder (`AgentHost.ownsSession`). */
+	private async aliveHere(ref: ExecutionTargetRef): Promise<boolean> {
+		if (!(await this.deps.host.isAlive(ref.owner.runId))) return false;
+		return (
+			(await this.deps.host.ownsSession?.(ref.runDir, ref.owner.runId)) ?? true
+		);
 	}
 
 	async control(
@@ -233,11 +243,11 @@ export class LocalExecutionTarget implements ExecutionTarget {
 	}
 
 	async dispose(ref: ExecutionTargetRef): Promise<DisposeExecutionResult> {
-		if (await this.deps.host.isAlive(ref.owner.runId)) {
+		if (await this.aliveHere(ref)) {
 			await this.deps.host.kill(ref.runDir, ref.owner.runId, "dispose");
 		}
 		return {
-			absenceConfirmed: !(await this.deps.host.isAlive(ref.owner.runId)),
+			absenceConfirmed: !(await this.aliveHere(ref)),
 			observedShape: LOCAL_OBSERVED_SHAPE,
 		};
 	}

@@ -58,18 +58,21 @@ async function start(chat?: InferenceClient) {
 }
 
 async function card(u: BrainUnit) {
-	const made = await u.tasks.create({
-		title: TITLE,
-		status: "ready",
-		body: BODY,
-		labels: [BIN],
-		owns: [PATH],
-		criteria: [{ text: ODD }],
-		verification: {
-			verifier: "deterministic",
-			checks: [{ run: CHECK, expect_exit: 0 }],
+	const made = await u.tasks.create(
+		{
+			title: TITLE,
+			status: "ready",
+			body: BODY,
+			labels: [BIN],
+			owns: [PATH],
+			criteria: [{ text: ODD }],
+			verification: {
+				verifier: "deterministic",
+				checks: [{ run: CHECK, expect_exit: 0 }],
+			},
 		},
-	});
+		{ by: "owner" },
+	);
 	const stored = await u.tasks.get(made.id);
 	if (!stored) throw new Error("no card");
 	// The board keeps what was written: the reads are compared with what it keeps.
@@ -218,11 +221,14 @@ describe("what the lead acts on is the card as it was written", () => {
 
 	test("a field over its cap is still cut, and says so", async () => {
 		const u = await start();
-		const t = await u.tasks.create({
-			title: "t".repeat(900),
-			status: "ready",
-			body: "b".repeat(30_000),
-		});
+		const t = await u.tasks.create(
+			{
+				title: "t".repeat(900),
+				status: "ready",
+				body: "b".repeat(30_000),
+			},
+			{ by: "owner" },
+		);
 		const one = (await u.runtime.reads.read("task", { id: t.id })) as {
 			title: string;
 			body: string;
@@ -273,10 +279,13 @@ describe("the chat model alone reads the card with markers taken out", () => {
 
 	test("hidden characters are gone from its read before the cap counts", async () => {
 		const u = await start();
-		const t = await u.tasks.create({
-			title: `${cp(0x200b).repeat(5_000)}visible words`,
-			status: "ready",
-		});
+		const t = await u.tasks.create(
+			{
+				title: `${cp(0x200b).repeat(5_000)}visible words`,
+				status: "ready",
+			},
+			{ by: "owner" },
+		);
 		const chat = (await u.runtime.reads.read(
 			"task",
 			{ id: t.id },

@@ -56,38 +56,44 @@ describe("deskNodeState", () => {
 	const table: [string, Partial<NodeStateInput>, DeskNodeState | null][] = [
 		[
 			"held item beats a live run",
-			{ held: true, runs: [{ activity: "working" }] },
+			{ held: true, runs: [{ activity: "working", state: "running" }] },
 			"held",
 		],
 		["held item on a done task", { held: true, status: "done" }, "held"],
 		[
 			"a run asking a question",
-			{ runs: [{ activity: "needs_answer" }] },
+			{ runs: [{ activity: "needs_answer", state: "running" }] },
 			"held",
 		],
 		[
 			"a run awaiting approval",
-			{ runs: [{ activity: "awaiting_approval" }] },
+			{ runs: [{ activity: "awaiting_approval", state: "running" }] },
 			"held",
 		],
 		[
 			"a working run",
-			{ status: "in_progress", runs: [{ activity: "working" }] },
+			{
+				status: "in_progress",
+				runs: [{ activity: "working", state: "running" }],
+			},
 			"live",
 		],
 		[
 			"a stalled run",
-			{ status: "in_progress", runs: [{ activity: "stalled" }] },
+			{
+				status: "in_progress",
+				runs: [{ activity: "stalled", state: "running" }],
+			},
 			"live",
 		],
 		[
 			"a run just starting (no activity yet)",
-			{ runs: [{ activity: null }] },
+			{ runs: [{ activity: null, state: "running" }] },
 			"live",
 		],
 		[
 			"a live run beats blocked",
-			{ status: "blocked", runs: [{ activity: "working" }] },
+			{ status: "blocked", runs: [{ activity: "working", state: "running" }] },
 			"live",
 		],
 		["blocked", { status: "blocked" }, "blocked"],
@@ -129,7 +135,7 @@ describe("deskNodeState", () => {
 		["archived is dropped", { status: "archived" }, null],
 		[
 			"archived even with a live run",
-			{ status: "archived", runs: [{ activity: "working" }] },
+			{ status: "archived", runs: [{ activity: "working", state: "running" }] },
 			null,
 		],
 	];

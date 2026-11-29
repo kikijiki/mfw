@@ -1,11 +1,11 @@
 import type { InboxItem } from "@mfw/daemon/inbox";
 import { isSetAside } from "@mfw/daemon/lead/note-order";
-import { quoteData } from "@mfw/daemon/lead/quote-data";
+import { quoteData, quoteName } from "@mfw/daemon/lead/quote-data";
 import { withoutLine } from "@mfw/daemon/outward";
 import { DeskLink } from "../shell/DeskLink";
+import { DESK_LIST_CHARS, deskLabel } from "../shell/deskLabel";
 import { linkTo } from "../shell/scaffold-links";
 import { Sheet } from "../ui/Sheet";
-import { deskName } from "./deskName";
 import type { NoteGroup } from "./pickNote";
 
 /** One line of what a note is about, from its card; a note without a card says what the host called it. */
@@ -25,7 +25,7 @@ function subjectOf(item: InboxItem): string | null {
 	if (!q) return null;
 	const line = q.text.split("\n")[0] ?? "";
 	const first = item.kind === "brain_notice" ? withoutLine(line) : line;
-	const source = q.by === "lead" ? "lead" : q.by;
+	const source = q.by === "record" ? "repo" : q.by;
 	return quoteData(first, 70, source) || null;
 }
 
@@ -124,7 +124,7 @@ export function NotesSheet({
 					className="dk-btn"
 					data-variant="link"
 					data-size="sm"
-					aria-label={`Open on ${deskName(item.project, names)}: ${lineOf(item)}`}
+					aria-label={`Open on “${quoteName(deskLabel(item.project, names, DESK_LIST_CHARS), DESK_LIST_CHARS)}”: ${lineOf(item)}`}
 				>
 					Open
 				</DeskLink>
@@ -157,7 +157,7 @@ export function NotesSheet({
 				.map((g) => {
 					const held = new Set(g.picked.heldBack.map((i) => i.id));
 					const reading = new Set(g.picked.reading.map((i) => i.id));
-					const name = deskName(g.project, names);
+					const name = deskLabel(g.project, names, DESK_LIST_CHARS);
 					return (
 						<section key={g.project} className="dk-nsheet__group">
 							<h3 className="dk-nsheet__desk">
@@ -185,7 +185,11 @@ export function NotesSheet({
 					) : null}
 					<ul className="dk-nsheet__list">
 						{aside.map((item) =>
-							row(item, ["set aside"], deskName(item.project, names)),
+							row(
+								item,
+								["set aside"],
+								deskLabel(item.project, names, DESK_LIST_CHARS),
+							),
 						)}
 					</ul>
 				</section>

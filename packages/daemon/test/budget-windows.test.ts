@@ -26,6 +26,15 @@ const budget = (over: Partial<BudgetWindowRef> = {}): BudgetWindowRef => ({
 	...over,
 });
 
+/** Each database as the ledger of a binding of its own. */
+const refs = new WeakMap<ProjectDbHandle, string>();
+let made = 0;
+const ledgerOf = (handle: ProjectDbHandle) => {
+	const ref = refs.get(handle) ?? `ledger${made++}`;
+	refs.set(handle, ref);
+	return { handle, ref };
+};
+
 describe("budget usage in core windows", () => {
 	let home: string;
 	let store: ResourceStore;
@@ -55,7 +64,7 @@ describe("budget usage in core windows", () => {
 		project: string,
 	) =>
 		(
-			await windows.measure(b, at, handles, project, {
+			await windows.measure(b, at, handles.map(ledgerOf), project, {
 				ceilingOf: () => b.limit / 2,
 				now: DAY + 2_000,
 			})
@@ -74,6 +83,25 @@ describe("budget usage in core windows", () => {
 		beta.close();
 		store.close();
 		await rm(home, { recursive: true, force: true });
+	});
+
+	test("two ledgers naming one run are added up: neither lowers the other", async () => {
+		const run = (handle: ProjectDbHandle, usd: number) =>
+			recordSpend(handle.db, {
+				kind: "resource",
+				accountKey: "runpod:main",
+				source: "runpod_billing",
+				runId: "R1",
+				usd,
+				ts: new Date(DAY + 1_000),
+			});
+		await run(alpha, 30);
+		expect(await used(budget(), bounds, [alpha], "alpha")).toBe(30);
+		// A second database naming that run, with a smaller figure.
+		await run(beta, 1);
+		expect(await used(budget(), bounds, [alpha, beta], "alpha")).toBe(31);
+		// What stays stored once only one of them is read again.
+		expect(await used(budget(), bounds, [], "alpha")).toBe(31);
 	});
 
 	test("a machine budget totals every project once, however often it runs", async () => {
@@ -173,10 +201,16 @@ describe("budget usage in core windows", () => {
 			usd: 1e18,
 			ts: new Date(DAY + 1_000),
 		});
-		const m = await windows.measure(budget(), bounds, [alpha], "alpha", {
-			ceilingOf: () => 50,
-			now: DAY + 2_000,
-		});
+		const m = await windows.measure(
+			budget(),
+			bounds,
+			[alpha].map(ledgerOf),
+			"alpha",
+			{
+				ceilingOf: () => 50,
+				now: DAY + 2_000,
+			},
+		);
 		expect(m.used).toBe(50);
 		expect(m.measured).toBe(0);
 		// Stored as the largest believable figure, and shown past the share.

@@ -13,6 +13,7 @@ import {
 	writeFile,
 } from "node:fs/promises";
 import { join } from "node:path";
+import { processStartTime } from "./containment/run-liveness.ts";
 import {
 	redactSecretValues,
 	SerializedChannelSink,
@@ -154,6 +155,13 @@ async function run(configPath: string): Promise<void> {
 	]) {
 		await writeFile(join(config.runDir, file), "", { flag: "a", mode: 0o600 });
 	}
+	// With when it started, which no later process with this pid shares: what a
+	// later `kill` signals only if both still name this one.
+	await writeFile(
+		join(config.runDir, "pid-start"),
+		`${processStartTime(process.pid)}\n`,
+		{ mode: 0o600 },
+	);
 	await writeFile(join(config.runDir, "pid"), `${process.pid}\n`, {
 		mode: 0o600,
 	});
@@ -210,6 +218,35 @@ async function observe(runDir: string): Promise<void> {
 	}
 }
 
+/**
+ * The process group the pid record names, which `kill` signals whole: only when
+ * it can be shown to be this run's own. A record read as 0 or 1 would signal
+ * the caller's own group, or everything. A group whose leader is gone keeps its
+ * number, so only a live process of another start is a reason to refuse.
+ */
+async function ownGroup(runDir: string): Promise<number> {
+	const read = (name: string) =>
+		readFile(join(runDir, name), "utf8").then(
+			(text) => text.trim(),
+			() => "",
+		);
+	const text = await read("pid");
+	const start = await read("pid-start");
+	const pid = /^[1-9][0-9]{0,9}$/.test(text) ? Number(text) : 0;
+	const live = pid > 1 ? processStartTime(pid) : null;
+	if (
+		pid <= 1 ||
+		pid === process.pid ||
+		!/^[0-9]+$/.test(start) ||
+		(live !== null && live !== start)
+	) {
+		throw new Error(
+			`${join(runDir, "pid")} is not this run's own process, so nothing was signalled`,
+		);
+	}
+	return pid;
+}
+
 async function control(runDir: string, encoded: string): Promise<void> {
 	const command = JSON.parse(
 		Buffer.from(encoded, "base64").toString("utf8"),
@@ -218,7 +255,8 @@ async function control(runDir: string, encoded: string): Promise<void> {
 		reason?: string;
 	};
 	if (command.type === "kill") {
-		const pid = Number((await readFile(join(runDir, "pid"), "utf8")).trim());
+		// Before the exit record: a kill that signals nothing is not recorded.
+		const pid = await ownGroup(runDir);
 		await writeExit(
 			join(runDir, "exit"),
 			`killed:${command.reason ?? "remote"}`,

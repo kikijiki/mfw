@@ -23,6 +23,7 @@ export interface CreateTaskActionDeps {
 			type: "implementation" | "spike" | "epic" | "maintenance";
 			source: "lifetime";
 			lifetimeDefId: string;
+			definitionKind: "trigger";
 			verification?: VerificationPlan | null;
 		}): Promise<{ id: string }>;
 	};
@@ -59,6 +60,7 @@ export function createCreateTaskAction(
 			type: action.type,
 			source: "lifetime",
 			lifetimeDefId: dispatch.def.id,
+			definitionKind: "trigger",
 			// Frontmatter is untyped YAML by construction, `lifetime.ts` casts the
 			// same way for the same reason.
 			verification: action.verification as VerificationPlan | null,

@@ -129,7 +129,8 @@ export function describeVerificationEnvironment(opts: VerifyOptions): string {
 	].join("; ");
 }
 
-function describe(check: VerificationCheck): string {
+/** What a result calls a check. */
+export function checkLabel(check: VerificationCheck): string {
 	if ("run" in check) return `run: ${check.run}`;
 	if ("files_exist" in check)
 		return `files_exist: ${check.files_exist.join(", ")}`;
@@ -230,7 +231,7 @@ export async function verify(
 	});
 
 	for (const check of dod.checks) {
-		const label = describe(check);
+		const label = checkLabel(check);
 
 		if ("run" in check) {
 			if (opts.signal?.aborted) {

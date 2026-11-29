@@ -44,7 +44,9 @@ The socket must be in a subdirectory of `$MFW_HOME`, because that is the tree
 sandboxes cannot see. Agents run as your user, so file modes alone would not keep
 them out. mfw creates the directory `0700` and the socket `0600`, refuses a
 symlink, a regular file, a wider directory or a socket another server is using,
-replaces a dead socket, and removes its own on exit. A request on the socket
+replaces a dead socket, and removes its own on exit. A server holds a lock
+beside its socket (`<socket>.lock`, with `flock`) for as long as it runs, so one
+that is alive but not answering keeps its socket too. A request on the socket
 without forwarded headers is refused. The loopback TCP port stays available for
 the local browser and CLI, and forwarded headers on it are ignored.
 

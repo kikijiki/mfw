@@ -3,6 +3,7 @@ import {
 	pulseTaskOf,
 	pulseTokensOf,
 } from "@mfw/daemon/lead/pulse-events";
+import { RUN_PHASE_EVENTS } from "@mfw/daemon/lead/run-phase";
 
 /**
  * Which live events the plan reacts to, and how. A table, so the rule "no
@@ -51,8 +52,8 @@ export const PLAN_EVENTS: ReadonlySet<string> = new Set([
 	"task.claimed",
 	"task.claim_released",
 	"task.quarantined",
-	"run.started",
-	"run.state_changed",
+	// A node says its run's phase, so each of these moves it.
+	...RUN_PHASE_EVENTS,
 	"run.activity_changed",
 	"run.group_changed",
 	"merge.completed",

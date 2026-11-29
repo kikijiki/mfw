@@ -274,6 +274,7 @@ describe("withdrawn work never lands", () => {
 				name: "ci",
 				scopes,
 				project: null,
+				projectRef: null,
 			});
 		// A move the token may not make is refused, and cancels nothing.
 		token(["board:write"]);
@@ -305,6 +306,7 @@ describe("withdrawn work never lands", () => {
 			name: "ci",
 			scopes: ["board:write", "runs:act"],
 			project: null,
+			projectRef: null,
 		});
 		for (const [path, input] of [
 			["tasks.reject", { id: run.taskId, reason: "no thank you at all" }],

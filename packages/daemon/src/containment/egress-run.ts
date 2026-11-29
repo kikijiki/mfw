@@ -29,7 +29,7 @@ import {
 	rmSync,
 	writeFileSync,
 } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { z } from "zod";
 import {
 	DEFAULT_UPLOAD_BUDGET,
@@ -39,6 +39,7 @@ import {
 import {
 	ensurePrivateDir,
 	ensureSocketRoot,
+	socketHomeName,
 	socketRoot,
 } from "./socket-root.ts";
 
@@ -49,7 +50,7 @@ const AllowEntrySchema = z.strictObject({
 	port: z.number().int().min(1).max(65535),
 });
 
-export const RunEgressConfigSchema = z.strictObject({
+const RunEgressConfigSchema = z.strictObject({
 	version: z.literal(1),
 	runId: z.string().regex(/^[A-Za-z0-9_.-]{1,128}$/),
 	socketPath: z.string().startsWith("/"),
@@ -63,6 +64,63 @@ export const RunEgressConfigSchema = z.strictObject({
 });
 
 export type RunEgressConfig = z.infer<typeof RunEgressConfigSchema>;
+
+/** The proxy writes over and deletes what its config names. */
+class EgressPathError extends Error {
+	constructor(what: string) {
+		super(
+			`the egress proxy's config names ${what} in a path that is not the shape mfw writes, so nothing there is written or deleted`,
+		);
+		this.name = "EgressPathError";
+	}
+}
+
+/**
+ * The two paths a proxy deletes, in the shape {@link runEgressPaths} gives them:
+ * `<home>/run/e/<run hash>.json` and `<base>/<home hash>/s/<run hash>/e.sock`.
+ * The base is the daemon's own choice from its environment, which the proxy
+ * does not have, so everything below it is checked instead.
+ */
+function assertEndpoints(
+	config: Pick<RunEgressConfig, "runId" | "socketPath" | "indexPath">,
+): void {
+	const id = shortId(config.runId);
+	const { indexPath, socketPath } = config;
+	const entries = dirname(indexPath);
+	const runs = dirname(entries);
+	if (
+		resolve(indexPath) !== indexPath ||
+		basename(indexPath) !== `${id}.json` ||
+		basename(entries) !== "e" ||
+		basename(runs) !== "run"
+	) {
+		throw new EgressPathError("its index");
+	}
+	const own = dirname(socketPath);
+	const sockets = dirname(own);
+	if (
+		resolve(socketPath) !== socketPath ||
+		basename(socketPath) !== EGRESS_SOCKET_NAME ||
+		basename(own) !== id ||
+		basename(sockets) !== "s" ||
+		basename(dirname(sockets)) !== socketHomeName(dirname(runs))
+	) {
+		throw new EgressPathError("its socket");
+	}
+}
+
+/** A proxy's config, as its process reads it from `configPath`. */
+export function parseRunEgressConfig(
+	configPath: string,
+	text: string,
+): RunEgressConfig {
+	const config = RunEgressConfigSchema.parse(JSON.parse(text));
+	assertEndpoints(config);
+	if (config.statsPath !== join(dirname(configPath), "stats.json")) {
+		throw new EgressPathError("its counters");
+	}
+	return config;
+}
 
 const IndexSchema = z.strictObject({
 	runId: z.string(),
@@ -222,6 +280,7 @@ export function armProxyHardExit(seconds: number): void {
 
 /** Called by the proxy once it listens, so recovery can identify it. */
 export function recordProxyProcess(config: RunEgressConfig): void {
+	assertEndpoints(config);
 	const startTicks = processStartTicks(process.pid);
 	if (!startTicks) return;
 	writePrivate(
@@ -256,6 +315,11 @@ export function ownsRunEgressEndpoints(config: RunEgressConfig): boolean {
 
 /** The proxy's own cleanup on a normal exit. */
 export function removeRunEgressEndpoints(config: RunEgressConfig): void {
+	try {
+		assertEndpoints(config);
+	} catch {
+		return;
+	}
 	if (!ownsRunEgressEndpoints(config)) return;
 	rmSync(dirname(config.socketPath), { recursive: true, force: true });
 	rmSync(config.indexPath, { force: true });
@@ -343,7 +407,13 @@ export async function sweepRunEgress(
 			report.kept++;
 			continue;
 		}
-		if (entry?.pid && entry.startTicks) {
+		// No proxy is the system's first process, or this one.
+		if (
+			entry?.pid &&
+			entry.pid > 1 &&
+			entry.pid !== process.pid &&
+			entry.startTicks
+		) {
 			if (processStartTicks(entry.pid) === entry.startTicks) {
 				try {
 					process.kill(entry.pid, "SIGKILL");

@@ -4,16 +4,6 @@
 	"defaultProviderId": "claude-cli",
 	"modelSnapshotChecked": "2026-08-10",
 	"credentialIds": ["anthropic", "google", "opencode"],
-	"fleetWritable": {
-		"claude": ["backups", "projects", "sessions"],
-		"codex": [
-			"cache",
-			"sessions",
-			"shell_snapshots",
-			"thread-writer-locks",
-			"tmp"
-		]
-	},
 	"brainTranscriptDir": {
 		"claude": "projects",
 		"codex": "sessions"

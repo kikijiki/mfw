@@ -4,9 +4,9 @@ import {
 	useEffect,
 	useRef,
 } from "react";
-import { beginResizing, endResizing } from "./resizing";
-import { LEAD_MIN, splitKey, splitLimits } from "./split";
-import { type SplitDrag, startSplitDrag } from "./splitDrag";
+import { LEAD_MIN, splitKey } from "./split";
+import type { SplitDrag } from "./splitDrag";
+import { pressDivider } from "./splitPress";
 import type { DeskLayout } from "./useDeskLayout";
 
 export const SPLITTER_LABEL = "Resize the conversation and the screen";
@@ -20,8 +20,10 @@ const widthWords = (px: number) => `Conversation ${px} pixels wide`;
  * value). It sits in the desk's grid and takes no room of its own.
  *
  * A drag renders nothing in React: each frame writes one CSS variable on the
- * desk's root and the divider's own value (`splitDrag.ts`). React hears of it
- * when the first change takes leaning in off, and once at the end.
+ * desk's grid and the divider's own value (`splitPress.ts`, `splitDrag.ts`).
+ * React hears of it when the first change takes leaning in off, and once at the
+ * end. The drag ends with the release, a cancel or a lost capture, and also
+ * when the window changes width, loses the focus or is hidden.
  *
  * Where the window has no room to move it, it is disabled: not drawn, not a
  * tab stop, and the layout is the stylesheet's own.
@@ -54,37 +56,25 @@ export function Splitter({
 			return;
 		const handle = e.currentTarget;
 		const root = handle.closest<HTMLElement>(".dk-desk");
+		const grid = root?.querySelector<HTMLElement>(".dk-desk__main");
 		const pane = document.getElementById(controls);
-		if (!root || !pane) return;
-		// No text selection and no native drag; the focus this would have given is given by hand.
-		e.preventDefault();
-		// Focused by the pointer, so the arrow keys follow on; the browser would still ring a focus given by code, so the stylesheet is told not to keep the bar up.
-		handle.dataset.pointer = "";
-		handle.focus({ preventScroll: true });
-		handle.setPointerCapture(e.pointerId);
-		root.dataset.resizing = "";
-		handle.dataset.dragging = "";
-		beginResizing();
-		const run = startSplitDrag({
-			startX: e.clientX,
+		if (!root || !grid || !pane) return;
+		const run = pressDivider({
+			pointer: e,
+			handle,
+			root,
+			grid,
 			// One read, before anything is written.
 			startWidth: Math.round(pane.getBoundingClientRect().width),
-			limits: () => splitLimits(window.innerWidth),
+			windowWidth: () => window.innerWidth,
 			requestFrame: (f) => requestAnimationFrame(f),
 			cancelFrame: (id) => cancelAnimationFrame(id),
-			onFirstChange: () => latest.current.startResize(),
-			apply: (px) => {
-				root.style.setProperty("--dk-lead-w", `${px}px`);
-				root.dataset.split = "set";
-				handle.setAttribute("aria-valuenow", String(px));
-				handle.setAttribute("aria-valuetext", widthWords(px));
-			},
-			onEnd: (px) => {
+			win: window,
+			doc: document,
+			split: () => latest.current,
+			valueText: widthWords,
+			done: () => {
 				drag.current = null;
-				delete root.dataset.resizing;
-				delete handle.dataset.dragging;
-				if (px !== null) latest.current.resizeTo(px);
-				endResizing();
 			},
 		});
 		drag.current = { run, pointer: e.pointerId };

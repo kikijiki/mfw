@@ -13,7 +13,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import net from "node:net";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { openProjectDb, type ProjectDbHandle } from "@mfw/db/client";
 import { authorizeAutonomousLaunch } from "../src/containment/attestation-gate.ts";
 import { latestAttestation } from "../src/containment/attestation-store.ts";
@@ -47,6 +47,7 @@ import {
 	type SandboxProfile,
 } from "../src/containment/profile.ts";
 import { discoverToolchain } from "../src/containment/toolchain.ts";
+import { fleetMounts } from "./support/fleet-mounts.ts";
 import { liveGate } from "./support/live-gate.ts";
 import { collectProbeWith } from "./support/probe-collect.test-only.ts";
 
@@ -151,7 +152,10 @@ function compileHost(over: Partial<CompileHost> = {}): CompileHost {
 		}),
 		home,
 		mfwHome: mfw,
-		allowedRoots: [join(mfw, "runs/r1")],
+		allowedRoots: [
+			join(mfw, "runs/r1"),
+			...[join(mfw, "agents")].filter((p) => existsSync(p)),
+		],
 		realpath: (p) => {
 			try {
 				return realpathSync(p);
@@ -740,19 +744,32 @@ describe.skipIf(skip !== null)("the probe in a real sandbox", () => {
 	}
 
 	test("exec_sweep compares writable fleet executables to the baseline", async () => {
-		const fleet = join(mfw, "runs/r1/fleet");
-		mkdirSync(join(fleet, "sessions"), { recursive: true });
+		const run = join(mfw, "runs/r1/fleet");
+		const template = join(mfw, "agents/claude/template");
+		const fleet = fleetMounts("claude", { launch: run, template }, false);
+		for (const m of [...fleet.readOnly, ...fleet.private]) {
+			for (const path of [m.source, join(fleet.root, m.rel)]) {
+				mkdirSync(dirname(path), { recursive: true });
+				if (m.kind === "dir") mkdirSync(path, { recursive: true });
+				else writeFileSync(path, "");
+			}
+		}
 		const profile = baseProfile({
 			filesystem: {
 				workspace: { source: work, access: "rw" },
-				fleetConfig: { cli: "claude", source: fleet, writable: ["sessions"] },
+				fleetConfig: fleet,
 				toolchain: { binaries: ["bun"] },
 			},
 		});
+		// An executable in the read-only config is the owner's own, never swept.
+		writeFileSync(join(template, "skills/script"), "#!/bin/sh\n", {
+			mode: 0o755,
+		});
 		const clean = await attest(undefined, profile);
 		expect(failed(clean.items)).not.toContain("exec_sweep");
+		expect(failed(clean.items)).not.toContain("fleet_readonly");
 
-		const tool = join(fleet, "sessions/tool");
+		const tool = join(run, "projects/tool");
 		writeFileSync(tool, "#!/bin/sh\necho one\n", { mode: 0o755 });
 		const planted = await attest(undefined, profile);
 		expect(measured(planted.items)).toBe(true);
@@ -761,7 +778,7 @@ describe.skipIf(skip !== null)("the probe in a real sandbox", () => {
 		const sha256 = createHash("sha256")
 			.update(readFileSync(tool))
 			.digest("hex");
-		const baseline = [{ path: "/fleet/claude/sessions/tool", sha256 }];
+		const baseline = [{ path: "/fleet/claude/projects/tool", sha256 }];
 		const known = await attest(undefined, profile, baseline);
 		expect(failed(known.items)).not.toContain("exec_sweep");
 
@@ -769,6 +786,53 @@ describe.skipIf(skip !== null)("the probe in a real sandbox", () => {
 		const changed = await attest(undefined, profile, baseline);
 		expect(failed(changed.items)).toContain("exec_sweep");
 	}, 90_000);
+
+	test.each([
+		["skills", 0o700],
+		["settings.json", 0o600],
+		// A writable mount where the write fails for another reason.
+		["settings.json", 0o400],
+	] as const)(
+		"fleet_readonly fails when %s (mode %i) is on a writable mount",
+		async (rel, mode) => {
+			const run = join(mfw, "runs/r1/fleet");
+			const template = join(mfw, "agents/claude/template");
+			const fleet = fleetMounts("claude", { launch: run, template }, false);
+			for (const m of [...fleet.readOnly, ...fleet.private]) {
+				for (const path of [m.source, join(fleet.root, m.rel)]) {
+					mkdirSync(dirname(path), { recursive: true });
+					if (m.kind === "dir") mkdirSync(path, { recursive: true });
+					else writeFileSync(path, "");
+				}
+			}
+			const entry = fleet.readOnly.find((m) => m.rel === rel);
+			chmodSync(entry?.source as string, mode);
+			const profile = baseProfile({
+				filesystem: {
+					workspace: { source: work, access: "rw" },
+					fleetConfig: fleet,
+					toolchain: { binaries: ["bun"] },
+				},
+			});
+			// The same sandbox, with this one entry bound writable.
+			const r = await probeWeakened(
+				(c) => {
+					const options = c.bwrapArgs.toString().split("\0");
+					const at = options.findIndex(
+						(o, i) =>
+							o === `/fleet/claude/${rel}` && options[i - 2] === "--ro-bind-fd",
+					);
+					expect(at).toBeGreaterThan(0);
+					options[at - 2] = "--bind-fd";
+					return { ...c, bwrapArgs: Buffer.from(options.join("\0")) };
+				},
+				{ profile },
+			);
+			expect(measured(r.items)).toBe(true);
+			expect(failed(r.items)).toContain("fleet_readonly");
+		},
+		45_000,
+	);
 
 	test("exec_sweep finds a planted git hook", async () => {
 		mkdirSync(join(work, ".git/hooks"), { recursive: true });

@@ -143,9 +143,9 @@ const more = (n: number) => (n > LIST ? [`and ${n - LIST} more.`] : []);
 type Body = Omit<AnswerDraft, "grounded">;
 
 async function running(s: FallbackSources): Promise<Body> {
-	const rows = (await s.registry.list({ states: [...LIVE] })).filter(
-		(r) => r.kind !== "brain",
-	);
+	const rows = (
+		await s.registry.list({ states: [...LIVE], atWork: true })
+	).filter((r) => r.kind !== "brain");
 	const shown = rows.slice(-LIST).reverse();
 	return {
 		text:

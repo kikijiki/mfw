@@ -12,11 +12,10 @@ import {
 	type HarnessManifest,
 	HarnessManifestSchema,
 	isEgressHost,
-	UNATTESTED_CONFIG_MARKER,
 } from "../harness.ts";
 import { buildAutonomyTable, findAutonomyFlags } from "../harness-autonomy.ts";
 import {
-	FLEET_WRITABLE_CEILING,
+	fleetLayoutViolations,
 	type HarnessDetectionSpec,
 	type HarnessOrigin,
 	harnessCeilingViolations,
@@ -274,19 +273,9 @@ export async function runHarnessConformance(
 		}
 	});
 
-	await check("fleet dirs are within the ceiling and marked", () => {
-		for (const dir of m.fleet.writable)
-			assert(FLEET_WRITABLE_CEILING.has(dir), `${dir} is over the ceiling`);
-		if (m.fleet.writable.length > 0)
-			assert(
-				m.fleet.attestation === UNATTESTED_CONFIG_MARKER,
-				`a temporary allowlist must carry ${UNATTESTED_CONFIG_MARKER}`,
-			);
-		if (m.fleet.transcriptDir)
-			assert(
-				m.fleet.writable.includes(m.fleet.transcriptDir),
-				"the transcript dir must be writable",
-			);
+	await check("the fleet layout is within its CLI's rule", () => {
+		const problems = fleetLayoutViolations(m.fleet);
+		assert(problems.length === 0, problems.join("; "));
 	});
 
 	return results;

@@ -118,6 +118,7 @@ describe("the grouped now row's faces", () => {
 			taskTitle: SPEECH,
 			label: `QZ0${i} Retry” the lead says`,
 			model: "",
+			state: "running",
 			activity: "working",
 			startedAt: NOW,
 			liveCostUsd: null,

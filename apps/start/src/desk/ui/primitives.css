@@ -883,7 +883,16 @@ textarea.dk-input {
 
 .dk-menu {
 	z-index: var(--z-peek);
+	/* a long list (twenty desks) scrolls inside the window */
+	max-height: var(
+		--radix-dropdown-menu-content-available-height,
+		calc(100dvh - 24px)
+	);
+	overflow-y: auto;
 	min-width: 230px;
+	/* a long label wraps; it never makes the menu as wide as itself */
+	max-width: min(90vw, 360px);
+	overflow-wrap: anywhere;
 	background: var(--paper);
 	color: var(--ink);
 	border: 1px solid var(--line);
@@ -918,6 +927,16 @@ textarea.dk-input {
 }
 .dk-menu__item[data-tone="danger"] {
 	color: var(--warm);
+}
+/* a picture before the words; the words take the room, so a key stays at the end */
+.dk-menu__icon {
+	display: inline-flex;
+	align-self: center;
+	margin-right: -6px;
+}
+.dk-menu__words {
+	flex: 1;
+	min-width: 0;
 }
 .dk-menu__hint {
 	display: block;

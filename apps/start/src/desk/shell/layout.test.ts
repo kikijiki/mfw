@@ -1,11 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import {
 	AUTO_LEAN_BELOW,
+	becamePhone,
 	type LeanChoice,
 	type LeanStorage,
 	parseLeanChoice,
 	readLeanChoice,
 	resolveLean,
+	sheetOnBecomingPhone,
 	sheetStartsOpen,
 	toggleLean,
 	writeLeanChoice,
@@ -142,5 +144,25 @@ describe("the phone's sheet", () => {
 		expect(sheetStartsOpen("board")).toBe(true);
 		expect(sheetStartsOpen("plan")).toBe(false);
 		expect(sheetStartsOpen("home")).toBe(false);
+	});
+
+	test("a window narrowed to a phone shows the open screen as the sheet, open: what was docked is not put away", () => {
+		for (const kind of SCREEN_KINDS)
+			expect(sheetOnBecomingPhone({ kind, typing: false })).toBe(
+				sheetStartsOpen(kind),
+			);
+		expect(sheetOnBecomingPhone({ kind: "task", typing: false })).toBe(true);
+	});
+
+	test("unless the owner is in the middle of typing to the lead: the sheet would cover what they are writing", () => {
+		expect(sheetOnBecomingPhone({ kind: "task", typing: true })).toBe(false);
+	});
+
+	test("only a crossing from desktop to phone counts, not the first read of the window", () => {
+		expect(becamePhone(null, true)).toBe(false);
+		expect(becamePhone(true, true)).toBe(false);
+		expect(becamePhone(true, false)).toBe(false);
+		expect(becamePhone(false, false)).toBe(false);
+		expect(becamePhone(false, true)).toBe(true);
 	});
 });

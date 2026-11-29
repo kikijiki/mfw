@@ -197,6 +197,8 @@ describe("lead.glance", () => {
 		expect(g.greeting).toBe("Morning.");
 		expect(g.counts).toEqual({
 			working: 2,
+			reviewsWaiting: 0,
+			unfinished: 0,
 			needsYou: 1,
 			heldBack: 0,
 			landedSince: 1,
@@ -688,6 +690,7 @@ describe("lead.glance access", () => {
 		name: "t",
 		scopes,
 		project,
+		projectRef: project === null ? null : `ref:${project}`,
 	});
 
 	test("it is owner-only in the manifest: no scope reaches it", () => {

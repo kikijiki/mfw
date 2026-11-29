@@ -28,6 +28,8 @@ interface Seed {
 	needs?: string[];
 	runs?: string[];
 	brains?: Record<string, string>;
+	/** The first paint: none of the strip's reads has been answered. */
+	unread?: boolean;
 }
 
 /** The desk, server-rendered the way the browser's first paint is, with the shared reads already in the cache. */
@@ -52,23 +54,31 @@ function render(place: Place, seed: Seed = {}, index = 0): string {
 	);
 	set(
 		trpc.brain.states.queryKey(),
-		names.map((project) => ({
-			project,
-			enabled: true,
-			state: seed.brains?.[project] ?? "idle",
-			failures: 0,
-			error: null,
-		})),
+		names.map((project) => {
+			const state = seed.brains?.[project] ?? "idle";
+			return {
+				project,
+				enabled: state !== "unset",
+				state: state === "unset" ? "off" : state,
+				failures: 0,
+				error: null,
+			};
+		}),
 	);
 	set(
 		trpc.runs.active.queryKey(),
-		(seed.runs ?? []).map((project, i) => ({ project, runId: `r${i}` })),
+		(seed.runs ?? []).map((project, i) => ({
+			project,
+			runId: `r${i}`,
+			state: "running",
+		})),
 	);
 	const needs = seed.needs ?? [];
 	set(trpc.inbox.list.queryKey(), {
 		items: needs.map((project) => ({ project })),
 		counts: { total: needs.length, critical: 0, attention: needs.length },
 	});
+	if (seed.unread) queryClient.clear();
 	const router = createRouter({
 		routeTree: createRootRoute(),
 		history: createMemoryHistory({ initialEntries: ["/"] }),
@@ -105,7 +115,15 @@ describe("the phone's strip announcing a turn", () => {
 			<PeekScreen
 				project="harbor"
 				tab={undefined}
-				view={{ tabs: [], needsTotal: 0, runsTotal: 2 } as never}
+				view={
+					{
+						tabs: [],
+						needsTotal: 0,
+						runsTotal: 2,
+						reviewsTotal: 0,
+						openTotal: 0,
+					} as never
+				}
 				onOpen={() => {}}
 			/>,
 		);
@@ -268,7 +286,9 @@ describe("DeskShell renders the whole desk", () => {
 
 	test("every page of the desk is a folder tab; the server draws them all, with no More", () => {
 		const html = render(at("/p/harbor/board", { q: "x" }));
-		const tablist = html.slice(html.indexOf('role="tablist"'));
+		const tablist = html.slice(
+			html.indexOf('role="tablist" aria-label="Pages of'),
+		);
 		const order = [
 			"Plan",
 			"Board",
@@ -287,11 +307,11 @@ describe("DeskShell renders the whole desk", () => {
 			expect(i).toBeGreaterThan(last);
 			last = i;
 		}
-		expect(html.match(/role="tab"/g)?.length).toBe(order.length);
-		// "More" is for tabs that physically do not fit: nothing is measured yet.
-		expect(html).not.toContain("dk-tabrow__more");
-		expect(html).not.toContain(">More<");
-		// The board is the selected folder.
+		// the desk strip above is a tab list of its own (Home and the two desks)
+		expect(tablist.match(/role="tab"/g)?.length).toBe(order.length);
+		// "More" is for tabs that physically do not fit: nothing is measured yet, so it is in the page and hidden.
+		expect(html).toContain('hidden="" class="dk-tabrow__more"');
+		expect(html).not.toMatch(/role="tab"[^>]*hidden/); // The board is the selected folder.
 		expect(html).toMatch(/aria-selected="true"[^>]*><span>Board<\/span>/);
 		expect(html).toContain('aria-label="Pages of harbor"');
 	});
@@ -476,13 +496,162 @@ describe("DeskShell renders the whole desk", () => {
 			expect(html).not.toContain(old);
 	});
 
-	test("more desks than fit fold into 'N more', still showing faces", () => {
-		const projects = Array.from({ length: 9 }, (_, i) => `desk${i}`);
-		const html = render(at("/p/desk0"), { projects, needs: ["desk8"] });
-		expect(html).toContain("dk-desktab--more");
-		expect(html).toMatch(/3(<!-- -->)? more/);
-		// The one that needs you is inline, not folded away.
-		expect(html).toContain("desk8");
+	test("a desk with a note rings on its tab, in Home's list and on the screen, whatever its lead is doing", () => {
+		for (const brain of ["idle", "paused", "unset", "off", "failed"]) {
+			for (const path of ["/", "/p/harbor"]) {
+				const html = render(at(path), {
+					needs: ["orders"],
+					brains: { orders: brain },
+				});
+				// every face of the desk with the note carries the ring, and the ring is drawn
+				const faces = [
+					...html.matchAll(
+						/<span aria-hidden="true" class="dk-miniface[^"]*" data-s="[a-z]+" data-size="[sml]"( data-ring="")?>.*?<\/svg>/g,
+					),
+				];
+				const ringed = faces.filter((f) => f[1] !== undefined);
+				// the strip's tab, and on Home the list's row too
+				expect(ringed).toHaveLength(path === "/" ? 2 : 1);
+				for (const f of ringed) expect(f[0]).toContain("dk-face__ring");
+				expect(html).toMatch(/Has a question for you|· 1 waiting/);
+			}
+			const own = render(at("/p/orders"), {
+				needs: ["orders"],
+				brains: { orders: brain },
+			});
+			const strip = own.slice(
+				own.indexOf('class="dk-screen__strip"'),
+				own.indexOf('class="dk-screen__tabs"'),
+			);
+			expect(strip).toContain('data-ring=""');
+		}
+		// and with no note no ring is claimed
+		const quiet = render(at("/p/harbor"), { brains: { orders: "paused" } });
+		expect(quiet).not.toContain("data-ring");
+	});
+
+	test("what is not read yet holds its room and is not drawn: New desk, the notes count, the quick replies", () => {
+		const first = render(at("/p/harbor"), { unread: true });
+		expect(first).toMatch(/<button [^>]*dk-desktab--add" data-wait=""/);
+		expect(first).toContain(
+			'<span class="dk-pile dk-pile--held" aria-hidden="true">',
+		);
+		expect(first).toContain(
+			'class="dk-quick dk-quick--held" aria-hidden="true"',
+		);
+		// read, with nothing waiting: no room is kept for a count there is none of
+		const read = render(at("/p/harbor"));
+		expect(read).not.toContain("dk-pile");
+		expect(read).not.toContain("data-wait");
+	});
+
+	test("every desk is in the strip, however many: More is only for what the browser finds out of view", () => {
+		const projects = Array.from({ length: 20 }, (_, i) => `desk${i}`);
+		const html = render(at("/p/desk0"), { projects, needs: ["desk18"] });
+		expect(html.match(/data-desk="/g)).toHaveLength(20);
+		expect(html).not.toContain("dk-desktab--more");
+		expect(html).toContain('aria-label="New desk"');
+	});
+
+	test("the strip is a tab list: one Tab stop on the desk you are at, Home outside the scrolling part, New desk outside the list", () => {
+		const html = render(at("/p/orders"), {
+			projects: ["harbor", "orders", "northwind"],
+		});
+		const bar = html.slice(
+			html.indexOf('<header class="dk-chrome"'),
+			html.indexOf("</header>"),
+		);
+		expect(bar).toContain('role="tablist" aria-label="Desks"');
+		const tabs = [...bar.matchAll(/<a [^>]*role="tab"[^>]*>/g)].map(
+			(m) => m[0],
+		);
+		expect(tabs).toHaveLength(4);
+		expect(tabs.filter((t) => t.includes('tabindex="0"'))).toHaveLength(1);
+		const on = tabs.filter((t) => t.includes('aria-selected="true"'));
+		expect(on).toHaveLength(1);
+		expect(on[0]).toContain('href="/p/orders"');
+		expect(on[0]).toContain('data-desk="1"');
+		expect(on[0]).toContain('aria-current="page"');
+		expect(on[0]).toContain('tabindex="0"');
+		expect(bar.indexOf("dk-desktab--home")).toBeLessThan(
+			bar.indexOf("dk-chrome__desks"),
+		);
+		// the scrolling box is never a Tab stop of its own (a browser would make it one while no desk in it is)
+		expect(bar).toContain(
+			'class="dk-chrome__desks" role="presentation" tabindex="-1"',
+		);
+		const home = render(at("/"), { projects: ["harbor"] });
+		const homeBar = home.slice(
+			home.indexOf('<header class="dk-chrome"'),
+			home.indexOf("</header>"),
+		);
+		expect(homeBar).toContain('role="presentation" tabindex="-1"');
+		expect(homeBar.match(/tabindex="0"/g)).toHaveLength(1);
+		expect(home).toMatch(
+			/<a role="tab" aria-selected="true"[^>]*tabindex="0"[^>]*dk-desktab--home/,
+		);
+	});
+});
+
+describe("a very long desk name is capped wherever it is drawn", () => {
+	// two names that only differ past every cap, and one with no short form
+	const long = "n".repeat(600);
+	const emoji = "\u{1F600}".repeat(300);
+	test("a tab: 24 characters shown, 120 at most in its words, cut between whole characters", () => {
+		for (const name of [long, emoji]) {
+			const html = render(at("/p/harbor"), { projects: ["harbor", name] });
+			const tab = html.match(/<a [^>]*data-desk="1".*?<\/a>/)?.[0] ?? "";
+			const label =
+				/<span class="dk-desktab__name">([^<]*)</.exec(tab)?.[1] ?? "";
+			expect(Array.from(label)).toHaveLength(24);
+			expect(label.endsWith("…")).toBe(true);
+			expect(label).not.toMatch(/\p{Cs}/u);
+			const words = (
+				/<span class="dk-sr">(.*?)<\/span><\/a>/.exec(tab)?.[1] ?? ""
+			).replace(/<!-- -->/g, "");
+			expect(Array.from(words).length).toBeLessThan(160);
+			const title = /title="([^"]*)"/.exec(tab)?.[1] ?? "";
+			expect(Array.from(title)).toHaveLength(120);
+		}
+	});
+
+	test("nowhere in the page does the whole name appear in text or an attribute", () => {
+		for (const path of ["/", `/p/${long}`, `/p/${long}/board`, "/p/ghost"]) {
+			const html = render(at(path), { projects: ["harbor", long] })
+				// an address is the desk's own name: it has to be whole
+				.replace(/href="[^"]*"/g, "");
+			// what stands before each over-long run says where it was drawn
+			const where = [...html.matchAll(/n{121,}/g)].map((m) =>
+				html.slice(Math.max(0, m.index - 80), m.index),
+			);
+			expect(where).toEqual([]);
+		}
+	});
+});
+
+describe("an address with no desk", () => {
+	test("the shell shows no folder tabs, no lead of that desk and no desk as current", () => {
+		for (const path of [
+			"/p/ghost",
+			"/p/ghost/board",
+			"/p/ghost/tasks/X-1",
+			"/p/ghost/spend",
+		]) {
+			const html = render(at(path), { projects: ["harbor", "orders"] });
+			expect(html).toContain('data-kind="no-desk"');
+			expect(html).toContain('<q class="dk-nodesk__name">ghost</q>');
+			expect(html).not.toContain('aria-label="Pages of');
+			expect(html).not.toContain("Ghost’s lead");
+			expect(html).toContain("All your leads");
+			expect(html).not.toContain('data-current="true"');
+			expect(html).not.toContain('data-state="thinking"');
+			expect(html).not.toContain("couldn’t read the plan");
+		}
+	});
+
+	test("a desk that is there is never called missing, whatever the server said before the list was read", () => {
+		const html = render(at("/p/harbor"), { projects: ["harbor"] });
+		expect(html).not.toContain('data-kind="no-desk"');
 	});
 });
 
@@ -536,6 +705,7 @@ describe("production: the owner-critical screens show their old page, at their p
 		["/p/harbor/review/H-1", "review"],
 		["/p/harbor/n/group:g1", "compare"],
 		["/p/harbor/n/decision:3", "decision"],
+		["/p/harbor/triggers", "triggers"],
 	] as const)
 		test(`${kind} (${path}) shows its old page in production`, () => {
 			const html = render(at(path));

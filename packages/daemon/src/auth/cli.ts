@@ -292,11 +292,27 @@ function writeTokenFile(home: string, token: string, origin: string): string {
 	return path;
 }
 
-/** The configured project names, or null when the config cannot be read. */
-async function configuredProjects(home: string): Promise<Set<string> | null> {
+/**
+ * The configured projects by name, each with the reference a token for it is
+ * bound to (null while the server has never attached it), or null when the
+ * config cannot be read.
+ */
+async function configuredProjects(
+	home: string,
+): Promise<Map<string, string | null> | null> {
 	try {
 		const { loadConfig } = await import("../config.ts");
-		return new Set((await loadConfig(home)).projects.map((p) => p.name));
+		const { projectRef, readProjectBinding } = await import(
+			"../project-binding.ts"
+		);
+		return new Map(
+			await Promise.all(
+				(await loadConfig(home)).projects.map(async (p) => {
+					const binding = await readProjectBinding(p.root);
+					return [p.name, binding ? projectRef(binding) : null] as const;
+				}),
+			),
+		);
 	} catch {
 		return null;
 	}
@@ -315,19 +331,26 @@ async function runTokenCommand(
 			}
 			return withStore(d, async (auth) => {
 				try {
-					const { token, info } = await auth.createToken({
-						name: parsed.name,
-						scopes: parsed.scopes,
-						project: parsed.project,
-						ttlMs: parsed.ttlMs,
-					});
-					if (
-						info.project &&
-						!(await configuredProjects(d.home))?.has(info.project)
-					)
-						d.err(
-							`mfw auth: warning: no project named '${info.project}' is attached. The token gains access if one is attached later.`,
-						);
+					let projectRef: string | null = null;
+					if (parsed.project !== null && parsed.project !== undefined) {
+						projectRef =
+							(await configuredProjects(d.home))?.get(parsed.project) ?? null;
+						if (projectRef === null) {
+							d.err(
+								`mfw auth token: no project named '${parsed.project}' has been attached on this machine. A token is bound to the project itself, not to its name: attach it first.`,
+							);
+							return 1;
+						}
+					}
+					const { token, info } = await auth.createToken(
+						{
+							name: parsed.name,
+							scopes: parsed.scopes,
+							project: parsed.project,
+							ttlMs: parsed.ttlMs,
+						},
+						{ projectRef },
+					);
 					const summary = `${info.id} '${info.name}' [${info.scopes.join(", ")}] ${info.project ? `project ${info.project}` : "all projects"}, expires ${new Date(info.expiresAt).toISOString()}`;
 					if (parsed.writeFile) {
 						const path = writeTokenFile(
@@ -353,16 +376,18 @@ async function runTokenCommand(
 			return withStore(d, async (auth) => {
 				const tokens = await auth.listTokens();
 				if (tokens.length === 0) d.out("mfw auth: no tokens.");
-				const names = await configuredProjects(d.home);
-				const where = (project: string | null) =>
-					project === null
-						? "all projects"
-						: names && !names.has(project)
-							? `${project} (not attached)`
-							: project;
+				const configured = await configuredProjects(d.home);
+				const where = (t: (typeof tokens)[number]) => {
+					if (t.project === null) return "all projects";
+					if (!configured) return t.project;
+					const name = [...configured].find(
+						([, ref]) => ref !== null && ref === t.projectRef,
+					)?.[0];
+					return name ?? `${t.project} (reaches nothing: make a new token)`;
+				};
 				for (const t of tokens)
 					d.out(
-						`${t.id}  ${t.status}  '${t.name}'  [${t.scopes.join(", ")}]  ${where(t.project)}  expires ${new Date(t.expiresAt).toISOString()}  last used ${t.lastUsedAt ? new Date(t.lastUsedAt).toISOString() : "never"}`,
+						`${t.id}  ${t.status}  '${t.name}'  [${t.scopes.join(", ")}]  ${where(t)}  expires ${new Date(t.expiresAt).toISOString()}  last used ${t.lastUsedAt ? new Date(t.lastUsedAt).toISOString() : "never"}`,
 					);
 				return 0;
 			});

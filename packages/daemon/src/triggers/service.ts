@@ -20,9 +20,13 @@ import {
 	verifyExecPin,
 } from "../containment/exec-pin.ts";
 import type { QuarantinedDefinition } from "../definitions.ts";
-import type { Logger } from "../log.ts";
+import { type Logger, silentLogger } from "../log.ts";
 import type { NotificationType, NotifyDetail } from "../notify.ts";
 import { hostLine, said } from "../outward.ts";
+import {
+	type RecurringDefinition,
+	unreadDefinition,
+} from "../recurring-checks.ts";
 import type {
 	TriggerActionRegistry,
 	TriggerActionResult,
@@ -219,7 +223,10 @@ export interface TriggerServiceDeps {
 	bus: EventBus;
 	log: Logger;
 	projectRoot: string;
+	/** Display only. Arming is keyed by `projectId` and `projectRoot`. */
 	projectName: string;
+	/** The project's stable identity (`resources/identity.ts`). */
+	projectId: string;
 	/** `~/.local/share/mfw` (or `MFW_HOME`); injected so tests never touch the real home. */
 	mfwHome: string;
 	actions: TriggerActionRegistry;
@@ -242,7 +249,10 @@ export class TriggerService {
 	private readonly seen = new Set<string>();
 
 	constructor(private readonly deps: TriggerServiceDeps) {
-		this.arming = ArmingStore.at(deps.mfwHome, deps.projectName);
+		this.arming = ArmingStore.at(deps.mfwHome, {
+			projectId: deps.projectId,
+			root: deps.projectRoot,
+		});
 	}
 
 	private now(): number {
@@ -271,6 +281,7 @@ export class TriggerService {
 			this.deps.log,
 		);
 		const records = await this.arming.load();
+		const untrusted = new Set(await this.arming.untrustedIds());
 		const byId = new Map(defs.map((d) => [d.id, d]));
 		const views: TriggerView[] = [];
 		const armed: TriggerDef[] = [];
@@ -292,7 +303,9 @@ export class TriggerService {
 
 			if (!record) {
 				state = "unarmed";
-				reason = "present, not armed, nothing will fire until it is armed";
+				reason = untrusted.has(def.id)
+					? "not armed: saved arming that cannot be tied to this project is not used, so review it and arm it again"
+					: "present, not armed, nothing will fire until it is armed";
 			} else if (record.hash !== def.hash) {
 				await this.raiseDrift(def.id, "hash-drift", record.hash, def.hash);
 				state = "drifted";
@@ -499,6 +512,37 @@ export class TriggerService {
 		return views;
 	}
 
+	/** The definitions that make tasks, or would once armed, read without
+	 *  disarming, running or writing anything. `live`: armed and on, so what its
+	 *  next task would be held to counts as required. One whose file cannot be
+	 *  read may make tasks too, and is listed as unread. */
+	async taskDefinitions(): Promise<RecurringDefinition[]> {
+		const { defs, quarantined } = await loadTriggerDefs(
+			this.dir(),
+			silentLogger(),
+			{ create: false },
+		);
+		const records = await this.arming.load();
+		return [
+			...defs.flatMap((def): RecurringDefinition[] => {
+				const record = records[def.id];
+				return def.action.kind === "create_task"
+					? [
+							{
+								kind: "trigger",
+								id: def.id,
+								title: def.title,
+								verification: def.action.verification,
+								live:
+									def.enabled && record?.hash === def.hash && !record.disarmed,
+							},
+						]
+					: [];
+			}),
+			...quarantined.map((q) => unreadDefinition("trigger", q)),
+		];
+	}
+
 	/** Disarm stamps for the inbox: one small JSON read, no definition scan. */
 	async disarmed(): Promise<
 		{
@@ -519,6 +563,20 @@ export class TriggerService {
 				armedBy: r.armedBy,
 				...(r.disarmed?.foundHash ? { found: r.disarmed.foundHash } : {}),
 			}));
+	}
+
+	/**
+	 * This project's triggers that saved but untrusted arming data names, for
+	 * the one "arm again" note. Definitions are read only when there is any.
+	 */
+	async needsRearm(): Promise<{ ids: string[]; at: number }> {
+		const { ids, at } = await this.arming.untrusted();
+		if (ids.length === 0) return { ids, at };
+		const { defs } = await loadTriggerDefs(this.dir(), this.deps.log, {
+			create: false,
+		});
+		const defined = new Set(defs.map((d) => d.id));
+		return { ids: ids.filter((id) => defined.has(id)), at };
 	}
 
 	// Operator actions

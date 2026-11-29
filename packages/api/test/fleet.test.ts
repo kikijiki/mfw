@@ -62,6 +62,8 @@ async function setup() {
 			list: async () => rows,
 			get: async (id: string) =>
 				id === "r4" ? row("r4", { state: "completed", hostId: "box" }) : null,
+			// None of these runs is held for the owner.
+			waits: async () => false,
 		},
 		tasks: { titles: () => new Map([["MFW-1", "A task"]]) },
 		budgets: {

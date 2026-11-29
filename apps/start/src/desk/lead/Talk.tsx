@@ -203,6 +203,9 @@ export function Talk({
 						</Chip>
 					))}
 				</nav>
+			) : counts === null && !offline ? (
+				// the replies wait for the counts: their row is held, so nothing above jumps when they come
+				<div className="dk-quick dk-quick--held" aria-hidden="true" />
 			) : null}
 			{about ? (
 				<AboutChip

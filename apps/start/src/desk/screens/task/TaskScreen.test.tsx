@@ -198,6 +198,7 @@ describe("TaskView: failed", () => {
 						finishedAt: NOW - 3_000_000,
 						costUsd: 0.42,
 						live: false,
+						waits: null,
 					},
 				],
 				total: 1,
@@ -229,6 +230,37 @@ describe("TaskView: failed", () => {
 		expect(html).toContain('href="/p/harbor/runs/run-1"');
 		// the header's own way in: the newest run
 		expect(text(html)).toContain("Open the run");
+	});
+});
+
+describe("TaskView: a run whose review waits", () => {
+	test("the run's line says it waits, and who has the login, instead of wrapping up", () => {
+		const html = renderTask(
+			deskTask({
+				runs: {
+					rows: [
+						{
+							runId: "run-1",
+							label: "Codex",
+							model: "gpt-5.6-sol",
+							state: "finalizing",
+							activity: null,
+							startedAt: NOW - 60_000,
+							finishedAt: null,
+							costUsd: null,
+							live: true,
+							waits: "task",
+						},
+					],
+					total: 1,
+					failed: 0,
+				},
+			}),
+		);
+		expect(text(html)).toContain(
+			"waiting to be reviewed: when mfw last tried, a task run had the Codex login, and the review starts once it is free",
+		);
+		expect(text(html)).not.toContain("wrapping up");
 	});
 });
 
@@ -452,6 +484,7 @@ describe("TaskView: paging", () => {
 			finishedAt: NOW - i * 1000 + 500,
 			costUsd: 0.1,
 			live: false,
+			waits: null,
 		});
 		const html = renderTask(
 			deskTask({

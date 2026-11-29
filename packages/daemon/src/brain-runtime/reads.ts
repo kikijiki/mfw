@@ -247,9 +247,14 @@ const summaryView = (t: TaskWithRefs): CardView => ({
 	dependsOn: t.dependsOn,
 });
 
-function runSummary(r: RunRow, c: Clips) {
+/** What a run's recorded state does not say: nobody is watching it. */
+const HELD =
+	"held for the owner: mfw does not watch it, it is not at work, and only the owner moves it on";
+
+function runSummary(r: RunRow, c: Clips, held: boolean) {
 	return {
 		id: r.id,
+		...(held ? { heldForTheOwner: HELD } : {}),
 		kind: r.kind,
 		taskId: r.taskId,
 		label: c.title(r.label),
@@ -322,6 +327,14 @@ export class BrainReadService {
 			recordSeen(card, view, shortened);
 		}
 		return shortened.length ? { shortened, shortenedNote: SHORTENED_NOTE } : {};
+	}
+
+	private summaries(rows: RunRow[], c: Clips) {
+		return Promise.all(
+			rows.map(async (r) =>
+				runSummary(r, c, await this.deps.registry.waits(r)),
+			),
+		);
 	}
 
 	/** Free a finished turn's bookkeeping. */
@@ -444,7 +457,7 @@ export class BrainReadService {
 						resumes: t.resumeCount,
 						reviewRound: t.reviewRound,
 					},
-					runs: runs.slice(-20).map((r) => runSummary(r, c)),
+					runs: await this.summaries(runs.slice(-20), c),
 				};
 			}
 			case "frontier": {
@@ -457,7 +470,7 @@ export class BrainReadService {
 				const a = parse(RunsArgs);
 				const f = a.filter ?? {};
 				const rows = await this.deps.registry.list({
-					...(f.live ? { states: [...LIVE_STATES] } : {}),
+					...(f.live ? { states: [...LIVE_STATES], atWork: true } : {}),
 					...(f.taskId ? { taskId: f.taskId } : {}),
 				});
 				const out = rows
@@ -465,7 +478,7 @@ export class BrainReadService {
 					.slice(-(a.limit ?? 50))
 					.reverse();
 				for (const r of out) refs?.runs.add(r.id);
-				return { runs: out.map((r) => runSummary(r, c)) };
+				return { runs: await this.summaries(out, c) };
 			}
 			case "run_report": {
 				const { runId } = parse(RunArgs);
@@ -592,7 +605,7 @@ export class BrainReadService {
 			diffStat = r && r.exitCode === 0 ? c.text(r.stdout, 4000) : null;
 		}
 		return {
-			run: runSummary(run, c),
+			run: runSummary(run, c, await this.deps.registry.waits(run)),
 			verify: c.deep(stepOf("verify") ?? null),
 			scope: c.deep(stepOf("scope_check") ?? run.scopeSample ?? null),
 			report: c.text(JSON.stringify(stepOf("ingest_report") ?? null), 6000),
@@ -676,8 +689,11 @@ export class BrainReadService {
 
 	async capacity() {
 		const live = (
-			await this.deps.registry.list({ states: [...LIVE_STATES] })
+			await this.deps.registry.list({ states: [...LIVE_STATES], atWork: true })
 		).filter((r) => r.kind !== "brain");
+		const held = (await this.deps.registry.heldRuns()).filter(
+			(r) => r.kind !== "brain",
+		);
 		const kv = async (key: string) =>
 			(
 				await this.deps.handle.db
@@ -693,6 +709,8 @@ export class BrainReadService {
 		return {
 			maxConcurrent: this.deps.world.maxConcurrent(),
 			liveWorkerRuns: live.length,
+			// Not at work, and still taking places among the runs.
+			heldForTheOwner: held.length,
 			providerHolds: (await this.deps.world.providerHolds?.()) ?? {},
 			subscriptionUsage: capacityUsage(
 				this.deps.world.subscriptionUsage?.() ?? [],

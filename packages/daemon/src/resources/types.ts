@@ -121,6 +121,11 @@ export interface RunIdentity {
 	pid?: number | null;
 	processStartTime?: string | null;
 	kernelBootId?: string | null;
+	/**
+	 * An SSH run's reference (`ssh.<host>.<run marker>`) as the host recorded it
+	 * when this lease was activated: the one thing a stop command is built from.
+	 */
+	remote?: string;
 	processTree?: {
 		pid: number;
 		processStartTime: string;

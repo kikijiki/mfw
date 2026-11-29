@@ -5,7 +5,11 @@ import { DEF_ID_RE } from "@mfw/db/ids";
 import { lifetimeState } from "@mfw/db/schema";
 import { eq } from "drizzle-orm";
 import { DefinitionLoader, type DefinitionSource } from "./definitions.ts";
-import type { Logger } from "./log.ts";
+import { type Logger, silentLogger } from "./log.ts";
+import {
+	type RecurringDefinition,
+	unreadDefinition,
+} from "./recurring-checks.ts";
 import type { TaskService } from "./task-service.ts";
 import { cronDue } from "./triggers/cron-source.ts";
 
@@ -59,16 +63,39 @@ export class LifetimeManager {
 		return join(this.deps.projectRoot, ".mfw", "lifetime");
 	}
 
-	/** Load definitions from disk. A malformed file is quarantined and skipped (see `DefinitionLoader`). */
+	/** Load definitions from disk. A malformed file is quarantined and skipped
+	 *  (see `DefinitionLoader`). */
 	async load(): Promise<LifetimeDef[]> {
-		const loader = new DefinitionLoader<LifetimeDef>({
+		return (await this.read(false)).defs;
+	}
+
+	/** What each definition here holds, read only: nothing is written, and a
+	 *  file that cannot be read is listed as unread, not warned of again. */
+	async definitions(): Promise<RecurringDefinition[]> {
+		const { defs, quarantined } = await this.read(true);
+		return [
+			...defs.map(
+				(def): RecurringDefinition => ({
+					kind: "lifetime",
+					id: def.id,
+					title: def.title,
+					verification: def.verification,
+					live: true,
+				}),
+			),
+			...quarantined.map((q) => unreadDefinition("lifetime", q)),
+		];
+	}
+
+	private read(reading: boolean) {
+		return new DefinitionLoader<LifetimeDef>({
 			dir: this.dir(),
 			idRe: DEF_ID_RE,
 			kind: "lifetime",
-			log: this.deps.log,
+			log: reading ? silentLogger() : this.deps.log,
+			...(reading ? { create: false } : {}),
 			parse: (src) => this.parse(src),
-		});
-		return (await loader.load()).defs;
+		}).load();
 	}
 
 	private parse(src: DefinitionSource): LifetimeDef {

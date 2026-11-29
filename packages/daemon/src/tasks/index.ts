@@ -453,6 +453,13 @@ export class TaskIndex {
 		return rec;
 	}
 
+	/** Bring one card's record, its claim included, up to what the disk says:
+	 *  `claim()` writes the claim under its lock and the index only after it. A
+	 *  caller holding that lock asks this before it trusts `get`. */
+	async catchUp(id: string): Promise<void> {
+		await this.reread(id);
+	}
+
 	/**
 	 * The card `id` as the disk has it, or null when there is none. Throws
 	 * `UnreadableCardError` for one that is there and cannot be read: board-core

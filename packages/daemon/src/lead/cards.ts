@@ -1,10 +1,29 @@
+import type { CodexLoginHolder } from "@mfw/core/events";
 import type { ActionClass, Right } from "../brain-runtime/decision-rights.ts";
 import type { SpendPause } from "../budgets.ts";
 import { envReachStatement } from "../containment/dev-env-card.ts";
+import {
+	type HostNote,
+	type HostNoteKind,
+	WHOLE_DATUM,
+} from "../host-notes.ts";
 import type { InboxItem, InboxKind } from "../inbox.ts";
+import { heldRuns, shownCommand } from "../landing-checks.ts";
+import type { RepairState } from "../new-check-task.ts";
 import { branchPhrase } from "./plain-errors.ts";
 import { knownProviderName } from "./provider-names.ts";
 import { quoteBlock, quoteData, sliceCodePoints } from "./quote-data.ts";
+import {
+	agentsSay,
+	besideRed,
+	HOLDS_NOTHING,
+	type HoldFacts,
+	type HoldSay,
+	holdSay,
+	type LandingNow,
+	projectSay,
+} from "./red-hold.ts";
+import { lastTried } from "./run-phase.ts";
 import { spendPauseBody } from "./spend-pause-card.ts";
 
 /**
@@ -36,6 +55,8 @@ export const CARD_ACTION_IDS = [
 	"abandon_merge",
 	"reset_breaker",
 	"reset_circuit",
+	"stop_remote",
+	"confirm_gone",
 	"raise_cap",
 	"continue_once",
 	"stop_run",
@@ -99,7 +120,8 @@ export interface CardOption {
 export interface CardQuote {
 	label: string;
 	text: string;
-	by: "agent" | "lead" | "repo" | "host";
+	/** `record`: data copied from a record this machine keeps (an id, a path, a command). */
+	by: "agent" | "lead" | "repo" | "host" | "record";
 }
 
 /** A fact the host read, as a label and a value. */
@@ -135,6 +157,10 @@ export interface DecisionCard {
 	quotes: CardQuote[];
 	/** The lead's stated reason for a held call, marked unverified. */
 	leadReason: string | null;
+	/** The commands a held call would put on a task that you have not approved:
+	 *  data, drawn character by character in their own frame, each with the
+	 *  exit code it expects beside it. `more`: characters left out. */
+	commands?: { value: string; whole: boolean; more: number; exit: number }[];
 }
 
 // ---------------------------------------------------------------------------
@@ -152,6 +178,38 @@ export type HeldCall =
 			effects: Record<string, unknown> | null;
 	  };
 
+/** What the notes about the Codex login are built from. */
+type LoginFacts =
+	| {
+			kind: "login_wait";
+			waiter: "review" | "lead";
+			holder: CodexLoginHolder;
+			since: number;
+			taskTitle: string | null;
+	  }
+	| {
+			kind: "login_stuck";
+			pids: number[];
+			from: string;
+			since: number;
+			fix: string;
+			unrecorded: boolean;
+	  }
+	| {
+			kind: "login_record";
+			cause: "record" | "link" | "files";
+			since: number;
+			fix: string;
+	  }
+	| {
+			kind: "login_ended";
+			report: string;
+			one: boolean;
+			survived: boolean;
+			times: number;
+			at: number;
+	  };
+
 /** Structured facts the collector already holds, so the card never parses a sentence. */
 export type CardFacts =
 	| { kind: "held"; call: HeldCall }
@@ -165,17 +223,115 @@ export type CardFacts =
 	  }
 	| { kind: "stalled"; cause: "background" | "quiet" }
 	| { kind: "failed_run"; mode: "import" | "cleanup" | "failed" }
-	| { kind: "main_red"; escalated: boolean }
+	| {
+			kind: "main_red";
+			hold: HoldFacts;
+			/** The title of the task the break was traced to: data. Null or absent:
+			 *  none, or its card cannot be read. */
+			cause?: string | null;
+			/** One of what it is red for was stopped by the owner before. */
+			stoppedBefore?: boolean;
+	  }
 	| { kind: "followups"; count: number }
 	| { kind: "clarify"; unanswered: number }
 	| { kind: "asked"; harness: string | null; taskTitle: string | null }
 	| { kind: "ambient_infra"; attempts: number }
-	| { kind: "new_check_failing"; fixFiled: boolean }
+	/** Triggers whose saved arming is not trusted: one note for all of them. */
+	| { kind: "trigger_rearm"; ids: string[] }
+	/** Why the lead's turns stopped, as the host recorded it. */
+	| {
+			kind: "lead_stuck";
+			failures: number;
+			waiting: number;
+			error: string | null;
+			/** What an ordinary merge faces now; absent: nothing is said of it. */
+			now?: LandingNow;
+	  }
+	/** Why the lead's actions are paused, as the host recorded it. */
+	| { kind: "lead_paused"; reason: string | null }
+	/** What the host holds that mfw will not act on by itself. */
+	| { kind: "host_grant"; note: HostNote }
+	/** A held start whose words are all mfw's (`AdmissionIssue.ownWords`). */
+	| { kind: "mfw_words" }
+	/** `red`: whether the branch is marked red, so that what the note says of
+	 *  the login is not read of merges (`besideRed`). */
+	| (LoginFacts & { red?: boolean })
+	| {
+			kind: "new_check_failing";
+			/** What can be said of mfw's own task for them. */
+			repair: RepairState;
+			/** Whether any of them is the project's, and any a task's own. */
+			project: boolean;
+			own: boolean;
+			/** What holds merges now, the red branch's included. */
+			hold: HoldFacts;
+	  }
 	| {
 			kind: "project_checks";
-			state: "accepted" | "changed" | "never";
+			state: "accepted" | "changed" | "never" | "unreadable";
 			waiting: number;
+			/** How many commands the project's cards run are listed beside them. */
+			commands?: number;
+			/** What an ordinary merge faces now; absent: nothing is said of it. */
+			now?: LandingNow;
 	  };
+
+/** Said where the card commands of an upgraded project are listed too. */
+const listed = (commands: number): string =>
+	commands > 0
+		? ` With them are listed ${plural(commands, "command", "commands")} your cards run: the same answer can let the lead reuse them.`
+		: "";
+
+const NOBODY = " Nobody is working on it now.";
+const FILED = "I filed one task to make it pass.";
+const NOT_ALL =
+	"My open task was not filed for all of these. I file no second one while it is open.";
+
+/** What the note about new checks says of the task mfw files for them. */
+const REPAIR_SAY: Record<RepairState, string> = {
+	open: FILED,
+	waiting: FILED + NOBODY,
+	other: NOT_ALL,
+	other_waiting: NOT_ALL + NOBODY,
+	spent:
+		"I filed a task for it before, and that task is no longer open. I file one task for a check, once: I will not file another.",
+	none: "I have no open task for it.",
+};
+
+/** Whether the task mfw filed for them is open. */
+const hasOpen = (repair: RepairState): boolean =>
+	repair !== "spent" && repair !== "none";
+
+/** What a check that has never passed holds up, and the way to take it out.
+ *  `filed`: mfw has a task to speak of. A red branch's own sentences are
+ *  `holdSay`'s. */
+function gateSay(
+	project: boolean,
+	own: boolean,
+	filed: boolean,
+): [string, string] {
+	// Said plainly: the filed task's name suggests the opposite.
+	if (project && own)
+		return [
+			`Every merge runs those that are the project’s, and I refuse any whose result does not pass them. The others are tasks’ own checks: ${
+				filed
+					? "merging the task I filed does not require those, unless they are put on that task too."
+					: "only the tasks that carry them, and work made from them, have to pass them."
+			}`,
+			"A wrong one can be taken out in the project’s settings.",
+		];
+	if (project)
+		return [
+			"I refuse any merge whose result does not pass it.",
+			"If the check is wrong, remove it in the project’s settings.",
+		];
+	return [
+		filed
+			? "It is a task’s own check. Merging the task I filed does not require it, unless it is put on that task too."
+			: "It is a task’s own check: only the tasks that carry it, and work made from them, have to pass it.",
+		"If the check is wrong, retire it in the project’s settings, from everything listed with it there.",
+	];
+}
 
 /** The inbox item without its card, as the collector has it. */
 export type CardSource = Omit<InboxItem, "card">;
@@ -195,7 +351,7 @@ export function quote(
 ): CardQuote | null {
 	// The shared sanitizer: no bidi or control characters, then the claim guard for who wrote it.
 	// A line the host itself wrote (its own template over its own records) is not a claim to check.
-	const text = quoteBlock(raw, max, by);
+	const text = quoteBlock(raw, max, by === "record" ? "repo" : by);
 	return text ? { label, text, by } : null;
 }
 
@@ -254,6 +410,151 @@ const DISMISS = (
 	consequence,
 	done: "Hidden. It comes back if it happens again.",
 });
+
+// ---------------------------------------------------------------------------
+// what the host holds that mfw will not act on by itself (`host-notes.ts`)
+// ---------------------------------------------------------------------------
+
+const STOP_REMOTE: CardOption = {
+	id: "stop_remote",
+	label: "Stop tracking it",
+	consequence:
+		"mfw does not contact the machine and does not stop it. The run is marked ended, unconfirmed, and what it holds stays counted until you say the machine is gone.",
+	done: "Marked ended, unconfirmed. The machine may still be running.",
+	confirm: true,
+};
+
+const CONFIRM_GONE: CardOption = {
+	id: "confirm_gone",
+	label: "I removed the machine",
+	consequence:
+		"Press this only after you have checked that the machine is gone. mfw takes your word for it: the run is closed and what it held is released.",
+	done: "Closed on your word. What it held is released.",
+	primary: true,
+	hold: true,
+};
+
+/**
+ * A local run that is another folder's: nothing of it is touched from here.
+ * It holds something until the owner acts, so neither note can be put away.
+ */
+const localRunCard = (note: HostNote) =>
+	note.remote === "unconfirmed"
+		? {
+				title: "A held run is no longer tracked, and still holds its place",
+				why: "Closing it releases what it holds on this desk, and touches nothing else.",
+				options: [
+					{
+						...CONFIRM_GONE,
+						label: "Close it here",
+						consequence:
+							"This desk's record of the run is closed and what it held here is released. mfw touches nothing in the other folder.",
+						done: "Closed here. Nothing else was touched.",
+					},
+					OPEN("the run", "See the run"),
+				],
+			}
+		: {
+				title: "A run here is held: it may be another folder's",
+				why: "mfw leaves it alone, and it keeps its place on this desk until you act.",
+				options: [
+					{
+						...STOP_REMOTE,
+						primary: true,
+						consequence:
+							"Only this desk's record is marked ended, unconfirmed. mfw stops nothing and touches nothing in the other folder.",
+						done: "Marked ended, unconfirmed. Nothing was stopped.",
+					},
+					OPEN("the run", "See the run"),
+				],
+			};
+
+const HOST_NOTE_CARDS: Record<
+	HostNoteKind,
+	(note: HostNote) => { title: string; why: string; options: CardOption[] }
+> = {
+	held_merge: () => ({
+		title: "A finished run's merge is held here",
+		why: "This machine's records give the run to another repository, so mfw does not merge or push its work from this one.",
+		options: [
+			{
+				id: "abandon_merge",
+				label: "Stop merging it here",
+				consequence:
+					"Ends this desk's merge job. The commit stays in this repository; nothing merges, nothing is pushed, and nothing in the other repository changes.",
+				done: "This desk's merge job was ended.",
+				confirm: true,
+				primary: true,
+			},
+			OPEN("the run", "See the run"),
+		],
+	}),
+	remote_run: (note) =>
+		note.local
+			? localRunCard(note)
+			: note.remote === "unconfirmed"
+				? {
+						title: "A run ended without its machine being checked",
+						why: "mfw could not reach the machine. It may be costing money until you remove it.",
+						options: [CONFIRM_GONE, OPEN("the run", "See the run")],
+					}
+				: {
+						title: "A run's remote machine is out of reach",
+						why: "It was set up for another project or repository path, so mfw will not touch it. It may be costing money.",
+						options: [STOP_REMOTE, OPEN("the run", "See the run")],
+					},
+	pods: () => ({
+		title: "RunPod Pods are left running that no project owns",
+		why: "They may be costing money. mfw will not stop, delete or take over a Pod it cannot tie to an attached project and its repository.",
+		options: [OPEN("the Pods", "Look at them")],
+	}),
+	runpod_cap: () => ({
+		title: "RunPod spend caps need you",
+		why: "mfw cannot bring the account within its caps by itself, so it may be spending more than you allowed.",
+		options: [OPEN("the Pods", "Look at the Pods")],
+	}),
+	leases: () => ({
+		title: "Old resource leases still hold capacity",
+		why: "mfw cannot tell whose they are, so it counts each one against every limit it could belong to.",
+		options: [OPEN("the leases", "Look at them"), DISMISS()],
+	}),
+	secret_grants: () => ({
+		title: "Some secret grants give nothing right now",
+		why: "A grant works only for an attached project with both the id and the repository path it names. No attached project has both for these.",
+		options: [DISMISS()],
+	}),
+	host_file: () => ({
+		title: "A file on this machine needs fixing",
+		why: "mfw started without what it declares.",
+		options: [DISMISS()],
+	}),
+	grants_file: () => ({
+		title: "The secret grant file needs fixing",
+		why: "Part or all of it cannot be used, so runs get no secret from that part.",
+		options: [DISMISS()],
+	}),
+	set_aside_database: () => ({
+		title: "A database that came with this repository was set aside",
+		why: "mfw did not create it for this project and repository, so nothing in it is used. It is kept, and this desk starts fresh.",
+		options: [DISMISS()],
+	}),
+	pod_deleted: () => ({
+		title: "mfw deleted a RunPod Pod to keep your spend caps",
+		why: "The account was over its caps, or a price could not be trusted. mfw deletes only Pods it may delete, even one that was working.",
+		options: [
+			OPEN("the Pods", "Look at the Pods"),
+			DISMISS(
+				"Got it",
+				"Hides this note. It comes back if mfw deletes another Pod.",
+			),
+		],
+	}),
+	tokens: () => ({
+		title: "Some API tokens reach nothing now",
+		why: "A token is bound to a project and its repository. These were made for a name only.",
+		options: [OPEN("the API tokens", "See the tokens"), DISMISS()],
+	}),
+};
 
 // ---------------------------------------------------------------------------
 // the lead's held calls
@@ -568,6 +869,13 @@ function heldCard(call: HeldCall): HeldBody {
 		actionClass === "host_executed_merge"
 			? " Approving also lets this merge be pushed if push after merge is on."
 			: "";
+	const commands = heldRuns(call.effects).map((c) => ({
+		...shownCommand(c.run),
+		exit: c.exit,
+	}));
+	const remembers = commands.some((c) => c.whole)
+		? " It also lets the lead use exactly the commands shown again, expecting the same exit codes, without asking you. You can take that back in the project’s settings."
+		: "";
 	let title = template?.question ?? "Let the lead go ahead?";
 	// A spending limit says its number: the question is the thing being decided.
 	if (call.tool === "set_budget") {
@@ -584,7 +892,7 @@ function heldCard(call: HeldCall): HeldBody {
 			{
 				id: "approve",
 				label: "Yes, go ahead",
-				consequence: `Approving runs exactly this: ${what}. The lead checks it is still valid first.${pushes}`,
+				consequence: `Approving runs exactly this: ${what}. The lead checks it is still valid first.${pushes}${remembers}`,
 				done: `Done. It went ahead: ${what}.`,
 				queued: `Approved. It is lined up: ${what}.`,
 				primary: true,
@@ -601,6 +909,7 @@ function heldCard(call: HeldCall): HeldBody {
 		facts: [],
 		quotes,
 		leadReason: leadReason(call.args.rationale),
+		...(commands.length > 0 ? { commands } : {}),
 	};
 }
 
@@ -759,6 +1068,16 @@ const base = (b: Partial<Body> & Pick<Body, "title" | "why">): Body => ({
 	...b,
 });
 
+/** A hold's rows, drawn right under the note's reason. */
+const holdRows = (said: HoldSay): CardFact[] =>
+	said.rows.map((row) => ({ ...row, first: true }));
+
+/** The checks a hold's sentences speak of, named beside them. */
+const heldQuotes = (hold: HoldFacts) => [
+	quote("Red for", hold.red?.checks ?? "", "repo", 600),
+	quote("Never passed", hold.newProject ?? "", "repo", 600),
+];
+
 /** The title of a task or run is data: never part of a template, always a quote. */
 const taskQuote = (item: CardSource, label = "Task") =>
 	quote(label, item.title.replace(/^[a-z ]+: /, ""), "agent", 200);
@@ -785,15 +1104,33 @@ function askedTitle(f: CardFacts | undefined): string {
 
 const BUILDERS: Record<InboxKind, Builder> = {
 	main_red: (item, f) => {
-		const escalated = f?.kind === "main_red" ? f.escalated : false;
+		const facts = f?.kind === "main_red" ? f : null;
+		const hold = facts?.hold ?? HOLDS_NOTHING;
 		const branch = branchPhrase(item.onBranch);
+		const said = holdSay(hold);
 		return base({
 			title: `${capital(branch)} is failing its checks`,
-			why: escalated
-				? "Landing work is paused. The repair was tried more than once and has not cleared it."
-				: "Landing work is paused until the checks pass again, and nothing is repairing it right now.",
+			why:
+				said.says.join(" ") ||
+				"I have marked the branch red for checks that failed on it at my last sweep.",
+			facts: [
+				...holdRows(said),
+				...(facts?.stoppedBefore
+					? [
+							{
+								label: "You had stopped one of these",
+								value:
+									"Something other than you has listed it again since. Stopping it again takes it out again.",
+								first: true,
+							},
+						]
+					: []),
+			],
 			options: [OPEN("the branch's checks", "Look at it")],
-			quotes: compact([quote("What mfw saw", item.detail, "host", 400)]),
+			quotes: compact([
+				quote("Traced to the task", facts?.cause ?? "", "agent", 200),
+				...heldQuotes(hold),
+			]),
 		});
 	},
 	clarify: (item, f) => {
@@ -894,8 +1231,37 @@ const BUILDERS: Record<InboxKind, Builder> = {
 			],
 			quotes: compact([quote("What git said", item.detail, "repo", 500)]),
 		}),
-	trigger_disarmed: (item) =>
-		base({
+	host_grant: (item, f) => {
+		const note = f?.kind === "host_grant" ? f.note : null;
+		if (!note) return genericCard(item);
+		const own = HOST_NOTE_CARDS[note.what](note);
+		return base({
+			title: own.title,
+			why: own.why,
+			options: own.options,
+			// mfw's own words first, then each piece of data in a frame of its own.
+			quotes: compact([
+				quote("What to do", note.sentence, "host", 900),
+				// A command is shown exactly as built: the quote rules would write
+				// into it. It is printable ASCII, checked part by part, and short
+				// enough to show whole (`host-notes.ts`).
+				...note.data.map((d) =>
+					d.command
+						? { label: d.label, text: d.text, by: d.by }
+						: quote(d.label, d.text, d.by, d.whole ? WHOLE_DATUM : 500),
+				),
+			]),
+		});
+	},
+	trigger_disarmed: (item, f) => {
+		if (f?.kind === "trigger_rearm")
+			return base({
+				title: "Triggers need to be armed again",
+				why: "Saved arming that cannot be tied to this project is no longer used. Each of these stays off until you review it and arm it.",
+				options: [OPEN("the triggers", "Review them"), DISMISS()],
+				quotes: compact([quote("Triggers", f.ids.join(", "), "repo", 400)]),
+			});
+		return base({
 			title: "A trigger switched itself off",
 			why: "It will not run again until someone reviews it and turns it on.",
 			options: [OPEN("the trigger", "Review it")],
@@ -908,7 +1274,8 @@ const BUILDERS: Record<InboxKind, Builder> = {
 				),
 				quote("What changed", item.detail, "repo", 400),
 			]),
-		}),
+		});
+	},
 	trigger_failed: (item) =>
 		base({
 			title: "A trigger's last run failed",
@@ -929,6 +1296,13 @@ const BUILDERS: Record<InboxKind, Builder> = {
 		}),
 	project_checks: (item, f) => {
 		const facts = f?.kind === "project_checks" ? f : null;
+		if (facts?.state === "unreadable")
+			return base({
+				title: "I cannot read this project’s saved checks",
+				why: "This affects every task in this project: without them I cannot tell what a merge must pass, so none goes through by itself. Repair the settings file; this note then goes.",
+				options: [OPEN("the settings", "Review in settings")],
+				quotes: compact([quote("Project", item.project, "repo", 80)]),
+			});
 		const waiting = (facts?.waiting ?? 0) > 0;
 		return base({
 			title:
@@ -937,9 +1311,10 @@ const BUILDERS: Record<InboxKind, Builder> = {
 					: facts?.state === "accepted"
 						? "Merges wait on this project’s checks"
 						: "Project checks changed",
-			why: waiting
-				? "This affects every task in this project: merges wait for your one answer."
-				: "This affects every task in this project. Work still lands: mfw runs what you accepted beside what is saved.",
+			why: `${[
+				"This affects every task in this project.",
+				...(facts?.now ? projectSay(facts.now, waiting) : []),
+			].join(" ")}${listed(facts?.commands ?? 0)}`,
 			options: [OPEN("the settings", "Review in settings")],
 			facts: waiting
 				? [{ label: "Merges waiting", value: String(facts?.waiting) }]
@@ -950,16 +1325,42 @@ const BUILDERS: Record<InboxKind, Builder> = {
 			]),
 		});
 	},
-	new_check_failing: (item, f) =>
-		base({
+	new_check_failing: (item, f) => {
+		const facts = f?.kind === "new_check_failing" ? f : null;
+		const hold = facts?.hold ?? HOLDS_NOTHING;
+		const project = facts?.project ?? true;
+		const own = facts?.own ?? false;
+		const repair = facts?.repair ?? "none";
+		const [gate, wayOut] = gateSay(project, own, repair !== "none");
+		const said = holdSay(hold, hasOpen(repair));
+		return base({
 			title: "A new check does not pass yet",
-			why: `No landed task is to blame: I have never seen this check pass. I have not marked the branch broken or paused anything. Every merge still runs it, so work lands only if its result passes it. ${
-				f?.kind === "new_check_failing" && f.fixFiled
-					? "I filed one task to make it pass."
-					: "Make it pass, or change the check in the settings."
-			}`,
+			why: [
+				"No landed task is to blame: I have never seen this check pass.",
+				...(hold.red ? [] : ["I have not marked the branch red for it."]),
+				// On a red branch the hold's sentences say what the project's own holds.
+				...(hold.red && project && !own ? [] : [gate]),
+				REPAIR_SAY[repair],
+				wayOut,
+				...said.says,
+			].join(" "),
+			facts: holdRows(said),
 			options: [OPEN("the settings", "Review in settings"), DISMISS()],
-			quotes: compact([quote("The check", item.detail, "repo", 600)]),
+			quotes: compact([
+				quote("The check", item.detail, "repo", 600),
+				...heldQuotes({ ...hold, newProject: null }),
+			]),
+		});
+	},
+	repair_task_idle: (item) =>
+		base({
+			title: "A task I filed may have nothing left to do",
+			why: "Each check I filed it for has since been seen to pass, or nothing requires it any more. I have not changed the task, and an agent may still be started on it. Archive it if you do not want that.",
+			options: [
+				OPEN("the task", "See the task"),
+				DISMISS("Got it", "Hides this note. The task stays as it is."),
+			],
+			quotes: compact([quote("The task", item.detail, "repo", 200)]),
 		}),
 	default_check: () =>
 		base({
@@ -981,7 +1382,7 @@ const BUILDERS: Record<InboxKind, Builder> = {
 		base({
 			title: "I can’t read one of your task cards",
 			why: "It is on no list, nothing lands for it, and any approval it had is withdrawn. Fix its file on disk.",
-			options: [OPEN("the plan", "See the plan")],
+			options: [OPEN("what has happened here")],
 			quotes: compact([quote("File", item.detail, "repo", 160)]),
 		}),
 	push_refused: (item) =>
@@ -1019,17 +1420,20 @@ const BUILDERS: Record<InboxKind, Builder> = {
 					: [],
 			quotes: compact([quote("What mfw saw", item.detail, "repo", 400)]),
 		}),
-	admission: (item) =>
-		base({
+	admission: (item, f) => {
+		// Otherwise the words can carry text from the repository's config:
+		// quoted data, not a fact.
+		const by = f?.kind === "mfw_words" ? "host" : "repo";
+		return base({
 			title: "A task cannot start yet",
 			why: "mfw checked this machine before starting it and found something to fix first.",
 			options: [OPEN("the task", "See what to fix")],
-			// The remedy can carry text from the repository's config: quoted data, not a fact.
 			quotes: compact([
-				quote("What mfw found", item.detail, "repo", 400),
-				quote("What to do", item.fix, "repo", 300),
+				quote("What mfw found", item.detail, by, 400),
+				quote("What to do", item.fix, by, 300),
 			]),
-		}),
+		});
+	},
 	draft_failed: (item) =>
 		base({
 			title: "A draft could not be turned into a task",
@@ -1151,10 +1555,19 @@ const BUILDERS: Record<InboxKind, Builder> = {
 			facts: a ? [{ label: "The hold lapses", value: when(a.until) }] : [],
 		});
 	},
-	brain_stuck: () =>
-		base({
+	// No way to the lead's notebook until it exists: the reason is on the note.
+	brain_stuck: (_item, f) => {
+		const stuck = f?.kind === "lead_stuck" ? f : null;
+		const waits = stuck
+			? `${plural(stuck.waiting, "task waits", "tasks wait")} on the lead`
+			: "tasks waiting on the lead wait";
+		return base({
 			title: "The lead has stopped making decisions",
-			why: "It failed several turns in a row. Agents keep working and finished work keeps landing; tasks waiting on the lead wait.",
+			why: `It failed ${stuck ? plural(stuck.failures, "turn", "turns") : "several turns"} in a row. ${
+				stuck?.now
+					? agentsSay(stuck.now, waits)
+					: `${waits.charAt(0).toUpperCase()}${waits.slice(1)}.`
+			}`,
 			options: [
 				{
 					id: "reset_circuit",
@@ -1164,14 +1577,17 @@ const BUILDERS: Record<InboxKind, Builder> = {
 					done: "Done. The lead will try again.",
 					primary: true,
 				},
-				OPEN("the lead's notebook", "See what happened"),
 			],
-		}),
+			quotes: compact([
+				quote("What the last turn failed with", stuck?.error, "agent", 300),
+			]),
+		});
+	},
 	brain_notice: (item) =>
 		base({
 			title: "The lead asked for you",
 			why: "It reached the end of what it may decide alone.",
-			options: [OPEN("the lead's notebook", "Open it"), DISMISS()],
+			options: [DISMISS()],
 			quotes: compact([
 				quote("The lead says", item.title.replace(/^brain: /, ""), "lead", 300),
 				quote("Details", item.detail, "lead", 700),
@@ -1201,8 +1617,16 @@ const BUILDERS: Record<InboxKind, Builder> = {
 			],
 		});
 	},
-	brain_breaker: () =>
+	brain_breaker: (_item, f) =>
 		base({
+			quotes: compact([
+				quote(
+					"Why it stopped",
+					f?.kind === "lead_paused" ? f.reason : null,
+					"agent",
+					300,
+				),
+			]),
 			title: "The lead's actions are paused",
 			why: "It tripped its own safety stop. It can still read; running work continues.",
 			options: [
@@ -1214,7 +1638,6 @@ const BUILDERS: Record<InboxKind, Builder> = {
 					done: "Done. The lead can act again.",
 					primary: true,
 				},
-				OPEN("the lead's notebook", "See why"),
 			],
 		}),
 	egress_budget: (_item, f) => {
@@ -1242,6 +1665,13 @@ const BUILDERS: Record<InboxKind, Builder> = {
 				: [],
 		});
 	},
+	login_wait: (_item, f) => {
+		const card = loginWaitCard(f);
+		const beside = besideRed(!!f && "red" in f && f.red === true);
+		return beside.length > 0
+			? { ...card, why: [card.why, ...beside].join(" ") }
+			: card;
+	},
 	dependency_change: (item) =>
 		base({
 			title: `Dependencies changed on ${branchPhrase(item.onBranch)}`,
@@ -1250,6 +1680,110 @@ const BUILDERS: Record<InboxKind, Builder> = {
 			quotes: compact([quote("What landed", item.detail, "host", 500)]),
 		}),
 };
+
+/** The commands the owner runs at a terminal: only they can finish one. */
+const AT_TERMINAL: ReadonlySet<CodexLoginHolder> = new Set([
+	"login",
+	"migrate",
+	"refresh",
+]);
+
+/** What keeps the login from everyone until the owner acts, by its cause. */
+const LOGIN_BLOCKED = {
+	record: {
+		title: "mfw cannot tell who has the Codex login",
+		why: "Its record of that is damaged, so it ends, moves and removes nothing.",
+	},
+	link: {
+		title: "mfw cannot move the Codex login past a link",
+		why: "A link stands where mfw needs a real folder of its own, and it moves and removes nothing past a link.",
+	},
+	files: {
+		title: "mfw cannot work with its files for the Codex login",
+		why: "Something stops it each time it tries.",
+	},
+} as const;
+
+/** How a wait for the login ends, said of who had it. */
+function waitEnds(holder: CodexLoginHolder): string {
+	if (AT_TERMINAL.has(holder))
+		return "Finish or close that command, and this goes on by itself.";
+	if (holder === "leftover")
+		return "mfw ends what a run leaves behind. If it cannot, a second note says what to do.";
+	if (holder === "record")
+		return "mfw cannot get past this by itself: another note says how to fix it.";
+	return "This goes on by itself once the login is free, so there is nothing you need to do.";
+}
+
+function loginWaitCard(facts: CardFacts | undefined): Body {
+	if (facts?.kind === "login_record") {
+		const said = LOGIN_BLOCKED[facts.cause];
+		return base({
+			title: said.title,
+			why: `${said.why} Until you fix it, nothing that needs this login starts, on any desk of this machine.`,
+			options: [OPEN("this desk's plan", "Look at the plan")],
+			facts: [{ label: "Since", value: when(facts.since) }],
+			// Whole: it names up to three paths, and its way out may come last.
+			quotes: compact([quote("What you can do", facts.fix, "host", 2000)]),
+		});
+	}
+	if (facts?.kind === "login_ended") {
+		const what = facts.one ? "a process" : "processes";
+		return base({
+			title: facts.survived
+				? `mfw tried to end ${what} still holding the Codex login`
+				: `mfw ended ${what} that still had the Codex login`,
+			why: facts.survived
+				? "A run that is over left this behind. mfw tries again by itself, keeping a record of each time, and a second note says what to do if this does not end."
+				: "A run that was over left this behind. mfw ends what a run leaves behind by itself and keeps a record of each time. There is nothing you need to do.",
+			options: [OPEN("this desk's plan", "Look at the plan"), DISMISS()],
+			facts: [
+				{ label: "Last", value: when(facts.at) },
+				{ label: "Times in the last day", value: String(facts.times) },
+			],
+			quotes: compact([quote("What mfw ended", facts.report, "host", 600)]),
+		});
+	}
+	if (facts?.kind === "login_stuck") {
+		return base({
+			title: "A process left behind is keeping the Codex login",
+			why: facts.unrecorded
+				? "mfw signals nothing now, because it cannot write its record of what it ends. Until it is gone, nothing that needs this login starts, on any desk of this machine."
+				: "mfw tried to end it and could not. Until it is gone, nothing that needs this login starts, on any desk of this machine.",
+			options: [OPEN("this desk's plan", "Look at the plan")],
+			facts: [{ label: "Since", value: when(facts.since) }],
+			quotes: compact([
+				quote("What you can do", facts.fix, "host", 600),
+				quote(
+					"What is left",
+					`processes ${facts.pids.join(", ")}, from ${facts.from}`,
+					"host",
+					300,
+				),
+			]),
+		});
+	}
+	const w = facts?.kind === "login_wait" ? facts : null;
+	return base({
+		title:
+			w?.waiter === "lead"
+				? "Your lead has been waiting a long while"
+				: "A review has been waiting a long while",
+		why: w
+			? `It waits for the Codex login: ${lastTried(w.holder)}. ${waitEnds(w.holder)}`
+			: "It waits for the Codex login, and goes on once that is free.",
+		options: [
+			OPEN("what it is about", "Take a look"),
+			DISMISS(
+				"Got it",
+				"Hides this note. The wait goes on, and the note goes when it does.",
+			),
+		],
+		facts: w ? [{ label: "Waiting since", value: when(w.since) }] : [],
+		// From the board's files: the owner or an agent may have written it.
+		quotes: compact([quote("Task", w?.taskTitle, "repo", 200)]),
+	});
+}
 
 /** What every card says when no template knows the kind: honest, and with the raw note quoted. */
 function genericCard(item: CardSource): Body {
@@ -1342,5 +1876,6 @@ export function describeCard(
 		facts: body.facts,
 		quotes: body.quotes,
 		leadReason: body.leadReason,
+		...(body.commands ? { commands: body.commands } : {}),
 	};
 }

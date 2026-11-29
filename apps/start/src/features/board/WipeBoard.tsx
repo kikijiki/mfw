@@ -2,6 +2,7 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 
 import { Button } from "~/components/ui/button";
+import { quotedName } from "~/lib/shown-name";
 import { ConfirmDialog } from "../../components/ConfirmDialog";
 import { Panel } from "../../components/Page";
 import { useAllTasks } from "../../lib/tasks";
@@ -49,13 +50,13 @@ export function WipeBoard({ project }: { project: string }) {
 					// Nothing deleted, so no recovery notice.
 					toast({
 						tone: "info",
-						title: `${project}'s board was already empty`,
+						title: `${quotedName(project)}’s board was already empty`,
 					});
 					return;
 				}
 				toast({
 					tone: result.versioned ? "success" : "warning",
-					title: `Deleted ${result.deleted} task${result.deleted === 1 ? "" : "s"} from ${project}`,
+					title: `Deleted ${result.deleted} task${result.deleted === 1 ? "" : "s"} from ${quotedName(project)}`,
 					description: result.recovery,
 					// Never auto-dismissed: it holds the undo command, or the notice that there is none.
 					duration: 0,
@@ -73,8 +74,9 @@ export function WipeBoard({ project }: { project: string }) {
 						fontSize: "var(--mfw-text-xs)",
 					}}
 				>
-					Deletes every task on <span className="mfw-num">{project}</span>'s
-					board, in every column.
+					Deletes every task on{" "}
+					<span className="mfw-num">{quotedName(project)}</span>’s board, in
+					every column.
 				</p>
 				<span className="flex-1" />
 				<Button
@@ -90,16 +92,16 @@ export function WipeBoard({ project }: { project: string }) {
 			<ConfirmDialog
 				open={open}
 				onOpenChange={setOpen}
-				title={`Wipe ${project}'s board`}
+				title={`Wipe ${quotedName(project)}’s board`}
 				confirmText="wipe the board"
 				confirmLabel={`Delete ${taskIds.length} task${taskIds.length === 1 ? "" : "s"}`}
 				pending={wipe.isPending}
 				description={
 					<>
 						Deletes every task folder (including specs and attachments) in{" "}
-						<span className="mfw-num">{project}</span>, in every column:
-						including tasks a run is holding right now. Deleting them does not
-						stop those runs, and run history and code are untouched.
+						<span className="mfw-num">{quotedName(project)}</span>, in every
+						column: including tasks a run is holding right now. Deleting them
+						does not stop those runs, and run history and code are untouched.
 					</>
 				}
 				onConfirm={() => wipe.mutate({ project, confirm: "wipe the board" })}

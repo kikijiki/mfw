@@ -133,9 +133,9 @@ export const spendDaySchema = z.object({
 export type SpendDay = z.infer<typeof spendDaySchema>;
 
 export const budgetLineSchema = z.object({
-	id: z.string().max(200),
-	/** The desk this budget belongs to; null for a machine-wide one. */
-	project: z.string().max(200).nullable(),
+	id: z.string().max(8192),
+	/** The desk this budget belongs to, by its own name (any length, for one attached before names were limited); null for a machine-wide one. */
+	project: z.string().max(4096).nullable(),
 	scope: z.enum(["project", "machine"]),
 	window: z.string().max(40),
 	limitUsd: z.number(),

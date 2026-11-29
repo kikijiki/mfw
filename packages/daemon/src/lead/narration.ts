@@ -1,3 +1,4 @@
+import type { CodexLoginHolder } from "@mfw/core/events";
 import {
 	type ClaimClass,
 	type GuardedWord,
@@ -7,6 +8,7 @@ import {
 import { withoutLine } from "../outward.ts";
 import { knownProviderName } from "./provider-names.ts";
 import { fitGuarded, sanitizeData } from "./quote-data.ts";
+import { lastTried } from "./run-phase.ts";
 import {
 	type Narration,
 	NODE_REF,
@@ -49,7 +51,20 @@ export interface NarrationFacts {
 	paused: boolean;
 	/** No open work and none finished: a blank desk. */
 	empty: boolean;
+	/** Agents at work: running runs alone. */
 	working: number;
+	/** Finished runs whose review waits for the Codex login. */
+	reviewWaits?: {
+		count: number;
+		/** Who had the login at the last try; null when they differ. */
+		holder: CodexLoginHolder | null;
+		/** The one task whose review waits, when only one does. */
+		sole: { title: string; taskId: string } | null;
+		/** One has waited long enough to have a note of its own. */
+		overdue: boolean;
+	};
+	/** Other runs that are not over and have no agent counted at work. */
+	unfinished?: { starting: number; wrapping: number; merging: number };
 	/** Agents per area (the parent epic's title), largest first; `name` null = outside any epic. */
 	areas: readonly { name: string | null; count: number }[];
 	/** The one task being worked, when exactly one agent is at work. */
@@ -156,18 +171,34 @@ export function overridesOf(f: NarrationFacts): OverrideKind[] {
 	return OVERRIDE_ORDER.filter((k) => on[k]);
 }
 
+const unfinishedOf = (f: NarrationFacts): number =>
+	f.unfinished
+		? f.unfinished.starting + f.unfinished.wrapping + f.unfinished.merging
+		: 0;
+
+/** Runs that are not over, with or without an agent at work. */
+const openRuns = (f: NarrationFacts): number =>
+	f.working + (f.reviewWaits?.count ?? 0) + unfinishedOf(f);
+
 export function toneOf(
 	f: NarrationFacts,
 	overrides: readonly OverrideKind[],
 ): Tone {
 	if (overrides.length > 0) return "trouble";
-	// A failed run nobody has since got through is not a calm day.
-	if (f.note?.critical || f.note?.pause || f.failedSince > 0)
+	// A failed run nobody has since got through is not a calm day, nor is a
+	// review that has waited long.
+	if (
+		f.note?.critical ||
+		f.note?.pause ||
+		f.failedSince > 0 ||
+		f.reviewWaits?.overdue
+	)
 		return "attention";
-	if (f.empty && f.working === 0 && f.landed.count === 0 && f.needsYou === 0)
+	const open = openRuns(f);
+	if (f.empty && open === 0 && f.landed.count === 0 && f.needsYou === 0)
 		return "empty";
 	if (f.working >= 4) return "busy";
-	if (f.working > 0 || f.landed.count > 0 || f.needsYou > 0) return "calm";
+	if (open > 0 || f.landed.count > 0 || f.needsYou > 0) return "calm";
 	return "quiet";
 }
 
@@ -248,7 +279,8 @@ function overrideSpans(
 				...(name
 					? [b.host("“"), b.label(name), b.host("” is red")]
 					: [b.host("The target branch is red")]),
-				b.plain(", so merges are on hold."),
+				// True whatever the queue lets through: that is only the repair.
+				b.plain(", so ordinary merges are on hold."),
 			];
 		}
 		case "auth_hold":
@@ -288,11 +320,65 @@ function overrideSpans(
 }
 
 const agentsWord = (n: number) => (n === 1 ? "agent" : "agents");
+const runsWord = (n: number) => (n === 1 ? "run" : "runs");
+const isAre = (n: number) => (n === 1 ? "is" : "are");
+
+/**
+ * What stands in for the agents' sentence when none is at work. A run that is
+ * not over is named for what the host is doing with it, never "nobody": the
+ * host does not count what a wrap-up may start. Null when only reviews wait,
+ * which have their own sentence.
+ */
+function idleSpans(b: Builder, f: NarrationFacts): Span[] | null {
+	const total = unfinishedOf(f);
+	if (total === 0)
+		return (f.reviewWaits?.count ?? 0) > 0
+			? null
+			: [b.host("Nobody is working right now"), b.plain(".")];
+	const { starting = 0, merging = 0, wrapping = 0 } = f.unfinished ?? {};
+	const count = cap(numberWord(total));
+	const text =
+		starting === total
+			? `${count} ${runsWord(total)} ${isAre(total)} starting`
+			: merging === total
+				? `${count} ${runsWord(total)} ${isAre(total)} in the merge queue`
+				: wrapping === total
+					? `mfw is wrapping up ${numberWord(total)} ${runsWord(total)}`
+					: `${count} runs are still open`;
+	return [b.host(text), b.plain(".")];
+}
+
+/** "The run on “X” is waiting to be reviewed: when mfw last tried, ... had the Codex login." */
+function reviewSpans(b: Builder, f: NarrationFacts): Span[] | null {
+	const w = f.reviewWaits;
+	if (!w || w.count === 0) return null;
+	const why = w.holder
+		? lastTried(w.holder)
+		: "when mfw last tried, another Codex had the Codex login";
+	if (w.count === 1 && w.sole) {
+		return [
+			b.host("The run on "),
+			...b.quoted(w.sole.title, `task:${w.sole.taskId}`),
+			b.host(" is waiting to be reviewed"),
+			b.plain(": "),
+			b.host(why),
+			b.plain("."),
+		];
+	}
+	return [
+		b.host(
+			`${cap(numberWord(w.count))} ${runsWord(w.count)} ${isAre(w.count)} waiting to be reviewed`,
+		),
+		b.plain(": "),
+		b.host(why),
+		b.plain("."),
+	];
+}
 
 /** "Ten agents are working, eight in “X” and two outside any epic." */
-function workSpans(b: Builder, f: NarrationFacts): Span[] {
+function workSpans(b: Builder, f: NarrationFacts): Span[] | null {
 	const n = f.working;
-	if (n === 0) return [b.host("Nobody is working right now"), b.plain(".")];
+	if (n === 0) return idleSpans(b, f);
 	if (n === 1) {
 		return f.sole
 			? [
@@ -436,7 +522,11 @@ function sentencesOf(b: Builder, f: NarrationFacts, tone: Tone): Sentence[] {
 					b.plain(" in the last day."),
 				],
 			});
-		out.push({ priority: 4, spans: workSpans(b, f) });
+		const work = workSpans(b, f);
+		if (work) out.push({ priority: 4, spans: work });
+		// Waiting work says so where the owner looks: it outlasts the others.
+		const review = reviewSpans(b, f);
+		if (review) out.push({ priority: 5, spans: review });
 		if (f.working > 0 && f.waiting > 0) {
 			out.push({
 				priority: 2,
@@ -515,12 +605,24 @@ function meetingSpans(
 	if (f.paused) parts.push([b.host("on hold")]);
 	if (f.failedSince > 0)
 		parts.push([b.host(failedText(f.failedSince).toLowerCase())]);
+	const reviews = f.reviewWaits?.count ?? 0;
+	const unfinished = unfinishedOf(f);
 	if (f.working > 0)
 		parts.push([
 			b.host(`${numberWord(f.working)} ${agentsWord(f.working)} at work`),
 		]);
-	else if (tone !== "quiet")
+	else if (tone !== "quiet" && reviews === 0 && unfinished === 0)
 		parts.push([b.host("nobody is working right now")]);
+	if (reviews > 0)
+		parts.push([
+			b.host(
+				`${numberWord(reviews)} ${reviews === 1 ? "review waits" : "reviews wait"} for the Codex login`,
+			),
+		]);
+	if (f.working === 0 && unfinished > 0)
+		parts.push([
+			b.host(`${numberWord(unfinished)} ${runsWord(unfinished)} still open`),
+		]);
 	if (f.note?.pause)
 		parts.unshift([b.host("a spending limit is holding work", f.note.ref)]);
 	else if ((f.note && !f.note.critical) || (!f.note && f.folded > 0))

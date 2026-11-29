@@ -19,7 +19,7 @@ import type { VerificationPlan } from "./tasks/types.ts";
 
 export type Check = VerificationPlan["checks"][number];
 
-export interface CheckChange {
+interface CheckChange {
 	at: number;
 	by: ContentAuthor;
 	/** The task's own plan after this change. */
@@ -120,7 +120,7 @@ export interface Inherited {
 	unvouched: string[];
 }
 
-export const nothingInherited = (): Inherited => ({
+const nothingInherited = (): Inherited => ({
 	checks: [],
 	unvouched: [],
 });

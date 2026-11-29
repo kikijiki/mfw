@@ -429,5 +429,15 @@ try {
 try {
 	writer.end();
 } catch {}
-const code = await child.exited;
+// The bridge ends itself once its input closes. A run must not stay alive
+// behind one that does not.
+const within = (ms: number) =>
+	Promise.race([child.exited, Bun.sleep(ms).then(() => null)]);
+let code = await within(8000);
+if (code === null) {
+	fail("the provider bridge did not exit");
+	child.kill("SIGTERM");
+	if ((await within(2000)) === null) child.kill("SIGKILL");
+	code = await child.exited;
+}
 process.exit(fatal || code !== 0 ? 1 : 0);

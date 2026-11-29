@@ -45,16 +45,16 @@ As each task bridge declares them. A brain turn can differ: Codex brain turns us
 
 ## Sandbox
 
-Only harnesses with a fleet directory run in the agent sandbox today. A list marked `unattested-config` is provisional and has not been checked against an authenticated CLI.
+Only harnesses with a fleet directory run in the agent sandbox today. Each launch gets a private config directory built from the lists below: only the login files are shared between runs, settings and instructions are read-only, and anything else a CLI writes is discarded with the launch ([the layout](agent-config.md)).
 
-| Harness | Fleet dir | Writable | Attestation | User namespace | Inner sandbox |
-|---|---|---|---|---|---|
-| Claude Code | `CLAUDE_CONFIG_DIR` | `backups`, `projects`, `sessions` | `unattested-config` | not needed | none |
-| OpenAI Codex CLI | `CODEX_HOME` | `cache`, `sessions`, `shell_snapshots`, `thread-writer-locks`, `tmp` | `unattested-config` | not needed | `workspace-write` via app-server-rpc |
-| Gemini CLI | none | none | n/a | not needed | none |
-| Cursor Agent | none | none | n/a | not needed | none |
-| opencode | none | none | n/a | not needed | none |
-| pi | none | none | n/a | not needed | none |
+| Harness | Fleet dir | Shared, read-write | Read-only | Layout | User namespace | Inner sandbox |
+|---|---|---|---|---|---|---|
+| Claude Code | `CLAUDE_CONFIG_DIR` | `.credentials.json` | `settings.json`, `settings.local.json`, `CLAUDE.md`, `agents`, `commands`, `hooks`, `output-styles`, `plugins`, `rules`, `skills` | 801ea31c1dcb (2.1.332) | not needed | none |
+| OpenAI Codex CLI | `CODEX_HOME` | `auth.json` | `config.toml`, `hooks.json`, `AGENTS.md`, `AGENTS.override.md`, `.env`, `environments.toml`, `instructions.md`, `managed_config.toml`, `plugins`, `prompts`, `rules`, `skills`, `agents` | 91b7b5ea8489 (0.170.0) | not needed | `workspace-write` via app-server-rpc |
+| Gemini CLI | none | none | none | n/a | not needed | none |
+| Cursor Agent | none | none | none | n/a | not needed | none |
+| opencode | none | none | none | n/a | not needed | none |
+| pi | none | none | none | n/a | not needed | none |
 
 ## Network
 

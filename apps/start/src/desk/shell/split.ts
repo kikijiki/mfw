@@ -14,19 +14,19 @@ import { PHONE_MAX } from "./layout";
 /** The narrowest conversation; leaning in is this width too (shell.css). */
 export const LEAD_MIN = 300;
 /** The widest conversation, as a share of the window. */
-export const LEAD_MAX_SHARE = 0.6;
-/** The screen is never narrower than this. */
+const LEAD_MAX_SHARE = 0.6;
+/** The screen is never narrower than this (where the window can hold it beside 300px). */
 export const SCREEN_MIN = 480;
 /** What the desk's row spends beside the two panes while sitting back: 28px padding each side and the 34px gap (shell.css). */
-export const DESK_PAD_X = 28;
-export const DESK_GAP = 34;
+const DESK_PAD_X = 28;
+const DESK_GAP = 34;
 export const DESK_CHROME_X = 2 * DESK_PAD_X + DESK_GAP;
-/** The width with nothing saved, as in shell.css: `minmax(380px, 41%)` of the padded row. */
+/** The prototype's `minmax(380px, 41%)` of the padded row. */
 const DEFAULT_MIN = 380;
 const DEFAULT_SHARE = 0.41;
 /** The arrow keys' step, and Shift's. */
-export const KEY_STEP = 16;
-export const KEY_BIG_STEP = 64;
+const KEY_STEP = 16;
+const KEY_BIG_STEP = 64;
 
 export const LEAD_WIDTH_KEY = "mfw:desk:lead-width";
 
@@ -61,12 +61,23 @@ export function clampLeadWidth(
 	return Math.min(max, Math.max(min, Math.round(px)));
 }
 
-/** The conversation's width while the owner has set none. */
+/**
+ * The conversation's width while the owner has set none, as one continuous
+ * function of the window (no width where it jumps):
+ *
+ *   max(300, min(max(380, 41% of (W - 56)), W - 570))
+ *
+ * From about 950px up it is the prototype's `minmax(380px, 41%)`. Below that,
+ * the 380px gives way pixel for pixel so the screen keeps 480px (W - 90px of
+ * desk - 480), down to the conversation's own 300px at 870 and narrower.
+ * `shell.css` writes the same expression, so the first paint needs no script.
+ */
 export function defaultLeadWidth(windowWidth: number): number {
-	return clampLeadWidth(
+	const wanted = Math.round(
 		Math.max(DEFAULT_MIN, DEFAULT_SHARE * (windowWidth - 2 * DESK_PAD_X)),
-		splitLimits(windowWidth),
 	);
+	const room = windowWidth - DESK_CHROME_X - SCREEN_MIN;
+	return Math.round(Math.max(LEAD_MIN, Math.min(wanted, room)));
 }
 
 /** The conversation's width while sitting back: the saved share of this window, or the default. */

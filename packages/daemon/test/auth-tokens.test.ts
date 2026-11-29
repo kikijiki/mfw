@@ -2,7 +2,11 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { AuthService, type IssuedSession } from "../src/auth/service.ts";
+import {
+	AuthService,
+	type IssuedSession,
+	UNBOUND_PROJECT,
+} from "../src/auth/service.ts";
 import {
 	MAX_LIVE_TOKENS,
 	normalizeTokenRequest,
@@ -127,13 +131,17 @@ describe("token lifecycle", () => {
 		}
 	});
 
-	test("authenticates to a token principal with its scopes and project", async () => {
+	test("authenticates to a token principal with its scopes and project binding", async () => {
 		const { a } = await setup();
-		const { token, info } = await a.createToken({
-			name: "ci",
-			scopes: ["board:read", "status:read"],
-			project: "alpha",
-		});
+		const projectRef = "a".repeat(64);
+		const { token, info } = await a.createToken(
+			{
+				name: "ci",
+				scopes: ["board:read", "status:read"],
+				project: "alpha",
+			},
+			{ projectRef },
+		);
 		const p = await a.authenticateToken(token);
 		expect(p).toMatchObject({
 			kind: "token",
@@ -141,7 +149,9 @@ describe("token lifecycle", () => {
 			tokenId: info.id,
 			name: "ci",
 			scopes: ["status:read", "board:read"],
-			project: "alpha",
+			// Not the stored name: the API resolves the reference to a desk.
+			project: UNBOUND_PROJECT,
+			projectRef,
 		});
 	});
 

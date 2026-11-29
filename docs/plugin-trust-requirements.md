@@ -81,7 +81,7 @@ Closing an item means the fix is in, a regression test reproduces the case, and 
 - **Before validation:** a getter on `id` runs before the external refusal, and raw newlines and ANSI sequences in `id` reach the error message.
 - **Availability:** one bad manifest refuses the whole load, and that load runs when the module initialises.
 - **Ids:** case variants such as `Claude-CLI`, `a/../../b` and `constructor` are accepted.
-- **Inert today, must be refused:** `install.skills: .git/hooks`, `install.projectDirs: [.git]`, `innerSandbox.mode: danger-full-access`, `fleet.readOnly` and `fleet.transcriptDir` without a fleet dir, and an unparsed `versionRange`.
+- **Inert today, must be refused:** `install.skills: .git/hooks`, `install.projectDirs: [.git]`, `innerSandbox.mode: danger-full-access`, `fleet.transcriptDir` without a fleet dir, and an unparsed `versionRange`. (A `fleet` path list without a fleet dir is refused.)
 
 **Intended fix.** Accept parsed JSON only, with size and depth limits checked first. Sanitise and cap any label shown in an error. Isolate external failures so the built-in harnesses still start. Use a strict lowercase id and refuse collisions after normalising. Refuse the inert fields until something enforces them.
 

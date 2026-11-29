@@ -33,11 +33,24 @@ export { ANSWER_NOT_PICKED_UP, COULD_NOT, NO_DAEMON, noteError, REFRESHED };
 
 /** The screen a note is about: its run, its task, the changes, the trigger, or the settings that cure it. */
 export function screenOfNote(item: InboxItem): Screen {
+	switch (item.hostTarget) {
+		case "runpod":
+		case "resources":
+			return { kind: "capacity", tab: item.hostTarget };
+		case "desk-settings":
+			return { kind: "desk-settings" };
+		case "settings":
+			return { kind: "settings" };
+		case "run":
+			if (item.runId) return { kind: "run", id: item.runId };
+			break;
+	}
+	// Never the bare plan: it is the screen a note is usually read on, so "open"
+	// would visibly do nothing.
 	switch (item.kind) {
 		case "review":
-			return item.taskId
-				? { kind: "review", taskId: item.taskId }
-				: { kind: "plan" };
+			if (item.taskId) return { kind: "review", taskId: item.taskId };
+			break;
 		case "trigger_disarmed":
 		case "trigger_failed":
 			return item.defId
@@ -52,8 +65,6 @@ export function screenOfNote(item: InboxItem): Screen {
 		case "new_check_failing":
 		case "default_check":
 			return { kind: "desk-settings" };
-		case "unreadable_card":
-			return { kind: "plan" };
 		case "brain_stuck":
 		case "brain_breaker":
 		case "brain_notice":
@@ -69,7 +80,9 @@ export function screenOfNote(item: InboxItem): Screen {
 	if (item.runId) return { kind: "run", id: item.runId };
 	if (item.taskId) return { kind: "task", id: item.taskId };
 	if (kind === "merge" && id) return { kind: "node", ref: item.ref };
-	return { kind: "plan" };
+	// The main line's checks, with no task to blame, are set in the desk's settings.
+	if (item.kind === "main_red") return { kind: "desk-settings" };
+	return { kind: "since" };
 }
 
 // ---------------------------------------------------------------------------
@@ -145,12 +158,12 @@ const REASON: Readonly<Record<string, string>> = Object.freeze({
 	run_not_found: "what it was about is gone.",
 	group_not_found: "what it was about is gone.",
 	no_target: "what it was about is gone.",
-	live_run: "an agent is working on it right now.",
-	mid_run: "an agent is working on it right now.",
-	task_claimed: "an agent is working on it right now.",
+	live_run: "a run on it is still open.",
+	mid_run: "a run on it is still open.",
+	task_claimed: "a run on it is still open.",
 	run_not_live: "the agent is not running any more.",
 	run_not_settled: "the agent has not finished yet.",
-	workspace_live: "an agent is working on it right now.",
+	workspace_live: "a run on it is still open.",
 	workspace_unavailable: "its workspace is not available.",
 	already_importing: "it is already being brought in.",
 	already_planning: "it is already being planned.",
@@ -353,6 +366,13 @@ export function useNoteActions(): NoteActions {
 	const resetCircuit = useMutation(
 		trpc.brain.resetCircuit.mutationOptions({ meta: NO_TOAST }),
 	);
+	// Only ever stops tracking: the host refuses a run it can reach.
+	const endUnreachable = useMutation(
+		trpc.runs.endRemoteUnconfirmed.mutationOptions({ meta: NO_TOAST }),
+	);
+	const confirmGone = useMutation(
+		trpc.runs.confirmRemoteGone.mutationOptions({ meta: NO_TOAST }),
+	);
 	const resolvePause = useMutation(
 		trpc.budgets.resolvePause.mutationOptions({ meta: NO_TOAST }),
 	);
@@ -439,6 +459,16 @@ export function useNoteActions(): NoteActions {
 				case "reset_circuit":
 					await resetCircuit.mutateAsync({ project });
 					return done();
+				case "stop_remote":
+				case "confirm_gone": {
+					if (!item.runId)
+						return { kind: "error", message: "That run is gone." };
+					const vars = { project, runId: item.runId };
+					if (option.id === "stop_remote")
+						await endUnreachable.mutateAsync(vars);
+					else await confirmGone.mutateAsync(vars);
+					return done();
+				}
 				case "raise_cap":
 				case "continue_once":
 				case "stop_run": {
@@ -485,6 +515,8 @@ export function useNoteActions(): NoteActions {
 			sendToReady,
 			resetBreaker,
 			resetCircuit,
+			endUnreachable,
+			confirmGone,
 			resolvePause,
 			dismiss,
 		],

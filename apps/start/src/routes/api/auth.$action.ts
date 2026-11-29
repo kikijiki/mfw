@@ -4,7 +4,9 @@ import { handleAuthAction } from "~/server/auth-routes";
 import { getOrchestrator } from "~/server/orchestrator";
 
 const attachedProjects = async () =>
-	(await getOrchestrator()).list().map((svc) => svc.name);
+	(await getOrchestrator())
+		.list()
+		.map(({ name, projectRef }) => ({ name, projectRef }));
 
 const handler = async (request: Request, action: string) => {
 	const guarded = await guard(request, { api: true });

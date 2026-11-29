@@ -78,6 +78,7 @@ async function harness(
 				log: silentLogger(),
 				mfwHome: home,
 				project: "unit",
+				ref: "unit",
 				stored: budgets,
 				holds,
 				windows,
@@ -193,6 +194,10 @@ async function harness(
 		},
 	};
 }
+
+/** Each handle as one desk's ledger, the first being the harness's own. */
+const asLedgers = (...handles: ProjectDbHandle[]) =>
+	handles.map((handle, i) => ({ handle, ref: i === 0 ? "unit" : `desk${i}` }));
 
 describe("reported spend counts toward the cap", () => {
 	test("$45 reported of a $50 cap shows 90 percent, close to the cap, and does not pause", async () => {
@@ -623,6 +628,34 @@ describe("the owner's three answers", () => {
 		await h.booked("Z", 25);
 		await h.svc.evaluate();
 		expect(await h.open()).toMatchObject([{ target: "shared", cap: 75 }]);
+	});
+
+	test("raise lifts the hold an earlier version filed under this desk's name, and no other desk's", async () => {
+		// As the server wires it: the binding is not the name.
+		const h = await harness(SHARED, { ref: "binding-of-unit" });
+		await h.booked("X", 25);
+		await h.booked("Y", 25);
+		await h.svc.evaluate();
+		const [pause] = await h.open();
+		const until = (await h.hold())?.until as number;
+		// Placed before the upgrade, by name; and another desk's, also by name.
+		for (const project of ["unit", "another-desk"])
+			await h.holds.hold("claude-cli", { until, reason: "budget", project });
+		const { saveConfig } = await import("../src/config.ts");
+		await saveConfig(
+			{ projects: [{ name: "unit", root: h.u.root, budgets: SHARED }] },
+			h.home,
+		);
+
+		await h.svc.resolvePause({
+			pauseId: pause?.id as string,
+			action: "raise",
+			amount: 25,
+		});
+
+		expect(
+			(await h.holds.activeAll())["claude-cli"]?.map((x) => x.project),
+		).toEqual(["another-desk"]);
 	});
 
 	test("continue once: the run goes on and is not asked again; spend still cannot spread", async () => {
@@ -1185,12 +1218,12 @@ describe("a machine budget across desks", () => {
 			ts: new Date(NOW),
 		});
 		await h.booked("here", 3);
-		const both = h.make({ ledgers: () => [h.u.handle, other] });
+		const both = h.make({ ledgers: () => asLedgers(h.u.handle, other) });
 		await both.evaluate();
 		expect((await h.budget(both)).used).toBe(28);
 		// The other desk's run is its own desk's to pause, not this one's.
 		expect(await h.open(both)).toEqual([]);
-		const alone = h.make({ ledgers: () => [h.u.handle] });
+		const alone = h.make({ ledgers: () => asLedgers(h.u.handle) });
 		expect((await h.budget(alone)).used).toBe(28);
 	});
 });

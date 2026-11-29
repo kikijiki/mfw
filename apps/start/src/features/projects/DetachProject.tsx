@@ -5,6 +5,7 @@ import { ConfirmDialog } from "~/components/ConfirmDialog";
 import { Panel } from "~/components/Page";
 import { Button } from "~/components/ui/button";
 import { useGo } from "~/lib/nav";
+import { quotedName, typedName } from "~/lib/shown-name";
 import { useToast } from "~/lib/toast";
 import { useTRPC } from "~/lib/trpc";
 import { href } from "~/routes";
@@ -33,7 +34,7 @@ export function DetachProject({ project }: { project: string }) {
 				void queryClient.invalidateQueries(trpc.inbox.list.queryFilter());
 				toast({
 					tone: "success",
-					title: `${result.name} detached`,
+					title: `${quotedName(result.name)} detached`,
 					description: `MFW data in ${result.root} was kept. Adding it again restores the project.`,
 					duration: 0,
 				});
@@ -63,8 +64,8 @@ export function DetachProject({ project }: { project: string }) {
 			<ConfirmDialog
 				open={open}
 				onOpenChange={setOpen}
-				title={`Remove ${project} from MFW`}
-				confirmText={project}
+				title={`Remove ${quotedName(project)} from MFW`}
+				confirmText={typedName(project)}
 				confirmLabel="Remove"
 				pending={remove.isPending}
 				description={

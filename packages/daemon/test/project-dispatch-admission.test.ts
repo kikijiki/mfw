@@ -19,6 +19,7 @@ import { RAM_OBSERVATION_MAX_AGE_MS } from "../src/resources/quantity.ts";
 import type { ProjectServices } from "../src/services.ts";
 import { TaskOwnershipHeldError } from "../src/tasks/index.ts";
 import { brainSpawn, STUB_BRAIN } from "./support/brain-spawn.ts";
+import { seedFleetLogin } from "./support/fleet-login.ts";
 import { useHostSnapshots } from "./support/host-snapshot.ts";
 import { OWNER } from "./support/owner.ts";
 import { onRunTree } from "./support/scripted-driver.ts";
@@ -96,6 +97,7 @@ async function startFixture(
 ) {
 	const home = await mkdtemp(join(tmpdir(), "mfw-admission-home-"));
 	roots.push(home);
+	seedFleetLogin(home);
 	const driverDir = await mkdtemp(join(tmpdir(), "mfw-admission-driver-"));
 	roots.push(driverDir);
 	const driver = join(driverDir, "driver.ts");
@@ -226,7 +228,7 @@ async function heldSlots(service: ProjectServices, runId?: string) {
 				(runId === undefined || lease.run?.runId === runId),
 		);
 	const slots = await Promise.all(
-		leases.map((lease) => ledger.projectSlotsOf(service.projectId, lease.id)),
+		leases.map((lease) => ledger.projectSlotsOf(service.projectRef, lease.id)),
 	);
 	return slots.flat();
 }

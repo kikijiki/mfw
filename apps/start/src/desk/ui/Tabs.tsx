@@ -65,11 +65,14 @@ export function Tabs({
 	const onKeyDown = (e: KeyboardEvent, index: number) => {
 		// Alt+Left and Alt+Right are the screen's history, not the row's.
 		if (e.altKey || e.ctrlKey || e.metaKey) return;
-		const to = tabKeyTarget(e.key, index, tabs.length, onMore !== undefined);
+		// A row may hide some of its tabs on the element (the screen's row, `rowSync.ts`): the keys move among those that show.
+		const shown = tabs.filter((t) => !refs.current[t.id]?.hidden);
+		const from = shown.findIndex((t) => t.id === tabs[index]?.id);
+		const to = tabKeyTarget(e.key, from, shown.length, onMore !== undefined);
 		if (to === null) return;
 		e.preventDefault();
 		if (to === "more") return onMore?.();
-		const next = tabs[to];
+		const next = shown[to];
 		if (!next) return;
 		onValueChange(next.id);
 		refs.current[next.id]?.focus();

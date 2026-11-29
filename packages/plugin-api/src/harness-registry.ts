@@ -50,20 +50,197 @@ export class HarnessRegistryError extends Error {
 	}
 }
 
-/**
- * The only fleet directories a harness may keep writable, until P4 replaces
- * them with per-CLI attested lists. An allowlist: a CLI loads instructions and
- * code from the rest of its config dir.
- */
-export const FLEET_WRITABLE_CEILING: ReadonlySet<string> = new Set([
-	"backups",
-	"cache",
-	"projects",
-	"sessions",
-	"shell_snapshots",
-	"thread-writer-locks",
-	"tmp",
+/** What each fleet CLI's layout must and may declare. A manifest cannot widen it. */
+interface FleetRule {
+	login: { mode: "own-dir"; env: string } | { mode: "lent-file" };
+	/** The only files that leave one run for the next: the login files. */
+	shared: ReadonlySet<string>;
+	/** The only further names a login directory may hold, with their kind. */
+	locks: ReadonlyMap<string, "empty-dir" | "note">;
+	/**
+	 * Names in the login directory a CLI writes a replacement into before it
+	 * renames it into place. `.tmp.<8 hex digits>` or
+	 * `.tmp.<pid>.<12 hex digits>` follows the name.
+	 */
+	rewritten: readonly string[];
+	keep: ReadonlySet<string>;
+	stateDir?: { env: string; path: string };
+	/** Every one of these must be listed read-only: each can instruct a run. */
+	readOnly: readonly string[];
+	/** The only per-run entries that may start as a copy of the template. */
+	fromTemplate: ReadonlySet<string>;
+	/** The only per-run entries mfw generates from allow-listed keys. */
+	rebuilt: ReadonlySet<string>;
+	transcriptDir: string;
+	/** The owner's own config under the home: every one must be listed. */
+	forbidden: readonly string[];
+}
+
+export const FLEET_RULES: ReadonlyMap<string, FleetRule> = new Map([
+	[
+		"claude",
+		{
+			login: { mode: "own-dir", env: "CLAUDE_SECURESTORAGE_CONFIG_DIR" },
+			shared: new Set([".credentials.json"]),
+			locks: new Map([
+				[".oauth_refresh.lock", "empty-dir"],
+				[".oauth_refresh.lock.owner", "note"],
+				[".storage-write.lock", "empty-dir"],
+			]),
+			rewritten: [".credentials.json", ".oauth_refresh.lock.owner"],
+			keep: new Set<string>(),
+			readOnly: [
+				"settings.json",
+				"settings.local.json",
+				"CLAUDE.md",
+				"agents",
+				"commands",
+				"hooks",
+				"output-styles",
+				"plugins",
+				"rules",
+				"skills",
+			],
+			fromTemplate: new Set(["cache", "plugins/store"]),
+			rebuilt: new Set([".claude.json"]),
+			transcriptDir: "projects",
+			forbidden: [".claude", ".claude.json"],
+		},
+	],
+	[
+		"codex",
+		{
+			login: { mode: "lent-file" },
+			shared: new Set(["auth.json"]),
+			locks: new Map(),
+			rewritten: [],
+			keep: new Set(["sqlite", "thread-writer-locks"]),
+			stateDir: { env: "CODEX_SQLITE_HOME", path: "sqlite" },
+			readOnly: [
+				"config.toml",
+				"hooks.json",
+				"AGENTS.md",
+				"AGENTS.override.md",
+				".env",
+				"environments.toml",
+				"instructions.md",
+				"managed_config.toml",
+				"plugins",
+				"prompts",
+				"rules",
+				"skills",
+				"agents",
+			],
+			fromTemplate: new Set([
+				".sandbox_migration",
+				"installation_id",
+				"models_cache.json",
+			]),
+			rebuilt: new Set<string>(),
+			transcriptDir: "sessions",
+			forbidden: [".codex"],
+		},
+	],
 ]);
+
+/** FNV-1a, 64 bit: a fingerprint, not a defence. No import, so any bundle can use it. */
+function fingerprint(text: string): string {
+	let hash = 0xcbf29ce484222325n;
+	for (const byte of new TextEncoder().encode(text)) {
+		hash = BigInt.asUintN(64, (hash ^ BigInt(byte)) * 0x100000001b3n);
+	}
+	return hash.toString(16).padStart(16, "0").slice(0, 12);
+}
+
+const canonical = (value: unknown): unknown =>
+	Array.isArray(value)
+		? value.map(canonical)
+		: typeof value === "object" && value !== null
+			? Object.fromEntries(
+					Object.entries(value)
+						.sort(([a], [b]) => (a < b ? -1 : 1))
+						.map(([k, v]) => [k, canonical(v)]),
+				)
+			: value;
+
+/** The layout's version: derived from all of it, so no change can forget to bump it. */
+export function fleetLayoutVersion(fleet: HarnessManifest["fleet"]): string {
+	return fingerprint(JSON.stringify(canonical(fleet)));
+}
+
+/** Whether a per-run pattern (`*` matches within one name) covers `name`. */
+export function fleetPatternMatches(pattern: string, name: string): boolean {
+	const body = pattern
+		.split("*")
+		.map((part) => part.replace(/[.+?^${}()|[\]\\]/g, "\\$&"))
+		.join("[^/]*");
+	return new RegExp(`^${body}$`).test(name);
+}
+
+/** Where one fleet layout breaks its CLI's rule. */
+export function fleetLayoutViolations(
+	fleet: HarnessManifest["fleet"],
+): string[] {
+	const out: string[] = [];
+	const listed =
+		fleet.shared.length + fleet.readOnly.length + fleet.perRun.length;
+	if (fleet.cli === undefined) {
+		if (listed > 0) out.push("fleet: paths need a fleet dir");
+		return out;
+	}
+	const rule = FLEET_RULES.get(fleet.cli);
+	if (!rule) return out;
+	if (JSON.stringify(fleet.login) !== JSON.stringify(rule.login))
+		out.push(`fleet.login must be ${JSON.stringify(rule.login)}`);
+	if (JSON.stringify(fleet.stateDir) !== JSON.stringify(rule.stateDir))
+		out.push("fleet.stateDir does not match the CLI's rule");
+	for (const { path, kind } of fleet.locks)
+		if (rule.locks.get(path) !== kind)
+			out.push(`fleet.locks ${path}: not a lock this CLI's login needs`);
+	for (const path of fleet.keep)
+		if (!rule.keep.has(path)) out.push(`fleet.keep ${path}: may not be kept`);
+	for (const { path } of fleet.shared)
+		if (!rule.shared.has(path))
+			out.push(`fleet.shared ${path}: only a login file may be shared`);
+	const readOnly = new Set(fleet.readOnly.map((e) => e.path));
+	for (const path of rule.readOnly)
+		if (!readOnly.has(path))
+			out.push(`fleet.readOnly must list ${path}: it can instruct a run`);
+	for (const { path, from } of fleet.perRun) {
+		if (from === "template" && !rule.fromTemplate.has(path))
+			out.push(`fleet.perRun ${path}: may not start from the template`);
+		if (from === "rebuild" && !rule.rebuilt.has(path))
+			out.push(`fleet.perRun ${path}: mfw cannot rebuild it`);
+		if (path.includes("/") && from !== "template")
+			out.push(
+				`fleet.perRun ${path}: only a template copy sits below an entry`,
+			);
+	}
+	if (fleet.transcriptDir !== rule.transcriptDir)
+		out.push(`fleet.transcriptDir must be ${rule.transcriptDir}`);
+	for (const path of rule.forbidden)
+		if (!fleet.forbidden.includes(path))
+			out.push(`fleet.forbidden must list ${path}`);
+	// One path has one rule, and no pattern may swallow a protected name.
+	const exact = new Set<string>();
+	for (const path of [
+		...fleet.shared.map((e) => e.path),
+		...readOnly,
+		...fleet.perRun.map((e) => e.path),
+		...fleet.keep,
+		...(fleet.transcriptDir ? [fleet.transcriptDir] : []),
+	]) {
+		if (exact.has(path)) out.push(`fleet path ${path} is listed twice`);
+		exact.add(path);
+	}
+	for (const { path } of fleet.perRun) {
+		if (!path.includes("*")) continue;
+		for (const kept of [...rule.shared, ...rule.readOnly, rule.transcriptDir])
+			if (fleetPatternMatches(path, kept))
+				out.push(`fleet.perRun ${path}: the pattern covers ${kept}`);
+	}
+	return out;
+}
 
 /** The fleet CLIs the sandbox profile knows, and the variable locating each. */
 export const FLEET_ENV_CEILING: ReadonlyMap<string, string> = new Map([
@@ -137,11 +314,7 @@ export function harnessCeilingViolations(
 			out.push(`egress ${e.host}: a private name`);
 	}
 
-	for (const dir of m.fleet.writable)
-		if (!FLEET_WRITABLE_CEILING.has(dir))
-			out.push(`fleet.writable ${dir}: outside the fleet ceiling`);
-	if (m.fleet.writable.length > 0 && m.fleet.cli === undefined)
-		out.push("fleet.writable needs a fleet dir");
+	out.push(...fleetLayoutViolations(m.fleet));
 	if (m.fleet.cli !== undefined) {
 		const env = FLEET_ENV_CEILING.get(m.fleet.cli);
 		if (env === undefined)
@@ -182,7 +355,9 @@ export function harnessCeilingViolations(
 				out.push(`sandbox.executables ${exe}: only the harness binary`);
 		if (m.autonomy.launchFlags.length > 0)
 			out.push("autonomy.launchFlags: built-in manifests only");
-		if (m.fleet.cli !== undefined || m.fleet.writable.length > 0)
+		const { shared, readOnly, perRun } = m.fleet;
+		const paths = shared.length + readOnly.length + perRun.length;
+		if (m.fleet.cli !== undefined || paths > 0)
 			out.push("fleet: an external harness cannot declare a fleet dir yet");
 		if (Object.keys(m.env).length > 0)
 			out.push("env: an external harness cannot set environment yet");

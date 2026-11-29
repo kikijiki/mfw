@@ -1,7 +1,7 @@
 import { constants } from "node:fs";
 import { access, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { delimiter, isAbsolute, join } from "node:path";
+import { delimiter, dirname, isAbsolute, join } from "node:path";
 import {
 	builtinHarnessRegistry,
 	type HarnessDetectionSpec,
@@ -319,5 +319,34 @@ async function loginFilePresent(abs: string): Promise<boolean> {
 		return st.isFile() && st.size > 0;
 	} catch {
 		return false;
+	}
+}
+
+/**
+ * What `<cli> --version` says, or null. No home: a version flag has no reason
+ * to find a login, and the binary must come from a directory agents cannot
+ * write.
+ */
+export async function readCliVersion(
+	path: string,
+	args: readonly string[] = ["--version"],
+	timeoutMs = 5_000,
+): Promise<string | null> {
+	try {
+		const res = await runProc([path, ...args], {
+			cwd: "/",
+			timeoutMs,
+			maxOutputBytes: 4096,
+			env: {
+				PATH: dirname(path),
+				HOME: "/nonexistent",
+				NO_COLOR: "1",
+				LC_ALL: "C",
+			},
+		});
+		if (res.timedOut || res.exitCode !== 0) return null;
+		return /\d+\.\d+(?:\.\d+)?[a-z]?/.exec(res.stdout)?.[0] ?? null;
+	} catch {
+		return null;
 	}
 }

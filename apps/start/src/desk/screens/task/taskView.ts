@@ -1,6 +1,12 @@
 import { PLAIN } from "@mfw/daemon/lead/plain-errors";
+import {
+	lastTried,
+	RUN_PHASE_EVENTS,
+	waitedFor,
+} from "@mfw/daemon/lead/run-phase";
 import type { DeskTask } from "@mfw/daemon/lead/types";
 import { cancelSentence } from "@mfw/daemon/merge-approval";
+import { PLAN_EVENTS } from "../../plan/beats";
 import { dataLabel, dataTitle } from "../../plan/data";
 import { STATE_LOOK } from "../../plan/planView";
 
@@ -58,6 +64,17 @@ const RUN_STATE: Readonly<Record<string, string>> = {
 
 export function runStateWord(state: string): string {
 	return RUN_STATE[state] ?? "ended";
+}
+
+/**
+ * What a run is doing, or what it waits for and who has that: a postponed
+ * review never reads as work going on.
+ */
+export function runLine(
+	run: Pick<DeskTask["runs"]["rows"][number], "state" | "waits">,
+): string {
+	if (!run.waits) return runStateWord(run.state);
+	return `waiting to be reviewed: ${lastTried(run.waits)}, and the review starts once ${waitedFor(run.waits, "it is free")}`;
 }
 
 /** The head: "H-44 · working" over the title. The id is the board's own. */
@@ -170,8 +187,7 @@ export const TASK_EVENTS: ReadonlySet<string> = new Set([
 	"task.deleted",
 	"task.claimed",
 	"task.claim_released",
-	"run.started",
-	"run.state_changed",
+	...RUN_PHASE_EVENTS,
 	"run.activity_changed",
 	"verify.check",
 	"merge.completed",
@@ -180,6 +196,21 @@ export const TASK_EVENTS: ReadonlySet<string> = new Set([
 	"human.override",
 	"brain.action",
 ]);
+
+/**
+ * What of the task screen a live event makes it read again: this card, and the
+ * map of the cards near it. Any of those may be moved by an event about itself,
+ * so the map follows what the plan follows, whichever card it names.
+ */
+export function taskScreenReads(
+	event: { type: string; taskId?: string | null | undefined },
+	taskId: string,
+): { card: boolean; near: boolean } {
+	return {
+		card: touchesTask(event, taskId),
+		near: PLAN_EVENTS.has(event.type),
+	};
+}
 
 /** Whether a live event is about this card, or about a run (which carries no card id) and so may be. */
 export function touchesTask(

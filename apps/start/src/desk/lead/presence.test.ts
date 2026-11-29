@@ -238,3 +238,36 @@ describe("presenceOf: the first match wins", () => {
 			expect(FACE_STATES).toContain(presenceOf(input).face);
 	});
 });
+
+describe("a lead that waits for the codex login", () => {
+	const waiting = (over: Partial<PresenceInput> = {}) =>
+		w({
+			liveRuns: 1,
+			// Its open direction used to make the face say it was thinking.
+			directionsOpen: 1,
+			brain: {
+				...brain(),
+				waitingForLogin: { holder: "task", since: 1, chatgpt: true },
+			},
+			...over,
+		});
+
+	test("never reads as thinking, watching or resting", () => {
+		expect(presenceOf(waiting())).toMatchObject({
+			mood: "queued",
+			face: "paused",
+			words: "waiting for the codex login",
+		});
+	});
+
+	test("what is broken or paused is still said first", () => {
+		expect(presenceOf(waiting({ live: "offline" })).mood).toBe("offline");
+		expect(presenceOf(waiting({ breakerOpen: true })).mood).toBe("stuck");
+	});
+
+	test("something for the owner is still said", () => {
+		expect(presenceOf(waiting({ actItems: 1 })).words).toBe(
+			"has a question for you",
+		);
+	});
+});

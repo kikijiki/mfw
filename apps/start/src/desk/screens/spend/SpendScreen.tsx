@@ -420,11 +420,11 @@ function Figures({ data }: { data: SpendData }) {
 			{data.running.runs > 0 ? (
 				<p className="dk-spend__running">
 					<ClaimSpan claim="agent-reported" focusable>
-						Still running
+						Not booked yet
 					</ClaimSpan>
 					: <Cost usd={data.running.usd} /> from{" "}
-					{plural(data.running.runs, "agent")} at work, as they report it. It is
-					not booked yet.
+					{plural(data.running.runs, "run")} still open, as the agents report
+					it.
 				</p>
 			) : null}
 			{t.unpricedRows > 0 ? (

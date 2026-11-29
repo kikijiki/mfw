@@ -29,8 +29,17 @@ import {
 } from "./admission.ts";
 import { fromStored, toStored } from "./amounts.ts";
 import type { ObservationHealth, StoredObservation } from "./host-types.ts";
+import {
+	projectPoolName,
+	projectPoolPrefix,
+	unboundSemaphore,
+} from "./legacy.ts";
 import { RAM_OBSERVATION_MAX_AGE_MS } from "./quantity.ts";
-import { RESOURCE_SCHEMA, RESOURCE_SCHEMA_VERSION } from "./schema.ts";
+import {
+	DATABASE_TABLES,
+	RESOURCE_SCHEMA,
+	RESOURCE_SCHEMA_VERSION,
+} from "./schema.ts";
 import {
 	type Actual,
 	type AdmissionVerdict,
@@ -189,6 +198,25 @@ function withProjectScope(
 
 interface StoredClaim extends Claim {
 	amount: number;
+}
+
+/** What makes two requests under one key the same request. */
+function requestHash(
+	projectId: string,
+	scopes: readonly QuotaScope[],
+	claims: readonly StoredClaim[],
+): string {
+	return createHash("sha256")
+		.update(
+			JSON.stringify({
+				projectId,
+				scopes,
+				claims: [...claims]
+					.map((c) => [c.poolId, c.dimension, c.amount, c.unit ?? null])
+					.sort((a, b) => String(a).localeCompare(String(b))),
+			}),
+		)
+		.digest("hex");
 }
 
 interface DimensionRow {
@@ -386,6 +414,54 @@ function decodeIncidentContext(text: string): Record<string, unknown> {
 			: value,
 	);
 }
+
+export interface DatabaseRecord {
+	/** The binding (`projectRef`) the database belongs to. */
+	ref: string;
+	/** The random id written in the database when this host took it as that binding's. */
+	databaseId: string;
+	projectId: string;
+	root: string;
+	/**
+	 * `moving`: what is in `.mfw` is on its way to `setAside`. `stamping`:
+	 * recorded, not yet known to be written into the database.
+	 */
+	state: "moving" | "stamping" | "ours";
+	/** Where a database that was not this binding's was moved to, if one was. */
+	setAside: string | null;
+	createdAt: number;
+}
+
+function databaseState(value: string): DatabaseRecord["state"] {
+	if (value === "moving" || value === "stamping" || value === "ours")
+		return value;
+	throw new ResourceError(`unknown database state '${value}'`, "CORRUPT");
+}
+
+function databaseFrom(row: Row): DatabaseRecord {
+	return {
+		ref: str(row.ref, "database ref"),
+		databaseId: str(row.database_id, "database id"),
+		projectId: str(row.project_id, "database project"),
+		root: str(row.root, "database root"),
+		state: databaseState(str(row.state, "database state")),
+		setAside:
+			row.set_aside === null || row.set_aside === undefined
+				? null
+				: str(row.set_aside, "set-aside path"),
+		createdAt: int(row.created_at, "database created_at"),
+	};
+}
+
+const OWNED_CHARGE = "spend2:";
+
+/** The ledger key of one binding's charge for one unit of a budget window. */
+export const ownedChargeKey = (
+	poolId: string,
+	windowStart: number,
+	ref: string,
+	unit: string,
+): string => `${OWNED_CHARGE}${poolId}:${windowStart}:${ref}:${unit}`;
 
 export class ResourceStore {
 	private queue: Promise<unknown> = Promise.resolve();
@@ -839,12 +915,24 @@ export class ResourceStore {
 			if (obs?.health === "down") pool.holds.push("observation-failed");
 		}
 
-		const allocations = await all(
-			target,
-			`SELECT a.pool_id, a.dimension, a.amount, a.units_json, l.scopes_json
-			 FROM rp_allocations a JOIN rp_leases l ON l.id=a.lease_id
-			 WHERE l.state IN (${LIVE_SQL})`,
-		);
+		const allocations = (
+			await all(
+				target,
+				`SELECT a.pool_id, a.dimension, a.amount, a.units_json, l.scopes_json, l.project_id
+				 FROM rp_allocations a JOIN rp_leases l ON l.id=a.lease_id
+				 WHERE l.state IN (${LIVE_SQL})`,
+			)
+		).map((row) => ({
+			pool_id: row.pool_id,
+			dimension: row.dimension,
+			amount: row.amount,
+			units_json: row.units_json,
+			scopes_json: row.scopes_json,
+			unbound: unboundSemaphore(
+				str(row.project_id, "allocation project"),
+				str(row.pool_id, "allocation pool"),
+			),
+		}));
 		const quotas = await all(target, "SELECT * FROM rp_quotas");
 
 		for (const row of await all(target, "SELECT * FROM rp_dimensions")) {
@@ -878,8 +966,14 @@ export class ResourceStore {
 				state.meterResetsAt = seen.resetsAt;
 			}
 			const leasedUnits = new Set<string>();
+			const semaphore = projectPoolName(poolId);
 			for (const a of allocations) {
-				if (a.pool_id !== poolId || a.dimension !== spec.name) continue;
+				// A semaphore nobody can be named for counts against every
+				// project pool of its name (`legacy.ts`).
+				const here =
+					a.pool_id === poolId ||
+					(semaphore !== null && a.unbound === semaphore);
+				if (!here || a.dimension !== spec.name) continue;
 				const amount = int(a.amount, "allocation amount");
 				state.used += amount;
 				for (const s of parsed<QuotaScope[]>(a.scopes_json, "lease scopes")) {
@@ -1037,17 +1131,7 @@ export class ResourceStore {
 		const scopes = withProjectScope(request.projectId, request.scopes);
 		return this.withWrite(async (tx) => {
 			const claims = await this.storedClaims(tx, request.claims);
-			const hash = createHash("sha256")
-				.update(
-					JSON.stringify({
-						projectId: request.projectId,
-						scopes,
-						claims: [...claims]
-							.map((c) => [c.poolId, c.dimension, c.amount, c.unit ?? null])
-							.sort((a, b) => String(a).localeCompare(String(b))),
-					}),
-				)
-				.digest("hex");
+			const hash = requestHash(request.projectId, scopes, claims);
 			const existing = await one(
 				tx,
 				"SELECT * FROM rp_waiters WHERE request_key=?",
@@ -1295,20 +1379,34 @@ export class ResourceStore {
 		return row ? leaseFrom(row) : null;
 	}
 
-	/** Live allocations on one pool, with the units each lease holds. */
+	/**
+	 * Live allocations counted on one pool, with the units each lease holds and
+	 * the pool that holds them: for a project semaphore, also any of that name
+	 * that no project can be named for (`legacy.ts`).
+	 */
 	async allocations(
 		poolId: string,
-	): Promise<{ lease: ResourceLease; units: string[] }[]> {
+	): Promise<{ lease: ResourceLease; units: string[]; poolId: string }[]> {
+		const name = projectPoolName(poolId);
 		const rows = await all(
 			this.client,
-			`SELECT l.*, a.units_json FROM rp_allocations a JOIN rp_leases l ON l.id=a.lease_id
-			 WHERE a.pool_id=? AND l.state IN (${LIVE_SQL}) ORDER BY l.fence`,
+			`SELECT l.*, a.units_json, a.pool_id AS held_pool FROM rp_allocations a JOIN rp_leases l ON l.id=a.lease_id
+			 WHERE ${name === null ? "a.pool_id=?" : "(a.pool_id=? OR a.pool_id LIKE 'project.%')"} AND l.state IN (${LIVE_SQL}) ORDER BY l.fence`,
 			[poolId],
 		);
-		return rows.map((row) => ({
-			lease: leaseFrom(row),
-			units: parsed<string[]>(row.units_json, "allocation units"),
-		}));
+		return rows.flatMap((row) => {
+			const held = str(row.held_pool, "allocation pool");
+			const lease = leaseFrom(row);
+			if (held !== poolId && unboundSemaphore(lease.projectId, held) !== name)
+				return [];
+			return [
+				{
+					lease,
+					units: parsed<string[]>(row.units_json, "allocation units"),
+					poolId: held,
+				},
+			];
+		});
 	}
 
 	/** Which units each lease holds, by pool. */
@@ -1444,11 +1542,21 @@ export class ResourceStore {
 				);
 			}
 			const now = this.now();
+			// What the host recorded at activation of the run's remote machine is
+			// never rewritten by a later proof.
+			const proof = run
+				? (() => {
+						const { remote: _ignored, ...rest } = run;
+						return lease.run?.remote
+							? { ...rest, remote: lease.run.remote }
+							: rest;
+					})()
+				: undefined;
 			await tx.execute({
 				sql: `UPDATE rp_leases SET state='active', run_json=COALESCE(?, run_json), owner_boot_id=?,
 				      last_renewed_at=?, expires_at=?, updated_at=? WHERE id=? AND fence=?`,
 				args: [
-					run ? JSON.stringify(run) : null,
+					proof ? JSON.stringify(proof) : null,
 					this.processBootId,
 					now,
 					now + leaseMs,
@@ -1458,7 +1566,7 @@ export class ResourceStore {
 				],
 			});
 			// A heartbeat with an unchanged owner proof adds nothing to the trail.
-			const detail = { run: run ?? lease.run };
+			const detail = { run: proof ?? lease.run };
 			const repeated =
 				lease.state === "active" &&
 				(await one(
@@ -1947,6 +2055,91 @@ export class ResourceStore {
 		});
 	}
 
+	/**
+	 * File a moved project's budget charges under its new binding, so what its
+	 * database is counted for again is not counted twice. Where both have a row
+	 * for one unit, the larger figure stays.
+	 */
+	async rebindCharges(from: string, to: string): Promise<void> {
+		await this.withWrite(async (tx) => {
+			const rows = await all(
+				tx,
+				"SELECT id, entry_key, amount FROM rp_ledger WHERE substr(entry_key,1,?)=?",
+				[OWNED_CHARGE.length, OWNED_CHARGE],
+			);
+			for (const row of rows) {
+				const parts = str(row.entry_key, "ledger key").split(":");
+				if (parts[3] !== from) continue;
+				parts[3] = to;
+				const next = parts.join(":");
+				const there = await one(
+					tx,
+					"SELECT id FROM rp_ledger WHERE entry_key=?",
+					[next],
+				);
+				const id = str(row.id, "ledger id");
+				if (there) {
+					await tx.execute({
+						sql: "UPDATE rp_ledger SET amount=MAX(amount,?) WHERE entry_key=?",
+						args: [int(row.amount, "ledger amount"), next],
+					});
+					await tx.execute({
+						sql: "DELETE FROM rp_ledger WHERE id=?",
+						args: [id],
+					});
+				} else
+					await tx.execute({
+						sql: "UPDATE rp_ledger SET entry_key=? WHERE id=?",
+						args: [next, id],
+					});
+			}
+		});
+	}
+
+	/**
+	 * A budget window's total between two instants. Each binding's charge for a
+	 * unit is its own row ({@link ownedChargeKey}) and they add up. A row an
+	 * earlier version wrote names no binding, only the unit: it is the least
+	 * that unit counts, and is never added to the bindings' own rows.
+	 */
+	async budgetTotal(
+		poolId: string,
+		dimension: string,
+		startMs: number,
+		endMs: number,
+	): Promise<number> {
+		const rows = await all(
+			this.client,
+			`SELECT entry_key, amount FROM rp_ledger
+			 WHERE pool_id=? AND dimension=? AND state IN ('reserved','settled','estimated')
+			   AND at_ms>=? AND at_ms<?`,
+			[poolId, dimension, startMs, endMs],
+		);
+		const owned = `${OWNED_CHARGE}${poolId}:`;
+		const unowned = `spend:${poolId}:`;
+		const units = new Map<string, { floor: number; sum: number }>();
+		let other = 0;
+		for (const row of rows) {
+			const key = str(row.entry_key, "ledger key");
+			const amount = int(row.amount, "ledger amount");
+			const isOwned = key.startsWith(owned);
+			if (!isOwned && !key.startsWith(unowned)) {
+				other += amount;
+				continue;
+			}
+			const rest = key.slice((isOwned ? owned : unowned).length);
+			// `<start>:<ref>:<unit>` for a binding's row, `<start>:<unit>` before.
+			const [start, ...parts] = rest.split(":");
+			const unit = `${start}:${(isOwned ? parts.slice(1) : parts).join(":")}`;
+			const at = units.get(unit) ?? { floor: 0, sum: 0 };
+			if (isOwned) at.sum += amount;
+			else at.floor = Math.max(at.floor, amount);
+			units.set(unit, at);
+		}
+		for (const at of units.values()) other += Math.max(at.floor, at.sum);
+		return fromStored("window", other);
+	}
+
 	/** Everything charged or still reserved to a window between two instants. */
 	async windowTotal(
 		poolId: string,
@@ -2313,7 +2506,416 @@ export class ResourceStore {
 		return rows.map(cleanupFrom);
 	}
 
+	/**
+	 * Every lease, of any binding and in any state, this host recorded for a run
+	 * id, or for a remote run reference: who else may own that run or its folder.
+	 */
+	async leasesNaming(input: {
+		runId: string;
+		remote?: string;
+	}): Promise<ResourceLease[]> {
+		const rows = await all(
+			this.client,
+			`SELECT * FROM rp_leases WHERE run_id=?
+			   OR (? IS NOT NULL AND instr(run_json, ?) > 0)`,
+			[
+				input.runId,
+				input.remote ?? null,
+				input.remote ? JSON.stringify(input.remote) : null,
+			],
+		);
+		return rows.map(leaseFrom);
+	}
+
+	// Project databases
+
+	/** The database this host recorded for a binding (`database-binding.ts`). */
+	async databaseRecord(ref: string): Promise<DatabaseRecord | null> {
+		const row = await one(
+			this.client,
+			"SELECT * FROM rp_databases WHERE ref=?",
+			[ref],
+		);
+		return row ? databaseFrom(row) : null;
+	}
+
+	/** The binding whose database `databaseId` is now: one at most. */
+	async databaseHolder(databaseId: string): Promise<DatabaseRecord | null> {
+		const row = await one(
+			this.client,
+			"SELECT * FROM rp_databases WHERE database_id=?",
+			[databaseId],
+		);
+		return row ? databaseFrom(row) : null;
+	}
+
+	/**
+	 * Whether this host ever gave the database `databaseId` to the binding
+	 * `ref`, and where that binding is. Kept for every database, so one set
+	 * aside long ago can still be taken back.
+	 */
+	async databaseMade(
+		databaseId: string,
+		ref: string,
+	): Promise<{ ref: string; root: string; projectId: string } | null> {
+		const row = await one(
+			this.client,
+			"SELECT * FROM rp_database_history WHERE database_id=? AND ref=?",
+			[databaseId, ref],
+		);
+		return row
+			? {
+					ref: str(row.ref, "database ref"),
+					root: str(row.root, "database root"),
+					projectId: str(row.project_id, "database project"),
+				}
+			: null;
+	}
+
+	/**
+	 * The bindings the database `databaseId` had been through when this host
+	 * last filed it under `ref`, that one included. One it was taken to since is
+	 * not among them.
+	 */
+	async databaseLineage(
+		databaseId: string,
+		ref: string,
+	): Promise<{ ref: string; root: string; projectId: string }[]> {
+		const rows = await all(
+			this.client,
+			`SELECT * FROM rp_database_history WHERE database_id=? AND created_at <=
+			   (SELECT created_at FROM rp_database_history WHERE database_id=? AND ref=?)`,
+			[databaseId, databaseId, ref],
+		);
+		return rows.map((row) => ({
+			ref: str(row.ref, "database ref"),
+			root: str(row.root, "database root"),
+			projectId: str(row.project_id, "database project"),
+		}));
+	}
+
+	/** Where this host knows a binding, or a bare project id, to be. */
+	async bindingRoot(refOrId: string): Promise<string | null> {
+		const row =
+			(await one(
+				this.client,
+				"SELECT root FROM rp_database_history WHERE ref=? ORDER BY created_at DESC LIMIT 1",
+				[refOrId],
+			)) ??
+			(await one(this.client, "SELECT root FROM rp_projects WHERE id=?", [
+				refOrId,
+			]));
+		return row ? str(row.root, "project root") : null;
+	}
+
+	/**
+	 * Record the database of one binding, replacing that binding's earlier one.
+	 * `replaces` is the binding the database leaves, when the owner adopts it.
+	 */
+	async putDatabaseRecord(
+		record: Omit<DatabaseRecord, "createdAt">,
+		replaces?: string,
+	): Promise<void> {
+		await this.withWrite(async (tx) => {
+			if (replaces)
+				await tx.execute({
+					sql: "DELETE FROM rp_databases WHERE ref=?",
+					args: [replaces],
+				});
+			await tx.execute({
+				sql: `INSERT INTO rp_databases(ref,database_id,project_id,root,state,set_aside,created_at)
+				      VALUES(?,?,?,?,?,?,?)
+				      ON CONFLICT(ref) DO UPDATE SET database_id=excluded.database_id,
+				        project_id=excluded.project_id, root=excluded.root,
+				        state=excluded.state, set_aside=excluded.set_aside`,
+				args: [
+					record.ref,
+					record.databaseId,
+					record.projectId,
+					record.root,
+					record.state,
+					record.setAside,
+					this.now(),
+				],
+			});
+			await tx.execute({
+				sql: `INSERT INTO rp_database_history(database_id,ref,project_id,root,created_at)
+				      VALUES(?,?,?,?,?)
+				      ON CONFLICT(database_id,ref) DO UPDATE SET created_at=excluded.created_at`,
+				args: [
+					record.databaseId,
+					record.ref,
+					record.projectId,
+					record.root,
+					this.now(),
+				],
+			});
+			await this.audit(
+				tx,
+				"database.recorded",
+				"core",
+				{},
+				{ ref: record.ref, databaseId: record.databaseId, state: record.state },
+			);
+		});
+	}
+
 	// Attached projects
+
+	/**
+	 * Where an earlier version last attached `id`, while nothing has claimed it
+	 * since. Its row held one path for however many folders stated that id, so
+	 * it says nothing about which of them is the project.
+	 */
+	async unboundRoot(id: string): Promise<string | null> {
+		const row = await one(
+			this.client,
+			"SELECT root,metadata_json FROM rp_projects WHERE id=?",
+			[id],
+		);
+		if (!row) return null;
+		return /"canonicalRoot":true/.test(
+			str(row.metadata_json, "project metadata"),
+		)
+			? null
+			: str(row.root, "project root");
+	}
+
+	/**
+	 * Record that project `id` lives at `root` (canonical), or answer with the
+	 * path it is already known at. One transaction, so two copies attaching at
+	 * once cannot both take an id. A row written before roots were canonical is
+	 * also matched by the path as configured, or by `released`, a path whose
+	 * folder has given the id up, and is canonical from then on. Such a row is
+	 * what `preBinding` says, for good: this machine knew the project here
+	 * before projects were bound to a path, so what its own database records
+	 * from then is its own.
+	 */
+	async claimProject(input: {
+		id: string;
+		createdAt: number;
+		root: string;
+		configuredRoot: string;
+		displayName: string;
+		released?: string;
+	}): Promise<{ knownRoot: string | null; preBinding: boolean }> {
+		return this.withWrite(async (tx) => {
+			const row = await one(
+				tx,
+				"SELECT root,metadata_json FROM rp_projects WHERE id=?",
+				[input.id],
+			);
+			const canonical = JSON.stringify({ canonicalRoot: true });
+			if (!row) {
+				await tx.execute({
+					sql: `INSERT INTO rp_projects(id,root,display_name,attached,metadata_json,created_at,last_attached_at)
+					      VALUES(?,?,?,0,?,?,?)`,
+					args: [
+						input.id,
+						input.root,
+						input.displayName,
+						canonical,
+						input.createdAt,
+						this.now(),
+					],
+				});
+				return { knownRoot: null, preBinding: false };
+			}
+			const known = str(row.root, "project root");
+			const metadata = str(row.metadata_json, "project metadata");
+			const wasCanonical = /"canonicalRoot":true/.test(metadata);
+			if (
+				known !== input.root &&
+				(wasCanonical ||
+					(known !== input.configuredRoot && known !== input.released))
+			)
+				return { knownRoot: known, preBinding: false };
+			const preBinding = !wasCanonical || /"preBinding":true/.test(metadata);
+			if (known !== input.root || !wasCanonical)
+				await tx.execute({
+					sql: "UPDATE rp_projects SET root=?, metadata_json=? WHERE id=?",
+					args: [
+						input.root,
+						JSON.stringify({ canonicalRoot: true, preBinding }),
+						input.id,
+					],
+				});
+			return { knownRoot: null, preBinding };
+		});
+	}
+
+	/**
+	 * Move to the binding `to` what the ledger filed under the bare id `from`
+	 * for the requests its project's own database records: each such waiter and
+	 * lease, with its claims, allocations and spend entries, its semaphores now
+	 * in the pools of `to`. The old pools' holds go with them. Nothing is
+	 * granted by this, and a second pass finds nothing to move.
+	 */
+	async rebindProject(input: {
+		from: string;
+		to: string;
+		runIds: ReadonlySet<string>;
+		requestKeys: ReadonlySet<string>;
+	}): Promise<number> {
+		const before = projectPoolPrefix(input.from);
+		const after = projectPoolPrefix(input.to);
+		return this.withWrite(async (tx) => {
+			const ready = new Set<string>();
+			const movedPool = async (poolId: string): Promise<string> => {
+				if (!poolId.startsWith(before)) return poolId;
+				const next = `${after}${poolId.slice(before.length)}`;
+				if (ready.has(next)) return next;
+				if (!(await one(tx, "SELECT 1 FROM rp_pools WHERE id=?", [next]))) {
+					// A resource the project no longer defines: its pool is kept, closed.
+					await tx.execute({
+						sql: `INSERT INTO rp_pools(id,title,provider_hard_limit,max_observation_age_ms,created_at,updated_at)
+						      SELECT ?,title,provider_hard_limit,max_observation_age_ms,created_at,? FROM rp_pools WHERE id=?`,
+						args: [next, this.now(), poolId],
+					});
+					await tx.execute({
+						sql: `INSERT INTO rp_dimensions(pool_id,name,kind,capacity,spec_json)
+						      SELECT ?,name,kind,capacity,spec_json FROM rp_dimensions WHERE pool_id=?`,
+						args: [next, poolId],
+					});
+					await tx.execute({
+						sql: `INSERT INTO rp_holds(id,pool_id,reason,actor,detail,opened_at)
+						      VALUES(?,?,'definition','core','project resource was unregistered',?)`,
+						args: [randomUUID(), next, this.now()],
+					});
+				}
+				ready.add(next);
+				return next;
+			};
+			const rescoped = (json: unknown): QuotaScope[] =>
+				withProjectScope(
+					input.to,
+					parsed<QuotaScope[]>(json, "scopes").filter(
+						(s) => !(s.scope === "project" && s.name === input.from),
+					),
+				);
+
+			// Holds first: a pool kept only for a hold still has to exist.
+			for (const hold of await all(
+				tx,
+				"SELECT * FROM rp_holds WHERE cleared_at IS NULL AND reason<>'definition' AND substr(pool_id,1,?)=?",
+				[before.length, before],
+			)) {
+				const next = await movedPool(str(hold.pool_id, "hold pool"));
+				await tx.execute({
+					sql: `INSERT INTO rp_holds(id,pool_id,reason,actor,detail,opened_at,until)
+					      VALUES(?,?,?,?,?,?,?) ON CONFLICT DO NOTHING`,
+					args: [
+						randomUUID(),
+						next,
+						str(hold.reason, "hold reason"),
+						str(hold.actor, "hold actor"),
+						str(hold.detail, "hold detail"),
+						int(hold.opened_at, "hold opened_at"),
+						intOrNull(hold.until, "hold until"),
+					],
+				});
+				await tx.execute({
+					sql: "UPDATE rp_holds SET cleared_at=?, cleared_by='core' WHERE id=?",
+					args: [this.now(), str(hold.id, "hold id")],
+				});
+			}
+
+			let moved = 0;
+			for (const row of await all(
+				tx,
+				"SELECT * FROM rp_waiters WHERE project_id=?",
+				[input.from],
+			)) {
+				const waiter = await this.waiterFrom(tx, row);
+				const lease = await one(
+					tx,
+					"SELECT * FROM rp_leases WHERE waiter_id=?",
+					[waiter.id],
+				);
+				const recorded =
+					input.requestKeys.has(waiter.requestKey) ||
+					(typeof lease?.run_id === "string" && input.runIds.has(lease.run_id));
+				const open = lease
+					? isLive(str(lease.state, "lease state") as ResourceLeaseState)
+					: waiter.state === "waiting";
+				if (!recorded || !open) continue;
+				const claims: StoredClaim[] = [];
+				for (const claim of waiter.claims as StoredClaim[]) {
+					const poolId = await movedPool(claim.poolId);
+					claims.push({ ...claim, poolId });
+					await tx.execute({
+						sql: "UPDATE rp_waiter_claims SET pool_id=? WHERE waiter_id=? AND pool_id=? AND dimension=?",
+						args: [poolId, waiter.id, claim.poolId, claim.dimension],
+					});
+				}
+				const scopes = rescoped(row.scopes_json);
+				await tx.execute({
+					sql: "UPDATE rp_waiters SET project_id=?, scopes_json=?, request_hash=?, updated_at=? WHERE id=?",
+					args: [
+						input.to,
+						JSON.stringify(scopes),
+						requestHash(input.to, scopes, claims),
+						this.now(),
+						waiter.id,
+					],
+				});
+				moved++;
+				if (!lease) continue;
+				const leaseId = str(lease.id, "lease id");
+				await tx.execute({
+					sql: "UPDATE rp_leases SET project_id=?, scopes_json=?, updated_at=? WHERE id=?",
+					args: [
+						input.to,
+						JSON.stringify(rescoped(lease.scopes_json)),
+						this.now(),
+						leaseId,
+					],
+				});
+				for (const a of await all(
+					tx,
+					"SELECT pool_id, dimension FROM rp_allocations WHERE lease_id=?",
+					[leaseId],
+				)) {
+					const from = str(a.pool_id, "allocation pool");
+					await tx.execute({
+						sql: "UPDATE rp_allocations SET pool_id=? WHERE lease_id=? AND pool_id=? AND dimension=?",
+						args: [
+							await movedPool(from),
+							leaseId,
+							from,
+							str(a.dimension, "allocation dimension"),
+						],
+					});
+				}
+				for (const entry of await all(
+					tx,
+					"SELECT id, scopes_json FROM rp_ledger WHERE lease_id=?",
+					[leaseId],
+				)) {
+					await tx.execute({
+						sql: "UPDATE rp_ledger SET project_id=?, scopes_json=? WHERE id=?",
+						args: [
+							input.to,
+							JSON.stringify(rescoped(entry.scopes_json)),
+							str(entry.id, "ledger id"),
+						],
+					});
+				}
+				await tx.execute({
+					sql: "UPDATE rp_cleanup SET project_id=? WHERE lease_id=?",
+					args: [input.to, leaseId],
+				});
+				await this.audit(
+					tx,
+					"lease.rebound",
+					"core",
+					{ leaseId },
+					{ from: input.from, to: input.to },
+				);
+			}
+			return moved;
+		});
+	}
 
 	async registerProject(input: {
 		id: string;
@@ -3019,6 +3621,7 @@ export async function openResourceStore(
 							"INCOMPATIBLE_SCHEMA",
 						);
 					}
+					await tx.executeMultiple(DATABASE_TABLES);
 					await tx.commit();
 				} catch (error) {
 					if (!tx.closed) await tx.rollback().catch(() => {});

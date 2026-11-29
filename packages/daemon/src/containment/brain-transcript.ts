@@ -14,11 +14,11 @@
  */
 
 import { createHash } from "node:crypto";
+import { closeSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import {
 	chmod,
 	lstat,
 	mkdir,
-	readdir,
 	readFile,
 	rename,
 	rm,
@@ -26,7 +26,16 @@ import {
 } from "node:fs/promises";
 import { dirname, join, normalize } from "node:path";
 import { builtinHarnessRegistry } from "@mfw/plugin-api/harness-registry";
+import { isProjectRef } from "../project-binding.ts";
 import type { FleetCli } from "./agent-profile.ts";
+import {
+	at,
+	listNames,
+	lstatAt,
+	nameText,
+	openDir,
+	readPlainAt,
+} from "./pinned-fs.ts";
 import { readRegularFile } from "./safe-file.ts";
 
 function transcriptDir(cli: FleetCli): string {
@@ -50,51 +59,73 @@ const META = "meta.json";
 const sha256 = (data: Uint8Array) =>
 	createHash("sha256").update(data).digest("hex");
 
-const brainStateRoot = (mfwHome: string, session: string) => {
+/**
+ * A session id is read from a project's database, which a copy carries too: the
+ * folder is the BINDING's (`projectRef`), so one repository never reads,
+ * overwrites or deletes another's conversation by naming its session. A store
+ * an earlier version kept under the id alone is nobody's and is left as it is.
+ */
+const brainStateRoot = (mfwHome: string, owner: string, session: string) => {
 	if (!/^[A-Za-z0-9_-]{1,128}$/.test(session)) {
 		throw new Error(`invalid brain session id ${session}`);
 	}
-	return join(mfwHome, "agents-state", "brain", session);
+	if (!isProjectRef(owner)) {
+		throw new Error("a brain transcript belongs to one project binding");
+	}
+	return join(mfwHome, "agents-state", "brain-by-project", owner, session);
 };
 
 /** Host-only: no sandbox ever binds this directory. */
 export function brainTranscriptStore(
 	mfwHome: string,
+	owner: string,
 	session: string,
 	cli: FleetCli,
 ): string {
-	return join(brainStateRoot(mfwHome, session), cli);
+	return join(brainStateRoot(mfwHome, owner, session), cli);
 }
 
-/** The newest real `.jsonl` under `root`. Links are neither read nor walked. */
-async function newestTranscript(
-	root: string,
-): Promise<{ rel: string; mtimeMs: number } | null> {
-	let best: { rel: string; mtimeMs: number } | null = null;
+/**
+ * The newest plain `.jsonl` in the open directory `dirFd`, with its content.
+ * Every directory is opened inside its open parent without following a link,
+ * and a file is read through the same handle that is checked: no path is
+ * looked at and then opened again.
+ */
+function newestTranscript(
+	dirFd: number,
+): { rel: string; content: Buffer } | null {
 	let seen = 0;
-	const pending: { dir: string; rel: string; depth: number }[] = [
-		{ dir: root, rel: "", depth: 0 },
-	];
-	while (pending.length > 0) {
-		const { dir, rel, depth } = pending.pop() as (typeof pending)[number];
-		const names = await readdir(dir).catch(() => [] as string[]);
-		for (const name of names) {
-			if (++seen > MAX_WALK_ENTRIES) return best;
-			const path = join(dir, name);
-			const childRel = rel ? `${rel}/${name}` : name;
-			const st = await lstat(path).catch(() => null);
+	let best: { rel: string; mtimeMs: number; content: Buffer } | null = null;
+	const walk = (fd: number, rel: string, depth: number): void => {
+		for (const raw of listNames(fd)) {
+			if (++seen > MAX_WALK_ENTRIES) return;
+			const name = nameText(raw);
+			if (name === null) continue;
+			const st = lstatAt(fd, raw);
 			if (!st) continue;
-			if (st.isDirectory() && depth < MAX_WALK_DEPTH) {
-				pending.push({ dir: path, rel: childRel, depth: depth + 1 });
-			} else if (
-				st.isFile() &&
-				name.endsWith(".jsonl") &&
-				(!best || st.mtimeMs > best.mtimeMs)
-			) {
-				best = { rel: childRel, mtimeMs: st.mtimeMs };
+			const childRel = rel ? `${rel}/${name}` : name;
+			try {
+				if (st.isDirectory() && depth < MAX_WALK_DEPTH) {
+					const child = openDir(at(fd, raw));
+					try {
+						walk(child, childRel, depth + 1);
+					} finally {
+						closeSync(child);
+					}
+				} else if (
+					st.isFile() &&
+					name.endsWith(".jsonl") &&
+					(!best || st.mtimeMs > best.mtimeMs)
+				) {
+					const content = readPlainAt(fd, raw, MAX_TRANSCRIPT_BYTES);
+					if (content) best = { rel: childRel, mtimeMs: st.mtimeMs, content };
+				}
+			} catch {
+				// A link, a second name, or too large: not a transcript to keep.
 			}
 		}
-	}
+	};
+	walk(dirFd, "", 0);
 	return best;
 }
 
@@ -108,17 +139,22 @@ export async function commitBrainTranscript(
 	cli: FleetCli,
 ): Promise<boolean> {
 	const dir = BRAIN_TRANSCRIPT_DIR[cli];
-	const found = await newestTranscript(join(turnState, dir));
+	let found: ReturnType<typeof newestTranscript> = null;
+	try {
+		const fd = openDir(join(turnState, dir));
+		try {
+			found = newestTranscript(fd);
+		} finally {
+			closeSync(fd);
+		}
+	} catch {
+		return false;
+	}
 	if (!found) return false;
-	const read = await readRegularFile(
-		join(turnState, dir, found.rel),
-		MAX_TRANSCRIPT_BYTES,
-	);
-	if (!read || read.size > MAX_TRANSCRIPT_BYTES) return false;
 	await mkdir(store, { recursive: true, mode: 0o700 });
 	await chmod(store, 0o700);
 	const tmp = join(store, `${TRANSCRIPT}.tmp`);
-	await writeFile(tmp, read.buffer, { mode: 0o600 });
+	await writeFile(tmp, found.content, { mode: 0o600 });
 	await rename(tmp, join(store, TRANSCRIPT));
 	const meta = join(store, `${META}.tmp`);
 	await writeFile(
@@ -126,12 +162,40 @@ export async function commitBrainTranscript(
 		JSON.stringify({
 			version: 1,
 			rel: `${dir}/${found.rel}`,
-			sha256: sha256(read.buffer),
+			sha256: sha256(found.content),
 		}),
 		{ mode: 0o600 },
 	);
 	await rename(meta, join(store, META));
 	return true;
+}
+
+/**
+ * Write `rel` below `root`, making each directory inside its open parent. A
+ * link anywhere on the way refuses; the file itself is always new.
+ */
+function writeBelow(root: string, rel: string, content: Buffer): void {
+	const parts = rel.split("/");
+	const file = parts.pop() as string;
+	mkdirSync(root, { recursive: true, mode: 0o700 });
+	let fd = openDir(root);
+	try {
+		for (const part of parts) {
+			try {
+				mkdirSync(at(fd, part), { mode: 0o700 });
+			} catch (err) {
+				if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+			}
+			const next = openDir(at(fd, part));
+			closeSync(fd);
+			fd = next;
+		}
+		// Whatever has this name goes; a directory there is a refusal.
+		rmSync(at(fd, file), { force: true });
+		writeFileSync(at(fd, file), content, { mode: 0o600, flag: "wx" });
+	} finally {
+		closeSync(fd);
+	}
 }
 
 function safeRel(rel: unknown): rel is string {
@@ -162,16 +226,40 @@ export async function restoreBrainTranscript(
 		return "tampered";
 	}
 	if (!safeRel(meta.rel) || meta.sha256 !== sha256(bytes)) return "tampered";
-	const dest = join(turnState, meta.rel);
-	await mkdir(dirname(dest), { recursive: true, mode: 0o700 });
-	await writeFile(dest, bytes, { mode: 0o600 });
+	try {
+		writeBelow(turnState, meta.rel, bytes);
+	} catch {
+		return "tampered";
+	}
 	return "restored";
+}
+
+/**
+ * Give a moved project the conversations stored for its earlier binding: the
+ * owner's word (`mfw adopt-database`). Nothing is written over.
+ */
+export async function moveBrainTranscripts(
+	mfwHome: string,
+	from: string,
+	to: string,
+): Promise<void> {
+	const [source, target] = [from, to].map((owner) =>
+		dirname(brainStateRoot(mfwHome, owner, "any")),
+	) as [string, string];
+	if (await lstat(target).catch(() => null)) return;
+	await rename(source, target).catch((error: NodeJS.ErrnoException) => {
+		if (error.code !== "ENOENT") throw error;
+	});
 }
 
 /** A session retired or rolled over: nothing of it is resumed again. */
 export async function removeBrainTranscripts(
 	mfwHome: string,
+	owner: string,
 	session: string,
 ): Promise<void> {
-	await rm(brainStateRoot(mfwHome, session), { recursive: true, force: true });
+	await rm(brainStateRoot(mfwHome, owner, session), {
+		recursive: true,
+		force: true,
+	});
 }

@@ -1,3 +1,4 @@
+import type { CodexLoginHolder } from "@mfw/core/events";
 import type { TaskStatus } from "@mfw/core/types";
 import {
 	claim,
@@ -19,6 +20,12 @@ import {
 	sanitizeData,
 	sanitizeLabel,
 } from "./quote-data.ts";
+import {
+	lastTried,
+	leadingRun,
+	type OpenRunPhase,
+	runPhase,
+} from "./run-phase.ts";
 import {
 	type DeskNodeState,
 	type DeskTask,
@@ -75,6 +82,8 @@ export interface TaskRunInput {
 	costUsd: number | null;
 	/** The agent's open question, when its activity says it is waiting for an answer. */
 	question: string | null;
+	/** Who has the Codex login its review waits for; absent when it waits for none. */
+	waits?: CodexLoginHolder | null;
 }
 
 export interface TaskVerifyInput {
@@ -191,6 +200,25 @@ function openAfter(
 	return n;
 }
 
+/** The open run a card with no agent at work speaks of. */
+interface OpenRunSaid {
+	phase: OpenRunPhase;
+	/** `review_wait`: who had the Codex login when mfw last tried. */
+	holder?: CodexLoginHolder | null;
+}
+
+/**
+ * A card with an open run and no agent counted at work. Each is true of the
+ * host's records as they stand: nothing here says what happens next.
+ */
+function unfinishedLine(open: OpenRunSaid | null): string {
+	if (open?.phase === "review_wait" && open.holder)
+		return `Its run is waiting to be reviewed: ${lastTried(open.holder)}.`;
+	if (open?.phase === "starting") return "A run on it is starting.";
+	if (open?.phase === "merging") return "Its run is in the merge queue.";
+	return "mfw is wrapping up its run.";
+}
+
 /**
  * The one plain line, in the host's words. `in_progress` with no run says so
  * plainly: the board's status is not the same as work happening.
@@ -200,12 +228,15 @@ export function taskLine(
 	status: TaskStatus,
 	openDeps: number,
 	failedRuns: number,
+	open: OpenRunSaid | null = null,
 ): string {
 	switch (state) {
 		case "held":
 			return "It is waiting for you.";
 		case "live":
 			return "An agent is at work on it.";
+		case "unfinished":
+			return unfinishedLine(open);
 		case "idle":
 			return "Marked in progress, nothing running.";
 		case "failed":
@@ -338,6 +369,9 @@ export function buildTask(i: TaskInput): DeskTask {
 
 	const liveHere = i.runs.live;
 	const newestLive = liveHere[0] ?? null;
+	// Who is on it now: the newest run with an agent at work, if any.
+	const atWork = liveHere.find((r) => runPhase(r) === "working") ?? null;
+	const speaksOf = leadingRun(liveHere);
 	const facts: TaskFact[] = [];
 
 	// seen: the host's own records.
@@ -345,7 +379,7 @@ export function buildTask(i: TaskInput): DeskTask {
 		facts.push(
 			fact(
 				"host-observed",
-				`A run started ${humanMinutes(now - newestLive.startedAt)} ago and has not ended`,
+				`A run started ${humanMinutes(now - newestLive.startedAt)} ago and is still open`,
 				null,
 				`run:${newestLive.id}`,
 			),
@@ -474,13 +508,13 @@ export function buildTask(i: TaskInput): DeskTask {
 				.slice(0, 10)
 				.map((l) => u(sanitizeLabel(l), 40))
 				.filter((l) => l !== ""),
-			owner: newestLive
+			owner: atWork
 				? {
-						runId: newestLive.id,
-						label: u(sanitizeLabel(newestLive.label), 200),
-						model: u(sanitizeLabel(newestLive.model), 100),
-						activity: newestLive.activity
-							? u(sanitizeLabel(newestLive.activity), 40)
+						runId: atWork.id,
+						label: u(sanitizeLabel(atWork.label), 200),
+						model: u(sanitizeLabel(atWork.model), 100),
+						activity: atWork.activity
+							? u(sanitizeLabel(atWork.activity), 40)
 							: null,
 					}
 				: null,
@@ -488,7 +522,15 @@ export function buildTask(i: TaskInput): DeskTask {
 				.length,
 		},
 		line: {
-			text: taskLine(state, fm.status, openDeps, i.runs.failed),
+			text: taskLine(
+				state,
+				fm.status,
+				openDeps,
+				i.runs.failed,
+				speaksOf
+					? { phase: speaksOf.phase, holder: speaksOf.run.waits ?? null }
+					: null,
+			),
 			claim: "host-observed",
 		},
 		facts: facts.slice(0, 24),
@@ -525,6 +567,7 @@ export function buildTask(i: TaskInput): DeskTask {
 				finishedAt: r.finishedAt,
 				costUsd: r.costUsd,
 				live: liveHere.some((l) => l.id === r.id),
+				waits: r.waits ?? null,
 			})),
 			total: i.runs.total,
 			failed: i.runs.failed,

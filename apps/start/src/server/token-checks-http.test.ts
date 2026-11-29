@@ -14,7 +14,7 @@ import {
 	brainFixture,
 } from "../../../../packages/daemon/test/support/brain-fixture.ts";
 import { STUB_BRAIN } from "../../../../packages/daemon/test/support/brain-spawn.ts";
-import { decisions } from "../../../../packages/db/src/schema.ts";
+import { decisions, engineKv } from "../../../../packages/db/src/schema.ts";
 import { guardRequest, REQUEST_KEY_HEADER } from "./auth-guard";
 import { serveTrpc } from "./trpc-handler";
 
@@ -30,8 +30,25 @@ const PROCEDURES = [
 	"settings.projectChecks",
 	"settings.acceptProjectChecks",
 	"tasks.heldChecks",
+	"tasks.heldCheckHolders",
 	"tasks.retireCheck",
+	"tasks.stopRequiringPreview",
+	"tasks.stopRequiring",
 ];
+
+/** Something the branch is red for: a row of an earlier version's sweep. */
+const RED_ITEM = "earlier:MFW-90";
+const RED_ROWS = {
+	sweep_regressions: {
+		"MFW-90": {
+			since: 1,
+			attempts: 1,
+			detail: "run: make gone",
+			unfound: true,
+		},
+	},
+	main_red: { red: true, since: 1 },
+};
 
 const cleanups: (() => Promise<void> | void)[] = [];
 afterEach(async () => {
@@ -97,6 +114,10 @@ async function app() {
 		},
 		{ by: "owner" },
 	);
+	await fx.svc.handle.withTx(async (tx) => {
+		for (const [key, value] of Object.entries(RED_ROWS))
+			await tx.insert(engineKv).values({ key, value, updatedAt: new Date() });
+	});
 	return { fx, url, token, owner, nobody, task };
 }
 
@@ -111,7 +132,7 @@ const status = (call: Promise<unknown>) =>
 
 type App = Awaited<ReturnType<typeof app>>;
 
-/** Each of the four, as one client calls it, with arguments that would work. */
+/** Each of them, as one client calls it, with arguments that would work. */
 async function calls(d: App, who: App["owner"]) {
 	const shown = await d.owner.settings.projectChecks.query({
 		project: PROJECT,
@@ -128,11 +149,21 @@ async function calls(d: App, who: App["owner"]) {
 			who.settings.acceptProjectChecks.mutate({
 				project: PROJECT,
 				hash: shown.hash,
+				approveCommands: null,
 			}),
 		"tasks.heldChecks": () =>
 			who.tasks.heldChecks.query({ project: PROJECT, id: d.task.id }),
+		"tasks.heldCheckHolders": () =>
+			who.tasks.heldCheckHolders.query({ project: PROJECT }),
 		"tasks.retireCheck": () =>
 			who.tasks.retireCheck.mutate({ project: PROJECT, id: d.task.id, key }),
+		"tasks.stopRequiringPreview": () =>
+			who.tasks.stopRequiringPreview.query({
+				project: PROJECT,
+				key: RED_ITEM,
+			}),
+		"tasks.stopRequiring": () =>
+			who.tasks.stopRequiring.mutate({ project: PROJECT, key: RED_ITEM }),
 	};
 }
 
@@ -140,15 +171,18 @@ const standing = async (d: App) => ({
 	accepted: (await d.fx.svc.mergeQueue.projectBaseline())?.digest ?? null,
 	floor: (await d.fx.svc.mergeQueue.taskBaseline(d.task.id)).required,
 	card: (await d.fx.svc.tasks.get(d.task.id))?.verification,
+	red: (await d.fx.svc.maintenance.redItems()).map((i) => i.key),
 });
+
+const OWNERS_ACTS = [
+	"settings.acceptProjectChecks",
+	"tasks.retireCheck",
+	"tasks.stopRequiring",
+];
 
 const audit = async (d: App) =>
 	(await d.fx.svc.handle.db.select().from(decisions))
-		.filter((r) =>
-			["settings.acceptProjectChecks", "tasks.retireCheck"].includes(
-				r.action ?? "",
-			),
-		)
+		.filter((r) => OWNERS_ACTS.includes(r.action ?? ""))
 		.map((r) => [r.action, r.role]);
 
 describe("the checks' owner-only procedures", () => {
@@ -189,10 +223,10 @@ describe("the checks' owner-only procedures", () => {
 		const after = await standing(d);
 		expect([after.floor, after.card]).toEqual([[], null]);
 		expect(after.accepted).not.toBeNull();
-		expect((await audit(d)).sort()).toEqual([
-			["settings.acceptProjectChecks", "human"],
-			["tasks.retireCheck", "human"],
-		]);
+		expect(after.red).toEqual([]);
+		expect((await audit(d)).sort()).toEqual(
+			OWNERS_ACTS.map((action) => [action, "human"]),
+		);
 	}, 90_000);
 
 	test("the daemon refuses a look-alike owner and a token's actor", async () => {
@@ -208,6 +242,9 @@ describe("the checks' owner-only procedures", () => {
 			).rejects.toThrow("only the owner");
 			await expect(
 				d.fx.svc.mergeQueue.acceptProjectChecks(actor as never, "h"),
+			).rejects.toThrow("only the owner");
+			await expect(
+				d.fx.svc.maintenance.stopRequiring(actor as never, RED_ITEM),
 			).rejects.toThrow("only the owner");
 		}
 		expect(await standing(d)).toEqual(before);

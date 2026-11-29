@@ -121,12 +121,13 @@ describe("the owner manages tokens", () => {
 });
 
 describe("a project-bound token", () => {
-	const attached = async () => ["alpha"];
+	const ALPHA = "a".repeat(64);
+	const attached = async () => [{ name: "alpha", projectRef: ALPHA }];
 	const withProjects = async (
 		action: string,
 		method: string,
 		body: unknown,
-		projects: (() => Promise<string[]>) | undefined,
+		projects: typeof attached | undefined,
 	) => {
 		const req = new Request(`${ORIGIN}/api/auth/${action}`, {
 			method,
@@ -156,14 +157,21 @@ describe("a project-bound token", () => {
 		);
 	};
 
-	test("can be created for an attached project", async () => {
+	test("can be created for an attached project, bound to it and not its name", async () => {
 		const res = await withProjects(
 			"tokens",
 			"POST",
-			{ ...create, project: "alpha" },
+			{ ...create, project: "alpha", projectRef: "b".repeat(64) },
 			attached,
 		);
 		expect(res.status).toBe(200);
+		const text = await res.text();
+		// The reference is the host's: never taken from the body, never sent back.
+		expect(text).not.toContain("projectRef");
+		expect((await auth.listTokens())[0]?.projectRef).toBe(ALPHA);
+		const principal = await auth.authenticateToken(JSON.parse(text).token);
+		expect(principal?.projectRef).toBe(ALPHA);
+		expect(principal?.project).not.toBe("alpha");
 	});
 
 	test("cannot name a project that does not exist", async () => {
@@ -197,18 +205,29 @@ describe("a project-bound token", () => {
 	});
 
 	test("the list marks a token whose project is gone", async () => {
-		await auth.createToken({ ...create, name: "bound", project: "alpha" });
-		await auth.createToken({ ...create, name: "stale", project: "removed" });
+		await auth.createToken(
+			{ ...create, name: "bound", project: "old-name" },
+			{ projectRef: ALPHA },
+		);
+		await auth.createToken(
+			{ ...create, name: "stale", project: "removed" },
+			{ projectRef: "c".repeat(64) },
+		);
+		// Made by name only, as before: whoever is called that now, it is not theirs.
+		await auth.createToken({ ...create, name: "named", project: "alpha" });
 		await auth.createToken({ ...create, name: "all" });
 		const res = await withProjects("tokens", "GET", undefined, attached);
 		const { tokens } = (await res.json()) as {
-			tokens: { name: string; unbound: boolean }[];
+			tokens: { name: string; unbound: boolean; project: string | null }[];
 		};
 		expect(Object.fromEntries(tokens.map((t) => [t.name, t.unbound]))).toEqual({
 			bound: false,
 			stale: true,
+			named: true,
 			all: false,
 		});
+		// A renamed project is shown by its name now.
+		expect(tokens.find((t) => t.name === "bound")?.project).toBe("alpha");
 	});
 });
 

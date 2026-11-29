@@ -2,7 +2,9 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ArmingStore } from "../src/triggers/arming.ts";
+import { ArmingStore, armingPath } from "../src/triggers/arming.ts";
+
+const DEMO = { projectId: "demo-id", root: "/repo/demo" };
 
 let home: string;
 
@@ -16,7 +18,7 @@ afterEach(async () => {
 
 describe("concurrent arming-store writes", () => {
 	test("a concurrent write never erases a disarm", async () => {
-		const store = ArmingStore.at(home, "demo");
+		const store = ArmingStore.at(home, DEMO);
 		for (let round = 0; round < 200; round++) {
 			await store.arm("t", "sha256:a");
 			await store.markFailing("t", "boom", false);
@@ -31,8 +33,8 @@ describe("concurrent arming-store writes", () => {
 	});
 
 	test("two store objects on one file share the serialization", async () => {
-		const a = ArmingStore.at(home, "demo");
-		const b = ArmingStore.at(home, "demo");
+		const a = ArmingStore.at(home, DEMO);
+		const b = ArmingStore.at(home, DEMO);
 		for (let round = 0; round < 100; round++) {
 			await a.arm("t", "sha256:a");
 			await a.arm("u", "sha256:b");
@@ -47,11 +49,11 @@ describe("concurrent arming-store writes", () => {
 	});
 
 	test("a failed mutation does not block later ones", async () => {
-		const store = ArmingStore.at(home, "demo");
+		const store = ArmingStore.at(home, DEMO);
 		await store.arm("t", "sha256:a");
-		await Bun.write(join(home, "triggers", "demo.json"), "{bad");
+		await Bun.write(armingPath(home, DEMO), "{bad");
 		await expect(store.clearFailing("t")).rejects.toThrow("malformed");
-		await Bun.write(join(home, "triggers", "demo.json"), "{}\n");
+		await rm(armingPath(home, DEMO));
 		await store.arm("t", "sha256:b");
 		expect((await store.load()).t?.hash).toBe("sha256:b");
 	});

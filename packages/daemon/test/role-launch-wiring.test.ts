@@ -77,9 +77,9 @@ describe("a brain turn's command inside the sandbox", () => {
 		"a/b",
 		"",
 	])("the session id %j cannot name a path", (session) => {
-		expect(() => brainTranscriptStore("/m", session, "claude")).toThrow(
-			"invalid brain session id",
-		);
+		expect(() =>
+			brainTranscriptStore("/m", "a".repeat(64), session, "claude"),
+		).toThrow("invalid brain session id");
 	});
 });
 

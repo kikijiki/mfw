@@ -66,7 +66,8 @@ export interface SessionServiceDeps {
 	handle: ProjectDbHandle;
 	bus: EventBus;
 	log: Logger;
-	project: string;
+	/** The project's stable id, as in the inbox ids this dismisses (`inbox.ts`). */
+	projectKey: string;
 	tasks: TaskService;
 	registry: RunRegistry;
 }
@@ -245,7 +246,7 @@ export class SessionService {
 	private itemId(session: Session): string {
 		switch (session.source) {
 			case "main_red":
-				return `main_red:${this.deps.project}:${session.taskId ?? "unattributed"}`;
+				return `main_red:${this.deps.projectKey}:${session.taskId ?? "unattributed"}`;
 			case "merge_parked":
 				return `merge_parked:${session.mergeJobId}`;
 			case "blocked":

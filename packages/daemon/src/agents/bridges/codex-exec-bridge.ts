@@ -17,6 +17,12 @@ import {
 	textInput,
 	writeEnvelope,
 } from "../app-server-protocol.ts";
+import {
+	serveDriver,
+	stopProvider,
+	watchProvider,
+} from "../bridge-lifecycle.ts";
+import { loginHint } from "../login-hint.ts";
 
 /**
  * Canonical bridge over `codex exec [resume <thread>] --json`: a brain turn is
@@ -151,7 +157,8 @@ function translate(line: string) {
 		complete("completed");
 	} else if (type === "turn.failed" || type === "error") {
 		const e = isRecord(o.error) ? o.error : o;
-		const message = str(e.message, "Codex turn failed");
+		const said = str(e.message, "Codex turn failed");
+		const message = loginHint("codex", said) ?? said;
 		event({ type: "error", message, fatal: true });
 		complete("failed", message);
 	}
@@ -191,19 +198,19 @@ function startTurn(text: string, effort: string | undefined) {
 		stdio: ["pipe", "pipe", "pipe"],
 		env: agentSpawnEnv(),
 	});
-	proc.stdin.end(text);
 	void readLines(proc.stderr, (line) => {
 		process.stderr.write(`${capText(line, 2048)}\n`);
 	});
-	void readLines(proc.stdout, translate);
-	proc.on("exit", (code) => {
-		// The process ended without a terminal JSONL line: the turn failed.
-		if (!finished) {
-			const message = `codex exec exited ${code ?? "by signal"} before turn completion`;
-			event({ type: "error", message, fatal: true });
-			complete("failed", message);
-		}
+	const output = readLines(proc.stdout, translate);
+	// A process that never started, or ended without a terminal JSONL line: the
+	// turn failed. Watched before the prompt is written to it.
+	watchProvider(proc, "codex exec", output, (reason) => {
+		if (finished) return;
+		const message = `${reason} before turn completion`;
+		event({ type: "error", message, fatal: true });
+		complete("failed", message);
 	});
+	proc.stdin.end(text);
 }
 
 class StateError extends Error {
@@ -313,12 +320,15 @@ async function handle(req: AppServerRequest) {
 	}
 }
 
-await readLines(Bun.stdin.stream(), (line) => {
-	const envelope = parseAppServerEnvelope(line);
-	if (!envelope || !("id" in envelope) || !("method" in envelope)) {
-		process.stderr.write("codex exec bridge: invalid canonical request\n");
-		return;
-	}
-	void handle(envelope);
+await serveDriver({
+	isRequest: () => true,
+	handle: async (line) => {
+		const envelope = parseAppServerEnvelope(line);
+		if (!envelope || !("id" in envelope) || !("method" in envelope)) {
+			process.stderr.write("codex exec bridge: invalid canonical request\n");
+			return;
+		}
+		await handle(envelope);
+	},
+	cleanup: () => stopProvider(proc),
 });
-proc?.kill();

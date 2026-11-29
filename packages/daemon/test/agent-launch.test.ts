@@ -18,10 +18,16 @@ import {
 	realLaunchSteps,
 } from "../src/containment/agent-launch.ts";
 import { agentSpawnArgv } from "../src/containment/agent-launch-argv.ts";
-import { TEMPORARY_FLEET_WRITABLE } from "../src/containment/agent-profile.ts";
+import {
+	acquireCodexLogin,
+	CodexLoginBusyError,
+	claimCodexLogin,
+	readCodexHold,
+} from "../src/containment/codex-checkout.ts";
 import type { CompileHost } from "../src/containment/compile-bwrap.ts";
 import type { Check } from "../src/containment/host-caps.ts";
 import { discoverToolchain } from "../src/containment/toolchain.ts";
+import { seedFleetLogin } from "./support/fleet-login.ts";
 
 /** The launch path's ordering and refusals, with the sandbox spawn stubbed out. */
 
@@ -49,10 +55,7 @@ beforeEach(async () => {
 	mkdirSync(join(clone, "tree"), { recursive: true });
 	mkdirSync(join(clone, "git"));
 	writeFileSync(join(clone, "mfw-workspace.json"), "{}");
-	const fleet = join(mfwHome, "agents/claude");
-	for (const rel of TEMPORARY_FLEET_WRITABLE.claude) {
-		mkdirSync(join(fleet, rel), { recursive: true });
-	}
+	seedFleetLogin(mfwHome);
 	const project = join(base, "project");
 	const stateDir = join(project, ".mfw");
 	const runDir = join(stateDir, "runs/r1");
@@ -164,13 +167,6 @@ describe("the single launch path", () => {
 			"authorize",
 			"launch",
 		]);
-	});
-
-	test("says loudly that the fleet allowlist is temporary", async () => {
-		const seen: string[] = [];
-		const d = deps({ warn: (m) => seen.push(m) });
-		await launchAgentSandbox(req, ARGV, d.value);
-		expect(seen.join("\n")).toContain("unattested-config");
 	});
 
 	test("a failed probe never reaches the gate or the launcher", async () => {
@@ -372,11 +368,15 @@ describe("the single launch path", () => {
 		expect(d.calls).toEqual([]);
 	});
 
-	test("a missing fleet dir is a compile refusal", async () => {
+	test("a missing fleet login is a plain refusal naming the command", async () => {
 		rmSync(join(req.mfwHome, "agents/claude"), { recursive: true });
 		const d = deps();
 		const r = await launchAgentSandbox(req, ARGV, d.value);
-		expect(r).toMatchObject({ ok: false, code: "compile_refused" });
+		expect(r).toMatchObject({
+			ok: false,
+			code: "fleet_login_missing",
+			fix: "run `mfw agents login claude`",
+		});
 		expect(d.calls.filter((c) => c !== "warn")).toEqual([]);
 	});
 
@@ -415,6 +415,135 @@ describe("the single launch path", () => {
 		await launchAgentSandbox(req, ARGV, d.value);
 		expect(options.approvalMode).toBe("autonomous");
 		expect("scope" in options).toBe(false);
+	});
+});
+
+/**
+ * A codex run is allowed by the daemon and launched by another process some
+ * time later. The login must still be that run's all the way to the sandbox.
+ */
+describe("the codex login a run claimed", () => {
+	const CODEX = ["codex", "app-server"];
+	beforeEach(() => {
+		const bin = join(home, ".local/bin/codex");
+		writeFileSync(bin, "#!/bin/sh\nexit 0\n");
+		chmodSync(bin, 0o755);
+		seedFleetLogin(req.mfwHome, "codex");
+		req = { ...req, cli: "codex" };
+	});
+	const otherAsks = () => {
+		try {
+			acquireCodexLogin(req.mfwHome, { what: "brain" });
+			return "got it";
+		} catch (err) {
+			if (!(err instanceof CodexLoginBusyError)) throw err;
+			return err.says;
+		}
+	};
+
+	test("cannot be taken by another while the launcher works, and becomes its loan", async () => {
+		claimCodexLogin(req.mfwHome, { what: "task", runId: req.runId });
+		const seen: string[] = [];
+		const base = deps();
+		const attest = base.value.attest;
+		const d = deps({
+			attest: (async (...a: Parameters<typeof attest>) => {
+				seen.push(otherAsks());
+				return attest(...a);
+			}) as never,
+		});
+		const r = await launchAgentSandbox(req, CODEX, d.value);
+		expect(r).toMatchObject({ ok: true });
+		expect(seen).toEqual(["a task run has it"]);
+		expect(readCodexHold(req.mfwHome)).toMatchObject({
+			runId: req.runId,
+			claimed: false,
+		});
+		if (r.ok) r.finish();
+		expect(readCodexHold(req.mfwHome)).toBeNull();
+	});
+
+	test("is given back by a launch that is refused", async () => {
+		claimCodexLogin(req.mfwHome, { what: "task", runId: req.runId });
+		const d = deps({
+			authorize: (async () => ({
+				ok: false,
+				code: "attestation_consumed",
+				reason: "used",
+				fix: "probe again",
+			})) as never,
+		});
+		const r = await launchAgentSandbox(req, CODEX, d.value);
+		expect(r).toMatchObject({ ok: false, code: "not_authorized" });
+		expect(readCodexHold(req.mfwHome)).toBeNull();
+	});
+
+	// A copy's run goes by the original's id, so the id alone must give up
+	// nothing: such a launch never claimed the login.
+	for (const [name, change] of [
+		["another agent's", { cli: "claude" as const }],
+		["one with its own key", { secretNames: ["OPENAI_API_KEY"] }],
+	] satisfies [string, Partial<typeof req>][]) {
+		test(`stays when a refused launch under its run id takes no stored login (${name})`, async () => {
+			claimCodexLogin(req.mfwHome, { what: "task", runId: req.runId });
+			const claimed = readCodexHold(req.mfwHome);
+			const r = await launchAgentSandbox(
+				{ ...req, ...change },
+				"cli" in change ? ARGV : CODEX,
+				deps({
+					authorize: (async () => ({
+						ok: false,
+						code: "attestation_consumed",
+						reason: "used",
+						fix: "probe again",
+					})) as never,
+				}).value,
+			);
+			expect(r).toMatchObject({ ok: false });
+			expect(readCodexHold(req.mfwHome)).toEqual(claimed);
+		});
+	}
+
+	test("is no other run's: that launch is refused, and the claim stands", async () => {
+		claimCodexLogin(req.mfwHome, { what: "brain", runId: "the-lead" });
+		const r = await launchAgentSandbox(req, CODEX, deps().value);
+		expect(r).toMatchObject({ ok: false, code: "codex_login_busy" });
+		expect(readCodexHold(req.mfwHome)?.runId).toBe("the-lead");
+	});
+});
+
+/**
+ * Claude filters fetched organisation settings by the account pin, and each
+ * filter can be switched off by a feature flag of the vendor's. With flags off
+ * entirely, none is fetched or read from disk and the filters keep their
+ * defaults, whatever the run's own environment or telemetry choice says.
+ */
+describe("claude's feature flags are off in every run", () => {
+	const envOf = async (env: Record<string, string>) => {
+		let inside: Record<string, string> = {};
+		const d = deps({
+			launch: ((compiled: { env: Record<string, string> }) => {
+				inside = compiled.env;
+				return { pid: 1 };
+			}) as never,
+		});
+		const r = await launchAgentSandbox(
+			{ ...req, env: { ...req.env, ...env } },
+			ARGV,
+			d.value,
+		);
+		expect(r).toMatchObject({ ok: true });
+		return inside.DISABLE_GROWTHBOOK;
+	};
+
+	test("with telemetry left off, and with it opted in", async () => {
+		expect(await envOf({ DISABLE_TELEMETRY: "1" })).toBe("1");
+		req = { ...req, runId: "r2" };
+		expect(await envOf({})).toBe("1");
+	});
+
+	test("whatever the provider's environment asks", async () => {
+		expect(await envOf({ DISABLE_GROWTHBOOK: "0" })).toBe("1");
 	});
 });
 

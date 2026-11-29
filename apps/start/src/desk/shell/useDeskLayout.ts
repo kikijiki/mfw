@@ -11,25 +11,27 @@ import {
 } from "react";
 import { NavToken } from "../lead/screenTurn";
 import {
+	becamePhone,
 	type LeanChoice,
 	PHONE_MAX,
 	parseLeanChoice,
 	readLeanChoice,
 	resolveLean,
+	sheetOnBecomingPhone,
 	toggleLean,
 	writeLeanChoice,
 } from "./layout";
+import { endLayoutBoot } from "./layoutBoot";
 import type { ScreenKind } from "./screen";
 import {
 	clearLeadFraction,
-	fractionOf,
 	LEAD_WIDTH_KEY,
 	leadWidth,
 	parseLeadFraction,
 	readLeadFraction,
 	splitLimits,
-	writeLeadFraction,
 } from "./split";
+import { sizingActions } from "./splitPress";
 
 /** The divider's state: the conversation's width while sitting back (leaning in is its own 300px preset). */
 export interface DeskSplit {
@@ -45,8 +47,8 @@ export interface DeskSplit {
 	ease: boolean;
 	/** A drag changed the width for the first time: that is the owner sitting back. */
 	startResize: () => void;
-	/** Keep this width. Sizing the panes is a manual choice: leaning in turns off, and stays off. */
-	resizeTo: (px: number) => void;
+	/** Keep this width, as a share of the window it was drawn in (today's unless a drag says otherwise). Sizing the panes is a manual choice: leaning in turns off, and stays off. */
+	resizeTo: (px: number, windowWidth?: number) => void;
 	/** Back to the default width. */
 	reset: () => void;
 }
@@ -87,6 +89,14 @@ export function goToTalk(
 		layout.setSheetOpen(false);
 		setTimeout(focus, UNCOVER_MS);
 	} else focus();
+}
+
+/** Is the owner in the middle of a message to the lead? */
+function typingToLead(): boolean {
+	const el = document.activeElement;
+	return el instanceof HTMLTextAreaElement && el.id === "dk-lead-input"
+		? el.value !== ""
+		: false;
 }
 
 const LeanContext = createContext<DeskLayout | null>(null);
@@ -137,7 +147,22 @@ export function useDeskLayoutState(
 		};
 	}, []);
 
+	// The boot script's layout stands until this state is on the page: from here the shell draws it.
+	useEffect(() => {
+		if (mounted) endLayoutBoot(document.documentElement);
+	}, [mounted]);
+
 	const lean = resolveLean({ choice, kind, width });
+	const phone = width <= PHONE_MAX;
+	// The window becoming a phone's: the open screen comes along as the sheet. Back on a desktop it is docked again, whatever the sheet was.
+	const wasPhone = useRef<boolean | null>(null);
+	useEffect(() => {
+		if (!mounted) return;
+		const was = wasPhone.current;
+		wasPhone.current = phone;
+		if (!becamePhone(was, phone)) return;
+		setSheetOpen(sheetOnBecomingPhone({ kind, typing: typingToLead() }));
+	}, [mounted, phone, kind]);
 	const keep = useCallback((next: "in" | "out") => {
 		setChoice(next);
 		writeLeanChoice(storage(), next);
@@ -161,20 +186,19 @@ export function useDeskLayoutState(
 		[set, lean],
 	);
 
-	const startResize = useCallback(() => {
-		clearTimeout(easing.current);
-		setEase(false);
-		keep("out");
-	}, [keep]);
-	const resizeTo = useCallback(
-		(px: number) => {
-			// The window as it is now: it may have changed under a drag.
-			const share = fractionOf(px, window.innerWidth);
-			setFraction(share);
-			writeLeadFraction(storage(), share);
-			startResize();
-		},
-		[startResize],
+	const { startResize, resizeTo } = useMemo(
+		() =>
+			sizingActions({
+				stopEasing: () => {
+					clearTimeout(easing.current);
+					setEase(false);
+				},
+				keepLean: keep,
+				setFraction,
+				storage,
+				windowWidth: () => window.innerWidth,
+			}),
+		[keep],
 	);
 	const reset = useCallback(() => {
 		easeNow();
@@ -202,13 +226,13 @@ export function useDeskLayoutState(
 			choice,
 			toggleLean: toggle,
 			setLean: set,
-			phone: width <= PHONE_MAX,
+			phone,
 			sheetOpen,
 			setSheetOpen,
 			quiet,
 			split,
 		}),
-		[lean, choice, toggle, set, width, sheetOpen, quiet, split],
+		[lean, choice, toggle, set, phone, sheetOpen, quiet, split],
 	);
 }
 

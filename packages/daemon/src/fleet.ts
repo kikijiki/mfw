@@ -1002,7 +1002,7 @@ export async function gatherFleet(
 	const spend: Record<string, { usd: number; tokens: number }> = {};
 	for (const svc of projects) {
 		const rows = (
-			await svc.registry.list({ states: [...ACTIVE_STATES] })
+			await svc.registry.list({ states: [...ACTIVE_STATES], atWork: true })
 		).filter((r) => r.kind !== "brain");
 		const ids = new Set<string>();
 		for (const r of rows) if (r.taskId) ids.add(r.taskId);
@@ -1034,6 +1034,8 @@ export async function gatherFleet(
 		for (const svc of projects) {
 			const row = await svc.registry.get(id);
 			if (!row) continue;
+			// A held run's lease still shows as capacity, never as an agent.
+			if (await svc.registry.waits(row)) break;
 			leasedRuns.push(
 				inputOf(
 					svc.name,

@@ -14,10 +14,13 @@ import { runForwarding } from "./run-child.ts";
  */
 
 const SUBCOMMANDS = [
+	"adopt-database",
+	"agents",
 	"auth",
 	"board",
 	"doctor",
 	"env",
+	"grants",
 	"init",
 	"mcp",
 	"server",
@@ -51,10 +54,16 @@ export interface Deps {
 	run: (argv: string[], cwd?: string) => Promise<number>;
 	/** Runs the MCP stdio server in this process (resolves when it is set up). */
 	runMcp: (args: string[]) => Promise<void>;
+	/** Runs `mfw agents ...` against this install's agent config. */
+	runAgents: (args: string[]) => Promise<number>;
 	/** Runs `mfw auth ...` against this install's auth store. */
 	runAuth: (args: string[]) => Promise<number>;
 	/** Runs `mfw env ...` against this install's dev environment approvals. */
 	runEnv: (args: string[]) => Promise<number>;
+	/** Runs `mfw grants ...`, the owner's tool for secret grants. */
+	runGrants: (args: string[]) => Promise<number>;
+	/** Runs `mfw adopt-database`, the owner's word that a history is a project's own. */
+	runAdopt: (args: string[]) => Promise<number>;
 	/** Runs the read-only `mfw doctor`, or `mfw init`. */
 	runDoctor: (command: "doctor" | "init", args: string[]) => Promise<number>;
 }
@@ -62,10 +71,13 @@ export interface Deps {
 export const USAGE = [
 	"usage: mfw <command> [args]",
 	"",
+	"  adopt-database <repo> [name]   owner only: take back a project's history, as after a move; shown and confirmed",
+	"  agents ...    mfw's agents' own CLI config: status, login, refresh, pin, clear",
 	"  auth ...      owner tools: token, passkey, unlock, setup-token, sign-out-everywhere, reset",
 	"  board ...     the markdown board (runs mfw-board; no server needed)",
 	"  doctor        read-only host and install check; prints fixes, applies none",
 	"  env ...       owner tools for each project's dev environment: status, allow, deny, build",
+	"  grants regrant   owner only: give older secret grants their repository path, shown and confirmed",
 	"  init          guided first run: doctor, setup token path, minimal project config",
 	"  mcp [--token-file <path>]   MCP server over stdio, using a scoped API token",
 	"  server        run mfw-server (engine, API and web UI) in the foreground",
@@ -126,10 +138,16 @@ export async function dispatch(argv: string[], d: Deps): Promise<number> {
 		return 0;
 	}
 	switch (cmd) {
+		case "adopt-database":
+			return d.runAdopt(rest);
+		case "agents":
+			return d.runAgents(rest);
 		case "auth":
 			return d.runAuth(rest);
 		case "env":
 			return d.runEnv(rest);
+		case "grants":
+			return d.runGrants(rest);
 		case "doctor":
 		case "init":
 			return d.runDoctor(cmd, rest);
@@ -234,9 +252,45 @@ export function sourceDeps(): Deps {
 /** The commands that run in this process, the same from source and compiled. */
 export function inProcessCommands(): Pick<
 	Deps,
-	"out" | "err" | "run" | "runMcp" | "runDoctor" | "runAuth" | "runEnv"
+	| "out"
+	| "err"
+	| "run"
+	| "runMcp"
+	| "runDoctor"
+	| "runAgents"
+	| "runAuth"
+	| "runEnv"
+	| "runGrants"
+	| "runAdopt"
 > {
+	/** A line typed at a terminal, or null when there is none. */
+	const ask = async (question: string): Promise<string | null> => {
+		if (!process.stdin.isTTY || !process.stdout.isTTY) return null;
+		const { createInterface } = await import("node:readline/promises");
+		const rl = createInterface({
+			input: process.stdin,
+			output: process.stdout,
+		});
+		try {
+			return await rl.question(question);
+		} finally {
+			rl.close();
+		}
+	};
 	return {
+		runAdopt: async (args) => {
+			const [{ runAdoptCommand }, { mfwHome }] = await Promise.all([
+				import("../../daemon/src/adopt-cli.ts"),
+				import("../../daemon/src/config.ts"),
+			]);
+			return runAdoptCommand(args, {
+				home: mfwHome(),
+				env: process.env,
+				out: (l) => console.log(l),
+				err: (l) => console.error(l),
+				ask,
+			});
+		},
 		out: (l) => console.log(l),
 		err: (l) => console.error(l),
 		run: (argv, cwd) => runForwarding(argv, cwd),
@@ -281,6 +335,27 @@ export function inProcessCommands(): Pick<
 				out: (l) => console.log(l),
 				err: (l) => console.error(l),
 			});
+		},
+		runGrants: async (args) => {
+			const [{ runGrantsCommand }, { mfwHome }] = await Promise.all([
+				import("../../daemon/src/grants-cli.ts"),
+				import("../../daemon/src/config.ts"),
+			]);
+			return runGrantsCommand(args, {
+				home: mfwHome(),
+				env: process.env,
+				out: (l) => console.log(l),
+				err: (l) => console.error(l),
+				ask,
+			});
+		},
+		runAgents: async (args) => {
+			const [{ runAgentsCommand, liveFleetCliDeps }, { mfwHome }] =
+				await Promise.all([
+					import("../../daemon/src/containment/fleet-cli.ts"),
+					import("../../daemon/src/config.ts"),
+				]);
+			return runAgentsCommand(args, liveFleetCliDeps(mfwHome()));
 		},
 		runAuth: async (args) => {
 			const [{ runAuthCommand }, { mfwHome }] = await Promise.all([

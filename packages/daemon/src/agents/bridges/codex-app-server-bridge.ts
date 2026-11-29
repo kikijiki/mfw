@@ -18,6 +18,13 @@ import {
 	textInput,
 	writeEnvelope,
 } from "../app-server-protocol.ts";
+import {
+	endBridge,
+	serveDriver,
+	stopProvider,
+	watchProvider,
+} from "../bridge-lifecycle.ts";
+import { loginHint } from "../login-hint.ts";
 
 const argv = providerArgv(["codex", "app-server"]);
 const [command, ...args] = agentSpawnArgv([
@@ -44,10 +51,14 @@ const pendingNative = new Map<
 >();
 const pendingCanonical = new Map<number, (r: AppServerResponse) => void>();
 
+/** Why the provider can no longer be used, once it cannot. */
+let providerGone: string | undefined;
 function nativeSend(value: unknown): void {
+	if (providerGone) return;
 	proc.stdin.write(`${JSON.stringify(value)}\n`);
 }
 function nativeCall(method: string, params: unknown): Promise<unknown> {
+	if (providerGone) return Promise.reject(new Error(providerGone));
 	const id = nativeId++;
 	nativeSend({ id, method, params });
 	return new Promise((resolve, reject) =>
@@ -216,8 +227,15 @@ function complete(status: string, error?: unknown): void {
 		status: canonical,
 		resultText: lastResultText,
 	};
-	if (canonical === "failed")
-		params.error = { message: str(error, "Codex turn failed") };
+	if (canonical === "failed") {
+		const said =
+			typeof error === "string"
+				? error
+				: str(isRecord(error) ? error.message : undefined);
+		params.error = {
+			message: loginHint("codex", said) ?? (said || "Codex turn failed"),
+		};
+	}
 	event({
 		type: "session",
 		provider: "codex-cli",
@@ -621,7 +639,7 @@ async function readLines(
 void readLines(proc.stderr, (line) => {
 	process.stderr.write(`${capText(line, 2048)}\n`);
 });
-void readLines(proc.stdout, async (line) => {
+const output = readLines(proc.stdout, async (line) => {
 	let value: unknown;
 	try {
 		value = JSON.parse(line);
@@ -658,20 +676,48 @@ void readLines(proc.stdout, async (line) => {
 		translate(value.method, isRecord(value.params) ? value.params : {});
 });
 
-await readLines(Bun.stdin.stream(), async (line) => {
-	const envelope = parseAppServerEnvelope(line);
-	if (!envelope) {
-		process.stderr.write("codex bridge: invalid canonical envelope\n");
-		return;
+/**
+ * Without a provider there is nothing left to bridge: every waiting call and a
+ * running turn fail with the reason, and the bridge exits as failed.
+ */
+watchProvider(proc, "codex", output, (message) => {
+	if (state === "shutdown") return;
+	providerGone = `${message} before the work was done`;
+	process.stderr.write(`codex bridge: ${providerGone}\n`);
+	for (const pending of pendingNative.values()) {
+		pending.reject(new Error(providerGone));
 	}
-	if ("id" in envelope && !("method" in envelope)) {
-		const pending = pendingCanonical.get(envelope.id);
-		if (pending) {
-			pendingCanonical.delete(envelope.id);
-			pending(envelope);
-		}
-		return;
+	pendingNative.clear();
+	if (state === "active") {
+		event({ type: "error", message: providerGone, fatal: true });
+		complete("failed", providerGone);
 	}
-	if ("id" in envelope && "method" in envelope) await handleCanonical(envelope);
+	// A moment for the failed requests to be answered first.
+	setTimeout(() => void endBridge(1, () => stopProvider(proc)), 100);
 });
-proc.kill();
+
+await serveDriver({
+	isRequest: (line) => {
+		const envelope = parseAppServerEnvelope(line);
+		return !!envelope && "method" in envelope;
+	},
+	handle: async (line) => {
+		const envelope = parseAppServerEnvelope(line);
+		if (!envelope) {
+			process.stderr.write("codex bridge: invalid canonical envelope\n");
+			return;
+		}
+		if ("id" in envelope && !("method" in envelope)) {
+			const pending = pendingCanonical.get(envelope.id);
+			if (pending) {
+				pendingCanonical.delete(envelope.id);
+				pending(envelope);
+			}
+			return;
+		}
+		if ("id" in envelope && "method" in envelope) {
+			await handleCanonical(envelope);
+		}
+	},
+	cleanup: () => stopProvider(proc),
+});

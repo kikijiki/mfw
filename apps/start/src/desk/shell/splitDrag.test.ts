@@ -1,5 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import { splitLimits } from "./split";
 import { startSplitDrag } from "./splitDrag";
 
 /** A drag with frames run by hand, logging every call out of the controller. */
@@ -11,7 +10,7 @@ function rig(start = 500, windowWidth = 1440) {
 	const drag = startSplitDrag({
 		startX: 1000,
 		startWidth: start,
-		limits: () => splitLimits(width),
+		windowWidth: () => width,
 		requestFrame: (run) => {
 			frames.set(++ids, run);
 			return ids;
@@ -19,7 +18,10 @@ function rig(start = 500, windowWidth = 1440) {
 		cancelFrame: (id) => void frames.delete(id),
 		onFirstChange: () => log.push("first"),
 		apply: (px) => log.push(`apply ${px}`),
-		onEnd: (px) => log.push(`end ${px}`),
+		onEnd: (kept) =>
+			log.push(
+				kept === null ? "end null" : `end ${kept.px} of ${kept.windowWidth}`,
+			),
 	});
 	return {
 		drag,
@@ -93,8 +95,46 @@ describe("a drag of the divider", () => {
 		const r = rig();
 		r.drag.move(1030);
 		r.drag.end();
-		expect(r.log).toEqual(["first", "apply 530", "end 530"]);
+		expect(r.log).toEqual(["first", "apply 530", "end 530 of 1440"]);
 		expect(r.pending()).toBe(0);
+	});
+
+	test("a window resized under the drag: the width is kept against the window of the last drawn frame", () => {
+		// dragged to 755px at 1440, then the window became 1000, 850 or a phone's 390 before the drag ended
+		for (const now of [1000, 850, 390, 2560]) {
+			const r = rig(455);
+			r.drag.move(1300);
+			r.frame();
+			r.resizeWindow(now);
+			// a last move whose frame never ran belongs to no drawn window: it is dropped
+			r.drag.move(1320);
+			r.drag.end();
+			expect(r.log).toEqual(["first", "apply 755", "end 755 of 1440"]);
+			expect(r.pending()).toBe(0);
+		}
+	});
+
+	test("a resize before anything was drawn keeps nothing", () => {
+		const r = rig();
+		r.drag.move(1300);
+		r.resizeWindow(390);
+		r.drag.end();
+		expect(r.log).toEqual(["end null"]);
+	});
+
+	test("the kept width is clamped again to what that window allows", () => {
+		const r = rig(500);
+		r.drag.move(9000);
+		r.frame();
+		r.drag.end();
+		expect(r.log.at(-1)).toBe("end 864 of 1440");
+		// a start width that no longer fits, dragged back to itself
+		const over = rig(900);
+		over.drag.move(1010);
+		over.frame();
+		over.drag.move(1000);
+		over.drag.end();
+		expect(over.log.at(-1)).toBe("end 864 of 1440");
 	});
 
 	test("ending twice, and moving after the end, do nothing", () => {
@@ -104,7 +144,7 @@ describe("a drag of the divider", () => {
 		r.drag.end();
 		r.drag.move(1100);
 		r.frame();
-		expect(r.log).toEqual(["first", "apply 530", "end 530"]);
+		expect(r.log).toEqual(["first", "apply 530", "end 530 of 1440"]);
 	});
 
 	test("dragging back to where it started keeps that width", () => {
@@ -113,6 +153,6 @@ describe("a drag of the divider", () => {
 		r.frame();
 		r.drag.move(1000);
 		r.drag.end();
-		expect(r.log.slice(-2)).toEqual(["apply 500", "end 500"]);
+		expect(r.log.slice(-2)).toEqual(["apply 500", "end 500 of 1440"]);
 	});
 });

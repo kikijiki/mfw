@@ -287,3 +287,19 @@ describe("the plan's view is in the URL", () => {
 		expect(a).not.toBe(b);
 	});
 });
+
+describe("a desk's address, however it spaces the name", () => {
+	test("is that desk: the server and the browser read it alike", () => {
+		for (const spelling of [
+			"two words",
+			"two words ",
+			" two words",
+			"two\u00a0words\u00a0",
+			"two\twords\t",
+			"two    words",
+		])
+			expect(placeOf(`/p/${encodeURIComponent(spelling)}/board`).project).toBe(
+				"two words",
+			);
+	});
+});

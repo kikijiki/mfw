@@ -168,6 +168,93 @@ describe("spawn", () => {
 	});
 });
 
+/**
+ * A run that ended before its agent ran did not take effect. Recording its
+ * action as applied would tell the lead that work is under way.
+ */
+describe("a lead's start that never ran", () => {
+	const statusOf = async (actionId: string) => {
+		const [row] = await u.handle.db
+			.select()
+			.from(brainActions)
+			.where(eq(brainActions.id, actionId));
+		return row;
+	};
+
+	test.each([
+		["implement", {}],
+		["plan", { role: "plan" }],
+		["import", { role: "import" }],
+	] as const)("%s: a launch that lost the login is never recorded as applied", async (role, extra) => {
+		const id = await ready("one");
+		const r = await act("spawn", { taskId: id, role, ...extra });
+		expect(r.status).toBe("accepted");
+		u.hooks.loseLogin = "a review";
+		const first = await launchAll();
+		expect(first).toHaveLength(1);
+		expect(first[0]).toMatchObject({ outcome: "failed" });
+		delete u.hooks.loseLogin;
+		// The next pass of the scheduler, which used to find the row and say done.
+		await launchAll();
+		const row = await statusOf(r.actionId);
+		expect(row?.status).toBe("failed");
+		expect(JSON.stringify(row?.rejection)).toContain("nothing started");
+		expect(JSON.stringify(row?.rejection)).toContain("a review");
+	});
+
+	const endedUnstarted = async (runId: string, taskId: string) => {
+		await u.registry.create({
+			id: runId,
+			kind: "task",
+			taskId,
+			label: taskId,
+			model: "sonnet",
+			providerId: "claude-cli",
+			harness: "claude-cli",
+			cwd: u.root,
+		});
+		await u.registry.recordExit(runId, {
+			outcome: "start_failed",
+			evidence: { provenance: "host-observed", source: "finalize" },
+		});
+	};
+	const idsOf = async (actionId: string) =>
+		((await statusOf(actionId))?.effects as { runIds: string[] }).runIds;
+
+	test.each([
+		"the next scheduler pass",
+		"recovery at boot",
+	])("found by %s, after the daemon died before recording it", async (who) => {
+		const id = await ready("one");
+		const r = await act("spawn", { taskId: id, role: "implement" });
+		await endedUnstarted((await idsOf(r.actionId))[0] as string, id);
+		if (who === "recovery at boot") await u.runtime.executor.recover();
+		else expect(await u.runtime.executor.pendingSpawns()).toEqual([]);
+		expect((await statusOf(r.actionId))?.status).toBe("failed");
+	});
+
+	test("attempts of which only some ran are applied, and say which", async () => {
+		const id = await ready("compete");
+		const r = await act("spawn_attempts", {
+			taskId: id,
+			variants: [{}, {}],
+			selection: "brain",
+		});
+		const [lost] = (await idsOf(r.actionId)) as [string, string];
+		await endedUnstarted(lost, id);
+		await launchAll();
+		const row = await statusOf(r.actionId);
+		expect(row?.status).toBe("applied");
+		const effects = row?.effects as {
+			launched: string[];
+			notStarted: string[];
+		};
+		expect(effects.notStarted).toEqual([lost]);
+		expect(effects.launched).toHaveLength(1);
+		expect(effects.launched).not.toContain(lost);
+	});
+});
+
 describe("spawn_attempts", () => {
 	test("one inadmissible variant creates nothing", async () => {
 		const id = await ready("compete");

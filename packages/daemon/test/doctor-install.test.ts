@@ -32,6 +32,7 @@ import { fileList, liveDoctorProbes } from "../src/doctor/live-probes.ts";
 import { withReadOnlyDb } from "../src/doctor/readonly-db.ts";
 import { DoctorReportSchema } from "../src/doctor/report.ts";
 import { runDoctor } from "../src/doctor/run.ts";
+import { stableProjectIdentity } from "../src/resources/identity.ts";
 import { liveTrustIo, type PathTrustIo } from "../src/sandbox.ts";
 import { ArmingStore } from "../src/triggers/arming.ts";
 import { loadTriggerDefs } from "../src/triggers/def.ts";
@@ -243,9 +244,12 @@ describe("build and trigger state", () => {
 		if (!def) throw new Error("the trigger did not load");
 		const built = await buildExecPin({ root: i.repo, run: "./deploy.sh" });
 		if (!built.ok) throw new Error(built.reason);
-		await ArmingStore.at(i.home, "demo").arm(def.id, def.hash, {
-			execPin: built.pin,
-		});
+		const { id } = await stableProjectIdentity(join(i.repo, ".mfw"));
+		await ArmingStore.at(i.home, { projectId: id, root: i.repo }).arm(
+			def.id,
+			def.hash,
+			{ execPin: built.pin },
+		);
 		const probes = () =>
 			liveDoctorProbes({
 				env: { PATH: i.bin },

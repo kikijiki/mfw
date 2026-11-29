@@ -30,6 +30,7 @@ const token = (
 	name: "test",
 	scopes,
 	project,
+	projectRef: project === null ? null : `ref:${project}`,
 });
 
 /** Inputs a rule accepts, so an in-scope call gets past the rule. */
@@ -43,7 +44,7 @@ const VALID: Record<string, Record<string, unknown>> = {
 };
 
 const orchestrator = {
-	list: () => [],
+	list: () => [{ name: "alpha", projectRef: "ref:alpha" }],
 	get: (name: string) => {
 		throw new Error(`no project ${name}`);
 	},

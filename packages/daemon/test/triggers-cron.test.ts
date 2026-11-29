@@ -52,6 +52,7 @@ async function fixture(
 		log: silentLogger(),
 		projectRoot: root,
 		projectName: "demo",
+		projectId: "demo-id",
 		mfwHome: home,
 		actions,
 		now: opts.now,

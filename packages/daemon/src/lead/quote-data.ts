@@ -1,5 +1,5 @@
 import { guardText, HostEvidence } from "../claims.ts";
-import { INVISIBLE } from "./invisible.ts";
+import { INVISIBLE, visibleJoiners } from "./invisible.ts";
 
 /**
  * The one place text that someone else wrote is made safe to put into a
@@ -77,6 +77,13 @@ export const MAX_MARKS = 2;
 
 const EVERY_INVISIBLE = new RegExp(INVISIBLE.source, "gu");
 
+/** Is there a character in `text` that cannot be seen, or that changes how the text around it is drawn? What a name is refused for, and only a name: a joiner or selector that is part of what is read is not one (`visibleJoiners`). */
+export const hasInvisible = (text: string): boolean => {
+	const chars = Array.from(text);
+	const visible = visibleJoiners(chars);
+	return chars.some((c, i) => INVISIBLE.test(c) && !visible.has(i));
+};
+
 /**
  * `text` without anything that cannot be seen, and nothing else changed: what a
  * length cap must count over, so hidden padding cannot use the cap up. Line
@@ -119,10 +126,35 @@ export const ELLIPSIS = "…";
 export function cap(text: string, max: number): string {
 	const points = Array.from(text);
 	if (points.length <= max) return text;
-	return `${points
-		.slice(0, Math.max(0, max - 1))
-		.join("")
-		.trimEnd()}${ELLIPSIS}`;
+	return `${sliceWhole(text, Math.max(0, max - 1)).trimEnd()}${ELLIPSIS}`;
+}
+
+const GRAPHEMES = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+/** What holds a sequence together: cut inside one and a joiner or half a flag is left over. */
+const JOINING = /\u200c|\u200d|\ufe0f|\u20e3|[\u{e0020}-\u{e007f}]/u;
+const TRAILING_JOINER = /(?:\u200c|\u200d)+$/u;
+
+/**
+ * At most the first `n` code points of `text`, ending sooner where the cut
+ * would fall inside a joined sequence (a family, a keycap, a flag) or leave a
+ * joiner with nothing after it.
+ */
+export function sliceWhole(text: string, n: number): string {
+	const points = Array.from(text);
+	if (points.length <= n) return text;
+	let out = "";
+	let used = 0;
+	for (const { segment } of GRAPHEMES.segment(text)) {
+		const size = Array.from(segment).length;
+		if (used + size > n) {
+			if (!JOINING.test(segment))
+				out += points.slice(used, Math.max(used, n)).join("");
+			break;
+		}
+		out += segment;
+		used += size;
+	}
+	return out.replace(TRAILING_JOINER, "");
 }
 
 /**
@@ -131,10 +163,29 @@ export function cap(text: string, max: number): string {
  * because nothing wraps this in a quotation of the lead's. Not capped here.
  */
 export function sanitizeLabel(raw: unknown): string {
+	return oneLine(raw, false);
+}
+
+/**
+ * `sanitizeLabel` for a desk's name, the one text where a joiner that is part of
+ * what is read stays (`visibleJoiners`): a family, a keycap, a Persian word.
+ * Everything else someone wrote loses every unseen character.
+ */
+export function sanitizeName(raw: unknown): string {
+	return oneLine(raw, true);
+}
+
+function oneLine(raw: unknown, name: boolean): string {
 	if (typeof raw !== "string") return "";
 	let out = "";
 	let marks = 0;
-	for (const ch of normalise(raw)) {
+	const chars = Array.from(normalise(raw));
+	const joiners = name ? visibleJoiners(chars) : null;
+	for (const [i, ch] of chars.entries()) {
+		if (joiners?.has(i)) {
+			out += ch;
+			continue;
+		}
 		if (/\p{M}/u.test(ch)) {
 			marks++;
 			if (marks <= MAX_MARKS && !INVISIBLE.test(ch)) out += ch;
@@ -158,10 +209,25 @@ export function sliceCodePoints(text: string, n: number): string {
  * cut to `max`. Empty when nothing is left.
  */
 export function sanitizeData(raw: unknown, max: number): string {
+	return dataLine(raw, max, false);
+}
+
+/** `sanitizeData` for a desk's name inside quotation marks, keeping what `sanitizeName` keeps. A name is the host's own record, so no claim is marked. */
+export function quoteName(raw: unknown, max: number): string {
+	return dataLine(raw, max, true);
+}
+
+function dataLine(raw: unknown, max: number, name: boolean): string {
 	if (typeof raw !== "string") return "";
 	let out = "";
 	let marks = 0;
-	for (const ch of normalise(raw)) {
+	const chars = Array.from(normalise(raw));
+	const joiners = name ? visibleJoiners(chars) : null;
+	for (const [i, ch] of chars.entries()) {
+		if (joiners?.has(i)) {
+			out += ch;
+			continue;
+		}
 		if (/\p{M}/u.test(ch)) {
 			marks++;
 			if (marks > MAX_MARKS || INVISIBLE.test(ch)) continue;

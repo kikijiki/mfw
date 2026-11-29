@@ -80,7 +80,7 @@ describe("stable global project registry", () => {
 		await orchestrator.shutdown();
 	});
 
-	test("detach preserves leases and moving/renaming a project does not re-identify it", async () => {
+	test("detach preserves leases; renaming keeps the project, and a moved repository is not adopted", async () => {
 		const home = await temp("mfw-project-detach-home-");
 		const original = await repo("move");
 		const moved = `${original}-moved`;
@@ -115,17 +115,29 @@ describe("stable global project registry", () => {
 			"provisional",
 		);
 
-		await rename(original, moved);
-		const again = await orchestrator.attach({ name: "after", root: moved });
-		expect(again.projectId).toBe(stableId);
-		expect((await coordinator.store.lease(granted.id))?.projectId).toBe(
-			stableId,
+		const renamed = await orchestrator.attach({
+			name: "after",
+			root: original,
+		});
+		expect(renamed.projectRef).toBe(first.projectRef);
+		const known = (await orchestrator.hostResources.projects()).find(
+			(p) => p.id === stableId,
 		);
+		expect(known?.displayName).toBe("after");
+		await orchestrator.detach("after");
+
+		await rename(original, moved);
+		// It attaches, as a project of its own: not the one this machine knows.
+		const there = await orchestrator.attach({ name: "after", root: moved });
+		expect(there.projectId).not.toBe(stableId);
 		const row = (await orchestrator.hostResources.projects()).find(
 			(p) => p.id === stableId,
 		);
-		expect(row?.root).toBe(moved);
-		expect(row?.displayName).toBe("after");
+		// Still where it was known, not where the folder went.
+		expect(row?.root).toBe(original);
+		expect((await coordinator.store.lease(granted.id))?.state).toBe(
+			"provisional",
+		);
 		await orchestrator.shutdown();
 	});
 });

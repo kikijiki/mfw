@@ -1,5 +1,6 @@
 import {
 	actorOf,
+	contentAuthorOf,
 	type PersonStatusActor,
 	requireOwner,
 	statusActorOf,
@@ -10,7 +11,7 @@ import {
 } from "@mfw/daemon/claims-evidence";
 import { LIVE_RUN_STATES } from "@mfw/daemon/flow";
 import { recordHumanAction } from "@mfw/daemon/human-actions";
-import { contentAuthorOf } from "@mfw/daemon/merge-approval";
+import { isDefinition } from "@mfw/daemon/recurring-checks";
 import { RoutingError, resolveProviderRef } from "@mfw/daemon/routing";
 import type { ProjectServices } from "@mfw/daemon/services";
 import {
@@ -164,6 +165,11 @@ const criteriaOpInput = z.discriminatedUnion("op", [
 /** Shared core schema: the parser, verifier and this endpoint all validate against it. */
 const verificationInput = VerificationPlanSchema.nullable();
 
+/** One thing the branch is red for, as `Maintenance.redItems` names it. */
+const RedItemKey = z
+	.string()
+	.regex(/^([0-9a-f]{32}|earlier:[A-Za-z0-9][A-Za-z0-9_.-]{0,100})$/);
+
 export const tasksRouter = createTRPCRouter({
 	/**
 	 * One page of slim cards (no body, no template check) in id order. The
@@ -212,7 +218,7 @@ export const tasksRouter = createTRPCRouter({
 	now: projectProcedure.query(async ({ ctx }) => {
 		const [set, live] = await Promise.all([
 			ctx.svc.tasks.nowSet(),
-			ctx.svc.registry.list({ states: [...LIVE_RUN_STATES] }),
+			ctx.svc.registry.list({ states: [...LIVE_RUN_STATES], atWork: true }),
 		]);
 		const latest = new Map<string, (typeof live)[number]>();
 		for (const run of live) if (run.taskId) latest.set(run.taskId, run); // oldest first: the newest wins
@@ -418,6 +424,11 @@ export const tasksRouter = createTRPCRouter({
 		.input(z.object({ id: z.string() }))
 		.query(({ ctx, input }) => ctx.svc.tasks.heldChecks(input.id)),
 
+	/** Every epic or parent task held to checks, for the project's settings. */
+	heldCheckHolders: projectProcedure.query(({ ctx }) =>
+		ctx.svc.tasks.heldCheckHolders(),
+	),
+
 	/** The owner retires one of them from the task and everything under it. */
 	retireCheck: projectProcedure
 		.input(
@@ -426,13 +437,47 @@ export const tasksRouter = createTRPCRouter({
 		.mutation(async ({ ctx, input }) => {
 			const owner = requireOwner(actorOf(ctx.principal));
 			const tasks = await ctx.svc.tasks.retireCheck(owner, input.id, input.key);
+			const definition = isDefinition(input.id);
 			await recordHumanAction(ctx.svc, {
 				by: owner,
 				action: "tasks.retireCheck",
-				taskId: input.id,
-				input: { key: input.key, tasks: tasks.length },
+				// A recurring definition's id names no task.
+				...(definition ? {} : { taskId: input.id }),
+				input: {
+					key: input.key,
+					tasks: tasks.length,
+					...(definition ? { definition: input.id } : {}),
+				},
 			});
 			return { tasks };
+		}),
+
+	/** What "Stop requiring this check", on the red branch's note, would end. */
+	stopRequiringPreview: projectProcedure
+		.input(z.object({ key: RedItemKey }))
+		.query(({ ctx, input }) => {
+			requireOwner(actorOf(ctx.principal));
+			return ctx.svc.maintenance.stopView(input.key);
+		}),
+
+	/** The owner stops requiring it, everywhere (`Maintenance.stopRequiring`). */
+	stopRequiring: projectProcedure
+		.input(z.object({ key: RedItemKey }))
+		.mutation(async ({ ctx, input }) => {
+			const owner = requireOwner(actorOf(ctx.principal));
+			const ended = await ctx.svc.maintenance.stopRequiring(owner, input.key);
+			await recordHumanAction(ctx.svc, {
+				by: owner,
+				action: "tasks.stopRequiring",
+				input: {
+					key: input.key,
+					project: ended.places?.project ?? false,
+					tasks: ended.places?.tasks.length ?? 0,
+					unreadable: ended.places?.unreadable.length ?? 0,
+					definitions: ended.places?.definitions.length ?? 0,
+				},
+			});
+			return ended;
 		}),
 
 	/** One acceptance checklist operation, applied under the task's lock (concurrent toggles both land). A board rule that refuses it is `PRECONDITION_FAILED`, listing the violations. */

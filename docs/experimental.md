@@ -47,6 +47,12 @@ Tokens for MCP clients and scripts have had an internal security review. They
 stay labelled experimental until a second party reviews them. Prefer short
 lifetimes and the narrowest scope.
 
+A token for one project is bound to that project's identity and repository path,
+not to its name. Renaming the project keeps it. Moving or copying the repository,
+or attaching another one under the same name, does not give it access. The
+project must be attached before you create such a token. Tokens that an earlier
+version bound by name reach nothing: create new ones.
+
 ## Passkeys
 
 Passkey signatures are verified by `@simplewebauthn/server`. mfw's own checks
@@ -84,6 +90,11 @@ A trigger with a `script` action runs an owner-approved command on the host, as
 your user and outside the sandbox. Arming pins the command to its commit's whole
 tree and runs it from a sealed checkout. The pin controls what starts, but the
 command can then do anything you can. Review the file list when you arm one.
+
+Arming and its secret grants belong to one project identity at one repository
+path. After moving the repository, arm its triggers again. Arming saved by an
+earlier version, which kept it under the project's name, is not used: every
+trigger starts unarmed, and each project's inbox lists what to arm again.
 
 ## Tailscale and proxy exposure
 

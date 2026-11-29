@@ -26,6 +26,7 @@ import {
 	writeSync,
 } from "node:fs";
 import { buildKind, buildStamp } from "../../../core/src/build-info.ts";
+import { liftFd } from "./fd-lift.ts";
 import {
 	fileMismatch,
 	installOfExecutable,
@@ -148,7 +149,7 @@ function sealFile(
 		closeSync(fd);
 		throw err;
 	}
-	return fd;
+	return liftFd(fd);
 }
 
 function openLibc() {

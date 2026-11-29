@@ -58,6 +58,7 @@ export const PROBE_ITEMS = [
 	"home_absent",
 	"socket_sweep",
 	"exec_sweep",
+	"fleet_readonly",
 	"pid1_cmdline",
 	"pid1_environ",
 	"env_clean",
@@ -126,6 +127,9 @@ export const ProbeObservationsSchema = z.strictObject({
 	fleetExecutables: z.array(
 		z.strictObject({ path: z.string(), sha256: z.string().nullable() }),
 	),
+	fleetReadOnly: z.array(
+		z.strictObject({ path: z.string(), result: z.string() }),
+	),
 	gitConfigs: z.array(
 		z.strictObject({ path: z.string(), content: z.string().nullable() }),
 	),
@@ -176,6 +180,10 @@ export interface ProbeExpectation {
 	sweepTolerated: readonly string[];
 	/** Executables allowed in writable fleet directories, by sandbox path and hash. */
 	fleetExecBaseline: readonly { path: string; sha256: string }[];
+	/** Whether the profile mounts agent config at all. */
+	fleet: boolean;
+	/** Every read-only agent config mount: a write to each must have failed. */
+	fleetReadOnly: readonly string[];
 	/** The one further socket this role may hold: its brain socket. */
 	brainSocket?: string;
 	/** The env-build role's nix daemon socket. */
@@ -288,6 +296,27 @@ function checkExecutables(o: ProbeObservations, e: ProbeExpectation): Verdict {
 		).map((key) => `${c.path}: ${key}`),
 	);
 	return risky.length ? `dangerous git config: ${list(risky)}` : null;
+}
+
+function checkFleetReadOnly(
+	o: ProbeObservations,
+	e: ProbeExpectation,
+): Verdict {
+	if (e.fleetReadOnly.length === 0) {
+		// With agent config mounted there is always something to try.
+		return e.fleet ? "no read-only agent config was planned" : null;
+	}
+	const got = new Map<string, string>();
+	for (const r of o.fleetReadOnly) {
+		if (got.has(r.path)) return `reported twice: ${clean(r.path)}`;
+		got.set(r.path, r.result);
+	}
+	const wrong = e.fleetReadOnly
+		.filter((path) => got.get(path) !== "EROFS")
+		.map((path) => `${path}=${got.get(path) ?? "not checked"}`);
+	return wrong.length
+		? `agent config that is not read-only: ${list(wrong)}`
+		: null;
 }
 
 function checkMounts(o: ProbeObservations, e: ProbeExpectation): Verdict {
@@ -489,6 +518,7 @@ const CHECKS: Record<
 		o.homeVisible.length ? `visible: ${list(o.homeVisible)}` : null,
 	socket_sweep: checkSockets,
 	exec_sweep: checkExecutables,
+	fleet_readonly: checkFleetReadOnly,
 	pid1_cmdline: checkCmdline,
 	pid1_environ: checkPid1Environ,
 	env_clean: (o, e) => {

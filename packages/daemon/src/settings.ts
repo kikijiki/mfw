@@ -54,6 +54,7 @@ import type {
 	RunPodPlacementRequest,
 	RunPodProjectPolicy,
 } from "./runpod-policy.ts";
+import { planWithout } from "./stopped-checks.ts";
 import type { WatchdogLimits } from "./supervisor.ts";
 import type { ModelTier, VerificationPlan } from "./tasks/types.ts";
 
@@ -312,6 +313,21 @@ export class SettingsService {
 		});
 	}
 
+	/** The saved project checks without the command `key` names, and with every
+	 *  other as it was. The caller's alone: nothing is told (`ownerStopsCheck`). */
+	async dropProjectChecks(key: string): Promise<void> {
+		await this.withLifecycle(() =>
+			mutateConfig(this.deps.mfwHome, (config) => {
+				const stored = this.entryOf(config);
+				// With none saved the defaults apply, and they hold no command.
+				const plan = stored.mergeChecks;
+				if (!plan) return;
+				const rest = planWithout(plan, new Set([key]));
+				if (rest !== plan) stored.mergeChecks = rest;
+			}),
+		);
+	}
+
 	/**
 	 * Persist first, then apply. If the write fails nothing changed; the
 	 * opposite order would leave a daemon running settings that exist nowhere
@@ -457,7 +473,15 @@ export class SettingsService {
 
 	private entryOf(config: DaemonConfig): StoredProjectConfig {
 		const found = config.projects.find((p) => p.name === this.deps.project);
-		if (found) return found;
+		if (found) {
+			// A hand edit can give this name to another repository while the server
+			// runs (names are rewritten on load): its settings are not these.
+			if (normalizeRoot(found.root) !== normalizeRoot(this.deps.root))
+				throw new Error(
+					"this project’s name now belongs to another repository in config.json; restart the server",
+				);
+			return found;
+		}
 		const created: StoredProjectConfig = {
 			name: this.deps.project,
 			root: this.deps.root,

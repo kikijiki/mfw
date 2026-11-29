@@ -17,10 +17,16 @@ import {
 	textInput,
 	writeEnvelope,
 } from "../app-server-protocol.ts";
+import {
+	serveDriver,
+	stopProvider,
+	watchProvider,
+} from "../bridge-lifecycle.ts";
+import { loginHint } from "../login-hint.ts";
 import { resumeIdFromArgv, sessionIdFromArgv } from "../native-session.ts";
 
 let proc: ChildProcessWithoutNullStreams | undefined;
-let providerExit: { code: number | null; signal: string | null } | undefined;
+let providerGone: string | undefined;
 let state: "new" | "initialized" | "session" | "active" | "shutdown" = "new";
 let sessionId: string | undefined;
 let turnId: string | undefined;
@@ -77,16 +83,21 @@ function spawnProvider() {
 		stdio: ["pipe", "pipe", "pipe"],
 		env: agentSpawnEnv(),
 	});
-	void readLines(proc.stderr, (line) => {
+	// The end of what it said, for a refusal to start (a login of another account).
+	let said = "";
+	const errors = readLines(proc.stderr, (line) => {
 		process.stderr.write(`${capText(line, 2048)}\n`);
+		said = `${said}\n${capText(line, 2048)}`.slice(-8192);
 	});
-	void readLines(proc.stdout, translate);
+	const output = readLines(proc.stdout, translate);
 	// A provider that ends without a result (a resumed session that is gone, a
-	// crash) fails the turn now, rather than leaving the run to the idle watchdog.
-	proc.on("exit", (code, signal) => {
-		providerExit = { code, signal };
+	// crash, one that never started) fails the turn now, rather than leaving the
+	// run to the idle watchdog.
+	watchProvider(proc, "claude", Promise.all([output, errors]), (reason) => {
+		providerGone = reason;
 		if (state !== "active") return;
-		const message = `claude exited (${code ?? signal}) before the turn completed`;
+		const message =
+			loginHint("claude", said) ?? `${reason} before the turn completed`;
 		event({ type: "error", message, fatal: true });
 		event({
 			type: "session",
@@ -178,9 +189,12 @@ function translate(line: string) {
 			turns: num(o.num_turns),
 		});
 		if (o.is_error === true) {
+			const failure =
+				loginHint("claude", str(o.result)) ??
+				str(o.result, "Claude turn failed");
 			event({
 				type: "error",
-				message: str(o.result, "Claude turn failed"),
+				message: failure,
 				fatal: true,
 			});
 			event({
@@ -196,7 +210,7 @@ function translate(line: string) {
 					sessionId,
 					turnId,
 					status: "failed",
-					error: { message: str(o.result, "Claude turn failed") },
+					error: { message: failure },
 					resultText: lastResultText,
 				}),
 			);
@@ -285,10 +299,8 @@ async function handle(req: AppServerRequest) {
 			case "turn/start": {
 				if (state !== "session" || p.sessionId !== sessionId)
 					throw new StateError();
-				if (providerExit) {
-					throw new Error(
-						`claude exited (${providerExit.code ?? providerExit.signal}) before the turn started`,
-					);
+				if (providerGone) {
+					throw new Error(`${providerGone} before the turn started`);
 				}
 				const input = textInput(p.input);
 				if (!input) throw new Error("invalid text input");
@@ -385,12 +397,15 @@ async function readLines(
 		}
 	}
 }
-await readLines(Bun.stdin.stream(), async (line) => {
-	const envelope = parseAppServerEnvelope(line);
-	if (!envelope || !("id" in envelope) || !("method" in envelope)) {
-		process.stderr.write("claude bridge: invalid canonical request\n");
-		return;
-	}
-	await handle(envelope);
+await serveDriver({
+	isRequest: () => true,
+	handle: async (line) => {
+		const envelope = parseAppServerEnvelope(line);
+		if (!envelope || !("id" in envelope) || !("method" in envelope)) {
+			process.stderr.write("claude bridge: invalid canonical request\n");
+			return;
+		}
+		await handle(envelope);
+	},
+	cleanup: () => stopProvider(proc),
 });
-proc?.kill();

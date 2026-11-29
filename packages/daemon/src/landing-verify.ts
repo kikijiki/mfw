@@ -18,11 +18,8 @@ type MergeVerdict = { passed: boolean; detail?: string; crashed?: boolean };
 
 export interface LandingVerifyDeps {
 	projectRoot: string;
-	/** The run's own record: its workspace and the commit it started from. */
-	runOf: (runId: string) => Promise<{
-		workspacePath: string | null;
-		baseSha: string | null;
-	} | null>;
+	/** The run's own record: the commit it started from. */
+	runOf: (runId: string) => Promise<{ baseSha: string | null } | null>;
 	verification: VerificationCoordinator;
 }
 
@@ -70,8 +67,13 @@ export function landingVerification(deps: LandingVerifyDeps) {
 			const { plan } = checks;
 			if (!plan) return { passed: true }; // nothing was approved to be run
 			const run = await deps.runOf(job.runId);
-			if (!run?.workspacePath || !run.baseSha)
-				return { passed: false, detail: "run workspace is gone" };
+			// The checks run in a clone of the commit, so the run's own folder is
+			// not needed: finished work never waits for it.
+			if (!run?.baseSha)
+				return {
+					passed: false,
+					detail: "the run has no recorded base commit to verify against",
+				};
 			// After a rebase the candidate sits on the current target, so that is
 			// the baseline its check entry points must match.
 			return inClone(

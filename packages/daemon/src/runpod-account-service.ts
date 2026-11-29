@@ -7,6 +7,7 @@ import type {
 	ProviderLeaseCommand,
 	ProviderLeaseIntent,
 } from "./execution-target.ts";
+import type { CapDeletedPod } from "./host-notes.ts";
 import type { Logger } from "./log.ts";
 import {
 	type EphemeralRunPodSshKey,
@@ -54,6 +55,29 @@ import {
 } from "./runpod-policy.ts";
 
 const DEFAULT_RECONCILE_INTERVAL_MS = 60_000;
+const UNBOUND_GATE =
+	"a RunPod Pod's record names no project repository: it is left running and untouched until the owner removes it";
+const CAP_OVER =
+	"the RunPod account is over its hard caps and the Pods left over are ones mfw may not delete: the caps are not being enforced";
+const CAP_UNPRICED =
+	"a RunPod Pod mfw may not delete has no trustworthy price: the spend cap cannot be enforced in full";
+const CAP_CLEANUP =
+	"a RunPod cleanup failed, so the account's hard caps are not being enforced until it succeeds";
+
+/** The Pods one reconcile pass leaves alone, and why. */
+class KeptPods {
+	readonly ids = new Set<string>();
+	/** Some owner is configured but cannot attach: the pass is not complete. */
+	unavailable = false;
+	/** Some record names no owner mfw may act for. */
+	unbound = false;
+
+	keep(podId: string, why: { unbound?: boolean }): void {
+		this.ids.add(podId);
+		if (why.unbound) this.unbound = true;
+		else this.unavailable = true;
+	}
+}
 
 function sshPublicKeyMaterial(value: string | null | undefined): string | null {
 	if (!value) return null;
@@ -126,6 +150,13 @@ export interface RunPodAccountServiceOptions {
 	client: RunPodProviderClient;
 	log: Logger;
 	projectPolicy?: (projectId: string) => RunPodProjectPolicy | undefined;
+	/**
+	 * Whether a record's owner says which project AND repository it is
+	 * (`project-binding.ts`). One that does not is never deleted, adopted or
+	 * commanded except by the owner's own confirmed cleanup, whatever detach
+	 * record names it. Default: every owner does.
+	 */
+	isBoundOwner?: (owner: { projectId: string; runId: string }) => boolean;
 	/** Joins provider ownership to an attached project DB when one is available. */
 	resolveOwner?: (
 		owner: RunPodOwnershipMetadata,
@@ -152,6 +183,8 @@ export type RunPodOwnerResolution =
 			state: "unavailable";
 			projectName: string;
 			reason: "project_unavailable";
+			/** The record names no project and repository, nor a run any attached project records. */
+			unbound?: boolean;
 	  }
 	| {
 			state: "unrecoverable";
@@ -489,6 +522,7 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 	private lastCredentialValidationError: string | null = null;
 	private credentialChangeInProgress = false;
 	private latestInventory: RunPodPod[] = [];
+	private capProblem: string | null = null;
 	private readonly absenceAttempts: number;
 	private readonly absenceDelayMs: number;
 	private readonly sshKeygenPath: string;
@@ -591,6 +625,13 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 		leaseRef: string | null,
 		projectNameHint?: string,
 	): Promise<RunPodOwnerResolution | null> {
+		if (this.unbound({ projectId: metadata.project, runId: metadata.run }))
+			return {
+				state: "unavailable",
+				projectName: "",
+				reason: "project_unavailable",
+				unbound: true,
+			};
 		const resolution = this.options.resolveOwner
 			? await this.options.resolveOwner(metadata, leaseRef, projectNameHint)
 			: null;
@@ -606,6 +647,109 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 			projectName: detached.projectName,
 			reason: "project_missing",
 		};
+	}
+
+	private unbound(owner: { projectId: string; runId: string }): boolean {
+		return this.options.isBoundOwner?.(owner) === false;
+	}
+
+	/** Close remote dispatch over an owner mfw may not act for, saying which case it is. */
+	private closeForOwner(owner: {
+		projectName: string;
+		unbound?: boolean;
+	}): void {
+		this.gate.close(
+			owner.unbound
+				? UNBOUND_GATE
+				: `RunPod owner project '${owner.projectName}' is configured but unavailable`,
+		);
+	}
+
+	/** The Pod id the account recorded for a run's lease, or null. */
+	async podIdOfLease(leaseRef: string): Promise<string | null> {
+		if (!this.policy.enabled) return null;
+		const store = await this.accountStore();
+		return (await store.getLease(leaseRef))?.providerPodId ?? null;
+	}
+
+	/**
+	 * Whom the account recorded a lease for, and the Pod it got. A lease ref
+	 * comes from a project's database, so nothing is done with one before this.
+	 */
+	async leaseOwner(leaseRef: string): Promise<{
+		projectId: string;
+		runId: string;
+		podId: string | null;
+	} | null> {
+		if (!this.policy.enabled) return null;
+		const lease = await (await this.accountStore()).getLease(leaseRef);
+		return lease
+			? {
+					projectId: lease.owner.projectId,
+					runId: lease.owner.runId,
+					podId: lease.providerPodId,
+				}
+			: null;
+	}
+
+	/** The Pods deleted lately to keep the account's caps, with whose each was. */
+	async capDeletions(
+		sinceMs: number,
+	): Promise<(CapDeletedPod & { projectId: string })[]> {
+		if (!this.policy.enabled) return [];
+		const store = await this.accountStore();
+		const out: (CapDeletedPod & { projectId: string })[] = [];
+		for (const d of await store.completedDeletes(
+			["account_hard_cap", "unknown_live_burn"],
+			sinceMs,
+		)) {
+			const lease = await store.getLease(d.leaseRef);
+			out.push({
+				podId: d.podId,
+				why: d.reason as CapDeletedPod["why"],
+				at: d.at,
+				projectId: lease?.owner.projectId ?? "",
+			});
+		}
+		return out;
+	}
+
+	/**
+	 * Why the account's hard caps are not being enforced right now, or null.
+	 * Set by the last reconcile pass, and said on the desk while it stands.
+	 */
+	capNotEnforced(): string | null {
+		return this.capProblem;
+	}
+
+	/** Refuse to act on a lease whose owner names no repository, and keep remote dispatch closed. */
+	private refuseUnbound(lease: RunPodLeaseRecord): void {
+		if (!this.unbound(lease.owner)) return;
+		this.gate.close(UNBOUND_GATE);
+		throw new RunPodControlPlaneError("owner_unavailable", UNBOUND_GATE);
+	}
+
+	/**
+	 * The account's Pods in the latest inventory that mfw made and will not act
+	 * on, because no attached project and repository owns them: for the note
+	 * that says they are left running.
+	 */
+	async unboundPods(): Promise<{ podId: string; project: string }[]> {
+		const policy = this.policy;
+		if (!policy.enabled) return [];
+		const out: { podId: string; project: string }[] = [];
+		for (const pod of this.latestInventory) {
+			const metadata = decodeRunPodOwnership(pod.env[RUNPOD_OWNERSHIP_ENV]);
+			if (
+				metadata?.ns !== policy.ownershipNamespace ||
+				metadata.account !== policy.accountId
+			)
+				continue;
+			const owner = await this.resolveOwner(metadata, null);
+			if (owner?.state === "unavailable")
+				out.push({ podId: pod.id, project: metadata.project });
+		}
+		return out;
 	}
 
 	private sshDirectory(identifier: string): string {
@@ -1317,6 +1461,9 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 		if (
 			cleanup.some((record) => record.absenceConfirmedAt === null) ||
 			leases.some((lease) => lease.phase === "terminating") ||
+			leases.some(
+				(lease) => lease.phase !== "absent" && this.unbound(lease.owner),
+			) ||
 			unsafeCreate ||
 			liveUntracked
 		) {
@@ -1344,6 +1491,7 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 		operationId: string,
 		inventory?: Inventory,
 	): Promise<RunPodLeaseRecord> {
+		this.refuseUnbound(lease);
 		const store = await this.accountStore();
 		const decisionInventory =
 			inventory ?? (await this.fullInventory("before-adopt-decision"));
@@ -1573,6 +1721,7 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 				return store.withMutationLock(async () => {
 					const lease = await store.getLease(leaseRefValue);
 					if (!lease) throw new Error(`unknown RunPod lease ${leaseRefValue}`);
+					this.refuseUnbound(lease);
 					if (
 						!["ready", "staging", "executing", "collecting"].includes(
 							lease.phase,
@@ -1628,6 +1777,7 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 			return store.withMutationLock(async () => {
 				const lease = await store.getLease(ref);
 				if (!lease) throw new Error(`unknown RunPod lease ${ref}`);
+				this.refuseUnbound(lease);
 				if (lease.phase === "absent") {
 					throw new RunPodControlPlaneError(
 						"lease_absent",
@@ -1710,7 +1860,7 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 					);
 				}
 				// The record commits first, so every create is findable after a crash.
-				await this.options.core?.beforeCreate(lease.owner.runId, lease.ref);
+				await this.options.core?.beforeCreate(lease.owner, lease.ref);
 				const state = await store.recordOperationIntent({
 					operationId: lease.createOperationId,
 					leaseRef: lease.ref,
@@ -2074,21 +2224,20 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 	private async registerUntrackedOwned(
 		inventory: Inventory,
 		inspection: InventoryInspection,
-	): Promise<{ records: RunPodCleanupRecord[]; ownerUnavailable: boolean }> {
+		kept: KeptPods = new KeptPods(),
+	): Promise<{ records: RunPodCleanupRecord[] }> {
 		const store = await this.accountStore();
 		const records: RunPodCleanupRecord[] = [];
-		let ownerUnavailable = false;
 		for (const { pod, metadata, encoded } of inspection.untrackedOwned) {
 			const ownerResolution = await this.resolveOwner(metadata, null);
 			if (ownerResolution?.state === "unavailable") {
-				ownerUnavailable = true;
-				this.gate.close(
-					`RunPod owner project '${ownerResolution.projectName}' is configured but unavailable`,
-				);
+				kept.keep(pod.id, ownerResolution);
+				this.closeForOwner(ownerResolution);
 				await this.auditDecision(inventory, {
 					kind: "owner_unavailable",
-					reason:
-						"the configured owner project could not attach; ownership is not authoritatively detached",
+					reason: ownerResolution.unbound
+						? "the Pod's owner names no repository"
+						: "the configured owner project could not attach; ownership is not authoritatively detached",
 					decision: "retain_owned_pod_and_close_dispatch",
 					attempt: 1,
 					result: ownerResolution.reason,
@@ -2116,7 +2265,7 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 				extra: { podId: pod.id, ownerKey: metadata.owner },
 			});
 		}
-		return { records, ownerUnavailable };
+		return { records };
 	}
 
 	private async dispose(
@@ -2132,6 +2281,7 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 				const inventory = await this.fullInventory("before-delete");
 				await this.assertUnambiguousInventory(inventory);
 				const matching = this.matchingPods(lease, inventory);
+				if (matching.length > 0) this.refuseUnbound(lease);
 				if (matching.length === 0) {
 					await this.auditDecision(inventory, {
 						kind: "runpod_decision",
@@ -2183,6 +2333,11 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 				const createState = await store.getOperationState(
 					lease.createOperationId,
 				);
+				// Observed as it was recorded: nothing is concluded or done.
+				if (matching.length > 0 && this.unbound(lease.owner)) {
+					this.gate.close(UNBOUND_GATE);
+					return providerLease(lease);
+				}
 				if (matching.length === 0) {
 					if (isAmbiguousCreateBoundary(createState)) {
 						this.closeAmbiguousCreate();
@@ -2273,6 +2428,7 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 			return store.withMutationLock(async () => {
 				const lease = await store.getLease(ref);
 				if (!lease) throw new Error(`unknown RunPod lease ${ref}`);
+				this.refuseUnbound(lease);
 				const inventory = await this.fullInventory("ssh-connection");
 				await this.assertUnambiguousInventory(inventory);
 				const matching = this.matchingPods(lease, inventory).filter(isLivePod);
@@ -3242,9 +3398,16 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 		};
 	}
 
+	/**
+	 * Keeps the account under its hard caps by deleting its own newest Pods. A
+	 * Pod it may not act for (`kept`) still counts and is never the one deleted;
+	 * if the caps then cannot be met, the others are still enforced and
+	 * {@link capNotEnforced} says so.
+	 */
 	private async enforceLiveAccountPolicy(
 		inventory: Inventory,
 		leases: readonly RunPodLeaseRecord[],
+		kept: ReadonlySet<string>,
 	): Promise<boolean> {
 		const policy = this.requireEnabled();
 		let live = inventory.pods.filter(isLivePod);
@@ -3253,9 +3416,14 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 			leases.find(
 				(lease) => this.matchingPods(lease, inventory)[0]?.id === pod.id,
 			) ?? null;
+		let unpriced = false;
 
 		for (const pod of [...live]) {
 			if (podHourlyPrice(pod) !== null) continue;
+			if (kept.has(pod.id)) {
+				unpriced = true;
+				continue;
+			}
 			const lease = leaseForPod(pod);
 			if (!lease) {
 				this.gate.close("an unowned live RunPod Pod has no trustworthy price");
@@ -3283,17 +3451,22 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 			}))
 			.filter(
 				(entry): entry is { lease: RunPodLeaseRecord; pod: RunPodPod } =>
-					entry.pod !== undefined,
+					entry.pod !== undefined && !kept.has(entry.pod.id),
 			)
 			.sort((a, b) => b.lease.createdAt - a.lease.createdAt);
-		while (
+		const over = () =>
 			(policy.maxConcurrentPods !== undefined &&
 				live.length > policy.maxConcurrentPods) ||
-			burn() > policy.maxAggregateHourlyPrice
-		) {
+			burn() > policy.maxAggregateHourlyPrice;
+		while (over()) {
 			const candidate = newestOwned.find((entry) =>
 				live.some((pod) => pod.id === entry.pod.id),
 			);
+			if (!candidate && live.some((pod) => kept.has(pod.id))) {
+				this.capProblem = CAP_OVER;
+				this.gate.close(CAP_OVER);
+				return deleted;
+			}
 			if (!candidate) {
 				this.gate.close("external Pods exceed the RunPod account hard caps");
 				throw new RunPodControlPlaneError(
@@ -3310,6 +3483,7 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 			live = live.filter((pod) => pod.id !== candidate.pod.id);
 			deleted = true;
 		}
+		this.capProblem = unpriced ? CAP_UNPRICED : null;
 		return deleted;
 	}
 
@@ -3345,9 +3519,8 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 			this.lastCredentialValidationAt = inventory.observedAt;
 			this.lastCredentialValidationError = null;
 			let inspection = await this.assertUnambiguousInventory(inventory);
-			let ownerUnavailable = (
-				await this.registerUntrackedOwned(inventory, inspection)
-			).ownerUnavailable;
+			const kept = new KeptPods();
+			await this.registerUntrackedOwned(inventory, inspection, kept);
 			const initialLeases = await store.listLeases();
 			for (const lease of initialLeases) {
 				const createState = await store.getOperationState(
@@ -3371,10 +3544,8 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 						? await this.resolveOwner(metadata, null)
 						: null;
 					if (ownerResolution?.state === "unavailable") {
-						ownerUnavailable = true;
-						this.gate.close(
-							`RunPod owner project '${ownerResolution.projectName}' is configured but unavailable`,
-						);
+						kept.keep(cleanup.podId, ownerResolution);
+						this.closeForOwner(ownerResolution);
 						continue;
 					}
 					await this.cleanupUntrackedOwned(
@@ -3395,8 +3566,8 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 				const registered = await this.registerUntrackedOwned(
 					inventory,
 					inspection,
+					kept,
 				);
-				ownerUnavailable ||= registered.ownerUnavailable;
 				if (registered.records.length > 0) {
 					cleanupError ??= new RunPodControlPlaneError(
 						"cleanup_pending",
@@ -3416,17 +3587,19 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 							lease.owner.projectName,
 						)
 					: null;
-				if (resolution?.state === "unavailable") {
-					ownerUnavailable = true;
-					this.gate.close(
-						`RunPod owner project '${resolution.projectName}' is configured but unavailable`,
-					);
+				if (pod && resolution?.state === "unavailable") {
+					kept.keep(pod.id, resolution);
+					this.closeForOwner(resolution);
 				}
 			}
-			if (
-				!ownerUnavailable &&
-				!cleanupError &&
-				(await this.enforceLiveAccountPolicy(inventory, leases))
+			for (const lease of leases) {
+				if (this.unbound(lease.owner))
+					for (const pod of this.matchingPods(lease, inventory))
+						kept.keep(pod.id, { unbound: true });
+			}
+			if (cleanupError) this.capProblem = CAP_CLEANUP;
+			else if (
+				await this.enforceLiveAccountPolicy(inventory, leases, kept.ids)
 			) {
 				inventory = await this.fullInventory(
 					`reconcile:${cause}:after-hard-policy`,
@@ -3468,6 +3641,22 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 						"RunPod reconciliation found ambiguous ownership",
 					);
 				}
+				// Before any delete: a stopped or terminating Pod of a record that
+				// names no repository is left as it is too.
+				if (this.unbound(lease.owner)) {
+					kept.keep(matching[0]?.id ?? "", { unbound: true });
+					this.gate.close(UNBOUND_GATE);
+					await this.auditDecision(inventory, {
+						kind: "owner_unavailable",
+						reason: "the lease's owner names no repository",
+						decision: "retain_owned_pod_and_close_dispatch",
+						attempt: 1,
+						result: "project_unavailable",
+						leaseRef: lease.ref,
+						extra: { podId: matching[0]?.id },
+					});
+					continue;
+				}
 				if (liveMatching.length === 0) {
 					if (isAmbiguousCreateBoundary(createState)) {
 						this.closeAmbiguousCreate();
@@ -3494,10 +3683,8 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 					lease.owner.projectName,
 				);
 				if (ownerResolution?.state === "unavailable") {
-					ownerUnavailable = true;
-					this.gate.close(
-						`RunPod owner project '${ownerResolution.projectName}' is configured but unavailable`,
-					);
+					kept.keep(pod.id, ownerResolution);
+					this.closeForOwner(ownerResolution);
 					await this.auditDecision(inventory, {
 						kind: "owner_unavailable",
 						reason:
@@ -3572,7 +3759,7 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 				}
 			}
 			if (cleanupError) throw cleanupError;
-			if (ownerUnavailable) {
+			if (kept.unavailable) {
 				throw new RunPodControlPlaneError(
 					"owner_unavailable",
 					"RunPod ownership cannot be reconciled until every configured owner project attaches or is explicitly detached",
@@ -3587,7 +3774,10 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 				store
 					.listLeases()
 					.then((records) =>
-						records.filter((lease) => lease.phase === "terminating"),
+						records.filter(
+							(lease) =>
+								lease.phase === "terminating" && !this.unbound(lease.owner),
+						),
 					),
 			]);
 			if (pending.length > 0 || pendingLeases.length > 0) {
@@ -3630,7 +3820,11 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 				const lease = await store.getLease(ref);
 				return lease?.phase === "absent" ? lease.ownershipEncoded : null;
 			});
-			this.openGate();
+			// Pods no one here may act for are left as they are, and dispatch stays
+			// closed over them. That is a state to be told, not a failed pass: a
+			// detach or a cleanup of the other Pods has done its work.
+			if (kept.unbound) this.gate.close(UNBOUND_GATE);
+			else if (this.capProblem === null) this.openGate();
 			this.lastReconcileAt = Date.now();
 			this.lastReconcileError = null;
 			await store.finishOperation(reconcileOperationId, "completed", {

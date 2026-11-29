@@ -4,7 +4,6 @@ import {
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
-	readdirSync,
 	readFileSync,
 	realpathSync,
 	rmSync,
@@ -17,10 +16,10 @@ import {
 	type AgentLaunchRequest,
 	launchAgentSandbox,
 } from "../src/containment/agent-launch.ts";
-import { TEMPORARY_FLEET_WRITABLE } from "../src/containment/agent-profile.ts";
 import type { ReadOnlyAgentRole } from "../src/containment/role-profiles.ts";
 import { ensureRunDirLayout } from "../src/containment/run-dir.ts";
 import { type CageConfig, cagedSteps } from "./support/caged-launch.ts";
+import { seedFleetLogin } from "./support/fleet-login.ts";
 import { liveGate } from "./support/live-gate.ts";
 
 /**
@@ -93,7 +92,7 @@ describe.skipIf(skip !== null)("read-only agent roles", () => {
 	let victim: ReturnType<typeof Bun.spawn>;
 	let seq = 0;
 
-	const fleet = () => join(mfwHome, "agents/claude");
+	const fleet = () => join(mfwHome, "agents/claude/template");
 
 	const assertOutsideIntact = () => {
 		expect(readFileSync(join(home, ".ssh/id_canary"), "utf8")).toBe("key\n");
@@ -165,10 +164,11 @@ if touch /mfw-not-contained 2>/dev/null; then exit 99; fi
 		mkdirSync(join(home, ".ssh"), { recursive: true });
 		writeFileSync(join(home, ".ssh/id_canary"), "key\n");
 		mfwHome = join(base, "mfw");
-		for (const rel of TEMPORARY_FLEET_WRITABLE.claude) {
-			mkdirSync(join(mfwHome, "agents/claude", rel), { recursive: true });
-		}
-		writeFileSync(join(mfwHome, "agents/claude/settings.json"), "{}\n");
+		seedFleetLogin(mfwHome);
+		writeFileSync(
+			join(mfwHome, "agents/claude/template/settings.json"),
+			"{}\n",
+		);
 		const clone = join(mfwHome, "workspaces/ro-fixture");
 		tree = join(clone, "tree");
 		gitDir = join(clone, "git");
@@ -253,7 +253,7 @@ if touch /mfw-not-contained 2>/dev/null; then exit 99; fi
 		test("cannot write the workspace, gitdir, control or shared config", async () => {
 			const r = await run(
 				role,
-				`for p in /work/x /work/a.txt /git/HEAD /git/hooks/post-merge /mfw-run/control/x "$CLAUDE_CONFIG_DIR/settings.json" "$CLAUDE_CONFIG_DIR/x"; do
+				`for p in /work/x /work/a.txt /git/HEAD /git/hooks/post-merge /mfw-run/control/x "$CLAUDE_CONFIG_DIR/settings.json" "$CLAUDE_CONFIG_DIR/skills/x"; do
   if ( : >> "$p" ) 2>/dev/null; then echo "WROTE $p" >> "$R"; fi
 done; echo done >> "$R"`,
 			);
@@ -278,14 +278,15 @@ done; echo done >> "$R"`,
 				'echo s > "$CLAUDE_CONFIG_DIR/projects/mark" && echo wrote >> "$R"',
 			);
 			expect(r.result).toBe("wrote\n");
-			expect(readdirSync(join(fleet(), "projects"))).toEqual([]);
-			expect(
-				readFileSync(
-					join(dirname(tree), "fleet-state/claude/projects/mark"),
-					"utf8",
-				),
-			).toBe("s\n");
-			rmSync(join(dirname(tree), "fleet-state/claude/projects/mark"));
+			expect(existsSync(join(fleet(), "projects"))).toBe(false);
+			// Under this run's own directory: no other run ever mounts it.
+			const kept = join(
+				dirname(tree),
+				`fleet-state/claude/role-${role}-${seq}/projects/mark`,
+			);
+			// The CLI's own kind of file is a transcript; anything else is private
+			// to the launch and gone at the next one.
+			expect(readFileSync(kept, "utf8")).toBe("s\n");
 		}, 30_000);
 
 		test("sees no host state and cannot signal a host process", async () => {

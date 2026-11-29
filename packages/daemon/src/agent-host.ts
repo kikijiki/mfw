@@ -1,4 +1,4 @@
-import { constants } from "node:fs";
+import { constants, realpathSync } from "node:fs";
 import {
 	access,
 	appendFile,
@@ -8,11 +8,12 @@ import {
 	mkdtemp,
 	open,
 	readdir,
+	readFile,
 	realpath,
 	rm,
 	writeFile,
 } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { writeFileAtomic } from "@mfw/core/fsatomic";
 import { withoutLaunchFlags } from "@mfw/plugin-api/harness-launch";
 import { builtinHarnessRegistry } from "@mfw/plugin-api/harness-registry";
@@ -30,7 +31,6 @@ import {
 	autonomyFlags,
 	cloneLayout,
 	type FleetCli,
-	fleetPrivateState,
 } from "./containment/agent-profile.ts";
 import {
 	BrainLaunchError,
@@ -38,6 +38,11 @@ import {
 	prepareBrainSandbox,
 } from "./containment/brain-launch.ts";
 import { restoreBrainTranscript } from "./containment/brain-transcript.ts";
+import {
+	CodexLoginBusyError,
+	codexHeld,
+	reserveCodexLogin,
+} from "./containment/codex-checkout.ts";
 import { SANDBOX_PATHS } from "./containment/compile-bwrap.ts";
 import {
 	harnessAllowlist,
@@ -49,6 +54,14 @@ import {
 	PROXY_MAX_OPEN_FILES,
 	prepareRunEgress,
 } from "./containment/egress-run.ts";
+import {
+	assertLoginFree,
+	assertLoginUsable,
+	FleetConfigError,
+	fleetRunState,
+	takesNoStoredLogin,
+} from "./containment/fleet-config.ts";
+import { codexTurnRule } from "./containment/fleet-paths.ts";
 import {
 	BRAIN_TRANSCRIPT,
 	EGRESS_PROXY,
@@ -77,6 +90,7 @@ import {
 } from "./execution-environment.ts";
 import { git } from "./git.ts";
 import type { Logger } from "./log.ts";
+import { RUN_OWNER_ENV, runOwnerToken } from "./ownership.ts";
 import { runProc } from "./proc.ts";
 import type { ExitEvidence, ExitSource } from "./run-exit-evidence.ts";
 import { removeTree } from "./run-workspace/remove-tree.ts";
@@ -217,6 +231,8 @@ export interface AgentHostOptions {
 	secretCarrierRoot?: string;
 	/** The host-only control directory. Defaults to the per-user one; tests use a private one. */
 	controlRoot?: string;
+	/** The project binding (`projectRef`). Without it no brain turn is launched. */
+	projectRef?: string;
 	/** Bound for run.sh to open and acknowledge the FIFO reader. */
 	secretHandoffTimeoutMs?: number;
 	/** Injectable only so failure tests can model EOF and truncated pipe writes. */
@@ -350,10 +366,70 @@ async function workspaceHead(
 	return primary.stdout.trim();
 }
 
+/**
+ * Whether the launch script kept for `runId` is the one for `runDir`: it names
+ * that folder's output file. "other" for any other script, or one that cannot
+ * be read.
+ */
+async function launchScriptOf(
+	control: string,
+	runDir: string,
+	runId: string,
+): Promise<"own" | "other" | "none"> {
+	try {
+		const script = await readFile(join(control, `run-${runId}.sh`), "utf8");
+		return script.includes(q(join(runDir, "raw.log"))) ? "own" : "other";
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code === "ENOENT"
+			? "none"
+			: "other";
+	}
+}
+
+/**
+ * The name of a host record that is one run folder's alone: what a kill files
+ * when the shared `exit-<runId>` is not provably this folder's.
+ */
+function folderExitRecord(runDir: string, runId: string): string {
+	return `exit-${runId}.${runOwnerToken(runDir)}`;
+}
+
+/** The host's record that a launch of `runId` was made from this folder. */
+const launchRecord = (runDir: string, runId: string): string =>
+	`ran-${runId}.${runOwnerToken(runDir)}`;
+
+/** Whether the host recorded a launch of `runId` from this folder, or another. */
+async function launchedFrom(
+	control: string,
+	runDir: string,
+	runId: string,
+): Promise<{ here: boolean; elsewhere: boolean }> {
+	const prefix = `ran-${runId}.`;
+	const mine = launchRecord(runDir, runId);
+	const records = (await readdir(control)).filter((n) => n.startsWith(prefix));
+	return {
+		here: records.includes(mine),
+		elsewhere: records.some((n) => n !== mine),
+	};
+}
+
+/** Whether two spellings name one folder; a folder that is gone keeps its own. */
+function samePath(a: string, b: string): boolean {
+	const real = (path: string) => {
+		try {
+			return realpathSync(path);
+		} catch {
+			return resolve(path);
+		}
+	};
+	return real(a) === real(b);
+}
+
 export class AgentHost {
 	private readonly runTmux: AgentTmuxRunner;
 	private readonly carrierRootOverride: string | null;
 	private readonly controlRootOverride: string | null;
+	private readonly projectRef: string;
 	private readonly secretHandoffTimeoutMs: number;
 	private readonly secretHandoffWriter: AgentSecretHandoffWriter;
 	private readonly sandbox: NonNullable<AgentHostOptions["sandbox"]>;
@@ -363,6 +439,7 @@ export class AgentHost {
 		this.sandbox = opts.sandbox ?? { bwrapAvailable };
 		this.carrierRootOverride = opts.secretCarrierRoot ?? null;
 		this.controlRootOverride = opts.controlRoot ?? null;
+		this.projectRef = opts.projectRef ?? "";
 		this.secretHandoffTimeoutMs = opts.secretHandoffTimeoutMs ?? 5_000;
 		this.secretHandoffWriter =
 			opts.secretHandoffWriter ??
@@ -418,9 +495,14 @@ export class AgentHost {
 	}
 
 	private async launchRun(
-		spec: LaunchSpec,
+		asked: LaunchSpec,
 		made: { roleClone?: string },
 	): Promise<void> {
+		// Every process of the run says which folder started it.
+		const spec: LaunchSpec = {
+			...asked,
+			env: { ...asked.env, [RUN_OWNER_ENV]: runOwnerToken(asked.runDir) },
+		};
 		// The single choke point (security review G5): every launch path, task or
 		// not, lands here, and every one is sandboxed.
 		if (!spec.isolation) {
@@ -445,8 +527,6 @@ export class AgentHost {
 		// The authoritative exit record: host-only, never the agent-writable run dir (security review X9).
 		const exitRecord = join(control, `exit-${spec.runId}`);
 		await this.pruneControl(control);
-		// A stale record from an earlier run that reused this id must not read as this run's exit.
-		await rm(exitRecord, { force: true });
 		// Likewise a `control/exit` left in a run dir that was flat, and writable, before.
 		await rm(exitPath, { force: true });
 
@@ -481,6 +561,13 @@ export class AgentHost {
 			secretEnvironment,
 			made,
 		);
+
+		// A stale record from an earlier run that reused this id must not read as this run's exit.
+		await rm(exitRecord, { force: true });
+		await rm(join(control, folderExitRecord(dir, spec.runId)), {
+			force: true,
+		});
+		await writeFile(join(control, launchRecord(dir, spec.runId)), "");
 
 		await writeFileAtomic(
 			join(hostFiles, "driver.json"),
@@ -828,6 +915,7 @@ export class AgentHost {
 				brain = await prepareBrainSandbox({
 					runDir,
 					mfwHome: realHome,
+					owner: this.projectRef,
 					cli,
 					agentArgv,
 					providerArgv,
@@ -838,6 +926,47 @@ export class AgentHost {
 			}
 			agentArgv = brain.agentArgv;
 			providerArgv = brain.providerArgv;
+		}
+		// Refused here too, before a clone, a proxy or a tmux session is made.
+		if (
+			!takesNoStoredLogin(
+				cli,
+				[...Object.keys(spec.env ?? {}), ...secretEnvironment.names()],
+				providerArgv,
+			)
+		) {
+			// What this look tidies is gone for the launcher's own, so it is said
+			// here, in the run's log, whether or not the launch goes on.
+			const tidied: string[] = [];
+			try {
+				assertLoginUsable(realHome, cli, tidied);
+				assertLoginFree(realHome, cli, spec.runId);
+			} catch (err) {
+				if (!(err instanceof FleetConfigError)) throw err;
+				if (err.code === "codex_login_busy") {
+					// Not a fault of the run: the same start works later, and new
+					// tasks wait for it so that it gets its turn.
+					const what = role === "brain" ? "brain" : "agent";
+					reserveCodexLogin(realHome, what);
+					throw new CodexLoginBusyError(
+						codexHeld(realHome) ?? {
+							holder: "agent",
+							says: "another Codex agent has it",
+							runId: null,
+							pids: [],
+						},
+						codexTurnRule(realHome),
+					);
+				}
+				throw new SandboxUnavailableError(`${err.message}. Fix: ${err.fix}`);
+			} finally {
+				if (tidied.length > 0) {
+					await appendFile(
+						join(runDir, "raw.log"),
+						tidied.map((line) => `mfw sandbox: ${line}\n`).join(""),
+					);
+				}
+			}
 		}
 		const egressOptions = {
 			telemetry: spec.isolation.egressTelemetry === true,
@@ -851,6 +980,14 @@ export class AgentHost {
 			env.MFW_REPORT_PATH = `${readOnly ? SANDBOX_PATHS.runOutbox : SANDBOX_PATHS.workspace}/MFW_REPORT.json`;
 		}
 		const egressHome = await realpath(mfwHome);
+		// What follows is filed under the run id on this machine: the proxy now,
+		// then the host's records of the launch. Another folder's running session
+		// under the id means they are its. Asked after every refusal above, so a
+		// launch that is refused anyway never reaches tmux.
+		if (await this.sessionElsewhere(spec.runDir, spec.runId))
+			throw new Error(
+				`a session for run ${spec.runId} was started in another folder, so nothing is launched`,
+			);
 		const egress = refuseOverEgressCapacity(() =>
 			prepareRunEgress({
 				mfwHome: egressHome,
@@ -907,7 +1044,7 @@ export class AgentHost {
 		// `--resume` fails and the runtime starts a fresh generation.
 		const brainTranscript = brain
 			? {
-					turnState: fleetPrivateState(tree, cli),
+					turnState: fleetRunState(tree, cli, spec.runId),
 					store: brain.transcriptStore,
 					cli,
 				}
@@ -1019,9 +1156,68 @@ export class AgentHost {
 		return null;
 	}
 
+	/**
+	 * Whether the session named after `runId` was started in `runDir`. The tmux
+	 * socket is the machine's and a run id comes from a project's database, so a
+	 * session started for another repository's run is never this one's. With no
+	 * session there is nothing to own, and a folder that cannot be asked for
+	 * (tmux failed) is not proof of ownership.
+	 */
+	async ownsSession(runDir: string, runId: string): Promise<boolean> {
+		const found = await this.sessionPath(runId);
+		if (found === undefined)
+			return (await this.sessionLiveness(runId)) === false;
+		return found === null || samePath(found, runDir);
+	}
+
+	/**
+	 * Whether a live session under this id was seen to have been started in
+	 * another folder than `runDir`.
+	 */
+	async sessionElsewhere(runDir: string, runId: string): Promise<boolean> {
+		const found = await this.sessionPath(runId);
+		return typeof found === "string" && !samePath(found, runDir);
+	}
+
+	/** Where the session of `runId` was started: null with none, undefined when tmux did not say. */
+	private async sessionPath(runId: string): Promise<string | null | undefined> {
+		const r = await this.runTmux([
+			"list-sessions",
+			"-F",
+			"#{session_name}\t#{session_path}",
+		]);
+		if (r.exitCode !== 0) return undefined;
+		const line = r.stdout
+			.split("\n")
+			.find((l) => l.split("\t")[0] === this.session(runId));
+		return line === undefined ? null : line.slice(line.indexOf("\t") + 1);
+	}
+
+	/**
+	 * Which processes carrying this run id are this folder's to signal: those
+	 * marked with its token, and, for a launch from before processes were
+	 * marked, unmarked ones only where this host's own records say this folder,
+	 * and no other, launched the id.
+	 */
+	async processOwner(
+		runDir: string,
+		runId: string,
+	): Promise<{ token: string; unmarked: boolean }> {
+		const control = await this.controlRoot();
+		const script = await launchScriptOf(control, runDir, runId);
+		const records = await launchedFrom(control, runDir, runId);
+		return {
+			token: runOwnerToken(runDir),
+			unmarked:
+				!records.elsewhere &&
+				(script === "own" || (script === "none" && records.here)),
+		};
+	}
+
 	/** Kill the whole session (process tree). Writes the reason to `exit` only if none is recorded, preserving a clean exit code. */
 	async kill(runDir: string, runId: string, reason: string): Promise<void> {
-		await this.runTmux(["kill-session", "-t", this.session(runId)]);
+		if (await this.ownsSession(runDir, runId))
+			await this.runTmux(["kill-session", "-t", this.session(runId)]);
 		const content = `killed:${reason}`;
 		// Exclusive creates: an exit that already exists is kept, and a link or
 		// FIFO planted at the path is never followed or read (security review X9).
@@ -1045,7 +1241,16 @@ export class AgentHost {
 				// exists already, or best-effort: reconcile classifies a missing exit as interrupted
 			}
 		};
-		await create(join(await this.controlRoot(), `exit-${runId}`));
+		// The control directory is the machine's, and run ids come from project
+		// databases: the record under the id alone is written only beside the
+		// launch script of this very run folder. Any other kill (never launched, a
+		// pruned or lost script) is filed under the folder, so the host keeps its
+		// own word even where the run dir copy cannot be written.
+		const control = await this.controlRoot();
+		const own = (await launchScriptOf(control, runDir, runId)) === "own";
+		await create(
+			join(control, own ? `exit-${runId}` : folderExitRecord(runDir, runId)),
+		);
 		await create(join(runHostFilesDir(runDir), "exit"));
 	}
 
@@ -1092,27 +1297,39 @@ export class AgentHost {
 	async readExitEvidence(runDir: string): Promise<ExitEvidence> {
 		const runId = basename(runDir);
 		const control = await this.controlRoot();
-		const authoritative = await readSmallRegularFile(
-			join(control, `exit-${runId}`),
-		);
+		const script = await launchScriptOf(control, runDir, runId);
+		// Another folder's launch script, or its launch record: the shared record
+		// under this id is that run's, and neither it nor its files are this one's
+		// to read or clear.
+		const others =
+			script === "other" ||
+			(script === "none" &&
+				(await launchedFrom(control, runDir, runId)).elsewhere);
+		const authoritative =
+			(others
+				? null
+				: await readSmallRegularFile(join(control, `exit-${runId}`))) ??
+			(await readSmallRegularFile(
+				join(control, folderExitRecord(runDir, runId)),
+			));
 		let s: string | null;
 		let source: ExitSource;
 		if (authoritative !== null) {
 			s = authoritative;
 			source = "host-exit-record";
-			// The run script (host-only, no secrets) is done with.
-			await rm(join(control, `run-${runId}.sh`), { force: true }).catch(
-				() => {},
-			);
-			await rm(join(control, `agent-launch-${runId}.json`), {
-				force: true,
-			}).catch(() => {});
-		} else if (
-			await lstat(join(control, `run-${runId}.sh`)).then(
-				() => true,
-				() => false,
-			)
-		) {
+			// The run script (host-only, no secrets) is done with. What it said,
+			// that this folder launched the run, is kept.
+			if (script === "own")
+				await writeFile(join(control, launchRecord(runDir, runId)), "");
+			if (!others) {
+				await rm(join(control, `run-${runId}.sh`), { force: true }).catch(
+					() => {},
+				);
+				await rm(join(control, `agent-launch-${runId}.json`), {
+					force: true,
+				}).catch(() => {});
+			}
+		} else if (script === "own") {
 			return { exit: { kind: "running" }, source: null };
 		} else {
 			// A split run's copy is host-written; the flat path of an older or remote
@@ -1137,7 +1354,7 @@ export class AgentHost {
 		const cutoff = Date.now() - 3 * 24 * 3600_000;
 		try {
 			for (const name of await readdir(control)) {
-				if (!/^(run-.*\.sh|exit-.*|agent-launch-.*\.json)$/.test(name))
+				if (!/^(run-.*\.sh|exit-.*|ran-.*|agent-launch-.*\.json)$/.test(name))
 					continue;
 				const p = join(control, name);
 				const st = await lstat(p).catch(() => null);

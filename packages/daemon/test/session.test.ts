@@ -39,7 +39,7 @@ async function freshEnv(): Promise<Env> {
 		handle,
 		bus,
 		log: silentLogger(),
-		project: "demo",
+		projectKey: "demo",
 		tasks,
 		registry,
 	});

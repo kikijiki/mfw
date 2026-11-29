@@ -20,6 +20,8 @@ import {
 } from "./narration.ts";
 import { compareNotes, isWaiting } from "./note-order.ts";
 import { sanitizeBlock, sanitizeData } from "./quote-data.ts";
+import { reviewWaits } from "./review-waits.ts";
+import { LOGIN_WAIT_NOTE_MS, runPhase } from "./run-phase.ts";
 import {
 	type CountedBudget,
 	fullestUsdBudget,
@@ -83,12 +85,22 @@ export interface GlanceSource {
 		get(id: string): Promise<{ parentId: string | null } | null>;
 	};
 	registry: {
-		list(
-			q: RunListFilter,
-		): Promise<{ id: string; kind: string; taskId: string | null }[]>;
+		list(q: RunListFilter): Promise<
+			{
+				id: string;
+				kind: string;
+				taskId: string | null;
+				state: string;
+			}[]
+		>;
 	};
 	brainRuntime: {
-		view(): Promise<Parameters<typeof summarizeBrain>[0]>;
+		view(): Promise<
+			Parameters<typeof summarizeBrain>[0] & {
+				/** With the run that has the login, to name its task. */
+				waitingForLogin?: { runId?: string | null } | null;
+			}
+		>;
 		chat: { view(): Promise<{ pending: number }> };
 		directions: { list(): Promise<{ status: string }[]> };
 	};
@@ -251,7 +263,7 @@ export async function collectGlance(
 		src.brainRuntime.view(),
 		src.brainRuntime.chat.view(),
 		src.brainRuntime.directions.list(),
-		src.registry.list({ states: ACTIVE_RUN_STATES }),
+		src.registry.list({ states: ACTIVE_RUN_STATES, atWork: true }),
 		src.tasks.graph(),
 		src.events.latestSeq(),
 		readOwnerSeen(db),
@@ -273,8 +285,38 @@ export async function collectGlance(
 	const stuckItem = has("brain_stuck");
 	const breakerOpen = has("brain_breaker");
 
+	// Every run that is not over, and of those the ones with an agent at work:
+	// a run being started, wrapped up or landed, and a review that waits for
+	// the Codex login, are said as what they are.
+	const open = runRows.filter((r) => r.kind !== "brain");
+	const waits = await reviewWaits(
+		db,
+		open.filter((r) => r.state === "finalizing").map((r) => r.id),
+	);
+	const phased = open.map((r) => ({
+		run: r,
+		phase: runPhase({ state: r.state, waits: waits.get(r.id) }),
+	}));
+	const inPhase = (phase: ReturnType<typeof runPhase>) =>
+		phased.filter((p) => p.phase === phase).map((p) => p.run);
 	// Agents at work, grouped by the parent epic of their task.
-	const runs = runRows.filter((r) => r.kind !== "brain");
+	const runs = inPhase("working");
+	const reviews = inPhase("review_wait");
+	const reviewSoleId =
+		reviews.length === 1 ? (reviews[0]?.taskId ?? null) : null;
+	const reviewHolders = new Set(
+		reviews.flatMap((r) => waits.get(r.id)?.holder ?? []),
+	);
+	const oldestWait = Math.min(
+		...reviews.flatMap((r) => waits.get(r.id)?.since ?? []),
+	);
+	const unfinished = {
+		starting: inPhase("starting").length,
+		wrapping: inPhase("wrapping").length,
+		merging: inPhase("merging").length,
+	};
+	const unfinishedCount =
+		unfinished.starting + unfinished.wrapping + unfinished.merging;
 	const taskIds = [
 		...new Set(runs.flatMap((r) => (r.taskId ? [r.taskId] : []))),
 	];
@@ -288,6 +330,11 @@ export async function collectGlance(
 		...new Set([...parentOf.values()].flatMap((p) => (p ? [p] : []))),
 	];
 	const wanted = new Set<string>([...taskIds, ...parentIds]);
+	// What a waiting lead waits for, when that is one of this desk's runs.
+	const heldBy = brainView.waitingForLogin?.runId;
+	const holderTask = open.find((r) => r.id === heldBy)?.taskId ?? null;
+	if (holderTask) wanted.add(holderTask);
+	if (reviewSoleId) wanted.add(reviewSoleId);
 	if (landed.lastTaskId) wanted.add(landed.lastTaskId);
 	const titles = src.tasks.titles(wanted);
 	const byArea = new Map<string | null, number>();
@@ -306,7 +353,7 @@ export async function collectGlance(
 	const soleTitle = soleId ? titles.get(soleId) : undefined;
 
 	// Tasks waiting for work in flight to land: dependents of a task an agent is on.
-	const liveTasks = new Set(taskIds);
+	const liveTasks = new Set(open.flatMap((r) => (r.taskId ? [r.taskId] : [])));
 	const status = new Map(graph.nodes.map((n) => [n.id, n.status]));
 	const waitingIds = new Set<string>();
 	for (const e of graph.edges) {
@@ -323,6 +370,7 @@ export async function collectGlance(
 	}
 	const openTasks = graph.nodes.filter((n) => n.status !== "archived").length;
 
+	const holderTitle = holderTask ? titles.get(holderTask) : undefined;
 	const evidence = await loadHostEvidence(
 		db,
 		[...titles.values(), note?.title ?? "", note?.detail ?? ""],
@@ -347,6 +395,15 @@ export async function collectGlance(
 		paused: brain.state === "paused",
 		empty: openTasks === 0,
 		working: runs.length,
+		reviewWaits: {
+			count: reviews.length,
+			holder: reviewHolders.size === 1 ? ([...reviewHolders][0] ?? null) : null,
+			sole: reviewSoleId
+				? { title: titles.get(reviewSoleId) ?? "a task", taskId: reviewSoleId }
+				: null,
+			overdue: reviews.length > 0 && now - oldestWait >= LOGIN_WAIT_NOTE_MS,
+		},
+		unfinished,
 		areas,
 		sole: soleId ? { title: soleTitle ?? "a task", taskId: soleId } : null,
 		waiting: waitingIds.size,
@@ -404,14 +461,30 @@ export async function collectGlance(
 		meeting,
 		counts: {
 			working: runs.length,
+			reviewsWaiting: reviews.length,
+			unfinished: unfinishedCount,
 			needsYou: act.length,
 			heldBack,
 			landedSince: landed.count,
 			failedSince,
 		},
 		presence: {
-			brain,
+			brain: brain.waitingForLogin
+				? {
+						...brain,
+						waitingForLogin: {
+							...brain.waitingForLogin,
+							task: holderTitle
+								? {
+										id: holderTask as string,
+										title: sanitizeData(holderTitle, LABEL_MAX),
+									}
+								: null,
+						},
+					}
+				: brain,
 			liveRuns: runs.length,
+			reviewsWaiting: reviews.length,
 			actItems: act.length,
 			chatPending: chat.pending,
 			directionsOpen: directions.filter((d) => d.status === "drafting").length,

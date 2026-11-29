@@ -1,3 +1,4 @@
+import { lastTried } from "@mfw/daemon/lead/run-phase";
 import type { DeskPlan, PlanNode } from "@mfw/daemon/lead/types";
 import type { RefObject } from "react";
 import { DeskLink } from "../shell/DeskLink";
@@ -23,6 +24,13 @@ export function peekLines(
 			lines.push(
 				nodeSub(node, now) === "working"
 					? "Working."
+					: `${cap(nodeSub(node, now))}.`,
+			);
+			break;
+		case "unfinished":
+			lines.push(
+				node.note.kind === "review_wait" && node.note.holder
+					? `Its run is waiting to be reviewed: ${lastTried(node.note.holder)}.`
 					: `${cap(nodeSub(node, now))}.`,
 			);
 			break;

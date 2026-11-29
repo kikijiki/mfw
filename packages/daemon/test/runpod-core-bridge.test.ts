@@ -80,6 +80,20 @@ describe("RunPod capacity and cleanup records in the core", () => {
 		expect(await store().openCleanups()).toEqual([]);
 	});
 
+	// Run ids come out of project databases, and a copy carries the original's.
+	test("another desk's lease under the same run id covers no pod", async () => {
+		await admit("run-a");
+		const lease = await account.putLeaseIntent(
+			testIntent("run-a", "project-b"),
+		);
+		await expect(provision(lease, "run-a")).rejects.toMatchObject({
+			code: "REFUSED",
+		});
+		expect(provider.creates).toBe(0);
+		// Nothing is filed against the other desk's lease.
+		expect(await store().openCleanups()).toEqual([]);
+	});
+
 	test("the cleanup record commits before the provider create", async () => {
 		await admit("run-a");
 		const create = provider.createPod.bind(provider);

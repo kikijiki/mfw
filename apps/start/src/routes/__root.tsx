@@ -111,6 +111,11 @@ function Shell() {
 	const search = useRouterState({ select: (s) => s.location.search });
 	const go = useGo();
 	const history = useScreenHistory();
+	// For a desk's address the one thing that is not found is the desk (`p.$project.tsx`); an unknown path under it is its own screen, with no desk in its place.
+	const notFoundMatch = useRouterState({
+		select: (s) =>
+			s.matches.some((m) => m.status === "notFound" || m.globalNotFound),
+	});
 
 	// The login page stands alone: the desk's queries all need a session.
 	if (pathname === "/login" || pathname === `${BASE}/login`) return <Outlet />;
@@ -127,6 +132,7 @@ function Shell() {
 			place={placeOf(pathname, search as Record<string, unknown>)}
 			navigate={go}
 			history={history}
+			serverSaysNoDesk={notFoundMatch}
 		/>
 	);
 }

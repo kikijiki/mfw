@@ -8,6 +8,7 @@ import type { AdmissionTransition } from "../src/project-dispatch-admission.ts";
 import { acquireDaemonLock } from "../src/resources/daemon-lock.ts";
 import type { HostResourceDefinition } from "../src/resources/host-types.ts";
 import { ResourceError } from "../src/resources/types.ts";
+import { seedFleetLogin } from "./support/fleet-login.ts";
 import {
 	HostResourceCoordinator,
 	openHostResourceStore,
@@ -87,6 +88,7 @@ async function createProject(name: string): Promise<string> {
 async function initializeAdmissionFixture(label: string) {
 	const home = harness.path(`${label}-home`);
 	harness.trackHome(home);
+	seedFleetLogin(home);
 	const root = await createProject(label);
 	const config = projectConfig(label, root);
 	const driverPath = harness.path(`${label}-driver.ts`);
@@ -465,7 +467,7 @@ describe("restart recovery evidence and guarded overrides", () => {
 				log: silentLogger(),
 			});
 			try {
-				expect(unavailableBoot.list()).toEqual([]);
+				expect(unavailableBoot.list().map((s) => s.name)).toEqual([]);
 				expect(
 					(
 						await unavailableBoot.hostResources.auditEntries({ limit: 1_000 })

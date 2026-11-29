@@ -6,8 +6,9 @@ import type { FaceState } from "../motion/faces";
  * server sends the counts (`lead.glance` `presence`), the browser adds the one
  * thing only it knows, whether the live channel is up.
  *
- * Not a claim about work. "Watching 2 agents work" counts runs the host holds;
- * nothing here says a run is going well.
+ * "Watching 2 agents work" counts the runs that are running, and no run that is
+ * being started, wrapped up or landed, or whose review waits; nothing here says
+ * a run is going well.
  */
 export type LiveState = "connected" | "reconnecting" | "offline";
 
@@ -16,6 +17,7 @@ export type PresenceMood =
 	| "off"
 	| "stuck"
 	| "paused"
+	| "queued"
 	| "thinking"
 	| "watching"
 	| "resting";
@@ -38,8 +40,8 @@ export interface Presence {
 const agents = (n: number) => `${n} ${n === 1 ? "agent" : "agents"}`;
 
 /**
- * The first match wins: offline, off, stuck, paused, thinking, watching,
- * resting. Offline beats everything: while the channel is down every other
+ * The first match wins: offline, off, stuck, paused, queued, thinking,
+ * watching, resting. Offline beats everything: while the channel is down every other
  * count is stale, and the face says so rather than guessing.
  */
 export function presenceOf(input: PresenceInput): Presence {
@@ -53,7 +55,8 @@ export function presenceOf(input: PresenceInput): Presence {
 		mood !== "offline" &&
 		mood !== "off" &&
 		mood !== "stuck";
-	const asks = waiting && (mood === "watching" || mood === "resting");
+	const asks =
+		waiting && (mood === "watching" || mood === "resting" || mood === "queued");
 	return {
 		mood,
 		waiting,
@@ -73,12 +76,14 @@ function moodOf(
 	if (brain.state === "failed" || input.breakerOpen || input.stuckItem)
 		return "stuck";
 	if (brain.state === "paused") return "paused";
-	if (
-		brain.state === "turn" ||
-		input.chatPending > 0 ||
-		input.directionsOpen > 0
-	)
-		return "thinking";
+	// Before "thinking": an open question or direction is not being worked on.
+	if (brain.waitingForLogin) return "queued";
+	if (brain.state === "turn") return "thinking";
+	// A review that waits is said before an open question or direction reads
+	// as thinking.
+	if ((input.reviewsWaiting ?? 0) > 0)
+		return input.liveRuns > 0 ? "watching" : "queued";
+	if (input.chatPending > 0 || input.directionsOpen > 0) return "thinking";
 	if (input.liveRuns > 0) return "watching";
 	return "resting";
 }
@@ -92,6 +97,7 @@ function faceFor(mood: PresenceMood, asks: boolean): FaceState {
 		case "stuck":
 			return "stuck";
 		case "paused":
+		case "queued":
 			return "paused";
 		case "thinking":
 			return "thinking";
@@ -100,6 +106,23 @@ function faceFor(mood: PresenceMood, asks: boolean): FaceState {
 		case "resting":
 			return "asleep";
 	}
+}
+
+/** Whose wait it is: the lead's own turn, or a finished run's review. */
+function queuedWords(input: PresenceInput): string {
+	const reviews = input.reviewsWaiting ?? 0;
+	if (input.brain?.waitingForLogin || reviews === 0)
+		return "waiting for the codex login";
+	return reviews === 1
+		? "a review is waiting for the codex login"
+		: `${reviews} reviews are waiting for the codex login`;
+}
+
+function watchingWords(input: PresenceInput): string {
+	const work = `watching ${agents(input.liveRuns)} work`;
+	const reviews = input.reviewsWaiting ?? 0;
+	if (reviews === 0) return work;
+	return `${work}, and ${reviews === 1 ? "a review waits" : `${reviews} reviews wait`} for the codex login`;
 }
 
 function wordsFor(
@@ -120,10 +143,12 @@ function wordsFor(
 			return "stuck, needs a hand";
 		case "paused":
 			return "paused by you";
+		case "queued":
+			return queuedWords(input);
 		case "thinking":
 			return "thinking…";
 		case "watching":
-			return `watching ${agents(input.liveRuns)} work`;
+			return watchingWords(input);
 		case "resting":
 			return "resting, will wake if anything happens";
 	}

@@ -56,9 +56,19 @@ async function fixture(): Promise<F> {
 	};
 }
 
-/** The `main_red` item says whether mfw is already repairing itself or a human is needed. */
+/** What the `main_red` note says a red branch still lets merge: the queue's own
+ *  rule, never a claim that something is repairing it. */
 describe("inbox: main_red self-repair disclosure", () => {
-	test("self-repair off: unchanged wording, waits on a human", async () => {
+	const OFF = "Self-repair is off, so I merge nothing while it is red.";
+	const TRACED =
+		"While it is red, I will merge only work on the one task I traced it to.";
+	const RUN =
+		"While it is red, the one thing I will merge is the repair run I recorded: if that run does not merge, nothing does.";
+	const ESCALATED =
+		"They have failed sweep after sweep, so I merge nothing while it is red, a repair included.";
+	const claims = /repairing|repair has stalled|nothing is repairing|queued/i;
+
+	test("self-repair off: nothing merges, and the task it was traced to is named", async () => {
 		const f = await fixture();
 		const cause = await f.tasks.create({ title: "broke it" });
 		await f.setMainRed(cause.id);
@@ -70,11 +80,12 @@ describe("inbox: main_red self-repair disclosure", () => {
 			selfRepairMainRed: () => false,
 		});
 		const item = (await inbox.list()).find((i) => i.kind === "main_red");
-		expect(item?.detail).toBe(`merges are paused; broken by ${cause.id}`);
+		expect(item?.detail).toBe(`broken by ${cause.id}`);
+		expect(item?.card?.why).toContain(OFF);
 		await f.cleanup();
 	});
 
-	test("self-repair on, cause task in_progress: says mfw is repairing itself", async () => {
+	test("self-repair on, cause task in_progress: only that task's work merges", async () => {
 		const f = await fixture();
 		const cause = await f.tasks.create({ title: "broke it" });
 		await f.tasks.move(cause.id, "ready", "human");
@@ -88,17 +99,25 @@ describe("inbox: main_red self-repair disclosure", () => {
 			selfRepairMainRed: () => true,
 		});
 		const item = (await inbox.list()).find((i) => i.kind === "main_red");
-		expect(item?.detail).toContain("repairing itself");
-		expect(item?.detail).toContain(cause.id);
+		expect(item?.detail).toBe(`broken by ${cause.id}`);
+		expect(item?.card?.why).toContain(TRACED);
+		expect(item?.card?.why).not.toMatch(claims);
 		await f.cleanup();
 	});
 
-	test("self-repair on, cause task ready: says the repair is queued", async () => {
+	test("with a repair run recorded, it says what that run alone may do, not that nothing is repairing", async () => {
 		const f = await fixture();
 		const cause = await f.tasks.create({ title: "broke it" });
-		await f.tasks.move(cause.id, "ready", "human");
-		await f.setMainRed(cause.id);
-
+		await f.handle.db.insert(engineKv).values({
+			key: "main_red",
+			value: {
+				red: true,
+				since: Date.now(),
+				causeTaskId: cause.id,
+				repairRunId: "01RUNPLACEHOLDER0000000000",
+			},
+			updatedAt: new Date(),
+		});
 		const inbox = new InboxService({
 			handle: f.handle,
 			project: "demo",
@@ -106,11 +125,12 @@ describe("inbox: main_red self-repair disclosure", () => {
 			selfRepairMainRed: () => true,
 		});
 		const item = (await inbox.list()).find((i) => i.kind === "main_red");
-		expect(item?.detail).toContain("queued");
+		expect(item?.card?.why).toContain(RUN);
+		expect(item?.card?.why).not.toContain("nothing is repairing");
 		await f.cleanup();
 	});
 
-	test("self-repair on, cause task blocked past its stall cap: needs a human, plainly", async () => {
+	test("self-repair on, cause task blocked past its stall cap: needs a human", async () => {
 		const f = await fixture();
 		const cause = await f.tasks.create({ title: "broke it" });
 		await f.tasks.move(cause.id, "blocked", "verifier", "stall cap");
@@ -123,13 +143,13 @@ describe("inbox: main_red self-repair disclosure", () => {
 			selfRepairMainRed: () => true,
 		});
 		const item = (await inbox.list()).find((i) => i.kind === "main_red");
-		expect(item?.detail).toContain("self-repair failed");
-		expect(item?.detail).toContain("needs a human");
+		expect(item?.severity).toBe("critical");
+		expect(item?.card?.why).not.toMatch(claims);
 		await f.cleanup();
 	});
 
-	// `escalated` outranks the self-repair disclosure: it must not claim "repairing itself".
-	test("escalated: needs a human, regardless of self-repair or the cause task's status", async () => {
+	// `escalated` outranks the rest: nothing merges, and no repair is claimed.
+	test("escalated: nothing merges, regardless of self-repair or the cause task's status", async () => {
 		const f = await fixture();
 		const cause = await f.tasks.create({ title: "never gets fixed" });
 		await f.tasks.move(cause.id, "ready", "human");
@@ -151,9 +171,10 @@ describe("inbox: main_red self-repair disclosure", () => {
 			selfRepairMainRed: () => true,
 		});
 		const item = (await inbox.list()).find((i) => i.kind === "main_red");
-		expect(item?.title).toContain("stalled");
-		expect(item?.detail).toContain("needs a human");
-		expect(item?.detail).not.toContain("repairing itself");
+		expect(item?.title).toContain("has stayed red");
+		expect(item?.severity).toBe("critical");
+		expect(item?.card?.why).toContain(ESCALATED);
+		expect(item?.card?.why).not.toMatch(claims);
 		await f.cleanup();
 	});
 });
@@ -627,7 +648,7 @@ describe("inbox: main_red session dismissal is scoped to its own incident", () =
 			handle: f.handle,
 			bus,
 			log: silentLogger(),
-			project: "demo",
+			projectKey: "demo",
 			tasks: f.tasks,
 			registry,
 		});

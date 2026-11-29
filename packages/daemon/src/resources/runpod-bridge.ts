@@ -14,8 +14,15 @@ const OBSERVED_PODS_TTL_MS = 15_000;
 
 /** What the RunPod control plane reports to the resource core. */
 export interface RunPodCorePort {
-	/** Commits the cleanup record; throws if no live lease covers this run. */
-	beforeCreate(runId: string, ref: string): Promise<void>;
+	/**
+	 * Commits the cleanup record; throws if no live lease of the owner's own
+	 * covers this run. A run id alone names no lease: another project's lease
+	 * can go by the same one.
+	 */
+	beforeCreate(
+		owner: { projectId: string; runId: string },
+		ref: string,
+	): Promise<void>;
 	created(ref: string, podId: string): Promise<void>;
 	/** Closes the record against a fresh inventory, then frees the capacity. */
 	absent(ref: string, ownershipEncoded: string): Promise<void>;
@@ -145,26 +152,37 @@ export class RunPodCoreBridge implements RunPodCorePort {
 		return claims;
 	}
 
-	private leaseOf(runId: string, poolId: string): ResourceLease | null {
+	private leaseOf(
+		owner: { projectId: string; runId: string },
+		poolId: string,
+	): ResourceLease | null {
 		const model = this.deps.coordinator.readModel();
 		for (const lease of model.leases) {
-			if (lease.runId !== runId || lease.state !== "active") continue;
+			if (
+				lease.projectId !== owner.projectId ||
+				lease.runId !== owner.runId ||
+				lease.state !== "active"
+			)
+				continue;
 			const waiter = model.waiters.find((w) => w.id === lease.waiterId);
 			if (waiter?.claims.some((claim) => claim.poolId === poolId)) return lease;
 		}
 		return null;
 	}
 
-	async beforeCreate(runId: string, ref: string): Promise<void> {
+	async beforeCreate(
+		owner: { projectId: string; runId: string },
+		ref: string,
+	): Promise<void> {
 		const poolId = this.poolId;
 		if (!poolId) {
 			throw new ResourceError("RunPod is not enabled", "REFUSED");
 		}
 		await this.deps.coordinator.refresh();
-		const lease = this.leaseOf(runId, poolId);
+		const lease = this.leaseOf(owner, poolId);
 		if (!lease) {
 			throw new ResourceError(
-				`run ${runId} holds no active lease on ${poolId}`,
+				`run ${owner.runId} holds no active lease on ${poolId}`,
 				"REFUSED",
 				"Start the task through dispatch admission so its RunPod capacity is reserved.",
 			);

@@ -898,6 +898,39 @@ export class RunPodAccountStore {
 		);
 	}
 
+	/** Completed deletes whose recorded reason is one of `reasons`, newest first. */
+	async completedDeletes(
+		reasons: readonly string[],
+		sinceMs: number,
+	): Promise<
+		{ leaseRef: string; podId: string; reason: string; at: number }[]
+	> {
+		const result = await this.client.execute({
+			sql: `SELECT lease_ref, request_json, updated_at FROM operations
+				WHERE kind = 'delete' AND state = 'completed' AND lease_ref IS NOT NULL AND updated_at >= ?
+				ORDER BY updated_at DESC LIMIT 100`,
+			args: [sinceMs],
+		});
+		return result.rows.flatMap((row) => {
+			const request = JSON.parse(rowString(row.request_json)) as {
+				podId?: unknown;
+				reason?: unknown;
+			};
+			return typeof request.podId === "string" &&
+				typeof request.reason === "string" &&
+				reasons.includes(request.reason)
+				? [
+						{
+							leaseRef: rowString(row.lease_ref),
+							podId: request.podId,
+							reason: request.reason,
+							at: rowNumber(row.updated_at),
+						},
+					]
+				: [];
+		});
+	}
+
 	async recordOperationIntent(input: {
 		operationId: string;
 		leaseRef: string | null;

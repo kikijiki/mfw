@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
 	findLeftoverProcesses,
 	type LeftoverProcess,
+	linuxProcSource,
 	type ProcSource,
 	type Signaller,
 	stopProcesses,
@@ -37,7 +38,11 @@ function source(procs: Record<number, FakeProc>): ProcSource {
 }
 
 describe("findLeftoverProcesses", () => {
-	const run = { id: "RUN1", workspacePath: "/wt/run1" };
+	const run = {
+		id: "RUN1",
+		workspacePath: "/wt/run1",
+		owner: { token: "t", unmarked: true },
+	};
 
 	test("requires inherited run ownership and excludes human and other-run workspace occupants", async () => {
 		const found = await findLeftoverProcesses(
@@ -103,7 +108,7 @@ describe("findLeftoverProcesses", () => {
 
 	test("a run with no workspace is matched by run id only", async () => {
 		const found = await findLeftoverProcesses(
-			{ id: "RUN1", workspacePath: null },
+			{ ...run, workspacePath: null },
 			source({
 				40: { env: [], cwd: "/wt/run1", cmd: "x" },
 				41: { env: ["MFW_RUN_ID=RUN1"], cmd: "y" },
@@ -113,13 +118,45 @@ describe("findLeftoverProcesses", () => {
 		expect(found.map((p) => p.pid)).toEqual([41]);
 	});
 
+	test("takes only what this run folder started: another's token, or none without the host's record, is left", async () => {
+		const processes = source({
+			20: { env: ["MFW_RUN_ID=RUN1", "MFW_RUN_OWNER=t"], cmd: "mine" },
+			21: { env: ["MFW_RUN_ID=RUN1", "MFW_RUN_OWNER=other"], cmd: "theirs" },
+			22: { env: ["MFW_RUN_ID=RUN1"], cmd: "unmarked" },
+		});
+		const found = async (unmarked: boolean) =>
+			(
+				await findLeftoverProcesses(
+					{ ...run, owner: { token: "t", unmarked } },
+					processes,
+					99,
+				)
+			).map((p) => p.pid);
+		expect(await found(true)).toEqual([20, 22]);
+		expect(await found(false)).toEqual([20]);
+	});
+
 	test("finds a real child process by its run id", async () => {
 		const id = `LEFTOVER-${process.pid}-${Date.now()}`;
 		const child = Bun.spawn(["sleep", "30"], {
 			env: { ...process.env, MFW_RUN_ID: id },
 		});
 		try {
-			const found = await findLeftoverProcesses({ id, workspacePath: null });
+			// `Bun.spawn` returns before the child's environment can be read:
+			// asked at once, `/proc/<pid>/environ` is usually still empty, and the
+			// child then looks like nobody's. A real sweep comes long after.
+			const deadline = Date.now() + 5_000;
+			for (;;) {
+				const env = await linuxProcSource.environ(child.pid);
+				if (env?.split("\0").includes(`MFW_RUN_ID=${id}`)) break;
+				if (Date.now() > deadline) throw new Error("the child never showed");
+				await Bun.sleep(5);
+			}
+			const found = await findLeftoverProcesses({
+				id,
+				workspacePath: null,
+				owner: { token: "t", unmarked: true },
+			});
 			expect(found.map((p) => p.pid)).toEqual([child.pid]);
 			const result = await stopProcesses(found, { graceMs: 2_000 });
 			expect(result.stopped).toEqual([child.pid]);
@@ -136,6 +173,7 @@ const owned = (pid: number): LeftoverProcess => ({
 	command: "worker",
 	cwd: null,
 	runId: "RUN1",
+	owner: null,
 	bootId: "boot",
 	startTimeTicks: "42",
 });

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { basename } from "node:path";
+import type { CodexLoginHolder } from "@mfw/core/events";
 import type { ProjectDbHandle } from "@mfw/db/client";
 import {
 	brainActions,
@@ -17,12 +18,25 @@ import { readActBreaker } from "./brain-runtime/act-breaker.ts";
 import { readAwaiting } from "./brain-runtime/awaiting.ts";
 import { decisionCardId } from "./brain-runtime/decision-rights.ts";
 import { holdsSomething, type SpendPause } from "./budgets.ts";
-import { planOf } from "./checks-baseline.ts";
+import { type Check, planOf } from "./checks-baseline.ts";
+import { type RedItem, redItemsOf } from "./checks-on-main.ts";
 import { HostEvidence } from "./claims.ts";
 import { loadHostEvidence } from "./claims-evidence.ts";
 import { TASK_QUESTION_KIND } from "./clarify.ts";
+import {
+	type CodexBlockCause,
+	type CodexKill,
+	type CodexStuck,
+	codexKillReport,
+} from "./containment/codex-checkout.ts";
 import { describeEnvCard, ENV_ALLOW_TOOL } from "./containment/dev-env-card.ts";
 import { EGRESS_BREACH_KEY_PREFIX } from "./egress-ledger.ts";
+import {
+	type HostNote,
+	type HostNoteKind,
+	type HostTarget,
+	hostNoteText,
+} from "./host-notes.ts";
 import { revealHidden } from "./landing-checks.ts";
 import {
 	type CardFacts,
@@ -35,8 +49,12 @@ import type { HostTemplate } from "./lead/host-text.ts";
 import { isWaiting } from "./lead/note-order.ts";
 import { branchPhrase } from "./lead/plain-errors.ts";
 import { cap, sanitizeData, sanitizeLabel } from "./lead/quote-data.ts";
+import { type HoldFacts, type LandingNow, recovery } from "./lead/red-hold.ts";
+import { reviewWaits } from "./lead/review-waits.ts";
+import { LOGIN_WAIT_NOTE_MS, lastTried } from "./lead/run-phase.ts";
 import { spendPauseDetail } from "./lead/spend-pause-card.ts";
-import { ESCALATE_AFTER_SWEEPS, readUnmet } from "./maintenance.ts";
+import { offeredCommands } from "./lead-commands.ts";
+import { ESCALATE_AFTER_SWEEPS } from "./maintenance.ts";
 import {
 	DEPENDENCY_CHANGES_KEY,
 	HOST_MERGE_TOOL,
@@ -47,9 +65,15 @@ import {
 	type ProjectChecksView,
 	PUSH_REFUSED_KEY,
 } from "./merge-queue.ts";
+import { idleRepairTask, repairState } from "./new-check-task.ts";
 import { introduced, leadMessage, said } from "./outward.ts";
-import { checkLines, projectChecksSentence } from "./run-checks.ts";
+import {
+	type CheckLine,
+	checkLines,
+	projectChecksSentence,
+} from "./run-checks.ts";
 import type { TaskRow, TaskService } from "./task-service.ts";
+import type { Unmet } from "./unmet-checks.ts";
 
 /**
  * The operator's attention queue. Derived in one place so the badge,
@@ -65,6 +89,8 @@ export type InboxKind =
 	| "failed_run"
 	| "merge_parked"
 	| "trigger_disarmed"
+	/** What the host holds under this project's id but not this repository (`host-notes.ts`). */
+	| "host_grant"
 	| "trigger_failed"
 	/** The host refused to push a merge: the repository's git config could run a program. */
 	| "push_refused"
@@ -98,14 +124,19 @@ export type InboxKind =
 	 *  it passed: nothing waits. */
 	| "checks_kept"
 	/** A check the integration branch has never passed fails there. No landed
-	 *  task is responsible, and nothing is paused. */
+	 *  task is responsible, and the branch is not marked red for it. */
 	| "new_check_failing"
+	/** mfw's open task for such checks, when it no longer awaits any of those
+	 *  it was filed for. It is only said: the task stays as it is. */
+	| "repair_task_idle"
 	/** The project checks only that something changed: said once, to read. */
 	| "default_check"
 	/** A task's card is there and cannot be read: it is on no list. */
 	| "unreadable_card"
 	/** A merge changed dependency files without a card: notify-after, nothing to do. */
-	| "dependency_change";
+	| "dependency_change"
+	/** A wait for the Codex login that has gone on long (to read), or processes keeping it that stay (the owner's to fix). */
+	| "login_wait";
 
 export type InboxSeverity = "critical" | "attention" | "info";
 
@@ -148,6 +179,8 @@ export interface InboxItem {
 	 * project's root node) for project-level items such as `main_red`.
 	 */
 	ref: string;
+	/** `host_grant` only: the screen that has what the note is about. */
+	hostTarget?: HostTarget;
 	/** How to answer in place, for items a person can answer or approve. */
 	answer?: InboxAnswer;
 	/** `approval_pending`: the pending tool approval the answer resolves. */
@@ -161,10 +194,25 @@ export interface InboxItem {
 	heldRank?: number;
 	/** The plain-language form of this note, built from host facts (`lead/cards.ts`). */
 	card?: DecisionCard;
+	/** `main_red` only: what the branch is red for, each of which the owner can
+	 *  stop requiring from the note. */
+	redFor?: RedFor[];
 	/** The branch a note about landing is about, from the job or the project's settings: data. */
 	onBranch?: string;
 	/** Set on the fields mfw's own template wrote: only the data in them is guarded. */
 	hostText?: HostTemplate;
+}
+
+export interface RedFor {
+	/** Names it to `tasks.stopRequiring`. */
+	key: string;
+	/** The whole check, as the review screen draws one: data. */
+	lines: CheckLine[];
+	/** A row of an earlier version, not a check yet: whose, by its card's title
+	 *  when it has one, and what it called failing (data). `unfound`: a sweep
+	 *  has looked for what it names and not found it; before that it cannot be
+	 *  stopped. */
+	earlier: { title: string | null; detail: string; unfound: boolean } | null;
 }
 
 type KeptNote = {
@@ -200,6 +248,37 @@ function refOf(item: Omit<InboxItem, "ref" | "attention">): string {
 	return "brain";
 }
 
+/** The note's name for each thing only the owner ends. */
+const BLOCKED_LOGIN_TITLE: Record<CodexBlockCause, string> = {
+	record: "mfw cannot tell who has the codex login",
+	link: "a link stops mfw from moving the codex login",
+	files: "mfw cannot work with its files for the codex login",
+};
+
+/** A host note's headline, one per kind: mfw's words, with no id or name in them. */
+export const HOST_NOTE_TITLES: Record<HostNoteKind, string> = {
+	secret_grants: "some secret grants give nothing right now",
+	grants_file: "the secret grant file needs fixing",
+	host_file: "a file on this machine needs fixing",
+	leases: "older resource leases still hold capacity",
+	pods: "RunPod Pods are left running that no project owns",
+	runpod_cap: "the RunPod account's hard caps need you",
+	tokens: "older API tokens reach nothing now",
+	set_aside_database: "a database that is not this project's was set aside",
+	pod_deleted: "mfw deleted a RunPod Pod to keep the spend caps",
+	remote_run: "a run's remote machine is out of reach",
+	held_merge: "a finished run's merge is held here",
+};
+
+const COSTLY_NOTES: ReadonlySet<HostNoteKind> = new Set([
+	"pods",
+	"runpod_cap",
+	"remote_run",
+]);
+
+/** How long the note of what mfw ended stays among the owner's notes. */
+const ENDED_NOTE_MS = 24 * 60 * 60_000;
+
 /**
  * Severity is about involvement, not alarm:
  *   critical = mfw is stuck and cannot proceed without you.
@@ -220,6 +299,7 @@ const SEVERITY: Record<InboxKind, InboxSeverity> = {
 	blocked: "critical",
 	// A disarm is a trust decision and is never auto-cleared (see `arming.ts`).
 	trigger_disarmed: "attention",
+	host_grant: "attention",
 	// Bumped to "critical" per item when armed with `on_failure: hold_dispatch`.
 	trigger_failed: "attention",
 	// The remote is falling behind until a person clears the config.
@@ -252,6 +332,8 @@ const SEVERITY: Record<InboxKind, InboxSeverity> = {
 	brain_stuck: "critical",
 	// Already landed under the decision rights; for reading.
 	dependency_change: "info",
+	// It ends by itself; the one the owner must end is made "critical" per item.
+	login_wait: "info",
 	// Only a person can supply what the brain asked for.
 	brain_notice: "attention",
 	// Nothing runs until the owner answers; the rest of the fleet keeps going.
@@ -262,6 +344,7 @@ const SEVERITY: Record<InboxKind, InboxSeverity> = {
 	unreadable_card: "attention",
 	checks_kept: "info",
 	new_check_failing: "attention",
+	repair_task_idle: "attention",
 	default_check: "info",
 };
 
@@ -300,6 +383,8 @@ export class InboxService {
 			project: string;
 			/** The branch the project's work lands on, for the notes that name it. */
 			integrationBranch?: string;
+			/** The project's stable id, for the ids of project-wide items: their dismissals must outlive a rename. Default: `project`. */
+			projectKey?: string;
 			tasks: TaskService;
 			/** Triggers that disarmed themselves. Narrow read, not the whole `TriggerService`, to avoid a definition scan. */
 			triggers?: {
@@ -316,6 +401,8 @@ export class InboxService {
 				failing(): Promise<
 					{ defId: string; at: number; detail: string; holdDispatch: boolean }[]
 				>;
+				/** Triggers left unarmed because their saved arming is not trusted. */
+				needsRearm?(): Promise<{ ids: string[]; at: number }>;
 			};
 			/** Whether this project's `main_red` breaker admits its own cause task. Read live so settings changes show on the next render. */
 			selfRepairMainRed?: () => boolean;
@@ -326,11 +413,31 @@ export class InboxService {
 				changedChecksNotice?(taskId: string): Promise<string | null>;
 				/** The project's checks against what the owner accepted. */
 				projectChecks?(): Promise<ProjectChecksView>;
+				/** What an ordinary merge faces now, by what the queue admits by. */
+				landingNow?(): Promise<LandingNow>;
 			};
 			/** Spending pauses that wait for the owner, one item each (`budgets.ts`). */
 			budgets?: {
 				pausesForInbox(): Promise<SpendPause[]>;
 			};
+			/** Host records naming this project that grant or own nothing here. */
+			hostNotes?: () => Promise<HostNote[]>;
+			/** The runs held for the owner: whatever a step of theirs recorded, they wait for nothing. */
+			heldRuns?: () => Promise<{ id: string }[]>;
+			/** The lead's own wait for the Codex login, while it is waiting. */
+			leadLoginWait?: () => { holder: CodexLoginHolder; since: number } | null;
+			/** Processes of a finished run that stayed when mfw's turn to end them came, and have kept the login a while. */
+			codexStuck?: () => CodexStuck | null;
+			/** What mfw has signalled for the Codex login, newest first. */
+			codexKills?: () => CodexKill[];
+			/** Why the record of who has the Codex login cannot be believed, if it cannot. */
+			codexRecordProblem?: () => {
+				why: CodexBlockCause;
+				says: string;
+				fix: string;
+				since: number;
+			} | null;
+			now?: () => number;
 			/** Providers held for a failed login (`ProviderHoldStore` entries with reason `auth`). */
 			authHolds?: () => Promise<
 				{ key: string; since: number; until: number }[]
@@ -343,6 +450,8 @@ export class InboxService {
 						runId: string;
 						holdReason: string | null;
 						fix?: { text: string };
+						/** True: its words are all mfw's own. */
+						ownWords?: true;
 						updatedAt: Date;
 					}[]
 				>;
@@ -448,6 +557,35 @@ export class InboxService {
 		const db = this.deps.handle.db;
 		const project = this.deps.project;
 		const items: Collected[] = [];
+		const hostNotes = (await this.deps.hostNotes?.()) ?? [];
+		/** Jobs the held note speaks for: retrying one would do nothing. */
+		const heldJobs = new Set(
+			hostNotes.flatMap((n) => (n.mergeJobId ? [n.mergeJobId] : [])),
+		);
+		for (const note of hostNotes) {
+			items.push({
+				id: `host_grant:${note.what}:${note.subjects.join(",")}`,
+				project,
+				kind: "host_grant",
+				// What may be costing money is not put away with a click. A local
+				// run that is another folder's costs nothing, but holds its place
+				// here until the owner acts: it waits on the desk.
+				severity: note.local
+					? SEVERITY.host_grant
+					: COSTLY_NOTES.has(note.what)
+						? "critical"
+						: SEVERITY.host_grant,
+				title: note.local
+					? "a run here is held: it may be another folder's"
+					: HOST_NOTE_TITLES[note.what],
+				detail: hostNoteText(note),
+				ts: 0,
+				...(note.runId ? { runId: note.runId } : {}),
+				...(note.mergeJobId ? { mergeJobId: note.mergeJobId } : {}),
+				...(note.target ? { hostTarget: note.target } : {}),
+				cardFacts: { kind: "host_grant", note },
+			});
+		}
 		for (const issue of (await this.deps.admission?.issues()) ?? []) {
 			items.push({
 				id: `admission:${issue.id}`,
@@ -457,6 +595,9 @@ export class InboxService {
 				title: "task admission needs attention",
 				detail: issue.holdReason ?? "host admission is unavailable",
 				...(issue.fix ? { fix: issue.fix.text } : {}),
+				...(issue.ownWords
+					? { cardFacts: { kind: "mfw_words" as const } }
+					: {}),
 				taskId: issue.taskId,
 				runId: issue.runId,
 				ts: issue.updatedAt.getTime(),
@@ -536,29 +677,57 @@ export class InboxService {
 			});
 		}
 
+		// Checks the branch has never passed. Read now, as everything about them
+		// is. With the saved checks unreadable nothing can be said.
+		const unmet = await this.deps.tasks.unmetChecks?.().catch(() => null);
 		const [red] = await db
 			.select()
 			.from(engineKv)
 			.where(eq(engineKv.key, "main_red"));
-		if (red && (red.value as { red?: boolean }).red) {
-			const v = red.value as {
-				since?: number;
-				causeTaskId?: string;
-				escalated?: boolean;
-			};
-			const main = await this.mainRedInfo(v.causeTaskId, v.escalated === true);
+		const v = red?.value as RedRow | undefined;
+		// One reading of what holds merges, for every note that speaks of it.
+		const redItems = v?.red
+			? await redItemsOf(db, this.deps.tasks.stoppedChecks)
+			: [];
+		const hold = await this.holdFacts(v?.red ? v : null, redItems, unmet);
+		if (v?.red) {
+			const main = await this.mainRedInfo(v.causeTaskId, hold);
+			const titled = async (id: string) =>
+				(await this.deps.tasks.get(id))?.title ?? null;
+			const redFor: RedFor[] = [];
+			for (const { key, check, earlier } of redItems)
+				redFor.push({
+					key,
+					lines: check
+						? checkLines({ plan: planOf([check]), prefix: null })
+						: [],
+					earlier: earlier
+						? {
+								title: await titled(earlier.taskId),
+								detail: earlier.detail,
+								unfound: earlier.unfound,
+							}
+						: null,
+				});
 			items.push({
+				redFor,
 				// Scoped to the cause (see `SessionService.itemId()`) so a stale
 				// session for a past cause cannot dismiss the current one.
-				id: `main_red:${project}:${v.causeTaskId ?? "unattributed"}`,
+				id: `main_red:${this.deps.projectKey ?? project}:${v.causeTaskId ?? "unattributed"}`,
 				project,
 				kind: "main_red",
 				severity: main.severity,
-				title: `${branchPhrase(this.deps.integrationBranch)} is red${v.escalated ? ": repair has stalled" : ""}`,
+				title: `${branchPhrase(this.deps.integrationBranch)} is red${v.escalated ? " and has stayed red" : ""}`,
 				onBranch: this.deps.integrationBranch,
 				detail: main.detail,
 				taskId: v.causeTaskId,
-				cardFacts: { kind: "main_red", escalated: v.escalated === true },
+				cardFacts: {
+					kind: "main_red",
+					hold,
+					// By its title, never its id; unread, nothing names it.
+					cause: v.causeTaskId ? await titled(v.causeTaskId) : undefined,
+					stoppedBefore: redItems.some((i) => i.stoppedBefore),
+				},
 				ts: v.since ?? Date.now(),
 			});
 		}
@@ -574,7 +743,7 @@ export class InboxService {
 				reason?: string;
 			};
 			items.push({
-				id: `push_refused:${project}`,
+				id: `push_refused:${this.deps.projectKey ?? project}`,
 				project,
 				kind: "push_refused",
 				severity: SEVERITY.push_refused,
@@ -584,12 +753,27 @@ export class InboxService {
 			});
 		}
 
-		const checks = await this.deps.mergeQueue?.projectChecks?.();
+		// Saved checks that cannot be read are said, and cost no other note.
+		const read = await this.deps.mergeQueue
+			?.projectChecks?.()
+			.catch(() => "unreadable" as const);
+		if (read === "unreadable")
+			items.push({
+				id: `project_checks:${this.deps.projectKey ?? project}`,
+				project,
+				kind: "project_checks",
+				severity: "critical",
+				title: `the saved checks of ${project} cannot be read`,
+				detail: "",
+				cardFacts: { kind: "project_checks", state: read, waiting: 0 },
+				ts: 0,
+			});
+		const checks = read === "unreadable" ? undefined : read;
 		// Unaccepted checks, or merges waiting on the project: one answer covers
 		// every task, so it is one note.
 		if (checks && (checks.state !== "accepted" || checks.waiting > 0)) {
 			items.push({
-				id: `project_checks:${project}`,
+				id: `project_checks:${this.deps.projectKey ?? project}`,
 				project,
 				kind: "project_checks",
 				// With nothing waiting, the fleet moves on: the accepted checks run
@@ -604,6 +788,8 @@ export class InboxService {
 					kind: "project_checks",
 					state: checks.state,
 					waiting: checks.waiting,
+					commands: (await offeredCommands(db)).length,
+					now: await this.deps.mergeQueue?.landingNow?.(),
 				},
 				// Stable while the same checks are saved.
 				ts: 0,
@@ -613,7 +799,7 @@ export class InboxService {
 		// Said once for the project: its id never changes, so one dismissal stays.
 		if (checks?.onlyDefault) {
 			items.push({
-				id: `default_check:${project}`,
+				id: `default_check:${this.deps.projectKey ?? project}`,
 				project,
 				kind: "default_check",
 				severity: SEVERITY.default_check,
@@ -624,26 +810,49 @@ export class InboxService {
 		}
 
 		// Checks the branch has never passed: one note, whatever their number.
-		const unmet = await readUnmet(db);
-		if (unmet) {
+		// A check that is gone is in no note.
+		if (unmet && unmet.entries.length > 0) {
+			const ids = unmet.entries.map((e) => e.id).sort();
+			const repair = await repairState(db, this.deps.tasks, ids);
+			// Reaching the bound is told once, also to an owner who put the
+			// earlier note away.
+			const told = [...ids, ...(repair === "spent" ? ["spent"] : [])];
 			items.push({
-				id: `new_check_failing:${project}:${createHash("sha256").update(unmet.keys.join("\n")).digest("hex").slice(0, 16)}`,
+				id: `new_check_failing:${this.deps.projectKey ?? project}:${createHash("sha256").update(told.join("\n")).digest("hex").slice(0, 16)}`,
 				project,
 				kind: "new_check_failing",
 				severity: SEVERITY.new_check_failing,
 				title: `a new check does not pass on ${branchPhrase(this.deps.integrationBranch)}`,
 				onBranch: this.deps.integrationBranch,
-				detail: checkLines({
-					plan: planOf(unmet.checks.map((c) => c.check)),
-					prefix: null,
-				})
-					.map((l) => sanitizeData(revealHidden(l.value), 200))
-					.join("\n"),
+				detail: namedChecks(unmet.entries.map((c) => c.check)),
 				cardFacts: {
 					kind: "new_check_failing",
-					fixFiled: unmet.fixTaskId !== undefined,
+					repair,
+					project: unmet.entries.some((c) => c.project),
+					own: unmet.entries.some((c) => !c.project),
+					hold,
 				},
 				ts: unmet.since,
+			});
+		}
+
+		const idle = unmet
+			? await idleRepairTask(
+					db,
+					this.deps.tasks,
+					unmet.kept.map((o) => o.id),
+				)
+			: null;
+		if (idle) {
+			items.push({
+				id: `repair_task_idle:${idle.id}`,
+				project,
+				kind: "repair_task_idle",
+				severity: SEVERITY.repair_task_idle,
+				title: "a task mfw filed may have nothing left to do",
+				detail: idle.title,
+				taskId: idle.id,
+				ts: idle.createdAt.getTime(),
 			});
 		}
 
@@ -664,7 +873,7 @@ export class InboxService {
 
 		for (const card of this.deps.tasks.unreadableCards?.() ?? []) {
 			items.push({
-				id: `unreadable_card:${project}:${card.id}`,
+				id: `unreadable_card:${this.deps.projectKey ?? project}:${card.id}`,
 				project,
 				kind: "unreadable_card",
 				severity: SEVERITY.unreadable_card,
@@ -689,7 +898,7 @@ export class InboxService {
 			};
 			const attempts = v.attempts ?? 0;
 			items.push({
-				id: `sweep_infra:${project}`,
+				id: `sweep_infra:${this.deps.projectKey ?? project}`,
 				project,
 				kind: "sweep_infra",
 				severity: attempts >= ESCALATE_AFTER_SWEEPS ? "critical" : "info",
@@ -721,7 +930,7 @@ export class InboxService {
 			const attempts = v.attempts ?? 0;
 			const taskId = v.taskIds?.[0];
 			items.push({
-				id: `verify_infra:${project}`,
+				id: `verify_infra:${this.deps.projectKey ?? project}`,
 				project,
 				kind: "verify_infra",
 				severity: attempts >= ESCALATE_AFTER_SWEEPS ? "critical" : "info",
@@ -828,7 +1037,7 @@ export class InboxService {
 			.from(mergeJobs)
 			.where(eq(mergeJobs.state, "parked"));
 		for (const j of parked) {
-			if (j.parkRetries < ESCALATE_AFTER_SWEEPS) continue;
+			if (j.parkRetries < ESCALATE_AFTER_SWEEPS || heldJobs.has(j.id)) continue;
 			items.push({
 				id: `merge_parked:${j.id}`,
 				project,
@@ -841,6 +1050,23 @@ export class InboxService {
 				mergeJobId: j.id,
 				onBranch: j.targetBranch,
 				ts: j.updatedAt.getTime(),
+			});
+		}
+
+		// One note for every trigger left unarmed because its saved arming is not
+		// trusted. Arming each takes it off the note; dismissing hides the note.
+		const rearm = await this.deps.triggers?.needsRearm?.();
+		if (rearm && rearm.ids.length > 0) {
+			const ids = rearm.ids.join(", ");
+			items.push({
+				id: `trigger_disarmed::rearm:${rearm.ids.join(",")}`,
+				project,
+				kind: "trigger_disarmed",
+				severity: SEVERITY.trigger_disarmed,
+				title: "triggers need to be armed again",
+				detail: `Not armed, because saved arming that cannot be tied to this project is not used: ${ids}. Review each one and arm it again.`,
+				ts: rearm.at,
+				cardFacts: { kind: "trigger_rearm", ids: rearm.ids },
 			});
 		}
 
@@ -990,7 +1216,14 @@ export class InboxService {
 					inArray(runs.activity, ["awaiting_approval", "stalled"]),
 				),
 			);
+		// A held run is not watched, so what it last did asks nothing now.
+		const heldRuns = new Set(
+			hostNotes.flatMap((n) =>
+				n.what === "remote_run" && n.runId ? [n.runId] : [],
+			),
+		);
 		for (const r of waiting) {
+			if (heldRuns.has(r.id)) continue;
 			const detail = (r.activityDetail ?? {}) as {
 				pendingApprovals?: string[];
 				approvalSummary?: string;
@@ -1107,7 +1340,138 @@ export class InboxService {
 		}
 
 		items.push(...(await this.brainItems()));
+		// Each is told whether the branch is red, from the same reading.
+		items.push(
+			...(await this.loginWaitItems()).map((item) => ({
+				...item,
+				cardFacts: { ...item.cardFacts, red: hold.red !== null } as CardFacts,
+			})),
+		);
 		return items;
+	}
+
+	/**
+	 * The waits for the Codex login that have gone on past
+	 * `LOGIN_WAIT_NOTE_MS`: they have no limit, so each gets a note. All of it
+	 * is read from records as they stand, so a note goes when its wait does.
+	 */
+	private async loginWaitItems(): Promise<Collected[]> {
+		const db = this.deps.handle.db;
+		const project = this.deps.project;
+		const now = this.deps.now?.() ?? Date.now();
+		const long = (since: number) => now - since >= LOGIN_WAIT_NOTE_MS;
+		const out: Collected[] = [];
+		const held = new Set(
+			((await this.deps.heldRuns?.()) ?? []).map((run) => run.id),
+		);
+		for (const [runId, wait] of await reviewWaits(db)) {
+			if (!long(wait.since) || held.has(runId)) continue;
+			const [run] = await db
+				.select({ taskId: runs.taskId })
+				.from(runs)
+				.where(eq(runs.id, runId));
+			const taskId = run?.taskId ?? null;
+			const task = taskId
+				? await this.deps.tasks.get(taskId).catch(() => null)
+				: null;
+			out.push({
+				id: `login_wait:review:${runId}`,
+				project,
+				kind: "login_wait",
+				severity: SEVERITY.login_wait,
+				title: "a review is waiting for the codex login",
+				detail: `A finished run's review has waited since ${new Date(wait.since).toISOString()}: ${lastTried(wait.holder)}.`,
+				...(taskId ? { taskId } : {}),
+				runId,
+				cardFacts: {
+					kind: "login_wait",
+					waiter: "review",
+					holder: wait.holder,
+					since: wait.since,
+					taskTitle: task?.title ?? null,
+				},
+				ts: wait.since,
+			});
+		}
+		const lead = this.deps.leadLoginWait?.() ?? null;
+		if (lead && long(lead.since)) {
+			out.push({
+				id: "login_wait:lead",
+				project,
+				kind: "login_wait",
+				severity: SEVERITY.login_wait,
+				title: "the lead is waiting for the codex login",
+				detail: `The lead has had a turn to take since ${new Date(lead.since).toISOString()}: ${lastTried(lead.holder)}.`,
+				cardFacts: {
+					kind: "login_wait",
+					waiter: "lead",
+					holder: lead.holder,
+					since: lead.since,
+					taskTitle: null,
+				},
+				ts: lead.since,
+			});
+		}
+		// What mfw ended is the owner's to see for a day, wherever it was ended.
+		const ended = (this.deps.codexKills?.() ?? []).filter(
+			(k) => now - Date.parse(k.last) < ENDED_NOTE_MS,
+		);
+		const [newest] = ended;
+		if (newest) {
+			const report = codexKillReport(newest);
+			const at = Date.parse(newest.last);
+			out.push({
+				id: `login_wait:ended:${newest.at}`,
+				project,
+				kind: "login_wait",
+				severity: SEVERITY.login_wait,
+				title: "mfw ended what still had the codex login",
+				detail: `${report}${ended.length > 1 ? `; ${ended.length} times in the last day` : ""}.`,
+				cardFacts: {
+					kind: "login_ended",
+					report,
+					one: newest.pids.length === 1,
+					survived: newest.survived.length > 0,
+					times: ended.length,
+					at,
+				},
+				ts: at,
+			});
+		}
+		const damaged = this.deps.codexRecordProblem?.() ?? null;
+		if (damaged) {
+			out.push({
+				id: "login_wait:record",
+				project,
+				kind: "login_wait",
+				// At once: nothing but the owner ends this.
+				severity: "critical",
+				title: BLOCKED_LOGIN_TITLE[damaged.why],
+				detail: `${damaged.says}. Fix: ${damaged.fix}.`,
+				cardFacts: {
+					kind: "login_record",
+					cause: damaged.why,
+					since: damaged.since,
+					fix: damaged.fix,
+				},
+				ts: damaged.since,
+			});
+		}
+		const stuck = this.deps.codexStuck?.() ?? null;
+		if (stuck) {
+			out.push({
+				id: "login_wait:stuck",
+				project,
+				kind: "login_wait",
+				// Nothing but the owner ends these.
+				severity: "critical",
+				title: "a process left behind keeps the codex login",
+				detail: `Processes ${stuck.pids.join(", ")}, left over from ${stuck.from}, still have the Codex login. ${stuck.fix}.`,
+				cardFacts: { kind: "login_stuck", ...stuck },
+				ts: stuck.since,
+			});
+		}
+		return out;
 	}
 
 	/**
@@ -1132,6 +1496,11 @@ export class InboxService {
 				.orderBy(desc(brainTurns.seq))
 				.limit(1);
 			const waiting = Object.keys(await readAwaiting(this.deps.handle)).length;
+			// Whether work lands is said from what the queue admits by, or not at all.
+			const now = await this.deps.mergeQueue
+				?.landingNow?.()
+				.catch(() => undefined);
+			const lands = now && !now.red && !now.asks;
 			out.push({
 				id: `brain_stuck:${failed.id}`,
 				project,
@@ -1140,7 +1509,14 @@ export class InboxService {
 				title: "the project brain is stuck",
 				detail: `${failed.consecutiveFailures} failed turns in a row${
 					lastTurn?.error ? `: ${said(lastTurn.error)}` : ""
-				}. Retry it from the brain inspector. ${waiting} task${waiting === 1 ? "" : "s"} wait${waiting === 1 ? "s" : ""} on it (awaiting_brain); verified work keeps merging.`,
+				}. Try again from the lead's note on the desk. ${waiting} task${waiting === 1 ? "" : "s"} wait${waiting === 1 ? "s" : ""} on it (awaiting_brain)${lands ? "; verified work keeps merging" : ""}.`,
+				cardFacts: {
+					kind: "lead_stuck",
+					failures: failed.consecutiveFailures,
+					waiting,
+					error: lastTurn?.error ?? null,
+					now,
+				},
 				ts: (lastTurn?.endedAt ?? failed.createdAt).getTime(),
 			});
 		}
@@ -1153,6 +1529,7 @@ export class InboxService {
 				severity: SEVERITY.brain_breaker,
 				title: "the brain's actions are paused",
 				detail: `${breaker.detail ?? "the act breaker is open"}. It can still read; running work continues.`,
+				cardFacts: { kind: "lead_paused", reason: breaker.detail ?? null },
 				fix:
 					typeof breaker.until === "number"
 						? `Reset it here, or it closes by itself at ${new Date(breaker.until).toISOString()}.`
@@ -1269,60 +1646,75 @@ export class InboxService {
 		return out;
 	}
 
+	/** What holds merges now (`lead/red-hold.ts`), from the host's own records:
+	 *  the red row, what the sweep tracks, who carries each of those now, the
+	 *  queue's rule for what gets through, and the never-passed checks. */
+	private async holdFacts(
+		red: RedRow | null,
+		redItems: readonly RedItem[],
+		unmet: Unmet | null | undefined,
+	): Promise<HoldFacts> {
+		const fresh = unmet?.entries.filter((e) => e.project) ?? [];
+		const newProject =
+			fresh.length > 0 ? namedChecks(fresh.map((e) => e.check)) : null;
+		if (!red) return { red: null, newProject };
+		const selfRepair = this.deps.selfRepairMainRed?.() === true;
+		const through = recovery(red, selfRepair);
+		return {
+			red: {
+				escalated: red.escalated === true,
+				selfRepair,
+				admits: through === null ? null : "run" in through ? "run" : "task",
+				checks: [
+					namedChecks(redItems.flatMap((i) => (i.check ? [i.check] : []))),
+					...redItems.flatMap((i) =>
+						i.earlier ? [sanitizeData(i.earlier.detail, 200)] : [],
+					),
+				]
+					.filter(Boolean)
+					.join("\n"),
+			},
+			newProject,
+		};
+	}
+
 	/**
-	 * Says whether a human is needed or mfw is already repairing. `escalated`
-	 * outranks everything: the cause survived several sweeps, so claiming
-	 * self-repair would be false. Severity follows the same branches as the
-	 * text: `critical` when nothing is happening on its own, `info` while a
-	 * cause task is running or queued.
+	 * What the red branch's note quotes beside its sentences, and how loudly it
+	 * asks: `info` only while the queue lets a repair through, nothing else
+	 * holds it, and the task it was traced to is queued or running.
 	 */
 	private async mainRedInfo(
 		causeTaskId: string | undefined,
-		escalated: boolean,
+		hold: HoldFacts,
 	): Promise<{ detail: string; severity: InboxSeverity }> {
-		if (!causeTaskId) {
-			return {
-				detail: "merges are paused until the sweep passes",
-				severity: "critical",
-			};
-		}
-		if (escalated) {
-			return {
-				detail: `merges are paused; ${causeTaskId} has not cleared after repeated attempts; needs a human`,
-				severity: "critical",
-			};
-		}
-		if (!this.deps.selfRepairMainRed?.()) {
-			return {
-				detail: `merges are paused; broken by ${causeTaskId}`,
-				severity: "critical",
-			};
-		}
-		const cause = await this.deps.tasks.get(causeTaskId);
-		switch (cause?.status) {
-			case "in_progress":
-				return {
-					detail: `merges are paused; mfw is repairing itself (${causeTaskId} is running)`,
-					severity: "info",
-				};
-			case "blocked":
-				return {
-					detail: `self-repair failed; broken by ${causeTaskId}; needs a human`,
-					severity: "critical",
-				};
-			case "ready":
-				return {
-					detail: `merges are paused; mfw has queued its own repair (${causeTaskId})`,
-					severity: "info",
-				};
-			default:
-				return {
-					detail: `merges are paused; broken by ${causeTaskId}`,
-					severity: "critical",
-				};
-		}
+		const detail = causeTaskId
+			? `broken by ${causeTaskId}`
+			: "not traced to one task";
+		if (!causeTaskId || !hold.red?.admits || hold.newProject !== null)
+			return { detail, severity: "critical" };
+		const status = (await this.deps.tasks.get(causeTaskId))?.status;
+		return {
+			detail,
+			severity:
+				status === "in_progress" || status === "ready" ? "info" : "critical",
+		};
 	}
 }
+
+/** The `main_red` row, as the sweep writes it. */
+interface RedRow {
+	red?: boolean;
+	since?: number;
+	causeTaskId?: string;
+	repairRunId?: string;
+	escalated?: boolean;
+}
+
+/** Checks named beside a note's sentences, one line each: data. */
+const namedChecks = (checks: readonly Check[]): string =>
+	checkLines({ plan: planOf(checks), prefix: null })
+		.map((l) => sanitizeData(revealHidden(l.value), 200))
+		.join("\n");
 
 /**
  * Why a trigger switched itself off. mfw's own words, but the note is guarded
@@ -1432,6 +1824,7 @@ export const ATTENTION_BY_KIND: Record<InboxKind, AttentionClass> = {
 	review: "act",
 	blocked: "act",
 	trigger_disarmed: "act",
+	host_grant: "act",
 	trigger_failed: "act",
 	push_refused: "act",
 	admission: "act",
@@ -1450,12 +1843,17 @@ export const ATTENTION_BY_KIND: Record<InboxKind, AttentionClass> = {
 	project_checks: "act",
 	unreadable_card: "act",
 	checks_kept: "know",
+	// Theirs to decide: archive the task or let it be worked on. The desk draws
+	// a note only to read nowhere unless another waits behind the one it shows.
+	repair_task_idle: "act",
 	new_check_failing: "act",
 	default_check: "know",
 	// A run failed and was handled; read it, nothing to answer.
 	failed_run: "know",
 	followups: "know",
 	dependency_change: "know",
+	// Nothing to answer while it ends by itself.
+	login_wait: "know",
 	// Still retrying below `ESCALATE_AFTER_SWEEPS`; critical past it.
 	sweep_infra: "ambient",
 	verify_infra: "ambient",

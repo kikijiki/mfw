@@ -16,7 +16,10 @@ import type {
 	PreparedExecution,
 	PrepareExecutionRequest,
 } from "./execution-target.ts";
-import { ExecutionLaunchUncertainError } from "./execution-target.ts";
+import {
+	ExecutionLaunchUncertainError,
+	ForeignRemoteError,
+} from "./execution-target.ts";
 import {
 	type HostConfig,
 	type HostObservation,
@@ -152,6 +155,21 @@ export function sshRunRef(hostId: string, ownerKey: string): string {
 	return `ssh.${hostId}.${hex}`;
 }
 
+/**
+ * Whether `path` is `<absolute folder>/<marker>/workspace`, spelled plainly:
+ * no `.`, `..` or empty part, and never directly under the root.
+ */
+export function isRunWorkspaceOnHost(path: string, hex: string): boolean {
+	const parts = path.split("/");
+	return (
+		parts.length >= 4 &&
+		parts[0] === "" &&
+		parts.slice(1).every((p) => p !== "" && p !== "." && p !== "..") &&
+		parts.at(-1) === "workspace" &&
+		parts.at(-2) === hex
+	);
+}
+
 /** Where run directories live on the box. */
 export function hostWorkdir(
 	config: Pick<HostConfig, "workdir">,
@@ -239,17 +257,37 @@ export class SshExecutionTarget implements ExecutionTarget {
 		return { host, transport: this.options.transport(host, pinned) };
 	}
 
+	/**
+	 * The run's folder on the box. The recorded path comes from the project's
+	 * database, and this folder is deleted: it is used only when it is this
+	 * run's own, named by the run's marker.
+	 */
 	private remote(
 		ref: { workspace: { executionPath: string } | null },
 		host: RegisteredHost,
 		hex: string,
 	): RemotePaths {
 		const execution = ref.workspace?.executionPath;
-		return pathsAt(
-			execution?.endsWith("/workspace")
-				? dirname(execution)
-				: `${hostWorkdir(host.config, host.observed)}/${hex}`,
-		);
+		if (execution === undefined)
+			return pathsAt(`${hostWorkdir(host.config, host.observed)}/${hex}`);
+		if (!isRunWorkspaceOnHost(execution, hex))
+			throw new ForeignRemoteError(
+				"this run records a folder on the SSH host that is not its own, so nothing there is touched",
+			);
+		return pathsAt(dirname(execution));
+	}
+
+	/** The marker of the run's own reference, never another run's. */
+	private ownRef(ref: {
+		globalLeaseRef: string | null;
+		owner: { ownerKey: string };
+	}): { hostId: string; hex: string } {
+		const parsed = parseRef(ref.globalLeaseRef);
+		if (sshRunRef(parsed.hostId, ref.owner.ownerKey) !== ref.globalLeaseRef)
+			throw new ForeignRemoteError(
+				"this run names a remote run reference that is not its own, so nothing is touched",
+			);
+		return parsed;
 	}
 
 	async prepare(request: PrepareExecutionRequest): Promise<PreparedExecution> {
@@ -308,7 +346,7 @@ export class SshExecutionTarget implements ExecutionTarget {
 		redeemLaunchPermit(request.permit, request.owner.runId);
 		assertRemoteNotAutonomous(this.kind, request.driver.approvalMode);
 		assertPublicEnvironmentHasNoCredentials(request.driver.env);
-		const { hostId, hex } = parseRef(request.globalLeaseRef);
+		const { hostId, hex } = this.ownRef(request);
 		const { host, transport } = await this.connect(hostId);
 		const candidate = hostCandidate(host, this.now());
 		if (!candidate.schedulable)
@@ -469,7 +507,7 @@ export class SshExecutionTarget implements ExecutionTarget {
 	}
 
 	async observe(ref: ExecutionTargetRef): Promise<ExecutionObservation> {
-		const { hostId, hex } = parseRef(ref.globalLeaseRef);
+		const { hostId, hex } = this.ownRef(ref);
 		const { host, transport } = await this.connect(hostId);
 		const bunPath = this.bun(host);
 		const remote = this.remote(ref, host, hex);
@@ -498,7 +536,7 @@ export class SshExecutionTarget implements ExecutionTarget {
 		ref: ExecutionTargetRef,
 		command: ExecutionControl,
 	): Promise<void> {
-		const { hostId, hex } = parseRef(ref.globalLeaseRef);
+		const { hostId, hex } = this.ownRef(ref);
 		const { host, transport } = await this.connect(hostId);
 		const remote = this.remote(ref, host, hex);
 		const encoded = Buffer.from(JSON.stringify(command)).toString("base64");
@@ -522,7 +560,7 @@ export class SshExecutionTarget implements ExecutionTarget {
 	}
 
 	async collect(ref: ExecutionTargetRef): Promise<CollectExecutionResult> {
-		const { hostId, hex } = parseRef(ref.globalLeaseRef);
+		const { hostId, hex } = this.ownRef(ref);
 		if (!ref.workspace)
 			throw new Error("SSH collection has no canonical workspace");
 		if (ref.evidenceSecretsUnavailable) {
@@ -582,7 +620,7 @@ export class SshExecutionTarget implements ExecutionTarget {
 
 	/** Delete the run directory on the box and prove it is gone. */
 	async dispose(ref: ExecutionTargetRef): Promise<DisposeExecutionResult> {
-		const { hostId, hex } = parseRef(ref.globalLeaseRef);
+		const { hostId, hex } = this.ownRef(ref);
 		const { host, transport } = await this.connect(hostId);
 		const remote = this.remote(ref, host, hex);
 		await transport.run(["rm", "-rf", "--", remote.root]);

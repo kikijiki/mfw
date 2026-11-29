@@ -106,6 +106,12 @@ class FakeAccount implements RunPodExecutionAccount {
 
 	async reconcile(): Promise<void> {}
 
+	/** Whom the account recorded the lease for: this suite's one run. */
+	leaseHolder = { projectId: owner.projectId, runId: owner.runId };
+	async leaseOwner() {
+		return { ...this.leaseHolder, podId: "pod98" };
+	}
+
 	async connection(): Promise<RunPodLeaseConnection | null> {
 		if (this.phase === "absent" || this.phase === "intent") return null;
 		return {
@@ -291,6 +297,36 @@ await Bun.write(runDir + "/events.jsonl", JSON.stringify({ type: "done", reason:
 	);
 	return { root, runDir, driver, baseSha, account, transport, target };
 }
+
+describe("a lease the account recorded for another project or run", () => {
+	for (const [name, holder] of [
+		["another project", { projectId: "someone-else", runId: owner.runId }],
+		["another run", { projectId: owner.projectId, runId: "another-run" }],
+	] as const)
+		test(`is not commanded, observed, collected or deleted (${name})`, async () => {
+			const f = await fixture();
+			f.account.leaseHolder = { ...holder };
+			const ref = {
+				owner,
+				runDir: f.runDir,
+				globalLeaseRef: f.account.ref,
+				workspace: {
+					canonicalPath: f.root,
+					executionPath: f.root,
+					branch: "main",
+					baseSha: f.baseSha,
+				},
+			};
+			for (const act of [
+				() => f.target.dispose(ref),
+				() => f.target.observe(ref),
+				() => f.target.control(ref, { type: "kill", reason: "manual" }),
+				() => f.target.collect(ref),
+			])
+				await expect(act()).rejects.toThrow("another project or run");
+			expect(f.account.commands).toEqual([]);
+		});
+});
 
 describe("RunPod ExecutionTarget integration", () => {
 	test("waits for the managed CPU runtime bootstrap marker before staging", async () => {

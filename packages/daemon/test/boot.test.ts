@@ -8,6 +8,7 @@ import { boot } from "../src/boot.ts";
 import { git } from "../src/git.ts";
 import { silentLogger } from "../src/log.ts";
 import { openResourceStore } from "../src/resources/store.ts";
+import { seedFleetLogin } from "./support/fleet-login.ts";
 import { launchPermit } from "./support/launch-permit.ts";
 
 const paths: string[] = [];
@@ -172,6 +173,7 @@ describe("machine-wide boot foundation", () => {
 
 	test("ordinary shutdown hands off a live local session instead of tearing it down", async () => {
 		const home = await temp("mfw-shutdown-handoff-");
+		seedFleetLogin(home);
 		const root = await repo();
 		const orchestrator = await boot({
 			projects: [{ name: "handoff", root }],

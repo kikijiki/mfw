@@ -306,6 +306,13 @@ export class ChromeBrowser {
 		this.preloadId = r.identifier;
 	}
 
+	/** One more script for every new document, beside whatever `setPreload` installed. */
+	async addPreload(source: string): Promise<void> {
+		await this.send("Page.addScriptToEvaluateOnNewDocument", {
+			source: `(() => { ${source} })()`,
+		});
+	}
+
 	async goto(url: string, timeoutMs = 60_000): Promise<number> {
 		this.documentStatus.delete(url);
 		let timedOut = false;
@@ -438,6 +445,15 @@ export class ChromeBrowser {
 			buttons: type === "mousePressed" || held ? 1 : 0,
 			clickCount: type === "mouseMoved" ? 0 : clicks,
 		});
+	}
+
+	/** The renderer's own running totals (`RecalcStyleDuration`, `LayoutDuration`, in seconds; the `*Count`s). Read twice and subtract. */
+	async metrics(): Promise<Record<string, number>> {
+		await this.send("Performance.enable");
+		const r = (await this.send("Performance.getMetrics")) as {
+			metrics: { name: string; value: number }[];
+		};
+		return Object.fromEntries(r.metrics.map((m) => [m.name, m.value]));
 	}
 
 	/** What the page is told about reduced motion, from now on. */

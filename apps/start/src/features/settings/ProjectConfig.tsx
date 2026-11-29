@@ -18,6 +18,7 @@ import {
 	SelectTrigger,
 	SelectValue,
 } from "~/components/ui/select";
+import { quotedName } from "~/lib/shown-name";
 import { Mono } from "../../components/Cost";
 import { ErrorState } from "../../components/ErrorState";
 import { LoadingRows } from "../../components/Loading";
@@ -727,7 +728,10 @@ export function ProjectConfig({ project }: { project: string }) {
 				setDraft(next);
 				setBase(next);
 				setSaveError(null);
-				toast({ tone: "success", title: `${project} settings saved` });
+				toast({
+					tone: "success",
+					title: `${quotedName(project)} settings saved`,
+				});
 			},
 			onError: (error) => setSaveError(errorText(error)),
 			onSettled: () => {
@@ -1773,8 +1777,11 @@ function ProviderHoldsList() {
 				<ul className="flex flex-col gap-1">
 					{rows.map((h) => (
 						<li key={h.key} className="flex items-center gap-2">
-							<Mono value={h.key} />
+							<Mono value={h.account} />
 							<span style={{ color: "var(--mfw-fg-faint)" }}>
+								{h.onlyProject === null
+									? ""
+									: `only ${quotedName(h.onlyProject)} · `}
 								for {formatDuration(Math.max(0, h.until - Date.now()))} ·{" "}
 								{h.reason}
 							</span>

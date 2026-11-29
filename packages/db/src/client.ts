@@ -247,6 +247,28 @@ export function pooledTransactions(
 
 /** What reads, and so never needs the writer's turn. Anything else may write. */
 const READS = /^\s*(select|pragma|explain)\b/i;
+/** A `WITH` query writes only if one of these is in it; a string that merely
+ *  says one counts too, which errs towards a write. */
+const WRITE_WORDS = /\b(insert|update|delete|replace)\b/i;
+
+const isRead = (sql: string): boolean =>
+	READS.test(sql) || (/^\s*with\b/i.test(sql) && !WRITE_WORDS.test(sql));
+
+/**
+ * A write made beside the transaction whose code is making it: through `db`,
+ * `withTx` or another `db.transaction` instead of `tx`. The transaction holds
+ * the writer's turn until that code returns, so waiting for the turn would hang
+ * this write and every write after it, and running now would block the thread
+ * on SQLite's lock. It is a bug in the caller and is refused at once.
+ */
+export class WriteInsideTransactionError extends Error {
+	constructor() {
+		super(
+			"a database write inside an open transaction must go through its `tx`: through `db`, `withTx` or `db.transaction` it would wait for that transaction to end",
+		);
+		this.name = "WriteInsideTransactionError";
+	}
+}
 
 const sqlOf = (statement: unknown): string =>
 	typeof statement === "string"
@@ -267,24 +289,30 @@ function singleWriter(raw: Client) {
 	/** Set in the code of a transaction while it is open: that code holds the
 	 *  turn already, and would wait for itself. */
 	const holding = new AsyncLocalStorage<{ open: boolean }>();
-	const holds = () => holding.getStore()?.open === true;
+	const inside = () => holding.getStore()?.open === true;
+
+	/** Run a transaction's own code, marked as such until it ends. */
+	const marked = async <T>(fn: () => Promise<T>): Promise<T> => {
+		const mine = { open: true };
+		try {
+			return await holding.run(mine, fn);
+		} finally {
+			mine.open = false;
+		}
+	};
 
 	const turn = <T>(fn: () => Promise<T>): Promise<T> => {
+		if (inside()) return Promise.reject(new WriteInsideTransactionError());
 		const next = queue.then(fn, fn); // a failed predecessor never blocks it
 		// The caller still gets the rejection via `next`.
 		queue = next.catch(() => {});
 		return next;
 	};
 
+	/** Set while `withTx` opens its transaction: it has its turn already. */
+	const taken = new AsyncLocalStorage<{ unused: boolean }>();
 	const held = <T>(fn: () => Promise<T>): Promise<T> =>
-		turn(async () => {
-			const mine = { open: true };
-			try {
-				return await holding.run(mine, fn);
-			} finally {
-				mine.open = false;
-			}
-		});
+		turn(() => taken.run({ unused: true }, fn));
 
 	/** A transaction asked for outside `held`: it keeps the turn until it ends. */
 	const ownTurn = (mode?: TxMode): Promise<Transaction> => {
@@ -320,7 +348,7 @@ function singleWriter(raw: Client) {
 				close: ending(() => tx.close()),
 			});
 			await ended.promise;
-		});
+		}).catch((e) => started.reject(e)); // the turn itself refused
 		return started.promise;
 	};
 
@@ -329,25 +357,42 @@ function singleWriter(raw: Client) {
 			const value = Reflect.get(target, prop, target);
 			if (typeof value !== "function") return value;
 			if (prop === "transaction")
-				return (mode?: TxMode) =>
-					holds() || mode === "read" || mode === "deferred"
-						? value.call(target, mode)
-						: ownTurn(mode);
+				return (mode?: TxMode) => {
+					if (mode === "read" || mode === "deferred")
+						return value.call(target, mode);
+					// The one `withTx` opens in the turn it holds.
+					const mine = taken.getStore();
+					if (mine?.unused) {
+						mine.unused = false;
+						return value.call(target, mode);
+					}
+					return ownTurn(mode);
+				};
 			if (prop === "execute")
 				return (...args: unknown[]) =>
-					holds() || READS.test(sqlOf(args[0]))
+					isRead(sqlOf(args[0]))
 						? value.apply(target, args)
 						: turn(() => value.apply(target, args));
 			if (prop === "batch" || prop === "migrate" || prop === "executeMultiple")
-				return (...args: unknown[]) =>
-					holds()
-						? value.apply(target, args)
-						: turn(() => value.apply(target, args));
+				return (...args: unknown[]) => turn(() => value.apply(target, args));
 			return value.bind(target);
 		},
 	});
 
-	return { client, held };
+	return { client, held, marked };
+}
+
+/**
+ * Mark the code of every transaction opened on `db`, so a write it makes beside
+ * its `tx` is refused (`WriteInsideTransactionError`).
+ */
+function guardTransactions(
+	db: ProjectDb,
+	marked: <T>(fn: () => Promise<T>) => Promise<T>,
+): void {
+	const open = db.transaction.bind(db);
+	db.transaction = ((fn, config) =>
+		open((tx) => marked(() => fn(tx)), config)) as ProjectDb["transaction"];
 }
 
 /**
@@ -389,6 +434,7 @@ export async function openDbAt(dbPath: string): Promise<ProjectDbHandle> {
 		`PRAGMA journal_mode=WAL;\n${CONNECTION_PRAGMAS}`,
 	);
 	const db = drizzle(client, { schema });
+	guardTransactions(db, writer.marked);
 	try {
 		await withVerifiedMigrations(import.meta.url, async (migrationsFolder) => {
 			await refuseOtherVersion(client, migrationsFolder, dbPath);

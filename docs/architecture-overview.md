@@ -149,7 +149,7 @@ Each role gets its own profile
 
 | Path | Contents |
 | --- | --- |
-| `$MFW_HOME` (default `~/.local/share/mfw`) | never visible to a sandbox, except the fleet directories below |
+| `$MFW_HOME` (default `~/.local/share/mfw`) | never visible to a sandbox, except the parts of the agent config below |
 | `$MFW_HOME/config.json` | machine and per-project settings |
 | `$MFW_HOME/auth.db` | owner, sessions, token hashes and token audit |
 | `$MFW_HOME/credentials.json` | provider API keys and trigger secrets (0600) |
@@ -158,7 +158,9 @@ Each role gets its own profile
 | `$MFW_HOME/triggers/` | arming records, outside every repository |
 | `$MFW_HOME/landing/` | host-owned repositories for merges and pushes |
 | `$MFW_HOME/workspaces/` | per-run private clones |
-| `$MFW_HOME/agents/{claude,codex}` | fleet CLI logins, bound into sandboxes mostly read-only |
+| `$MFW_HOME/agents/<cli>/template/` | the agents' settings, skills and plugins: mounted into sandboxes entry by entry, read-only |
+| `$MFW_HOME/agents/<cli>/login/` | the agents' login: all that passes from one run to the next. Codex's is lent to one run at a time ([agent-config.md](agent-config.md)) |
+| `$MFW_HOME/agents-state/` | host-only: brain transcripts, and what the agent config audit found |
 | `<project>/.mfw/mfw.db` | runs, events, decisions, attestations and evidence |
 | `<project>/.mfw/runs/<id>/` | one run: host-only files, read-only `control/`, agent-writable `outbox/` |
 | the board folder | tasks, specs and decisions as markdown; SQLite is a deletable index |

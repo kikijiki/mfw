@@ -102,7 +102,7 @@ describe("adding a project", () => {
 			env.orchestrator.attach({ name: "nope", root: plain }),
 		).rejects.toThrow("not a git repository");
 
-		expect(env.orchestrator.list()).toEqual([]);
+		expect(env.orchestrator.list().map((s) => s.name)).toEqual([]);
 		expect((await loadConfig()).projects).toEqual([]);
 		// Refusing must not leave `.mfw` behind.
 		expect(existsSync(join(plain, ".mfw"))).toBe(false);
@@ -183,7 +183,7 @@ describe("adding a project", () => {
 			env.orchestrator.attach({ name: "bad", root, template: "nope" }),
 		).rejects.toThrow("unknown board template");
 
-		expect(env.orchestrator.list()).toEqual([]);
+		expect(env.orchestrator.list().map((s) => s.name)).toEqual([]);
 		expect((await loadConfig()).projects).toEqual([]);
 		expect(existsSync(join(root, "board.yaml"))).toBe(false);
 	});
@@ -198,7 +198,7 @@ describe("adding a project", () => {
 			env.orchestrator.attach({ name: "x", root, template: "kanban" }),
 		).rejects.toThrow();
 
-		expect(env.orchestrator.list()).toEqual([]);
+		expect(env.orchestrator.list().map((s) => s.name)).toEqual([]);
 		expect(existsSync(join(root, "board.yaml"))).toBe(false);
 	});
 
@@ -215,7 +215,7 @@ describe("adding a project", () => {
 			}),
 		).rejects.toThrow("board folder");
 
-		expect(env.orchestrator.list()).toEqual([]);
+		expect(env.orchestrator.list().map((s) => s.name)).toEqual([]);
 		expect(existsSync(missing)).toBe(false);
 		expect((await loadConfig()).projects).toEqual([]);
 		expect(existsSync(join(root, ".mfw"))).toBe(false);
@@ -277,7 +277,7 @@ describe("adding a project", () => {
 		});
 		await heldLock.release();
 		env.orchestrator = orchestrator;
-		expect(orchestrator.list()).toEqual([]); // the lock did its job
+		expect(orchestrator.list().map((s) => s.name)).toEqual([]); // the lock did its job
 
 		expect(orchestrator.attach({ name: "demo", root: other })).rejects.toThrow(
 			"already in config.json",
@@ -307,7 +307,7 @@ describe("attaching from config at boot", () => {
 			autostart: false,
 		});
 
-		expect(env.orchestrator.list()).toEqual([]);
+		expect(env.orchestrator.list().map((s) => s.name)).toEqual([]);
 		expect(existsSync(join(plain, ".mfw"))).toBe(false);
 	});
 
@@ -322,7 +322,7 @@ describe("attaching from config at boot", () => {
 			autostart: false,
 		});
 
-		expect(env.orchestrator.list()).toEqual([]);
+		expect(env.orchestrator.list().map((s) => s.name)).toEqual([]);
 		expect(existsSync(gone)).toBe(false);
 	});
 
@@ -370,7 +370,7 @@ describe("removing a project", () => {
 
 		expect(attached.name).toBe("demo");
 		expect(detached).toMatchObject({ name: "demo", configRemoved: true });
-		expect(env.orchestrator.list()).toEqual([]);
+		expect(env.orchestrator.list().map((s) => s.name)).toEqual([]);
 		expect((await loadConfig(env.home)).projects).toEqual([]);
 		expect(existsSync(join(root, ".mfw", "server.lock"))).toBe(true);
 	});
@@ -385,7 +385,7 @@ describe("removing a project", () => {
 		await detaching;
 		await expect(staleUpdate).rejects.toThrow("project 'demo' is detached");
 
-		expect(env.orchestrator.list()).toEqual([]);
+		expect(env.orchestrator.list().map((s) => s.name)).toEqual([]);
 		expect((await loadConfig(env.home)).projects).toEqual([]);
 	});
 
@@ -402,7 +402,7 @@ describe("removing a project", () => {
 		);
 
 		// Later windDown operations still ran; stale settings are tombstoned.
-		expect(env.orchestrator.list()).toEqual([]);
+		expect(env.orchestrator.list().map((s) => s.name)).toEqual([]);
 		expect((await loadConfig(env.home)).projects).toEqual([]);
 		expect(existsSync(join(root, ".mfw", "server.lock"))).toBe(true);
 		await expect(svc.settings.update({ maxConcurrent: 8 })).rejects.toThrow(
@@ -424,7 +424,7 @@ describe("removing a project", () => {
 			name: "demo",
 			configRemoved: true,
 		});
-		expect(env.orchestrator.list()).toEqual([]);
+		expect(env.orchestrator.list().map((s) => s.name)).toEqual([]);
 		expect((await loadConfig()).projects).toEqual([]);
 		// The lock file remains but its kernel lock is released, so the path can be re-attached.
 		expect(existsSync(join(root, ".mfw", "server.lock"))).toBe(true);

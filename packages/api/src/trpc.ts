@@ -6,7 +6,7 @@ import { initTRPC, TRPCError } from "@trpc/server";
 import superjson from "superjson";
 import { ZodError, z } from "zod";
 import { invalidInputSentence } from "./invalid-input.ts";
-import { tokenRefusal } from "./token-access.ts";
+import { bindTokenPrincipal, tokenRefusal } from "./token-access.ts";
 
 /**
  * The context carries the Orchestrator; `projectProcedure` resolves one
@@ -160,6 +160,9 @@ const ERROR_CODES: Record<string, TRPCError["code"]> = {
 	ChecksMovedError: "CONFLICT",
 	ChecksUnreadError: "CONFLICT",
 	NotInReviewError: "CONFLICT",
+	NotRedForError: "CONFLICT",
+	// Adding back a check the owner stopped requiring is the owner's alone.
+	CheckStoppedError: "FORBIDDEN",
 };
 
 const mapErrors = t.middleware(async ({ next }) => {
@@ -227,7 +230,11 @@ const BRAIN_PATHS: ReadonlySet<string> = new Set(["brain.read", "brain.act"]);
  */
 const requirePrincipal = t.middleware(
 	async ({ ctx, path, type, getRawInput, next }) => {
-		const principal = ctx.principal;
+		// A project token's name is resolved here, once, from what it was issued for.
+		const principal =
+			ctx.principal?.kind === "token"
+				? bindTokenPrincipal(ctx.principal, ctx.orchestrator)
+				: ctx.principal;
 		if (!principal)
 			throw new TRPCError({
 				code: "UNAUTHORIZED",

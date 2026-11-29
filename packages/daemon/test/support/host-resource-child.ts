@@ -262,7 +262,7 @@ async function recoverDaemon(config: DaemonConfig): Promise<void> {
 						)
 						.map((lease) =>
 							orchestrator.hostResources.projectSlotsOf(
-								owner.projectId,
+								owner.projectRef,
 								lease.id,
 							),
 						),

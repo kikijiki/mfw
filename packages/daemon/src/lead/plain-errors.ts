@@ -45,7 +45,7 @@ export const PLAIN = {
 	awaitingLandingClaimed:
 		"This is already approved and waiting to land. Move the task to stop it.",
 	branchMoved: "The branch moved since I looked. I’ve refreshed the note.",
-	taskClaimed: "An agent is still working on that task, so I left it alone.",
+	taskClaimed: "A run on that task is still open, so I left it alone.",
 	taskUnlanded:
 		"That task has work that has not landed yet, so I left it alone.",
 	taskGone: "That task is gone.",
@@ -66,6 +66,8 @@ export const PLAIN = {
 	raiseAmount: "A raise needs an amount above zero.",
 	nothingRunning: "Nothing is running there to stop.",
 	budgetGone: "That budget is not set any more.",
+	notRedFor:
+		"The branch is not red for that check any more, so I left it alone.",
 } as const;
 
 export const PLAIN_SENTENCES: ReadonlySet<string> = new Set(

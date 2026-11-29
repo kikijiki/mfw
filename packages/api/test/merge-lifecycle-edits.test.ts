@@ -35,6 +35,7 @@ const asToken = () =>
 		name: "ci",
 		scopes: ["board:write", "runs:act"],
 		project: null,
+		projectRef: null,
 	});
 
 /** A card with a title, a description, a spec and one criterion, approved and

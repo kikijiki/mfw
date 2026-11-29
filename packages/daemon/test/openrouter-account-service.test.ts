@@ -60,6 +60,34 @@ describe("OpenRouter account service", () => {
 		});
 	});
 
+	test("a credentials file broken at startup is read again once it is fixed", async () => {
+		let broken = true;
+		let keyChecks = 0;
+		const client: OpenRouterClientPort = {
+			credentialReady: async () => {
+				if (broken) throw new Error("credentials.json is not valid JSON");
+				return true;
+			},
+			getCurrentKey: async () => {
+				keyChecks++;
+				return key(false);
+			},
+			getCredits: async () => ({ totalCredits: 1, totalUsage: 0 }),
+			getActivity: async () => [],
+			listKeys: async () => [],
+		};
+		const service = new OpenRouterAccountService({
+			client,
+			log,
+			refreshIntervalMs: 5,
+		});
+		await expect(service.start()).rejects.toThrow("not valid JSON");
+		broken = false;
+		for (let i = 0; i < 100 && keyChecks === 0; i++) await Bun.sleep(5);
+		service.stop();
+		expect(keyChecks).toBeGreaterThan(0);
+	});
+
 	test("refreshes automatically on its bounded account polling interval", async () => {
 		let keyChecks = 0;
 		const client: OpenRouterClientPort = {

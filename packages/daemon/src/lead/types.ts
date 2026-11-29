@@ -1,3 +1,4 @@
+import { CODEX_LOGIN_HOLDERS } from "@mfw/core/events";
 import { z } from "zod";
 import { CLAIM_CLASSES } from "../claims.ts";
 import { CANCEL_CAUSES } from "../merge-approval.ts";
@@ -67,12 +68,30 @@ export const brainSummarySchema = z.object({
 	error: z.string().nullable(),
 	/** Why the lead is on hold: each is lifted only by whoever placed it. */
 	holds: z.array(z.enum(["owner", "budget"])),
+	/** A turn is due and another Codex has the one login. */
+	waitingForLogin: z
+		.object({
+			holder: z.enum(CODEX_LOGIN_HOLDERS),
+			since: z.number(),
+			/** False: the host cannot say what kind of login it is. */
+			chatgpt: z.boolean(),
+			/** The task of the run that has it, when it is one of this project's. */
+			task: z
+				.object({ id: z.string().max(100), title: z.string().max(400) })
+				.nullable()
+				.optional(),
+		})
+		.nullable()
+		.optional(),
 });
 
 /** What the client's `presenceOf` reads, minus the live-connection state only the browser knows. */
 export const presenceInputSchema = z.object({
 	brain: brainSummarySchema,
+	/** Runs with an agent at work: running ones alone (`run-phase.ts`). */
 	liveRuns: z.number().int().nonnegative(),
+	/** Finished runs whose review waits for the Codex login. */
+	reviewsWaiting: z.number().int().nonnegative().optional(),
 	actItems: z.number().int().nonnegative(),
 	chatPending: z.number().int().nonnegative(),
 	directionsOpen: z.number().int().nonnegative(),
@@ -84,7 +103,12 @@ export const presenceInputSchema = z.object({
 export type PresenceInput = z.infer<typeof presenceInputSchema>;
 
 export const countsSchema = z.object({
+	/** Agents at work: running runs alone. */
 	working: z.number().int().nonnegative(),
+	/** Finished runs whose review waits for the Codex login. */
+	reviewsWaiting: z.number().int().nonnegative(),
+	/** Other runs that are not over and have no agent counted at work: starting, wrapping up or landing. */
+	unfinished: z.number().int().nonnegative(),
 	needsYou: z.number().int().nonnegative(),
 	heldBack: z.number().int().nonnegative(),
 	landedSince: z.number().int().nonnegative(),
@@ -169,6 +193,8 @@ export type Glance = z.infer<typeof glanceSchema>;
 export const DESK_NODE_STATES = [
 	"done",
 	"live",
+	/** A run is open on it with no agent counted at work: starting, wrapping up, waiting for its review or landing. */
+	"unfinished",
 	/** Marked in progress, but no run exists: nothing is working on it. */
 	"idle",
 	"held",
@@ -200,6 +226,11 @@ export const NOTE_KINDS = [
 	"blocked",
 	"drafting",
 	"finished",
+	// The open runs with no agent counted at work (`run-phase.ts`).
+	"starting",
+	"review_wait",
+	"wrapping",
+	"merging",
 ] as const;
 
 const countSchema = z.number().int().nonnegative();
@@ -225,6 +256,8 @@ export const planNodeSchema = z.object({
 	note: z.object({
 		kind: z.enum(NOTE_KINDS),
 		at: z.number().nullable(),
+		/** `review_wait`: who had the Codex login when mfw last tried. */
+		holder: z.enum(CODEX_LOGIN_HOLDERS).optional(),
 	}),
 	runIds: z.array(z.string().max(100)).max(20),
 	/** The attempt group holding the card, when an agent has claimed it. */
@@ -453,6 +486,8 @@ export const taskRunSchema = z.object({
 	/** From the usage the agent reported (the spend ledger); null when none was. */
 	costUsd: z.number().nonnegative().nullable(),
 	live: z.boolean(),
+	/** Its review waits for the Codex login: the kind of holder, which the app words. */
+	waits: z.enum(CODEX_LOGIN_HOLDERS).nullable(),
 });
 
 export const taskStepSchema = z.object({

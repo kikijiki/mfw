@@ -20,6 +20,7 @@ import { dirname, join, resolve } from "node:path";
 import { readRegularFile } from "../containment/safe-file.ts";
 import { git } from "../git.ts";
 import { assertRunId } from "../host-git/fetch.ts";
+import { WORKSPACE_MARKER as MARKER } from "../ownership.ts";
 import {
 	cloneAgeMs,
 	INSTANCE,
@@ -40,7 +41,6 @@ export interface RoleClone {
 }
 
 const ID_PREFIX = "ro-";
-const MARKER = "mfw-workspace.json";
 
 /** A clone this process made is not abandoned while its launch may still be under way. */
 const LAUNCH_GRACE_MS = 10 * 60_000;

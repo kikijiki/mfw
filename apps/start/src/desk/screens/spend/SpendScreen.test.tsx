@@ -237,9 +237,9 @@ describe("SpendScreen: booked, still running and my read are three things", () =
 	});
 
 	test("running is told, and kept apart from the booked figure", () => {
-		expect(claimOf(html, "Still running")).toBe("agent-reported");
+		expect(claimOf(html, "Not booked yet")).toBe("agent-reported");
 		expect(text).toContain(
-			"Still running: $1.25 from 2 agents at work, as they report it. It is not booked yet.",
+			"Not booked yet: $1.25 from 2 runs still open, as the agents report it.",
 		);
 		// the booked line does not include it
 		expect(text).toContain("The ledger holds $31.40 over 4 days.");
@@ -560,8 +560,8 @@ describe("the plan's meter and this screen agree for the same fixture", () => {
 		const screen = textOf(renderSpend(spendData({ budget: b, running: run })));
 		expect(strip).toContain("$32.25 of $40.00");
 		expect(screen).toContain("$32.25 of $40.00");
-		expect(strip).toContain("$31.00 booked, $1.25 from agents still running");
-		expect(screen).toContain("$1.25 from 2 agents at work");
+		expect(strip).toContain("$31.00 booked, $1.25 from runs still open");
+		expect(screen).toContain("$1.25 from 2 runs still open");
 	});
 
 	test("with no cap: the same figure for today so far", () => {

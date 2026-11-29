@@ -82,3 +82,10 @@ export function harnessEgressEnv(
 		? {}
 		: { ...HARNESS_EGRESS[harness].telemetryOffEnv };
 }
+
+/** What every launch sets because the config trees are read-only in a run. */
+export function harnessFleetEnv(
+	harness: EgressHarness,
+): Record<string, string> {
+	return { ...builtinHarnessRegistry().byFleetCli(harness).env };
+}

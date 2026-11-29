@@ -5,7 +5,10 @@ import {
 	HARNESS_MATRIX_PATH,
 	renderHarnessMatrix,
 } from "../src/harness-matrix.ts";
-import { builtinHarnessRegistry } from "../src/harness-registry.ts";
+import {
+	builtinHarnessRegistry,
+	fleetLayoutVersion,
+} from "../src/harness-registry.ts";
 
 const repoRoot = resolve(import.meta.dir, "../../..");
 
@@ -27,10 +30,15 @@ describe("the generated harness matrix", () => {
 		expect(renderHarnessMatrix(changed)).not.toBe(renderHarnessMatrix(list));
 	});
 
-	test("names every harness and marks the temporary fleet lists", () => {
+	test("names every harness and each fleet layout version", () => {
 		const text = renderHarnessMatrix(builtinHarnessRegistry().list());
 		for (const m of builtinHarnessRegistry().list())
 			expect(text).toContain(m.displayName);
-		expect(text).toContain("`unattested-config`");
+		for (const m of builtinHarnessRegistry().list()) {
+			if (!m.fleet.cli) continue;
+			expect(text).toContain(
+				`${fleetLayoutVersion(m.fleet)} (${m.fleet.observedWith})`,
+			);
+		}
 	});
 });

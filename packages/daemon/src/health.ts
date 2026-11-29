@@ -6,7 +6,7 @@ import {
 	runs,
 	spendLedger,
 } from "@mfw/db/schema";
-import { and, desc, eq, gte, inArray, lte, ne, sql } from "drizzle-orm";
+import { and, desc, eq, gte, ne, sql } from "drizzle-orm";
 import type { TaskService } from "./task-service.ts";
 
 /** Health and metrics, derived entirely from tables the engine already writes (no separate bookkeeping to drift). */
@@ -27,6 +27,8 @@ export interface HealthDeps {
 	scheduler?: { status(): unknown | Promise<unknown> };
 	brain?: { counters(): unknown };
 	admission?: { health(): unknown | Promise<unknown> };
+	/** The runs held for the owner: in no live figure. */
+	heldRuns?: () => Promise<{ id: string; state: string }[]>;
 	now?: () => number;
 }
 
@@ -37,7 +39,7 @@ export interface HealthSnapshot {
 	/** Liveness: time since each loop last completed a pass; a stalled loop means wedged. */
 	supervisor: LoopStats & { staleMs: number | null };
 	scheduler: unknown | null;
-	runs: { byState: Record<string, number>; active: number };
+	runs: { byState: Record<string, number>; active: number; held: number };
 	tasks: { byStatus: Record<string, number> };
 	mergeQueue: { depth: number; parked: number };
 	brain: unknown | null;
@@ -77,6 +79,10 @@ export class Health {
 
 		const byState: Record<string, number> = {};
 		for (const r of runRows) byState[r.state] = Number(r.n);
+		// A held run is in no live figure; it is counted on its own.
+		const held = (await this.deps.heldRuns?.()) ?? [];
+		for (const run of held)
+			byState[run.state] = Math.max(0, (byState[run.state] ?? 0) - 1);
 		const byStatus: Record<string, number> = {};
 		for (const t of boardTasks)
 			byStatus[t.status] = (byStatus[t.status] ?? 0) + 1;
@@ -100,6 +106,7 @@ export class Health {
 			scheduler: (await this.deps.scheduler?.status()) ?? null,
 			runs: {
 				byState,
+				held: held.length,
 				active:
 					(byState.starting ?? 0) +
 					(byState.running ?? 0) +
@@ -264,27 +271,6 @@ export class Health {
 				payload: e.payload,
 			})),
 		};
-	}
-
-	/** Runs that ended but never reached a terminal state. */
-	async stuckRuns(olderThanMs = 10 * 60_000): Promise<string[]> {
-		const cutoff = new Date(this.now() - olderThanMs);
-		const rows = await this.deps.handle.db
-			.select({ id: runs.id })
-			.from(runs)
-			.where(
-				and(
-					inArray(runs.state, ["ended", "finalizing", "merging"]),
-					lte(runs.startedAt, cutoff),
-				),
-			);
-		// A merge held on the owner's card is waiting for an answer, not stuck.
-		const held = await this.deps.handle.db
-			.select({ runId: mergeJobs.runId })
-			.from(mergeJobs)
-			.where(eq(mergeJobs.state, "held"));
-		const waiting = new Set(held.map((h) => h.runId));
-		return rows.map((r) => r.id).filter((id) => !waiting.has(id));
 	}
 }
 

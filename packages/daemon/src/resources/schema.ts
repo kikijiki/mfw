@@ -260,6 +260,32 @@ CREATE TABLE rp_audit (
 INSERT INTO rp_schema(singleton, version) VALUES (1, ${RESOURCE_SCHEMA_VERSION});
 `;
 
+/**
+ * Which database this host created for each project binding
+ * (`database-binding.ts`). Kept here, outside every repository, so a
+ * repository cannot say which database is its own. Created beside the
+ * versioned schema, whenever it is missing: a host.db from before it is kept.
+ */
+export const DATABASE_TABLES = `
+CREATE TABLE IF NOT EXISTS rp_databases (
+  ref TEXT PRIMARY KEY,
+  database_id TEXT NOT NULL UNIQUE,
+  project_id TEXT NOT NULL,
+  root TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('moving','stamping','ours')),
+  set_aside TEXT,
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS rp_database_history (
+  database_id TEXT NOT NULL,
+  ref TEXT NOT NULL,
+  project_id TEXT NOT NULL,
+  root TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (database_id, ref)
+);
+`;
+
 /** The whole schema, created at once in an empty host.db. */
 export const RESOURCE_SCHEMA = [
 	CORE_TABLES,

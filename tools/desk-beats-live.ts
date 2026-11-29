@@ -34,6 +34,7 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { saveConfig } from "../packages/daemon/src/config.ts";
+import { seedFleetLogin } from "../packages/daemon/test/support/fleet-login.ts";
 import {
 	BRIDGE,
 	buildWithBridge,
@@ -85,8 +86,8 @@ const project = join(base, "project");
 const tmuxSocket = `mfw-beats-live-${process.pid}`;
 const tmuxDir = mkdtempSync(join(tmpdir(), "mfw-test-tmux-"));
 mkdirSync(bin, { recursive: true });
-mkdirSync(join(mfwHome, "agents/claude"), { recursive: true });
-writeFileSync(join(mfwHome, "agents/claude/settings.json"), "{}\n");
+seedFleetLogin(mfwHome);
+writeFileSync(join(mfwHome, "agents/claude/template/settings.json"), "{}\n");
 mkdirSync(join(project, ".mfw"), { recursive: true });
 git(project, "init", "-q", "-b", "main");
 writeFileSync(join(project, "README.md"), "# beats\n");

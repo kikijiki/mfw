@@ -11,7 +11,7 @@
 import { join } from "node:path";
 
 /** Whether a change to `path` can change what the derivation installs. */
-export const changesNodeModules = (path: string): boolean =>
+const changesNodeModules = (path: string): boolean =>
 	path === "bun.lock" ||
 	/(^|\/)package\.json$/.test(path) ||
 	path === "packaging/nix/normalize-node-modules.ts" ||

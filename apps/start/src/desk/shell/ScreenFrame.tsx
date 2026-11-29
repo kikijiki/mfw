@@ -1,4 +1,4 @@
-import { lazy, type ReactNode, Suspense, useState } from "react";
+import { type ReactNode, Suspense, useState } from "react";
 import { withBase } from "~/routes";
 import { PlanScreen } from "../plan/PlanScreen";
 import { SpendScreen } from "../screens/spend/SpendScreen";
@@ -10,9 +10,11 @@ import { Empty, Loading } from "../ui/States";
 import { type TabItem, TabPanel } from "../ui/Tabs";
 import type { Crumb } from "./crumb";
 import { DeskLink } from "./DeskLink";
+import { deskFullName } from "./deskLabel";
 import type { DeskTab } from "./deskStrip";
 import { LeanIcon } from "./icons";
 import { MiniFace } from "./MiniFace";
+import { OldView } from "./OldView";
 import { ScreenCrumb } from "./ScreenCrumb";
 import { ScreenHeadSlot } from "./ScreenHead";
 import { ScreenTabRow } from "./ScreenTabRow";
@@ -28,9 +30,6 @@ import {
 	tabOf,
 } from "./screenTabs";
 import type { DeskLayout } from "./useDeskLayout";
-
-/** The old pages load only when a scaffold is actually shown. */
-const ScaffoldBody = lazy(() => import("./scaffold/bodies"));
 
 /**
  * The lead's screen (right): the folder tabs with lean in at the end of their
@@ -94,7 +93,11 @@ export function ScreenFrame({
 				className="dk-screen__strip"
 				onClick={() => layout.setSheetOpen(false)}
 			>
-				<MiniFace state={deskTab?.face ?? "resting"} size="m" />
+				<MiniFace
+					state={deskTab?.face ?? "resting"}
+					ring={(deskTab?.needs ?? 0) > 0}
+					size="m"
+				/>
 				<span className="dk-screen__line">{line}</span>
 				<span className="dk-sr">Back to the conversation</span>
 			</button>
@@ -104,7 +107,11 @@ export function ScreenFrame({
 					tabs={tabs}
 					value={selected}
 					onValueChange={onTab}
-					label={home ? "Pages of Home" : `Pages of ${project}`}
+					label={
+						home || project === null
+							? "Pages of Home"
+							: `Pages of ${deskFullName(project)}`
+					}
 					idBase="dk-screen"
 					phone={layout.phone}
 				/>
@@ -158,7 +165,7 @@ export function ScreenFrame({
 						<p className="dk-scaffold__stamp">Old view (temporary)</p>
 						<div className="dk-scaffold__page">
 							<Suspense fallback={<Loading label="Opening the old view" />}>
-								<ScaffoldBody place={place} />
+								<OldView place={place} />
 							</Suspense>
 						</div>
 					</div>

@@ -12,7 +12,7 @@
  * request fails the check.
  *
  *   MFW_BASE_PATH=/ bun run build   (in apps/start)
- *   bun run tools/review-live-check.ts --chrome PATH [--out DIR]
+ *   bun run tools/review-live-check.ts --chrome PATH [--out DIR] [--view TAG]
  *
  * Everything runs in a throwaway home. The finished runs are seeded: a real
  * branch in the project and its run row.
@@ -565,6 +565,9 @@ try {
 	] as const)
 		for (const theme of ["day", "lamp"]) {
 			const tag = `${theme}-${w}x${h}`;
+			// All four outlast a ten minute limit: `--view day-390x844` runs one.
+			const view = arg("view");
+			if (view && view !== tag) continue;
 			console.log(`## ${tag}`);
 			const p = await project(`live-${theme}-${w}`);
 			const shot = (step: string) =>

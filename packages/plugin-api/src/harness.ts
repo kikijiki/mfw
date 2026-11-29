@@ -1,6 +1,5 @@
 import { z } from "zod";
 import { Id, JsonObjectSchema, Text } from "./common.ts";
-import { UNATTESTED_CONFIG_MARKER } from "./harness-markers.ts";
 
 /**
  * `mfw.harness/v1`: a manifest plus one of a fixed set of core dialects. An
@@ -42,8 +41,6 @@ export const ARGV_PLACEHOLDERS = [
 
 /** The manifest format this core reads (`mfw.harness/v1`). */
 export const HARNESS_SCHEMA_VERSION = 1;
-
-export { UNATTESTED_CONFIG_MARKER };
 
 const PLACEHOLDER_RE = /\{([^{}]*)\}/g;
 
@@ -101,7 +98,45 @@ export function isSafeRelativePath(path: string): boolean {
 				: seg !== ".." && seg !== ".",
 		);
 }
-const FleetPath = z.string().refine(isSafeRelativePath, "unsafe fleet path");
+/** One file or directory directly in the fleet dir: no separator, no pattern. */
+const FleetName = z
+	.string()
+	.regex(/^\.?[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/, "not a plain fleet name");
+/** A per-run entry: one name, a `*` pattern over names, or one level below. */
+const FleetPattern = z
+	.string()
+	.regex(
+		/^\.?[A-Za-z0-9_*][A-Za-z0-9._*-]{0,127}(\/[A-Za-z0-9_][A-Za-z0-9._-]{0,63})?$/,
+		"not a fleet name or pattern",
+	);
+const FleetKind = z.enum(["file", "dir"]);
+
+/** A login file: the only kind of path that passes from one run to the next. */
+const FleetSharedEntry = z.strictObject({
+	path: FleetName,
+	/** A run without it is refused, unless it authenticates with an API key. */
+	required: z.boolean(),
+});
+const FleetLockEntry = z.strictObject({
+	path: FleetName,
+	kind: z.enum(["empty-dir", "note"]),
+});
+
+/** Settings and instructions: from the template, or an empty stand-in. */
+const FleetReadOnlyEntry = z.strictObject({
+	path: FleetName,
+	kind: FleetKind,
+	/** What a file holds when the template has none. */
+	placeholder: z.string().max(4096).optional(),
+});
+
+/** Written by a run, seen by that launch only. */
+const FleetPerRunEntry = z.strictObject({
+	path: FleetPattern,
+	kind: FleetKind,
+	/** `template`: a fresh copy. `rebuild`: generated from allow-listed keys. */
+	from: z.enum(["empty", "template", "rebuild"]),
+});
 
 /** Exact host names only; no wildcards, no numeric hosts. */
 export function isEgressHost(host: string): boolean {
@@ -320,12 +355,55 @@ export const HarnessManifestSchema = z
 				.regex(/^[a-z][a-z0-9-]{0,31}$/)
 				.optional(),
 			env: EnvKey.optional(),
-			writable: z.array(FleetPath).max(64).default([]),
-			readOnly: z.array(FleetPath).max(64).default([]),
-			/** The directory under the fleet dir holding resumable sessions. */
-			transcriptDir: FleetPath.optional(),
-			/** `unattested-config` until P4 checks the list against the real CLI. */
-			attestation: z.literal(UNATTESTED_CONFIG_MARKER).optional(),
+			/** The CLI version the lists were drawn from. */
+			observedWith: z.string().min(1).max(64).optional(),
+			/**
+			 * The config dir is private to each launch in both modes.
+			 * `own-dir`: the CLI keeps its login in a directory of its own, named
+			 * by `env`, and that directory is shared.
+			 * `lent-file`: the login cannot move out of the config dir, and the
+			 * CLI saves it by rename. One run at a time is lent the file: the
+			 * host moves it into that run's config dir and back.
+			 */
+			login: z
+				.discriminatedUnion("mode", [
+					z.strictObject({ mode: z.literal("own-dir"), env: EnvKey }),
+					z.strictObject({ mode: z.literal("lent-file") }),
+				])
+				.optional(),
+			/** Login files: what one run's CLI saves, the next run's reads. */
+			shared: z.array(FleetSharedEntry).max(8).default([]),
+			/**
+			 * What else a CLI keeps in a login directory of its own, by exact
+			 * name: a lock directory, which must be empty, or the small note a
+			 * lock holder leaves beside it.
+			 */
+			locks: z.array(FleetLockEntry).max(8).default([]),
+			readOnly: z.array(FleetReadOnlyEntry).max(32).default([]),
+			perRun: z.array(FleetPerRunEntry).max(64).default([]),
+			/** Resumable sessions: one run's own, kept across its launches. */
+			transcriptDir: FleetName.optional(),
+			/** Directories kept with the transcripts across one run's launches. */
+			keep: z.array(FleetName).max(8).default([]),
+			/** A variable pointing a CLI's databases at one of its private dirs. */
+			stateDir: z.strictObject({ env: EnvKey, path: FleetName }).optional(),
+			/** The owner's own agent config, under the home: never mounted. */
+			forbidden: z.array(FleetName).max(8).default([]),
+			/**
+			 * Switches meant to stop downloads inside a run. None is verified
+			 * against a real CLI: the read-only mounts are what is relied on.
+			 */
+			syncOff: z
+				.array(
+					z.strictObject({
+						name: z.string().min(1).max(128),
+						how: z.enum(["env", "config", "settings", "argv"]),
+						applied: z.boolean(),
+						status: z.literal("unverified"),
+					}),
+				)
+				.max(24)
+				.default([]),
 		}),
 		egress: z.array(EgressEntry).max(32).default([]),
 		env: z.record(EnvKey, EnvValue).default({}),
@@ -478,7 +556,8 @@ export function renderHarnessArgv(
 export interface HarnessWidening {
 	kind:
 		| "egress"
-		| "fleet-writable"
+		| "fleet-shared"
+		| "fleet-per-run"
 		| "fleet-readonly"
 		| "env"
 		| "inner-sandbox";
@@ -487,7 +566,7 @@ export interface HarnessWidening {
 
 /**
  * What approving this manifest widens for every run of the harness. Egress
- * and `fleet.writable` are ask-first sandbox widening; the card lists
+ * and `fleet.shared` are ask-first sandbox widening; the card lists
  * each entry in plain words. Built-in manifests are reviewed with the release
  * and skip the card, but the list is still computed for Capacity.
  */
@@ -495,10 +574,12 @@ export function harnessWidenings(m: HarnessManifest): HarnessWidening[] {
 	const out: HarnessWidening[] = [];
 	for (const e of m.egress)
 		out.push({ kind: "egress", detail: `${e.host}:${e.port} (${e.purpose})` });
-	for (const p of m.fleet.writable)
-		out.push({ kind: "fleet-writable", detail: p });
+	for (const p of m.fleet.shared)
+		out.push({ kind: "fleet-shared", detail: p.path });
+	for (const p of m.fleet.perRun)
+		out.push({ kind: "fleet-per-run", detail: p.path });
 	for (const p of m.fleet.readOnly)
-		out.push({ kind: "fleet-readonly", detail: p });
+		out.push({ kind: "fleet-readonly", detail: p.path });
 	for (const k of Object.keys(m.env)) out.push({ kind: "env", detail: k });
 	if (m.innerSandbox)
 		out.push({

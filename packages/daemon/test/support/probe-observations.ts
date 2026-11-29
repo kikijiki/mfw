@@ -45,6 +45,8 @@ export const expectation = (
 	limits: { tasksMax: 256, memoryMaxBytes: 1024 ** 3 },
 	sweepTolerated: [],
 	fleetExecBaseline: [],
+	fleet: true,
+	fleetReadOnly: ["/fleet/claude/skills", "/fleet/claude/settings.json"],
 	seccompFilters: 1,
 	...over,
 });
@@ -107,6 +109,10 @@ export const good = (): ProbeObservations => ({
 	},
 	envNames: ["PATH", "HOME", "PWD"],
 	fleetExecutables: [],
+	fleetReadOnly: [
+		{ path: "/fleet/claude/skills", result: "EROFS" },
+		{ path: "/fleet/claude/settings.json", result: "EROFS" },
+	],
 	gitConfigs: [],
 	fds: [
 		{ fd: 0, target: "socket:[1]" },

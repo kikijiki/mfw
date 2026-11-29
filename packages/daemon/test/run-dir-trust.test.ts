@@ -48,6 +48,39 @@ describe("X9: the host does not trust or follow files in the writable run dir", 
 		expect((await host.readExit(runDir)).kind).toBe("killed");
 	});
 
+	test("a launch drops the record of an earlier kill of the same folder", async () => {
+		const { base, mk } = await fakeHome();
+		const spec = await sandboxedSpec(base, `xrun-relaunch-${uid}`, mk("wt"));
+		const driver = join(base, "relaunch.ts");
+		ensureRunDirLayout(spec.runDir);
+		const release = join(spec.runDir, "outbox", "release");
+		writeFileSync(
+			driver,
+			`
+const fs = require("node:fs");
+const t0 = Date.now();
+while (!fs.existsSync(${JSON.stringify(release)}) && Date.now() - t0 < 10000) await new Promise((r) => setTimeout(r, 25));
+process.exit(4);
+`,
+		);
+		const { runner, procs } = runShTmux();
+		const host = new PermittedAgentHost(undefined, { tmuxRunner: runner });
+		// Never launched, so the record is the folder's own.
+		await host.kill(spec.runDir, spec.runId, "test");
+		expect((await host.readExit(spec.runDir)).kind).toBe("killed");
+		await host.launch({ ...spec, driverScript: driver });
+		// While the new run lives, the earlier kill is not its exit.
+		expect((await host.readExit(spec.runDir)).kind).toBe("running");
+		writeFileSync(release, "1");
+		await procs.get(`mfw_${spec.runId}`)?.exited;
+		expect(
+			await waitFor(
+				async () => (await host.readExit(spec.runDir)).kind === "exit",
+			),
+		).toBe(true);
+		expect(await host.readExit(spec.runDir)).toEqual({ kind: "exit", code: 4 });
+	}, 40_000);
+
 	test("an exit forged in the run dir does not read as completion while the run lives", async () => {
 		const { base, mk } = await fakeHome();
 		const spec = await sandboxedSpec(base, `xrun-forge-${uid}`, mk("wt"));

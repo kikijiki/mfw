@@ -41,6 +41,8 @@ const toolchain: ToolchainPlan = {
 	pathDirs: ["/nix/store/g/bin"],
 };
 
+import { fleetMounts } from "./support/fleet-mounts.ts";
+
 function host(over: Partial<CompileHost> = {}): CompileHost {
 	return {
 		caps: {
@@ -60,13 +62,37 @@ function host(over: Partial<CompileHost> = {}): CompileHost {
 		toolchain,
 		home: "/users/owner",
 		mfwHome: "/users/owner/.local/share/mfw",
-		allowedRoots: ["/users/owner/.local/share/mfw/runs/r1"],
+		allowedRoots: [
+			"/users/owner/.local/share/mfw/runs/r1",
+			"/users/owner/.local/share/mfw/agents",
+		],
 		realpath: (p) => p,
 		...over,
 	};
 }
 
 const R = "/users/owner/.local/share/mfw/runs/r1";
+const AGENTS = "/users/owner/.local/share/mfw/agents";
+
+/** A launch's agent config with its files where the host puts them. */
+const fleet = (cli: "claude" | "codex", login = true) =>
+	fleetMounts(
+		cli,
+		{
+			launch: `${R}/fleet`,
+			template: `${AGENTS}/${cli}/template`,
+			login: `${AGENTS}/${cli}/login`,
+		},
+		login,
+	);
+
+/** What the compiler must mount for it, after the config root. */
+const fleetNested = (mounts: ReturnType<typeof fleet>) =>
+	[
+		...(mounts.loginFiles ?? []).map((m) => ({ ...m, writable: false })),
+		...mounts.readOnly.map((m) => ({ ...m, writable: false })),
+		...mounts.private.map((m) => ({ ...m, writable: true })),
+	].sort((a, b) => (a.rel < b.rel ? -1 : 1));
 
 const full = (): SandboxProfile =>
 	parseSandboxProfile({
@@ -77,11 +103,7 @@ const full = (): SandboxProfile =>
 			scratch: "tmpfs",
 			caches: [{ name: "cargo", source: `${R}/cargo`, access: "ro" }],
 			toolchain: { binaries: ["git"] },
-			fleetConfig: {
-				cli: "codex",
-				source: `${R}/fleet`,
-				writable: ["sessions", "cache"],
-			},
+			fleetConfig: fleet("codex"),
 		},
 		process: { env: { CI: "bar" } },
 		network: { mode: "proxy", socketDir: `${R}/egress` },
@@ -285,17 +307,16 @@ describe("argv snapshots", () => {
 			"--ro-bind-fd",
 			"7",
 			"/cache/cargo",
-			"--ro-bind-fd",
+			"--bind-fd",
 			"8",
 			"/fleet/codex",
-			"--bind-fd",
-			"9",
-			"/fleet/codex/cache",
-			"--bind-fd",
-			"10",
-			"/fleet/codex/sessions",
+			...fleetNested(fleet("codex")).flatMap((m, i) => [
+				m.writable ? "--bind-fd" : "--ro-bind-fd",
+				String(9 + i),
+				`/fleet/codex/${m.rel}`,
+			]),
 			"--ro-bind-fd",
-			"11",
+			String(9 + fleetNested(fleet("codex")).length),
 			"/run/mfw/egress",
 			"--remount-ro",
 			"/run",
@@ -304,10 +325,13 @@ describe("argv snapshots", () => {
 			[5, `${R}/work`, true],
 			[6, `${R}/git`, true],
 			[7, `${R}/cargo`, false],
-			[8, `${R}/fleet`, false],
-			[9, `${R}/fleet/cache`, true],
-			[10, `${R}/fleet/sessions`, true],
-			[11, `${R}/egress`, false],
+			[8, `${R}/fleet/root`, true],
+			...fleetNested(fleet("codex")).map((m, i) => [
+				9 + i,
+				m.source,
+				m.writable,
+			]),
+			[9 + fleetNested(fleet("codex")).length, `${R}/egress`, false],
 		]);
 		expect(r.argv.slice(-5)).toEqual([
 			"--chdir",
@@ -334,14 +358,36 @@ describe("argv snapshots", () => {
 		expect(JSON.stringify(env)).not.toContain("/users/owner");
 	});
 
-	test("the claude fleet dir sets its own variable", () => {
-		const { env } = compiled(
-			withFs({
-				fleetConfig: { cli: "claude", source: `${R}/fleet`, writable: [] },
-			}),
-		);
-		expect(env.CLAUDE_CONFIG_DIR).toBe("/fleet/claude");
-		expect(env.CODEX_HOME).toBeUndefined();
+	test("codex's databases are pointed into its private dir", () => {
+		expect(compiled(full()).env.CODEX_SQLITE_HOME).toBe("/fleet/codex/sqlite");
+	});
+
+	test("claude gets a private config dir and its separate login dir", () => {
+		const r = compiled(withFs({ fleetConfig: fleet("claude") }));
+		expect(r.env.CLAUDE_CONFIG_DIR).toBe("/fleet/claude");
+		expect(r.env.CLAUDE_SECURESTORAGE_CONFIG_DIR).toBe("/fleet-login/claude");
+		expect(r.env.CODEX_HOME).toBeUndefined();
+		// The parent is a tmpfs: Claude makes a lock beside its login dir.
+		const at = r.argv.indexOf("/fleet-login");
+		expect(r.argv[at - 1]).toBe("--tmpfs");
+		const login = r.pinnedBinds.find((p) => p.dest === "/fleet-login/claude");
+		expect(login).toMatchObject({
+			source: `${AGENTS}/claude/login`,
+			writable: true,
+		});
+		expect(login?.file).toBeUndefined();
+		// The only writable path under the agent area.
+		expect(
+			r.pinnedBinds
+				.filter((p) => p.writable && p.source.startsWith(`${AGENTS}/`))
+				.map((p) => p.dest),
+		).toEqual(["/fleet-login/claude"]);
+	});
+
+	test("an API key launch gets no login dir", () => {
+		const r = compiled(withFs({ fleetConfig: fleet("claude", false) }));
+		expect(r.env.CLAUDE_SECURESTORAGE_CONFIG_DIR).toBeUndefined();
+		expect(r.argv).not.toContain("/fleet-login");
 	});
 
 	test("no proxy env without a proxy network", () => {
@@ -371,10 +417,8 @@ describe("argv snapshots", () => {
 	});
 
 	test("no profile source is bound by path", () => {
-		const { argv } = compiled(full());
-		for (const dir of ["work", "git", "cargo", "fleet", "egress"]) {
-			expect(argv).not.toContain(`${R}/${dir}`);
-		}
+		const { argv, pinnedBinds } = compiled(full());
+		for (const pin of pinnedBinds) expect(argv).not.toContain(pin.source);
 	});
 
 	test.each([
@@ -500,9 +544,10 @@ describe("a profile that skipped the schema", () => {
 			raw({
 				filesystem: {
 					fleetConfig: {
-						cli: "codex",
-						source: `${R}/fleet`,
-						writable: ["../../../../../../.ssh"],
+						...fleet("codex"),
+						private: [
+							{ rel: "../../../../../../.ssh", source: `${R}/x`, kind: "dir" },
+						],
 					},
 				},
 			}),
@@ -757,22 +802,14 @@ describe("refusals", () => {
 		).toBe("path_not_canonical");
 	});
 
-	test("a writable fleet directory that is a symlink", () => {
+	test("a fleet source that is a symlink", () => {
 		const h = host({
-			realpath: (p) => (p === `${R}/fleet/sessions` ? "/users/owner/.ssh" : p),
+			realpath: (p) =>
+				p === `${AGENTS}/codex/template/skills` ? "/users/owner/.ssh" : p,
 		});
-		expect(
-			refusal(
-				withFs({
-					fleetConfig: {
-						cli: "codex",
-						source: `${R}/fleet`,
-						writable: ["sessions"],
-					},
-				}),
-				h,
-			).code,
-		).toBe("path_not_canonical");
+		expect(refusal(withFs({ fleetConfig: fleet("codex") }), h).code).toBe(
+			"path_not_canonical",
+		);
 	});
 
 	test("a writable alias of a read-only tree", () => {
@@ -1012,5 +1049,200 @@ describe("refusals", () => {
 		const { argv, env } = compiled(minimal());
 		expect(argv).not.toContain("/nix/store");
 		expect(env.PATH).toBe("/nonexistent");
+	});
+});
+
+describe("the shared agent area is only a template and a login", () => {
+	const claude = () => fleet("claude");
+	const codex = () => fleet("codex");
+	const refused = (mounts: ReturnType<typeof fleet>) =>
+		refusal(withFs({ fleetConfig: mounts })).code;
+	const readOnly = (
+		mounts: ReturnType<typeof fleet>,
+		rel: string,
+		source: string,
+	) => {
+		const entry = mounts.readOnly.find((m) => m.rel === rel);
+		if (!entry) throw new Error(rel);
+		entry.source = source;
+		return mounts;
+	};
+
+	test("the two layouts compile", () => {
+		for (const mounts of [claude(), codex()]) {
+			expect(
+				compileBwrap(withFs({ fleetConfig: mounts }), ["a"], host()).ok,
+			).toBe(true);
+		}
+	});
+
+	test.each([
+		["the template as claude's login dir", `${AGENTS}/claude/template`],
+		["codex's login dir for claude", `${AGENTS}/codex/login`],
+		["the whole area", AGENTS],
+		["a dir of the run's own", `${R}/login`],
+	])("refuses %s", (_name, loginDir) => {
+		expect(["path_denied", "bind_overlap", "path_outside_roots"]).toContain(
+			refused({ ...claude(), loginDir }),
+		);
+	});
+
+	test.each([
+		["the template", `${AGENTS}/codex/template`],
+		["the shared login dir", `${AGENTS}/codex/login`],
+		["claude's login dir", `${AGENTS}/claude/login`],
+		["the template update's own sign-in", `${AGENTS}/codex/refresh`],
+	])("refuses a codex config root that is %s", (_name, root) => {
+		expect(["path_denied", "bind_overlap"]).toContain(
+			refused({ ...codex(), root }),
+		);
+	});
+
+	test.each([
+		["another file of the login dir", `${AGENTS}/codex/login/other`],
+		["the other login file", `${AGENTS}/codex/login/auth.lock`],
+		["the login dir itself", `${AGENTS}/codex/login`],
+		[
+			"the template update's own login",
+			`${AGENTS}/codex/refresh/login/auth.json`,
+		],
+		["claude's login", `${AGENTS}/claude/login/.credentials.json`],
+		["a file outside the area", `${R}/auth.json`],
+	])("refuses a codex login file that is %s", (_name, source) => {
+		const mounts = codex();
+		(mounts.loginFiles?.[0] as { source: string }).source = source;
+		expect([
+			"path_denied",
+			"bind_overlap",
+			"path_outside_roots",
+			"source_missing",
+		]).toContain(refused(mounts));
+	});
+
+	test.each([
+		["claude's login dir", `${AGENTS}/claude/refresh/login`],
+		["claude's refresh area", `${AGENTS}/claude/refresh`],
+	])("refuses the template update's sign-in as %s", (_name, loginDir) => {
+		expect(["path_denied", "bind_overlap"]).toContain(
+			refused({ ...claude(), loginDir }),
+		);
+	});
+
+	const lentRoot = (root: string) => {
+		const mounts = codex();
+		delete mounts.loginFiles;
+		return { ...mounts, root, lent: true as const };
+	};
+
+	test.each([
+		["the login dir", `${AGENTS}/codex/login`],
+		["the template update's sign-in", `${AGENTS}/codex/refresh/login`],
+		["a login a run left set aside", `${AGENTS}/codex/set-aside/abc`],
+		["another CLI's checkout", `${AGENTS}/claude/checkout/abc/root`],
+		["every checkout", `${AGENTS}/codex/checkout`],
+		["a whole checkout", `${AGENTS}/codex/checkout/abc`],
+		["below a checkout's root", `${AGENTS}/codex/checkout/abc/root/deeper`],
+		["outside the area", `${R}/root`],
+	])("refuses to lend into %s", (_name, root) => {
+		expect(["path_denied", "bind_overlap", "path_outside_roots"]).toContain(
+			refused(lentRoot(root)),
+		);
+	});
+
+	test("a lent config dir is a checkout dir, and only when it is lent", () => {
+		const root = `${AGENTS}/codex/checkout/abc-123/root`;
+		const compiled = (mounts: ReturnType<typeof fleet>) =>
+			compileBwrap(withFs({ fleetConfig: mounts }), ["a"], host());
+		expect(compiled(lentRoot(root)).ok).toBe(true);
+		// The same dir without the word that it is lent is just the shared area.
+		expect(refused({ ...fleet("codex", false), root })).toBe("path_denied");
+	});
+
+	test("the managed policy is mounted read-only where the CLI reads policy", () => {
+		const r = compileBwrap(withFs({ fleetConfig: claude() }), ["a"], host());
+		if (!r.ok) throw new Error(r.reason);
+		expect(
+			r.pinnedBinds
+				.filter((p) => p.dest === "/etc/claude-code")
+				.map((p) => [p.writable, p.label]),
+		).toEqual([[false, "fleet managed policy"]]);
+	});
+
+	test.each([
+		["the template", `${AGENTS}/claude/template`],
+		["the login dir", `${AGENTS}/claude/login`],
+	])("refuses %s as the managed policy", (_name, policyDir) => {
+		expect(["path_denied", "bind_overlap"]).toContain(
+			refused({ ...claude(), policyDir }),
+		);
+	});
+
+	test("refuses a private config root inside the area", () => {
+		expect(
+			refused({ ...fleet("codex", false), root: `${AGENTS}/codex/login` }),
+		).toBe("path_denied");
+	});
+
+	test.each([
+		["another entry's name", `${AGENTS}/claude/template/commands`],
+		["the other CLI's template", `${AGENTS}/codex/template/skills`],
+		["the template itself", `${AGENTS}/claude/template`],
+		["the login dir", `${AGENTS}/claude/login`],
+	])("refuses a read-only mount of %s", (_name, source) => {
+		expect(["path_denied", "bind_overlap"]).toContain(
+			refused(readOnly(claude(), "skills", source)),
+		);
+	});
+
+	test("refuses a writable private entry inside the area", () => {
+		const mounts = claude();
+		(mounts.private[0] as { source: string }).source =
+			`${AGENTS}/claude/template/projects`;
+		expect(refused(mounts)).toBe("path_denied");
+	});
+
+	test("refuses any other bind of the area, even read-only", () => {
+		expect(
+			refusal(
+				withFs({
+					caches: [
+						{ name: "c", source: `${AGENTS}/claude/template`, access: "ro" },
+					],
+				}),
+			).code,
+		).toBe("path_denied");
+	});
+
+	test.each([
+		".claude",
+		".claude.json",
+		".codex",
+	])("refuses the owner's own ~/%s even from an allowed root", (name) => {
+		// An allowed root inside the config passes every other source rule.
+		const mine = `/users/owner/${name}`;
+		const r = refusal(
+			withFs({
+				caches: [{ name: "c", source: `${mine}/x`, access: "ro" }],
+			}),
+			host({ allowedRoots: [mine] }),
+		);
+		expect(r.code).toBe("path_denied");
+		expect(r.reason).toContain("owner's own agent config");
+	});
+
+	test("refuses a toolchain root inside the owner's agent config", () => {
+		const root = "/users/owner/.claude/local";
+		const r = refusal(
+			withFs({ toolchain: { binaries: ["claude"] } }),
+			host({
+				toolchain: {
+					binds: [{ source: "home", path: root, optional: false }],
+					resolved: [{ name: "claude", path: `${root}/claude` }],
+					unresolved: [],
+					pathDirs: [root],
+				} as never,
+			}),
+		);
+		expect(r.reason).toContain("owner's own agent config");
 	});
 });

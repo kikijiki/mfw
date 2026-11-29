@@ -38,6 +38,7 @@ import {
 	hostNamespaces,
 	realHomes,
 } from "./compile-bwrap-guard.ts";
+import { fleetMounts } from "./support/fleet-mounts.ts";
 import { liveGate } from "./support/live-gate.ts";
 
 /**
@@ -150,7 +151,10 @@ function compile(
 		toolchain: plan,
 		home,
 		mfwHome: join(root, "mfw"),
-		allowedRoots: [join(root, "mfw/runs/r1")],
+		allowedRoots: [
+			join(root, "mfw/runs/r1"),
+			...[join(root, "mfw/agents")].filter((p) => existsSync(p)),
+		],
 		realpath: (p) => {
 			try {
 				return realpathSync(p);
@@ -389,46 +393,78 @@ describe.skipIf(skip !== null)("compiled profile under bwrap", () => {
 
 	test("git dir, cache, fleet config and egress dir keep their access", () => {
 		const run = join(root, "mfw/runs/r1");
-		for (const d of ["git", "cache", "fleet/sessions", "egress"]) {
+		const home = join(root, "mfw");
+		const dirs = {
+			launch: join(run, "fleet"),
+			template: join(home, "agents/codex/template"),
+			login: join(home, "agents/codex/login"),
+		};
+		const fleet = fleetMounts("codex", dirs);
+		for (const d of ["git", "cache", "egress"]) {
 			mkdirSync(join(run, d), { recursive: true });
 		}
+		mkdirSync(dirs.login, { recursive: true });
+		mkdirSync(dirs.template, { recursive: true });
+		// The host's job: every source, and every mount point in the private root.
+		mkdirSync(fleet.root, { recursive: true });
+		for (const m of [...fleet.readOnly, ...fleet.private]) {
+			for (const path of [m.source, join(fleet.root, m.rel)]) {
+				mkdirSync(dirname(path), { recursive: true });
+				if (m.kind === "dir") mkdirSync(path, { recursive: true });
+				else writeFileSync(path, "");
+			}
+		}
+		for (const m of fleet.loginFiles ?? []) {
+			writeFileSync(m.source, "", { mode: 0o600 });
+			writeFileSync(join(fleet.root, m.rel), "");
+		}
+		writeFileSync(join(dirs.template, "config.toml"), "original\n");
+		writeFileSync(join(dirs.login, "auth.json"), "old\n", { mode: 0o600 });
 		writeFileSync(join(run, "cache/dep"), "cached\n");
-		writeFileSync(join(run, "fleet/config.toml"), "original\n");
 		writeFileSync(join(run, "egress/marker"), "egress\n");
 		const script = `
 			touch /git/new || exit 41
 			cat /cache/deps/dep >/dev/null || exit 42
 			if touch /cache/deps/new 2>/dev/null; then exit 43; fi
-			touch /fleet/codex/sessions/new || exit 44
-			if touch /fleet/codex/new 2>/dev/null; then exit 45; fi
+			echo s > /fleet/codex/sessions/new || exit 44
 			if (echo changed > /fleet/codex/config.toml) 2>/dev/null; then exit 46; fi
 			cat /run/mfw/egress/marker >/dev/null || exit 47
 			if touch /run/mfw/egress/new 2>/dev/null; then exit 48; fi
 			[ "$GIT_DIR" = /git ] || exit 49
 			[ "$CODEX_HOME" = /fleet/codex ] || exit 50
 			[ "$HTTPS_PROXY" = http://127.0.0.1:3128 ] || exit 51
+			echo tmp > /fleet/codex/auth.json.tmp || exit 52
+			if mv /fleet/codex/auth.json.tmp /fleet/codex/auth.json 2>/dev/null; then exit 53; fi
+			if (echo new > /fleet/codex/auth.json) 2>/dev/null; then exit 54; fi
+			if rm /fleet/codex/auth.json 2>/dev/null; then exit 55; fi
+			echo mine > /fleet/codex/history.jsonl || exit 56
 			exit 0`;
 		const r = launch(
 			compile(["sh", "-c", script], "rw", {
 				workspace: { gitDir: join(run, "git") },
 				filesystem: {
 					caches: [{ name: "deps", source: join(run, "cache"), access: "ro" }],
-					fleetConfig: {
-						cli: "codex",
-						source: join(run, "fleet"),
-						writable: ["sessions"],
-					},
+					fleetConfig: fleet,
 				},
 				network: { mode: "proxy", socketDir: join(run, "egress") },
 			}),
-			["/git", "/fleet/codex/sessions"],
+			[
+				"/git",
+				"/fleet/codex",
+				...[...(fleet.loginFiles ?? []), ...fleet.private].map(
+					(m) => `/fleet/codex/${m.rel}`,
+				),
+			],
 		);
 		expect(r.err).toBe("");
 		expect(r.code).toBe(0);
 		expect(existsSync(join(run, "git/new"))).toBe(true);
-		expect(existsSync(join(run, "fleet/sessions/new"))).toBe(true);
-		expect(existsSync(join(run, "fleet/new"))).toBe(false);
-		expect(readFileSync(join(run, "fleet/config.toml"), "utf8")).toBe(
+		// A mounted login (a stored API key) is read-only; all else stayed private.
+		expect(readFileSync(join(dirs.login, "auth.json"), "utf8")).toBe("old\n");
+		expect(readFileSync(join(dirs.launch, "sessions/new"), "utf8")).toBe("s\n");
+		expect(existsSync(join(dirs.login, "history.jsonl"))).toBe(false);
+		expect(existsSync(join(dirs.login, "auth.json.tmp"))).toBe(false);
+		expect(readFileSync(join(dirs.template, "config.toml"), "utf8")).toBe(
 			"original\n",
 		);
 	});

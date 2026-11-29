@@ -867,6 +867,16 @@ async function passkeysInChrome(
 		};
 		const KEY = "mfw:auth:request-key";
 		const app = `http://localhost:${port}/mfw`;
+		/**
+		 * Until the element `found` selects is one a click or typing reaches. The
+		 * server-rendered page already holds it, with nothing attached, and the
+		 * page may swap it out while a lazy part loads: React puts its props on
+		 * an element only once it is the live one.
+		 */
+		const interactive = (found: string) =>
+			until(
+				`(() => { const el = ${found}; return !!el && Object.keys(el).some((key) => key.startsWith('__reactProps')); })()`,
+			);
 		const clickButton = (text: string) =>
 			ev(
 				`(() => { const b = [...document.querySelectorAll('button')].find((x) => x.textContent.trim() === ${JSON.stringify(text)} && !x.disabled); if (b) b.click(); return !!b; })()`,
@@ -899,8 +909,8 @@ async function passkeysInChrome(
 		/** Click the login page's passkey button; the page it lands on after. */
 		const passkeySignIn = async (origin = app) => {
 			await send("Page.navigate", { url: `${origin}/login` });
-			await until(
-				`document.readyState === 'complete' && [...document.querySelectorAll('button')].some((b) => b.textContent.trim() === 'Sign in with a passkey')`,
+			await interactive(
+				`[...document.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Sign in with a passkey')`,
 			);
 			await clickButton("Sign in with a passkey");
 			await until(
@@ -938,11 +948,110 @@ async function passkeysInChrome(
 		);
 		check("passkeys: password sign-in first", signedIn === 200, signedIn);
 
+		await typedBeforeReady();
+
+		/**
+		 * What is typed on a page the server rendered, before its code has
+		 * arrived, is still there once it has: the same elements, holding the same
+		 * text, and the app knows it. The old page's code is held back for as long
+		 * as the typing takes.
+		 */
+		async function typedBeforeReady() {
+			const asked: string[] = [];
+			const errors: string[] = [];
+			const onPaused = (m: MessageEvent) => {
+				const d = JSON.parse(String(m.data));
+				if (d.method === "Fetch.requestPaused")
+					asked.push(d.params.requestId as string);
+				if (d.method === "Runtime.exceptionThrown")
+					errors.push(JSON.stringify(d.params.exceptionDetails).slice(0, 300));
+				if (
+					d.method === "Runtime.consoleAPICalled" &&
+					d.params.type === "error"
+				)
+					errors.push(JSON.stringify(d.params.args).slice(0, 300));
+			};
+			socket.addEventListener("message", onPaused);
+			await send("Network.setCacheDisabled", { cacheDisabled: true });
+			await send("Fetch.enable", {
+				patterns: [{ urlPattern: "*/assets/bodies-*.js" }],
+			});
+			try {
+				for (const [page, fields] of [
+					[
+						"settings",
+						{
+							"#passkey-name": "typed early",
+							"#passkey-password": "typed too",
+						},
+					],
+					// Another old view in the same wrapper, with nothing to type in:
+					// what the server rendered stays on the page.
+					["fleet", {}],
+				] as const) {
+					asked.length = 0;
+					await send("Page.navigate", { url: `${app}/${page}` });
+					const rendered = "document.querySelector('.dk-scaffold__page > *')";
+					await until(`!!(${rendered})`);
+					await until("document.readyState === 'complete'");
+					for (let i = 0; i < 200 && asked.length === 0; i++)
+						await Bun.sleep(25);
+					check(`before ready: ${page}'s code was held back`, asked.length > 0);
+					// Long enough for a page that discards what it was sent to do so.
+					await Bun.sleep(600);
+					for (const [selector, text] of Object.entries(fields)) {
+						await ev(`document.querySelector('${selector}')?.focus()`);
+						await send("Input.insertText", { text });
+					}
+					await ev(
+						`(() => { window.__early = [${rendered}, ...${JSON.stringify(Object.keys(fields))}.map((s) => document.querySelector(s))]; })()`,
+					);
+					const early = await ev(
+						`window.__early.map((el) => !!el && !Object.keys(el).some((k) => k.startsWith('__reactProps')))`,
+					);
+					check(
+						`before ready: ${page} was typed on before it took input`,
+						Array.isArray(early) && early.every((x) => x === true),
+						JSON.stringify(early),
+					);
+					for (const requestId of asked.splice(0))
+						await send("Fetch.continueRequest", { requestId });
+					// The loading line takes input too: wait until the page is back.
+					await until(
+						"!document.body.textContent.includes('Opening the old view')",
+					);
+					await interactive(rendered);
+					check(
+						`before ready: ${page} keeps the elements the server rendered`,
+						(await ev(
+							`window.__early.every((el) => !!el && el.isConnected) && window.__early[0] === ${rendered}`,
+						)) === true,
+					);
+					const kept = await ev(
+						`${JSON.stringify(Object.keys(fields))}.map((s) => { const el = document.querySelector(s); const props = el && el[Object.keys(el).find((k) => k.startsWith('__reactProps'))]; return [el?.value ?? null, props?.value ?? null]; })`,
+					);
+					const typed = Object.values(fields).map((text) => [text, text]);
+					check(
+						`before ready: ${page} keeps what was typed, and the app has it`,
+						JSON.stringify(kept) === JSON.stringify(typed),
+						JSON.stringify(kept),
+					);
+				}
+				check(
+					"before ready: taking the pages over raised no error",
+					errors.length === 0,
+					errors.slice(0, 3).join(" | "),
+				);
+			} finally {
+				socket.removeEventListener("message", onPaused);
+				await send("Fetch.disable");
+				await send("Network.setCacheDisabled", { cacheDisabled: false });
+			}
+		}
+
 		// Add one through Settings > Passkeys.
 		await send("Page.navigate", { url: `${app}/settings` });
-		await until(
-			`document.readyState === 'complete' && !!document.querySelector('#passkey-password')`,
-		);
+		await interactive("document.querySelector('#passkey-password')");
 		await type("#passkey-name", "virtual");
 		await type("#passkey-password", PASSWORD);
 		await clickButton("Add passkey");
@@ -2043,26 +2152,37 @@ async function scopedTokens(
 		unknownProject.status === 400,
 		unknownProject.status,
 	);
-	// The CLI only warns, so it can still produce a token bound elsewhere.
-	const otherProject = {
-		token: Bun.spawnSync(
+	// The CLI is a second process: it binds from config.json and the repository.
+	const cliToken = (name: string, project: string) => {
+		const r = Bun.spawnSync(
 			[
 				...MFW_CLI,
 				"auth",
 				"token",
 				"create",
 				"--name",
-				"other",
+				name,
 				"--scope",
 				"board:read",
 				"--project",
-				"not-this-one",
+				project,
 			],
 			{ cwd: ROOT, env },
-		)
-			.stdout.toString()
-			.trim(),
+		);
+		return { code: r.exitCode, token: r.stdout.toString().trim() };
 	};
+	const unattached = cliToken("other", "not-this-one");
+	check(
+		"tokens: the CLI refuses a project that is not attached",
+		unattached.code === 1 && unattached.token === "",
+		unattached.code,
+	);
+	const boundHere = cliToken("bound", "smoke");
+	check(
+		"tokens: the CLI binds a token to an attached project",
+		boundHere.code === 0 && boundHere.token.startsWith("mfwt_"),
+		boundHere.code,
+	);
 	check(
 		"tokens: the owner mints",
 		reader.status === 200 && reader.token.startsWith("mfwt_"),
@@ -2176,9 +2296,13 @@ async function scopedTokens(
 			).status === 400,
 		);
 	}
+	const own = await status(boundHere.token, "query", "tasks.list", project);
+	check("tokens: a project token reaches its own project", own === 200, own);
 	check(
-		"tokens: another project's token refused",
-		(await status(otherProject.token, "query", "tasks.list", project)) === 403,
+		"tokens: a project token is refused another project",
+		(await status(boundHere.token, "query", "tasks.list", {
+			project: "not-this-one",
+		})) === 403,
 	);
 	check(
 		"tokens: a foreign Origin refused",

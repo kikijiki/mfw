@@ -143,6 +143,7 @@ export function liveTask(): DeskTask {
 					finishedAt: null,
 					costUsd: 2.14,
 					live: true,
+					waits: null,
 				},
 			],
 			total: 1,

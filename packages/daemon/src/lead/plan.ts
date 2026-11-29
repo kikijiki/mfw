@@ -11,6 +11,8 @@ import {
 	statusClassOf,
 } from "../tasks/slim.ts";
 import { sanitizeLabel, sliceCodePoints } from "./quote-data.ts";
+import type { ReviewWait } from "./review-waits.ts";
+import { leadingRun, runPhase } from "./run-phase.ts";
 import {
 	type DeskNodeState,
 	type DeskPlan,
@@ -53,6 +55,8 @@ export interface PlanRun {
 	label: string;
 	model: string;
 	startedAt: number;
+	/** Set while its review waits for the Codex login. */
+	waits?: ReviewWait | null;
 }
 
 export interface PlanEnv {
@@ -82,8 +86,12 @@ export interface PlanQuery {
 
 export interface NodeStateInput {
 	status: TaskStatus;
-	/** The task's live runs. */
-	runs: readonly { activity: string | null }[];
+	/** The task's open runs. */
+	runs: readonly {
+		activity: string | null;
+		state: string;
+		waits?: unknown;
+	}[];
 	/** An inbox item (act) waits on the owner for this task. */
 	held: boolean;
 	/** The newest run of the task failed. */
@@ -93,8 +101,9 @@ export interface NodeStateInput {
 const ASKING = new Set(["needs_answer", "awaiting_approval"]);
 
 /**
- * The first match wins: needs you, a live run, blocked, in review, a failed
- * newest run, finished, drafting, waiting. `in_progress` without a live run
+ * The first match wins: needs you, a running run (`live`), any other open run
+ * (`unfinished`), blocked, in review, a failed
+ * newest run, finished, drafting, waiting. `in_progress` without an open run
  * is `idle`: the status says in progress and the host knows of no run, so
  * nothing is working on it and it must not read as live. Archived cards are
  * dropped (null).
@@ -103,7 +112,8 @@ export function deskNodeState(t: NodeStateInput): DeskNodeState | null {
 	if (t.status === "archived") return null;
 	if (t.held || t.runs.some((r) => r.activity && ASKING.has(r.activity)))
 		return "held";
-	if (t.runs.length > 0) return "live";
+	if (t.runs.some((r) => runPhase(r) === "working")) return "live";
+	if (t.runs.length > 0) return "unfinished";
 	if (t.status === "blocked") return "blocked";
 	if (t.status === "review") return "review";
 	if (t.latestRunFailed) return "failed";
@@ -225,7 +235,8 @@ export function buildPlan(
 		extra: { hiddenDeps: number; hop?: number },
 	): PlanNode => {
 		const runs = liveByTask.get(r.id) ?? [];
-		const newest = runs[runs.length - 1];
+		// Who is on it now: the newest run with an agent at work, if any.
+		const newest = runs.findLast((x) => runPhase(x) === "working");
 		const state: DeskNodeState = stateOf(r) ?? "parked";
 		const waits = openDepIds(r).length > 0;
 		let note: PlanNode["note"];
@@ -236,6 +247,22 @@ export function buildPlan(
 			case "live":
 				note = { kind: "running", at: newest?.startedAt ?? changedAt(r) };
 				break;
+			case "unfinished": {
+				// Never null here: the state says an open run is on the card.
+				const lead = leadingRun(runs);
+				const phase = lead?.phase ?? "wrapping";
+				const waits = lead?.run.waits ?? null;
+				note =
+					phase === "review_wait" && waits
+						? { kind: "review_wait", at: waits.since, holder: waits.holder }
+						: phase === "starting"
+							? { kind: "starting", at: lead?.run.startedAt ?? null }
+							: {
+									kind: phase === "merging" ? "merging" : "wrapping",
+									at: null,
+								};
+				break;
+			}
 			case "idle":
 				note = { kind: "no_run", at: changedAt(r) };
 				break;
@@ -370,6 +397,7 @@ export function buildPlan(
 			case "failed":
 				return 1;
 			case "live":
+			case "unfinished":
 				return 2;
 			case "idle":
 				return 3;

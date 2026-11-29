@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { AgentTmuxRunner } from "../src/agent-host.ts";
 import { processStartTicks } from "../src/containment/egress-run.ts";
+import { seedFleetLogin } from "./support/fleet-login.ts";
 import { PermittedAgentHost } from "./support/launch-permit.ts";
 
 /** What the generated `run.sh` does around the proxy, run in plain bash. */
@@ -37,6 +38,7 @@ beforeEach(() => {
 	mkdirSync(join(base, "project/.mfw/runs", runId), { recursive: true });
 	writeFileSync(join(base, "project/.mfw/mfw.db"), "");
 	mkdirSync(join(base, "mfw/workspaces", runId, "tree"), { recursive: true });
+	seedFleetLogin(join(base, "mfw"), "claude", "codex");
 });
 
 afterEach(() => {

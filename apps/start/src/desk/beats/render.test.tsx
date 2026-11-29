@@ -17,6 +17,7 @@ const run = (n: number) => ({
 	taskTitle: `Task ${n}`,
 	label: `Agent ${n}`,
 	model: "claude-opus",
+	state: "running",
 	activity: "working",
 	startedAt: NOW - 60_000,
 	liveCostUsd: null,

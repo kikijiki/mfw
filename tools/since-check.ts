@@ -356,6 +356,16 @@ try {
 			"Since you left",
 		"the folder tab that is lit is Since you left",
 	);
+	// The row stays unseen until it has measured what fits: a click before
+	// that lands on what is under it.
+	check(
+		await until("the tab row is measured", () =>
+			bob.eval<boolean>(
+				`!document.querySelector('.dk-screen__tabs .dk-tabrow[data-measured="false"]')`,
+			),
+		),
+		"the folder tabs are drawn",
+	);
 	check(
 		await click(bob, '.dk-screen__tabs [role="tab"]:nth-child(1)'),
 		"clicked the Plan tab with the mouse",

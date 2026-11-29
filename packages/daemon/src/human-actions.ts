@@ -27,17 +27,21 @@ import type { Logger } from "./log.ts";
 export type HumanAction =
 	| "tasks.create"
 	| "settings.acceptProjectChecks"
+	| "settings.withdrawLeadCommand"
 	| "tasks.capture"
 	| "tasks.update"
 	| "tasks.move"
 	| "tasks.approve"
 	| "tasks.retireCheck"
+	| "tasks.stopRequiring"
 	| "tasks.reject"
 	// A merge job cancelled by a person's change (merge-approval.ts).
 	| "merge.cancel"
 	| "tasks.remove"
 	| "runs.start"
 	| "runs.stop"
+	// The owner's word that an unreachable remote machine is gone.
+	| "runs.confirmRemoteGone"
 	| "runs.steer"
 	| "runs.answer"
 	// Overrides of the brain (human-override.ts): written before the effect.

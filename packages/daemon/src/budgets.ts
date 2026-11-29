@@ -17,6 +17,7 @@ import {
 	accountOfRun,
 	type BudgetMeasure,
 	type BudgetWindows,
+	type Ledger,
 	type LedgerUnit,
 } from "./resources/budget-windows.ts";
 import type { RunRegistry } from "./run-registry.ts";
@@ -409,6 +410,12 @@ export interface BudgetServiceDeps {
 	log: Logger;
 	mfwHome: string;
 	project: string;
+	/**
+	 * This project's binding (`projectRef`): what its own budget windows, holds
+	 * and charges are filed under on the host. Never the name, which a later
+	 * project may take.
+	 */
+	ref: string;
 	/** Project budgets from the boot config, used until the config file has an entry for this project. */
 	stored?: StoredBudgets;
 	holds: Pick<ProviderHoldStore, "hold" | "clear" | "activeAll">;
@@ -424,7 +431,7 @@ export interface BudgetServiceDeps {
 	/** The resources a live run's lease holds. */
 	heldResources?: (runId: string) => Promise<readonly string[]>;
 	/** Machine-scoped budgets sum these ledgers. Absent = this project's own. */
-	ledgers?: () => ProjectDbHandle[];
+	ledgers?: () => Ledger[];
 	/** Place or lift the budget's own hold on the lead; no other hold of it. */
 	pauseBrain?: (paused: boolean) => Promise<void>;
 	now?: () => number;
@@ -434,6 +441,11 @@ export interface BudgetServiceDeps {
 
 /** States in which a run's driver can still be held at a turn boundary. */
 const HOLDABLE = ["starting", "running"] as const;
+
+interface ConfiguredBudgets {
+	machine: StoredBudgets | undefined;
+	project: StoredBudgets | undefined;
+}
 
 export class BudgetService {
 	private readonly now: () => number;
@@ -462,26 +474,27 @@ export class BudgetService {
 	// configuration
 	// ------------------------------------------------------------------
 
-	async config(): Promise<{
-		machine: StoredBudgets | undefined;
-		project: StoredBudgets | undefined;
-	}> {
+	/** The limits as the file last gave them in full. */
+	private lastGood: ConfiguredBudgets | null = null;
+
+	async config(): Promise<ConfiguredBudgets> {
 		// A file that cannot be read in full throws: falling back would drop
 		// the machine's limits without a word, and the chokepoint refuses
 		// instead. An absent file is a fresh install, not an error.
 		const file = await loadConfig(this.deps.mfwHome);
 		const entry = file.projects.find((p) => p.name === this.deps.project);
-		return {
+		this.lastGood = {
 			machine: file.budgets,
 			// The file is the truth once it has the project: removing the last
 			// budget must not resurrect the boot-time copy.
 			project: entry ? entry.budgets : this.deps.stored,
 		};
+		return this.lastGood;
 	}
 
 	/** Configured budgets with the brain's lowered limits applied (`set_budget`). */
-	async resolved(): Promise<ResolvedBudget[]> {
-		const ceilings = await this.ceilings();
+	async resolved(given?: ConfiguredBudgets): Promise<ResolvedBudget[]> {
+		const ceilings = await this.ceilings(given);
 		const lowered = await this.readOverrides();
 		return ceilings.map((b) => {
 			const o = lowered[b.id];
@@ -490,8 +503,8 @@ export class BudgetService {
 	}
 
 	/** The human-configured budgets, before the brain's lowering. */
-	private async ceilings(): Promise<ResolvedBudget[]> {
-		const c = await this.config();
+	private async ceilings(given?: ConfiguredBudgets): Promise<ResolvedBudget[]> {
+		const c = given ?? (await this.config());
 		return resolveBudgets(c.machine, c.project);
 	}
 
@@ -876,17 +889,29 @@ export class BudgetService {
 	/** Serialized: two overlapping passes would race the transition state. */
 	evaluate(): Promise<void> {
 		return this.serialized(async () => {
-			await this.evaluateNow();
+			// A file broken while the server runs must not switch the limits off:
+			// what is live goes on being counted against the last good ones. A
+			// start still asks the file itself, and is refused (`admit`).
+			const given = await this.config().catch((error) => {
+				if (!this.lastGood) throw error;
+				this.deps.log.warn(
+					{ err: error },
+					"config.json cannot be read: the last good limits stay in force",
+				);
+				return this.lastGood;
+			});
+			await this.evaluateNow(null, given);
 		});
 	}
 
 	private async evaluateNow(
 		launching: string | null = null,
+		given?: ConfiguredBudgets,
 	): Promise<Measured[]> {
 		this.lastTick = this.now();
 		const now = this.now();
 		const accrued = await this.accrue(now);
-		const budgets = await this.resolved();
+		const budgets = await this.resolved(given);
 		const state = await this.readState();
 		const next: StateMap = { ...state };
 		const measures: Measured[] = [];
@@ -1238,7 +1263,7 @@ export class BudgetService {
 					await this.deps.holds.hold(b.key, {
 						until: w.end,
 						reason: "budget",
-						project: this.deps.project,
+						project: this.deps.ref,
 					});
 				} else if (before[b.id]?.phase === "exhausted") {
 					await this.clearBudgetHold(b.key);
@@ -1283,12 +1308,15 @@ export class BudgetService {
 		return held.some((resourceId) => keyMatches(key, resourceId));
 	}
 
-	/** This project's own budget hold on the account, and nothing else's. */
+	/**
+	 * This project's own budget hold on the account, and no other's: under its
+	 * binding, and under its name, as an earlier version filed it. Another desk
+	 * that had that name and is still over its limit files its own hold again,
+	 * under its binding, on its next pass.
+	 */
 	private async clearBudgetHold(key: string): Promise<void> {
-		await this.deps.holds.clear(key, {
-			source: "budget",
-			project: this.deps.project,
-		});
+		for (const project of [this.deps.ref, this.deps.project])
+			await this.deps.holds.clear(key, { source: "budget", project });
 	}
 
 	// ------------------------------------------------------------------
@@ -1443,10 +1471,13 @@ export class BudgetService {
 	// ledger
 	// ------------------------------------------------------------------
 
+	private ledgersOf(b: ResolvedBudget): Ledger[] {
+		const own = [{ handle: this.deps.handle, ref: this.deps.ref }];
+		return b.scope === "machine" ? (this.deps.ledgers?.() ?? own) : own;
+	}
+
 	private handlesOf(b: ResolvedBudget): ProjectDbHandle[] {
-		return b.scope === "machine"
-			? (this.deps.ledgers?.() ?? [this.deps.handle])
-			: [this.deps.handle];
+		return this.ledgersOf(b).map((ledger) => ledger.handle);
 	}
 
 	private ownLedger(b: ResolvedBudget): number {
@@ -1457,11 +1488,13 @@ export class BudgetService {
 		b: ResolvedBudget,
 		w: WindowBounds,
 	): Promise<BudgetMeasure> {
-		const handles = this.handlesOf(b);
+		const ledgers = this.ledgersOf(b);
 		// Each ledger's own raises, so every desk counts a shared budget alike.
-		const grants = await Promise.all(handles.map(readGrants));
+		const grants = await Promise.all(
+			ledgers.map((ledger) => readGrants(ledger.handle)),
+		);
 		const base = baseCeiling(ruleOf(b));
-		return this.deps.windows.measure(b, w, handles, this.deps.project, {
+		return this.deps.windows.measure(b, w, ledgers, this.deps.ref, {
 			now: this.now(),
 			ceilingOf: (u, ledger) =>
 				base + (u.runId ? (grants[ledger]?.[grantKey(b.id, u.runId)] ?? 0) : 0),

@@ -4,6 +4,7 @@ import { useState } from "react";
 
 import { Button } from "~/components/ui/button";
 import { Input } from "~/components/ui/input";
+import { quotedName } from "~/lib/shown-name";
 import { AppLink } from "../../components/AppLink";
 import { ConfirmDialog } from "../../components/ConfirmDialog";
 import { Mono } from "../../components/Cost";
@@ -144,8 +145,8 @@ export function ProjectSemaphoresPanel({ project }: { project: string }) {
 					fontSize: "var(--mfw-text-xs)",
 				}}
 			>
-				These definitions serialize work only inside {project}. They cannot
-				change machine capacity, host bindings, host leases, or external
+				These definitions serialize work only inside {quotedName(project)}. They
+				cannot change machine capacity, host bindings, host leases, or external
 				occupants. Manage host capacity on the{" "}
 				<AppLink to={href.resources()}>Resources</AppLink> page.
 			</p>

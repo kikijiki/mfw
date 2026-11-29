@@ -120,8 +120,10 @@ export function wipSourcePrefix(runId: string): string {
 	return `refs/heads/mfw-wip/${runId}/`;
 }
 
+export const isRunId = (runId: string): boolean => RUN_ID_RE.test(runId);
+
 export function assertRunId(runId: string): void {
-	if (!RUN_ID_RE.test(runId)) {
+	if (!isRunId(runId)) {
 		throw new HostGitError(
 			"bad_run_id",
 			`run id must match ${RUN_ID_RE}: ${JSON.stringify(runId)}`,

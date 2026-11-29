@@ -12,7 +12,6 @@ import {
 	type AgentLaunchRequest,
 	launchAgentSandbox,
 } from "../src/containment/agent-launch.ts";
-import { TEMPORARY_FLEET_WRITABLE } from "../src/containment/agent-profile.ts";
 import { createCheckSandbox } from "../src/containment/check-sandbox.ts";
 import { runEnvCommand } from "../src/containment/dev-env-cli.ts";
 import { seedDeps } from "../src/containment/dev-env-deps.ts";
@@ -32,6 +31,7 @@ import {
 	nixSkipReason,
 	toolSkipReason,
 } from "./support/dev-env-fixture.ts";
+import { seedFleetLogin } from "./support/fleet-login.ts";
 import { liveGate } from "./support/live-gate.ts";
 
 /**
@@ -131,9 +131,7 @@ describe.skipIf(skip !== null)("mfw on mfw", () => {
 				],
 			}),
 		);
-		for (const rel of TEMPORARY_FLEET_WRITABLE.claude) {
-			mkdirSync(join(lab.mfwHome, "agents/claude", rel), { recursive: true });
-		}
+		seedFleetLogin(lab.mfwHome);
 		bin = join(lab.home, ".local/bin");
 		mkdirSync(bin, { recursive: true });
 	}, 120_000);

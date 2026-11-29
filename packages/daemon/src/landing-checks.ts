@@ -48,7 +48,7 @@ export const CHECK_AUTHORS = {
 } as const;
 
 /** One piece of a command as a person is shown it. */
-export interface ShownPiece {
+interface ShownPiece {
 	/** The characters as they are; empty for one that cannot be seen. */
 	text: string;
 	/** Set for a character that is not plain ASCII: its code, as `U+0430`. */
@@ -97,6 +97,53 @@ export const revealHidden = (value: string): string =>
 	shownPieces(value)
 		.map((p) => (p.code === null ? p.text : `${p.text}[${p.code}]`))
 		.join("");
+
+/** A command with the exit code it is expected to end with: what a check runs
+ *  and what counts as its success, so what an approval to reuse it is of. */
+export interface CommandRun {
+	run: string;
+	exit: number;
+}
+
+/** One value for the pair, byte for byte. */
+export const runKey = (c: CommandRun): string =>
+	JSON.stringify([c.run, c.exit]);
+
+/** The commands kept with a held call, as stored; nothing of another shape. */
+export function heldRuns(effects: unknown): CommandRun[] {
+	const commands = (effects as { commands?: unknown } | null)?.commands;
+	return Array.isArray(commands)
+		? commands.flatMap((c) => {
+				const { run, exit } = (c ?? {}) as Partial<CommandRun>;
+				return typeof run === "string" && Number.isInteger(exit)
+					? [{ run, exit: exit as number }]
+					: [];
+			})
+		: [];
+}
+
+/** The longest command, in code points, that is shown whole to be approved. */
+export const SHOWN_WHOLE = 4000;
+/** How much of a longer one is shown. */
+const SHOWN_HEAD = 400;
+
+/** What the owner is shown of a command they are asked about: all of it, or its
+ *  start. `more` counts the characters left out: said beside the command, never
+ *  in it. One not shown whole cannot be approved for reuse. */
+export function shownCommand(command: string): {
+	value: string;
+	whole: boolean;
+	more: number;
+} {
+	const points = Array.from(command);
+	return points.length <= SHOWN_WHOLE
+		? { value: command, whole: true, more: 0 }
+		: {
+				value: points.slice(0, SHOWN_HEAD).join(""),
+				whole: false,
+				more: points.length - SHOWN_HEAD,
+			};
+}
 
 /** A stored snapshot, or null when there is none that can be run as written. */
 export function readLandingChecks(value: unknown): LandingChecks | null {

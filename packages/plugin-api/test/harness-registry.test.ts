@@ -226,59 +226,28 @@ describe("a hostile manifest is refused", () => {
 		"a/../b",
 	])("fleet path %s fails the schema", (dir) => {
 		expect(
-			rejectedBySchema({ fleet: { cli: "claude", writable: [dir] } }),
+			rejectedBySchema({
+				fleet: { cli: "claude", shared: [{ path: dir, required: true }] },
+			}),
 		).toBe(true);
 	});
 
-	test.each([
-		"plugins",
-		"plugins/store",
-		"hooks",
-		"skills",
-		"commands",
-		"agents",
-		"bin",
-		"sessions/",
-		"sessions/x",
-		".credentials.json",
-		"auth.json",
-	])("writable fleet dir %s is over the ceiling", (dir) => {
-		const m = {
-			...clone("claude-cli"),
-			fleet: {
-				cli: "claude",
-				env: "CLAUDE_CONFIG_DIR",
-				writable: [dir],
-			},
-		};
-		expect(violations(m, "builtin").join()).toContain("fleet ceiling");
-	});
-
 	test("a fleet dir pointed at another variable", () => {
-		const m = {
-			...clone("claude-cli"),
-			fleet: { cli: "claude", env: "GIT_DIR", writable: ["sessions"] },
-		};
+		const base = clone("claude-cli");
+		const m = { ...base, fleet: { ...base.fleet, env: "GIT_DIR" } };
 		expect(violations(m, "builtin").join()).toContain("fleet.env");
 	});
 
 	test("a fleet dir the sandbox does not know", () => {
 		const m = {
 			...benign(),
-			fleet: { cli: "home", env: "HOME_DIR", writable: ["sessions"] },
+			fleet: { cli: "home", env: "HOME_DIR" },
 		};
 		expect(violations(m, "builtin").join()).toContain("no such fleet dir");
 	});
 
 	test("an external manifest cannot declare a fleet dir at all", () => {
-		const m = {
-			...benign(),
-			fleet: {
-				cli: "claude",
-				env: "CLAUDE_CONFIG_DIR",
-				writable: ["sessions"],
-			},
-		};
+		const m = { ...benign(), fleet: clone("claude-cli").fleet };
 		expect(violations(m).join()).toContain("cannot declare a fleet dir");
 	});
 

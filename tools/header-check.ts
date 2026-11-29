@@ -187,10 +187,10 @@ const CUT = `(() => {
 		const r = el.getBoundingClientRect();
 		return r.left < box.left - 0.5 || r.right > box.right + 0.5;
 	};
-	const cut = [...document.querySelectorAll('.dk-screen__tabs [role="tab"]')]
+	const cut = [...document.querySelectorAll('.dk-screen__tabs [role="tab"]:not([hidden])')]
 		.filter((t) => outside(t, list) || outside(t, area))
 		.map((t) => t.textContent);
-	const more = document.querySelector('.dk-tabrow > button.dk-tabrow__more');
+	const more = document.querySelector('.dk-tabrow > button.dk-tabrow__more:not([hidden])');
 	if (more && outside(more, area)) cut.push('More');
 	return cut;
 })()`;
@@ -198,7 +198,7 @@ const row = () =>
 	b.eval<Row>(`(() => {
 		const list = document.querySelector('.dk-screen__tabs [role="tablist"]');
 		const area = document.querySelector('.dk-tabrow');
-		const more = document.querySelector('.dk-tabrow > button.dk-tabrow__more');
+		const more = document.querySelector('.dk-tabrow > button.dk-tabrow__more:not([hidden])');
 		const lean = document.querySelector('.dk-screen__lean');
 		const screen = document.querySelector('.dk-screen').getBoundingClientRect();
 		const lr = lean.getBoundingClientRect();
@@ -209,7 +209,7 @@ const row = () =>
 		const hit = document.elementFromPoint(lr.left + lr.width / 2, lr.top + lr.height / 2);
 		const root = document.scrollingElement;
 		return {
-			shown: [...list.querySelectorAll('[role="tab"]')].map((t) => t.textContent),
+			shown: [...list.querySelectorAll('[role="tab"]:not([hidden])')].map((t) => t.textContent),
 			more: !!more,
 			selected: list.querySelector('[aria-selected="true"]')?.textContent ?? "",
 			listScrolls: list.scrollWidth > list.clientWidth + 1,
@@ -245,11 +245,13 @@ async function rowChecks(label: string) {
 	const r = await row();
 	let inMore: string[] = [];
 	if (r.more) {
-		await click(".dk-tabrow > button.dk-tabrow__more");
+		await click(".dk-tabrow > button.dk-tabrow__more:not([hidden])");
 		await until(`!!document.querySelector('[role="menu"]')`);
 		inMore = await menuItems();
 		const menu = await boxOf('[role="menu"]');
-		const button = await boxOf(".dk-tabrow > button.dk-tabrow__more");
+		const button = await boxOf(
+			".dk-tabrow > button.dk-tabrow__more:not([hidden])",
+		);
 		check(
 			!!menu &&
 				!!button &&
@@ -433,7 +435,7 @@ const SAMPLER = `
 			window.__frames.push({
 				seen,
 				cut: seen ? ${CUT} : [],
-				tabs: list.querySelectorAll('[role="tab"]').length,
+				tabs: list.querySelectorAll('[role="tab"]:not([hidden])').length,
 				bodyTop: body ? Math.round(body.getBoundingClientRect().top) : null,
 			});
 		}
@@ -498,7 +500,7 @@ async function interactions() {
 	await size(1280);
 	await open(DESK);
 	// choosing from More
-	await click(".dk-tabrow > button.dk-tabrow__more");
+	await click(".dk-tabrow > button.dk-tabrow__more:not([hidden])");
 	await until(`!!document.querySelector('[role="menu"]')`);
 	await shot("more-open-1280");
 	const wanted = (await menuItems()).at(-1) ?? "";
@@ -779,7 +781,7 @@ async function crumbs(ids: string[]) {
 	await Bun.sleep(500);
 	check((await path()) === task, "Escape in the talk box does not go back");
 	await b.eval("document.activeElement?.blur()");
-	await click(".dk-tabrow > button.dk-tabrow__more");
+	await click(".dk-tabrow > button.dk-tabrow__more:not([hidden])");
 	if (await until(`!!document.querySelector('[role="menu"]')`, 2_000)) {
 		await b.key(["Escape"]);
 		await Bun.sleep(500);
@@ -838,8 +840,8 @@ async function phone() {
 			const l = list.getBoundingClientRect();
 			const lean = document.querySelector('.dk-screen__lean');
 			return {
-				tabs: list.querySelectorAll('[role="tab"]').length,
-				more: !!document.querySelector('.dk-tabrow > .dk-tabrow__more'),
+				tabs: list.querySelectorAll('[role="tab"]:not([hidden])').length,
+				more: !!document.querySelector('.dk-tabrow > .dk-tabrow__more:not([hidden])'),
 				scrolls: list.scrollWidth > list.clientWidth,
 				activeIn: a.left >= l.left - 1 && a.right <= l.right + 1,
 				fadeStart: list.dataset.fadeStart ?? "",

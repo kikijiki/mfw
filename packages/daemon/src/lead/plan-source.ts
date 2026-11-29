@@ -10,6 +10,7 @@ import {
 	type PlanQuery,
 	type PlanRun,
 } from "./plan.ts";
+import { reviewWaits } from "./review-waits.ts";
 import { type DeskPlan, deskPlanSchema } from "./types.ts";
 
 /** Runs that are still doing something (the registry's live states). */
@@ -84,9 +85,10 @@ export async function collectPlan(
 	items: readonly InboxItem[],
 	now: number,
 ): Promise<DeskPlan | null> {
-	const [live, failed] = await Promise.all([
-		src.registry.list({ states: LIVE_STATES }),
+	const [live, failed, waits] = await Promise.all([
+		src.registry.list({ states: LIVE_STATES, atWork: true }),
 		failedTasks(src.handle.db),
+		reviewWaits(src.handle.db),
 	]);
 	const held = new Map<string, string>();
 	for (const i of items) {
@@ -104,6 +106,7 @@ export async function collectPlan(
 				label: r.label,
 				model: r.model,
 				startedAt: +r.startedAt,
+				waits: r.state === "finalizing" ? (waits.get(r.id) ?? null) : null,
 			}),
 		),
 		failedTaskIds: failed,

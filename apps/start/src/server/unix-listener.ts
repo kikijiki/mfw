@@ -10,6 +10,11 @@ import {
 } from "node:fs";
 import net from "node:net";
 import { basename, join, relative, resolve, sep } from "node:path";
+import {
+	acquireKernelLock,
+	type KernelLock,
+	KernelLockError,
+} from "@mfw/daemon/kernel-lock";
 import { UNIX_PEER } from "./trusted-proxy";
 
 /**
@@ -69,7 +74,40 @@ function isAccepting(path: string): Promise<boolean> {
 	});
 }
 
-/** Only a dead socket of ours may be replaced. Anything else stops the server. */
+/**
+ * This process's hold on the socket at `path`: a lock beside it, which the
+ * kernel lets go of when the process ends, however it ends. It tells whether a
+ * server is using the socket where asking the socket cannot: a live server
+ * that is not accepting answers nobody, and Bun reports every refused connect
+ * as ENOENT, the same as for no server at all.
+ */
+async function holdSocket(path: string): Promise<KernelLock> {
+	const lockPath = `${path}.lock`;
+	let st: Stats | null = null;
+	try {
+		st = lstatSync(lockPath);
+	} catch (e) {
+		if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+	}
+	// The lock helper follows a link, so only a plain file of ours is locked.
+	if (st && (!st.isFile() || st.uid !== uid()))
+		throw new Error(
+			`${lockPath} exists and is not a file owned by this user. Fix: move it away, or choose another MFW_LISTEN_SOCKET`,
+		);
+	try {
+		// A moment, for the lock of a server that has only just ended.
+		return await acquireKernelLock(lockPath, { wait: true, timeoutMs: 2_000 });
+	} catch (e) {
+		if (e instanceof KernelLockError && e.busy)
+			throw new Error(`another server is already listening on ${path}`);
+		throw e;
+	}
+}
+
+/**
+ * Only a dead socket of ours may be replaced. Anything else stops the server.
+ * Asked with the lock held: it is what finds a server from before the lock.
+ */
 async function assertReplaceable(path: string): Promise<void> {
 	let st: Stats;
 	try {
@@ -93,7 +131,18 @@ export async function startUnixListener(
 ): Promise<void> {
 	const dir = privateDirectory(home, socketPath);
 	const path = join(dir, basename(socketPath));
-	await assertReplaceable(path);
+	// Held until the process ends; a start that fails lets go of it.
+	const hold = await holdSocket(path);
+	try {
+		await assertReplaceable(path);
+		listenAt(dir, path, handler);
+	} catch (e) {
+		await hold.release();
+		throw e;
+	}
+}
+
+function listenAt(dir: string, path: string, handler: Handler): void {
 	const temp = join(dir, `.mfw-${randomBytes(6).toString("hex")}.sock`);
 	const server = Bun.serve({
 		unix: temp,

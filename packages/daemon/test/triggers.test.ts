@@ -20,7 +20,7 @@ import {
 	TriggerActionRegistry,
 	type TriggerActionResult,
 } from "../src/triggers/actions.ts";
-import { ArmingStore } from "../src/triggers/arming.ts";
+import { ArmingStore, armingPath } from "../src/triggers/arming.ts";
 import { loadTriggerDefs } from "../src/triggers/def.ts";
 import { matchesEvent } from "../src/triggers/events.ts";
 import {
@@ -79,6 +79,7 @@ async function fixture(
 		log: silentLogger(),
 		projectRoot: root,
 		projectName: "demo",
+		projectId: "demo-id",
 		mfwHome: home,
 		actions,
 		now: opts.now,
@@ -98,7 +99,7 @@ async function fixture(
 		handle,
 		bus,
 		svc,
-		arming: ArmingStore.at(home, "demo"),
+		arming: ArmingStore.at(home, { projectId: "demo-id", root }),
 		ran,
 		notifications,
 		holds,
@@ -362,8 +363,11 @@ describe("arming", () => {
 			secrets: ["deploy_token"],
 		});
 
-		const path = join(f.home, "triggers", "demo.json");
-		const parsed = JSON.parse(await readFile(path, "utf8"));
+		const path = armingPath(f.home, { projectId: "demo-id", root: f.root });
+		const stored = JSON.parse(await readFile(path, "utf8"));
+		// The file says whose it is.
+		expect([stored.projectId, stored.root]).toEqual(["demo-id", f.root]);
+		const parsed = stored.triggers;
 		expect(parsed["deploy-on-merge"].armedBy).toBe("kiki");
 		expect(parsed["deploy-on-merge"].secrets).toEqual(["deploy_token"]);
 		expect(parsed["deploy-on-merge"].hash).toStartWith("sha256:");
@@ -602,6 +606,7 @@ describe("delivery", () => {
 			log: silentLogger(),
 			projectRoot: f.root,
 			projectName: "demo",
+			projectId: "demo-id",
 			mfwHome: f.home,
 			actions: new TriggerActionRegistry(), // nothing registered, as boot has it
 		});

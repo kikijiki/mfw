@@ -12,8 +12,42 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runAuthCommand } from "../src/auth/cli.ts";
-import { AuthService, authDbPath } from "../src/auth/service.ts";
+import {
+	AuthService,
+	authDbPath,
+	UNBOUND_PROJECT,
+} from "../src/auth/service.ts";
 import { MCP_TOKEN_FILE, parseTtl } from "../src/auth/tokens.ts";
+import { projectRef } from "../src/project-binding.ts";
+import { stableProjectIdentity } from "../src/resources/identity.ts";
+
+/**
+ * Config entries under `home`: those in `names` as the server leaves a project
+ * it attached (with an identity), those in `never` without one. Returns the
+ * reference of each attached one.
+ */
+async function attached(
+	home: string,
+	names: string[],
+	never: string[] = [],
+): Promise<Record<string, string>> {
+	const refs: Record<string, string> = {};
+	for (const name of names) {
+		const root = join(home, name);
+		const { id } = await stableProjectIdentity(join(root, ".mfw"));
+		refs[name] = projectRef({ projectId: id, root });
+	}
+	writeFileSync(
+		join(home, "config.json"),
+		JSON.stringify({
+			projects: [...names, ...never].map((name) => ({
+				name,
+				root: join(home, name),
+			})),
+		}),
+	);
+	return refs;
+}
 
 let home: string;
 let out: string[];
@@ -50,13 +84,15 @@ describe("mfw auth token", () => {
 		expect(err.join("\n")).not.toContain(out[0] as string);
 	});
 
-	test("the token it prints authenticates with its scopes", async () => {
+	test("the token it prints authenticates with its scopes, bound to the project", async () => {
+		const ref = await attached(home, ["alpha"]);
 		await run(...create, "--scope", "status:read", "--project", "alpha");
 		const auth = await AuthService.open(authDbPath(home));
 		const p = await auth.authenticateToken(out[0]);
 		auth.close();
 		expect(p?.scopes).toEqual(["status:read", "board:read"]);
-		expect(p?.project).toBe("alpha");
+		expect(p?.projectRef).toBe(ref.alpha as string);
+		expect(p?.project).toBe(UNBOUND_PROJECT);
 	});
 
 	test("--write-file saves it 0600 and never prints it", async () => {
@@ -143,30 +179,37 @@ describe("mfw auth token", () => {
 });
 
 describe("a token for a project this install does not have", () => {
-	const write = (names: string[]) =>
-		writeFileSync(
-			join(home, "config.json"),
-			JSON.stringify({
-				projects: names.map((name) => ({ name, root: join(home, name) })),
-			}),
-		);
-
-	test("create warns, and list marks it", async () => {
-		write(["alpha"]);
-		expect(await run(...create, "--project", "later")).toBe(0);
-		expect(err.join("\n")).toContain("no project named 'later'");
-		out = [];
-		await run("token", "list");
-		expect(out.join("\n")).toContain("later (not attached)");
+	test("is refused: a name alone is not a project", async () => {
+		await attached(home, ["alpha"]);
+		// Configured, but the server never attached it: it has no identity yet.
+		await attached(home, ["alpha"], ["fresh"]);
+		for (const name of ["later", "fresh"]) {
+			expect(await run(...create, "--project", name)).toBe(1);
+			expect(err.join("\n")).toContain(`no project named '${name}'`);
+		}
+		expect(out).toEqual([]);
 	});
 
-	test("an attached project gets neither", async () => {
-		write(["alpha"]);
+	test("list marks a token once its project is gone, and follows a rename", async () => {
+		await attached(home, ["alpha"]);
 		await run(...create, "--project", "alpha");
-		expect(err.join("\n")).not.toContain("no project named");
-		out = [];
-		await run("token", "list");
-		expect(out.join("\n")).not.toContain("not attached");
+		const list = async () => {
+			out = [];
+			await run("token", "list");
+			return out.join("\n");
+		};
+		expect(await list()).not.toContain("reaches nothing");
+		const config = (name: string, folder: string) =>
+			writeFileSync(
+				join(home, "config.json"),
+				JSON.stringify({ projects: [{ name, root: join(home, folder) }] }),
+			);
+		config("renamed", "alpha");
+		expect(await list()).toContain("renamed");
+		expect(await list()).not.toContain("reaches nothing");
+		// Another repository under the old name is not that project.
+		config("alpha", "other");
+		expect(await list()).toContain("alpha (reaches nothing");
 	});
 });
 

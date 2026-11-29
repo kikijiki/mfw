@@ -29,6 +29,7 @@ import {
 	quote,
 } from "../src/lead/cards.ts";
 import { compareNotes } from "../src/lead/note-order.ts";
+import type { HoldFacts } from "../src/lead/red-hold.ts";
 import { HOST_MERGE_TOOL } from "../src/merge-gate.ts";
 import { makeTasks } from "./fixtures/board.ts";
 
@@ -88,10 +89,21 @@ const SAMPLES: Record<InboxKind, { item: InboxItem; facts?: CardFacts }> = {
 			kind: "main_red",
 			severity: "critical",
 			title: "main is red",
-			detail: "merges are paused; broken by H-44",
+			detail: "broken by H-44",
 			taskId: "H-44",
 		}),
-		facts: { kind: "main_red", escalated: false },
+		facts: {
+			kind: "main_red",
+			hold: {
+				red: {
+					escalated: false,
+					selfRepair: true,
+					admits: "task",
+					checks: "bun test",
+				},
+				newProject: null,
+			},
+		},
 	},
 	clarify: {
 		item: item({
@@ -137,6 +149,26 @@ const SAMPLES: Record<InboxKind, { item: InboxItem; facts?: CardFacts }> = {
 			mergeJobId: 7,
 			runId: RUN,
 		}),
+	},
+	host_grant: {
+		item: item({
+			kind: "host_grant",
+			id: "host_grant:secret_grants:deploy-key",
+			title: "some secret grants give nothing right now",
+			detail:
+				"Some secret grants name this project's identity but not its repository. Grants: “deploy-key”.",
+		}),
+		facts: {
+			kind: "host_grant",
+			note: {
+				what: "secret_grants",
+				subjects: ["deploy-key"],
+				target: null,
+				sentence:
+					"Some secret grants name this project's identity but not its repository.",
+				data: [{ label: "Grants", text: "deploy-key", by: "record" }],
+			},
+		},
 	},
 	trigger_disarmed: {
 		item: item({
@@ -187,7 +219,21 @@ const SAMPLES: Record<InboxKind, { item: InboxItem; facts?: CardFacts }> = {
 			title: "a new check does not pass on `main`",
 			detail: "test ! -e legacy.txt",
 		}),
-		facts: { kind: "new_check_failing", fixFiled: true },
+		facts: {
+			kind: "new_check_failing",
+			repair: "open",
+			project: true,
+			own: false,
+			hold: { red: null, newProject: "test ! -e legacy.txt" },
+		},
+	},
+	repair_task_idle: {
+		item: item({
+			kind: "repair_task_idle",
+			title: "a task mfw filed may have nothing left to do",
+			detail: "Make the integration branch pass a new check",
+			taskId: "T-1",
+		}),
 	},
 	default_check: {
 		item: item({
@@ -377,6 +423,21 @@ const SAMPLES: Record<InboxKind, { item: InboxItem; facts?: CardFacts }> = {
 			detail: "Merged into main (commit abc) without asking: package.json",
 		}),
 	},
+	login_wait: {
+		item: item({
+			kind: "login_wait",
+			severity: "info",
+			title: "a review is waiting for the codex login",
+			taskId: "H-44",
+		}),
+		facts: {
+			kind: "login_wait",
+			waiter: "review",
+			holder: "task",
+			since: 1_700_000_000_000,
+			taskTitle: "Retry queue",
+		},
+	},
 };
 
 /** The text the host templates, not the quotes: what must be free of ids, slugs and strong words. */
@@ -412,7 +473,7 @@ describe("describeCard: every inbox kind", () => {
 
 	test("the samples cover every kind there is", () => {
 		expect(Object.keys(SAMPLES).sort()).toEqual([...kinds].sort());
-		expect(kinds.length).toBe(31);
+		expect(kinds.length).toBe(34);
 	});
 
 	for (const kind of Object.keys(SAMPLES) as InboxKind[]) {
@@ -544,6 +605,66 @@ describe("describeCard: every inbox kind", () => {
 			{ label: "Counted against the budget now", value: "$40 of $40" },
 			{ label: "The count starts again", value: "2026-11-30 12:00 UTC" },
 		]);
+	});
+});
+
+describe("the notes that say what holds merges stay short enough to read", () => {
+	const BOTH = [false, true];
+	const reds: HoldFacts["red"][] = [
+		null,
+		...BOTH.flatMap((escalated) =>
+			BOTH.flatMap((selfRepair) =>
+				(["run", "task", null] as const).map((admits) => ({
+					escalated,
+					selfRepair,
+					admits,
+					checks: "test -f y",
+				})),
+			),
+		),
+	];
+	/** Every state a hold can be in. */
+	const holds: HoldFacts[] = [null, "test -f x"].flatMap((newProject) =>
+		reds.map((red) => ({ red, newProject })),
+	);
+	const REPAIRS = [
+		"open",
+		"waiting",
+		"other",
+		"other_waiting",
+		"spent",
+		"none",
+	] as const;
+
+	test("no line of mfw's own on either is longer than any note's may be, in any state", () => {
+		let longest = 0;
+		for (const hold of holds)
+			for (const facts of [
+				{ kind: "main_red", hold } as const,
+				...REPAIRS.flatMap((repair) =>
+					[
+						[true, false],
+						[false, true],
+						[true, true],
+					].map(
+						([project, own]) =>
+							({
+								kind: "new_check_failing",
+								repair,
+								project: project as boolean,
+								own: own as boolean,
+								hold,
+							}) as const,
+					),
+				),
+			]) {
+				const card = describeCard(SAMPLES[facts.kind].item, facts);
+				for (const line of [card.why, ...card.facts.map((f) => f.value)])
+					longest = Math.max(longest, Array.from(line).length);
+			}
+		expect(holds.length).toBe(26);
+		// The limit the hostile fuzz holds every note to.
+		expect(longest).toBeLessThanOrEqual(900);
 	});
 });
 
@@ -1062,6 +1183,8 @@ describe("what each option says is what its action does", () => {
 		abandon_merge: "review.mergeJob.abandon",
 		reset_breaker: "brain.resetActBreaker",
 		reset_circuit: "brain.resetCircuit",
+		stop_remote: "runs.endRemoteUnconfirmed",
+		confirm_gone: "runs.confirmRemoteGone",
 		open: "(navigation only)",
 		dismiss: "inbox.dismiss",
 		later: "inbox.dismiss",
@@ -1093,6 +1216,8 @@ describe("what each option says is what its action does", () => {
 				"review.mergeJob.abandon": "abandon",
 				"brain.resetActBreaker": "resetBreaker",
 				"brain.resetCircuit": "resetCircuit",
+				"runs.endRemoteUnconfirmed": "endUnreachable",
+				"runs.confirmRemoteGone": "confirmGone",
 				"inbox.dismiss": "dismiss",
 				"budgets.resolvePause": "resolvePause",
 			}[mutation];

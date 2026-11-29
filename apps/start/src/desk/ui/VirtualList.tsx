@@ -61,6 +61,8 @@ export function VirtualList<T>({
 	const [measureVersion, setMeasureVersion] = useState(0);
 	const [scrollTop, setScrollTop] = useState(0);
 	const [viewport, setViewport] = useState(600);
+	// Only ever read by rendering: a new value is a new draw.
+	const [, setWidth] = useState(0);
 	// Every decision about where the view goes (`follow.ts`, tested without a browser). Told of a scroll synchronously, not a frame later.
 	const [follow] = useState(() => new FollowPin());
 
@@ -99,7 +101,15 @@ export function VirtualList<T>({
 		};
 		el.addEventListener("scroll", onScroll, { passive: true });
 
-		const ro = new ResizeObserver(() => setViewport(el.clientHeight));
+		let wide = el.clientWidth;
+		const ro = new ResizeObserver(() => {
+			setViewport(el.clientHeight);
+			// Another width rewraps the rows: draw again, which measures them again, and the pin keeps the reader's row.
+			if (el.clientWidth !== wide) {
+				wide = el.clientWidth;
+				setWidth(wide);
+			}
+		});
 		ro.observe(el);
 		setViewport(el.clientHeight);
 

@@ -23,6 +23,30 @@ function item(over: Partial<InboxItem> & { kind?: InboxKind } = {}): InboxItem {
 
 const ids = (list: InboxItem[]) => list.map((i) => i.id);
 
+describe("a long wait's note is on the desk, and asks for nothing", () => {
+	const wait = () =>
+		item({
+			id: "w",
+			kind: "login_wait",
+			severity: "info",
+			attention: "know",
+		});
+
+	test("with nothing to answer it is the one note, shown without a click", () => {
+		const failed = item({ id: "f", kind: "failed_run", attention: "know" });
+		const p = pickNote([failed, wait()]);
+		expect(p.note?.id).toBe("w");
+		expect(ids(p.reading)).toEqual(["f"]);
+		expect(p.folded).toEqual([]);
+	});
+
+	test("anything that needs the owner comes first, and the wait stays to be read", () => {
+		const p = pickNote([wait(), item({ id: "a" })]);
+		expect(p.note?.id).toBe("a");
+		expect(ids(p.reading)).toEqual(["w"]);
+	});
+});
+
 describe("pickNote", () => {
 	test("nothing to answer: no note, nothing folded", () => {
 		const p = pickNote([]);

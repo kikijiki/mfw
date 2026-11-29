@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-
+import { quotedName } from "~/lib/shown-name";
 import { Page, Panel } from "../../components/Page";
 import { cn } from "../../lib/utils";
 import { SeedRunActions } from "../board/SeedRuns";
@@ -7,6 +7,8 @@ import { WipeBoard } from "../board/WipeBoard";
 import { DetachProject } from "../projects/DetachProject";
 import { ProjectAppearanceCard } from "../projects/ProjectAppearance";
 import { BudgetsPanel } from "./BudgetsPanel";
+import { HeldChecksCard } from "./HeldChecksCard";
+import { LeadCommandsCard } from "./LeadCommandsCard";
 import { ProjectChecksCard } from "./ProjectChecksCard";
 import { ProjectConfig } from "./ProjectConfig";
 import { ProjectSemaphoresPanel } from "./ResourcesPanel";
@@ -119,6 +121,8 @@ export function ProjectSettingsPage({ project }: { project: string }) {
 						<ProjectChecksCard key={`checks:${project}`} project={project} />
 						<ProjectAppearanceCard project={project} />
 						<ProjectConfig key={project} project={project} />
+						<HeldChecksCard key={`held:${project}`} project={project} />
+						<LeadCommandsCard key={`lead:${project}`} project={project} />
 						<Panel id="seed" key={`seed:${project}`} title="Seed the board">
 							<div className="flex flex-wrap items-center gap-3">
 								<p
@@ -127,10 +131,11 @@ export function ProjectSettingsPage({ project }: { project: string }) {
 										fontSize: "var(--mfw-text-xs)",
 									}}
 								>
-									Get tasks onto {project}'s board without typing them: import
-									surveys this repository, plan decomposes one goal into a
-									dependency-ordered set. Both can attach a spec to a task and
-									start an agent run you can follow. Neither changes code.
+									Get tasks onto {quotedName(project)}’s board without typing
+									them: import surveys this repository, plan decomposes one goal
+									into a dependency-ordered set. Both can attach a spec to a
+									task and start an agent run you can follow. Neither changes
+									code.
 								</p>
 								<span className="flex-1" />
 								<SeedRunActions project={project} />

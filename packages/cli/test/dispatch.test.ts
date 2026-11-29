@@ -62,6 +62,7 @@ function deps(over: Partial<Deps> = {}) {
 			doctor.push([command, ...args]);
 			return 7;
 		},
+		runAgents: async () => 3,
 		runAuth: async (args) => {
 			auth.push(args);
 			return 0;
@@ -70,6 +71,8 @@ function deps(over: Partial<Deps> = {}) {
 			envs.push(args);
 			return 5;
 		},
+		runGrants: async () => 0,
+		runAdopt: async () => 0,
 		...over,
 	};
 	return { d, out, err, ran, mcp, auth, envs, doctor };
@@ -293,7 +296,13 @@ describe("mfw mcp as a real process", () => {
 		const child = Bun.spawn(
 			[process.execPath, "run", join(import.meta.dir, "../src/main.ts"), "mcp"],
 			{
-				env: { PATH: process.env.PATH ?? "", HOME: home, MFW_HOME: home },
+				env: {
+					PATH: process.env.PATH ?? "",
+					HOME: home,
+					MFW_HOME: home,
+					// Never the default address: a developer's own server may be on it.
+					MFW_URL: "http://127.0.0.1:1/mfw/api/trpc",
+				},
 				stdin: "pipe",
 				stdout: "pipe",
 				stderr: "ignore",

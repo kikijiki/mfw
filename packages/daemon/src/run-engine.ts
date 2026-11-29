@@ -12,6 +12,7 @@ import {
 	readBrainTurnLaunch,
 	writeBrainTurnLaunch,
 } from "./brain-runtime/turn-run.ts";
+import { codexLaneBlocked } from "./containment/codex-checkout.ts";
 import { sandboxRoleOfKind } from "./containment/role-profiles.ts";
 import {
 	type DispatchPreflightDeps,
@@ -38,6 +39,7 @@ import {
 	type LocalExecutionHost,
 } from "./local-execution-target.ts";
 import type { Logger } from "./log.ts";
+import { recordedElsewhere } from "./ownership.ts";
 import {
 	type ProviderHold,
 	parseRoutingRecord,
@@ -50,7 +52,12 @@ import {
 	routingRecord,
 } from "./routing.ts";
 import { RunEventTail } from "./run-event-tail.ts";
-import type { RunRegistry, RunRow } from "./run-registry.ts";
+import {
+	endedUnconfirmed,
+	type RunRegistry,
+	type RunRow,
+} from "./run-registry.ts";
+import { createRunWorkspace } from "./run-workspace/factory.ts";
 import type { BwrapIsolation } from "./sandbox.ts";
 import {
 	admitStart,
@@ -96,6 +103,8 @@ export interface RunEngineDeps {
 	executionTargets?: ExecutionTargetSelector;
 	/** Stable project identity from the process-global project registry. */
 	projectId?: string;
+	/** Runs this project recorded under its bare id before bindings: their remote machines are its own. */
+	legacyProject?: { id: string; runIds: ReadonlySet<string> };
 	/** Pure task-to-target policy hook; it must not acquire leases or call providers. */
 	resolveTaskExecutionTarget?: (
 		task: TaskWithRefs,
@@ -131,6 +140,33 @@ export interface RunEngineDeps {
 	 * no engine that starts a run without asking it.
 	 */
 	spending: SpendingGate;
+	/**
+	 * Why a run on this route must wait for the Codex login, in host words, or
+	 * null. `agent`: a run outside the task queue, which then gets the login
+	 * before the next task does.
+	 */
+	/**
+	 * Take the codex login for a run that is about to start. Null when it is the
+	 * run's, or none is needed; otherwise who has it, in host words.
+	 */
+	loginClaim?: (
+		route: Pick<RoutingDecision, "provider" | "endpoint">,
+		targetKind: string,
+		runKind: string,
+		grantIds: readonly string[],
+		runId: string,
+	) => Promise<string | null>;
+	/** Why the codex login serves one at a time, as far as the host knows. */
+	loginWhy?: () => string;
+	/** Give back the claim of a run that will not launch. */
+	loginRelease?: (runId: string) => void;
+	loginWait?: (
+		route: RoutingDecision,
+		targetKind: string,
+		who: "task" | "agent",
+		/** The grants the run would get: with its own key it takes no login. */
+		grantIds: readonly string[],
+	) => Promise<string | null>;
 	/** Whether the owner's own pause is on a task (`BrainActionExecutor.holds`). Required, like `spending`. */
 	ownerPaused: (taskId: string) => Promise<boolean>;
 	/**
@@ -193,6 +229,19 @@ export function noBackgroundAgents(run: {
 	if (run.kind === "task" || run.kind === "repair") return true;
 	return run.kind === "plan" && !!run.taskId;
 }
+
+/**
+ * `holder` is a whole clause: "a review has it". This start is refused, and
+ * whoever made it by hand has to make it again, so it never reads as a wait.
+ */
+const loginBusy = (holder: string, why: string) =>
+	new DispatchPreflightError(
+		"codex_login_busy",
+		[holder],
+		codexLaneBlocked(holder)
+			? `the codex login cannot be given out: ${holder}`
+			: `the codex login is taken: ${holder}, and ${why}`,
+	);
 
 /** A continuation keeps the parent's harness, model and effort. */
 function parentPick(parent: RunRow): GroupRunSpec["pick"] | undefined {
@@ -553,7 +602,14 @@ export class RunEngine {
 			base = await this.deps.buildPrompt.continuation(spec.taskId, parent.id);
 			// The parent's question report is journaled on it; left in place the
 			// child's own finalize would ingest it and ask the same question again.
-			await rm(join(parent.workspacePath, "MFW_REPORT.json"), { force: true });
+			// The path is the database's word: only a clone proven this project's
+			// has anything deleted in it.
+			const clones = createRunWorkspace(this.deps.projectRoot);
+			if (await clones.ownership(parent.workspacePath)) {
+				await rm(join(parent.workspacePath, "MFW_REPORT.json"), {
+					force: true,
+				});
+			}
 		} else {
 			base = await this.deps.buildPrompt.task(spec.taskId);
 		}
@@ -578,16 +634,25 @@ export class RunEngine {
 		const claimed = task.claimedByGroupId;
 		if (claimed !== spec.groupId) {
 			if (route.held) throw new ProviderHeldError(spec.taskId, route.held);
-			await this.preflightTask(spec.runId, target);
-			const ok = await this.deps.tasks.tryClaim(
-				spec.taskId,
-				spec.groupId,
-				this.deps.defaults.leaseMs,
-				"scheduler",
-				"ready",
-				spec.groupId === spec.runId ? undefined : { leadRunId: spec.runId },
+			await this.claimingLogin(
+				route,
+				target.kind,
+				"task",
+				this.taskGrantIds(task),
+				spec.runId,
+				async () => {
+					await this.preflightTask(spec.runId, target);
+					const ok = await this.deps.tasks.tryClaim(
+						spec.taskId,
+						spec.groupId,
+						this.deps.defaults.leaseMs,
+						"scheduler",
+						"ready",
+						spec.groupId === spec.runId ? undefined : { leadRunId: spec.runId },
+					);
+					if (!ok) throw new TaskNotClaimableError(spec.taskId);
+				},
 			);
-			if (!ok) throw new TaskNotClaimableError(spec.taskId);
 		}
 		await this.deps.registry.ensureGroup({
 			id: spec.groupId,
@@ -681,14 +746,23 @@ export class RunEngine {
 			true,
 		);
 		if (current?.claimedByGroupId !== runId) {
-			await this.preflightTask(runId, target);
-			const claimed = await this.deps.tasks.tryClaim(
-				taskId,
+			await this.claimingLogin(
+				route,
+				target.kind,
+				"task",
+				this.taskGrantIds(current),
 				runId,
-				this.deps.defaults.leaseMs,
-				opts.actor ?? "scheduler",
+				async () => {
+					await this.preflightTask(runId, target);
+					const claimed = await this.deps.tasks.tryClaim(
+						taskId,
+						runId,
+						this.deps.defaults.leaseMs,
+						opts.actor ?? "scheduler",
+					);
+					if (!claimed) throw new TaskNotClaimableError(taskId);
+				},
 			);
-			if (!claimed) throw new TaskNotClaimableError(taskId);
 		}
 		this.deps.log.debug(
 			{
@@ -804,6 +878,7 @@ export class RunEngine {
 				placement: placementOf(target),
 			});
 			if (route.held) throw new ProviderHeldError(taskId, route.held);
+			await this.assertLoginFree(route, target.kind, this.taskGrantIds(task));
 			await this.passSpending(
 				`task ${taskId}`,
 				this.taskSubject(runId, "task", route, taskId, task, target),
@@ -829,6 +904,7 @@ export class RunEngine {
 		reason: string,
 		actor: StatusActor = "scheduler",
 	): Promise<void> {
+		this.deps.loginRelease?.(runId);
 		const run = await this.deps.registry.get(runId);
 		if (run) {
 			if (run.state === "starting") {
@@ -1181,10 +1257,18 @@ export class RunEngine {
 	async stop(runId: string): Promise<void> {
 		const run = await this.deps.registry.get(runId);
 		if (!run) throw new Error(`unknown run ${runId}`);
+		// The owner can always stop tracking a run mfw cannot reach, whatever
+		// else waits on it: nothing is contacted, and nothing is said to have
+		// been killed. Only where there is tracking to stop: a run that is
+		// merging, or over, is judged as any other below.
+		const unreachable = await this.outOfReach(run);
+		if (unreachable && LIVE_UNCONFIRMABLE.includes(run.state))
+			return this.endUnconfirmed(run);
 		// A run with a merge job waiting has finished its work, whatever its state
 		// says (`completed` after a review, `merging` when accepted by itself):
 		// only taking the approval back changes anything.
 		await this.deps.assertStoppable?.(runId);
+		if (unreachable) return this.endUnconfirmed(run);
 		const target = this.requireTarget(run.executionTarget);
 		const ref = await this.targetRefWithSecrets(run);
 		if (run.capabilities.verified && run.capabilities.interrupt) {
@@ -1197,6 +1281,73 @@ export class RunEngine {
 			}
 		}
 		await target.control(ref, { type: "kill", reason: "manual" });
+	}
+
+	/**
+	 * Stop, for the desk's note on a run out of reach: it only ever stops
+	 * tracking, and refuses a run mfw can reach, which a note must not kill.
+	 */
+	async endRemoteUnconfirmed(runId: string): Promise<void> {
+		const run = await this.deps.registry.get(runId);
+		if (!run) throw new Error(`unknown run ${runId}`);
+		if (!(await this.outOfReach(run))) throw new RunNotUnconfirmedError(runId);
+		await this.stop(runId);
+	}
+
+	/**
+	 * End a run whose remote machine mfw cannot reach, as unconfirmed: the
+	 * machine may still be working. The run is not finalized, so its claim, its
+	 * admission lease and what it holds stay counted until the owner says the
+	 * machine is gone ({@link confirmRemoteGone}).
+	 */
+	private async endUnconfirmed(run: RunRow): Promise<void> {
+		if (!LIVE_UNCONFIRMABLE.includes(run.state)) return;
+		if (run.targetAbsenceConfirmedAt) return;
+		await this.deps.registry.recordTargetLifecycle({
+			runId: run.id,
+			operationId: `${run.id}/stop/unconfirmed`,
+			phase: "control",
+			status: "failed",
+			lifecycleState: "unconfirmed",
+			targetKind: run.executionTarget,
+			targetLeaseRef: run.targetLeaseRef,
+			detail: { code: "stop_unconfirmed" },
+		});
+		if (run.state === "starting" || run.state === "running") {
+			await this.deps.registry.transition(run.id, "ended", {
+				from: run.state,
+				note: UNCONFIRMED_NOTE,
+			});
+		}
+		this.eventTail.forget(run.id);
+	}
+
+	/**
+	 * The owner's word that the machine of an unconfirmed run is gone. Only then
+	 * is the run finalized and what it holds released. The host observed no exit,
+	 * so none is recorded as observed.
+	 */
+	async confirmRemoteGone(runId: string): Promise<void> {
+		const run = await this.deps.registry.get(runId);
+		if (!run) throw new Error(`unknown run ${runId}`);
+		if (!endedUnconfirmed(run)) {
+			throw new RunNotUnconfirmedError(runId);
+		}
+		await this.deps.registry.recordTargetLifecycle({
+			runId,
+			operationId: `${runId}/dispose/owner-confirmed`,
+			phase: "dispose",
+			status: "completed",
+			lifecycleState: "absent",
+			targetKind: run.executionTarget,
+			targetLeaseRef: run.targetLeaseRef,
+			detail: { code: "owner_confirmed_absent" },
+		});
+		// Not host-observed: of the two provenances, the one that backs nothing.
+		await this.deps.registry.recordExit(runId, {
+			outcome: "interrupted",
+			evidence: { provenance: "sandbox-reported", source: "reconcile" },
+		});
 	}
 
 	/**
@@ -1343,6 +1494,15 @@ export class RunEngine {
 		});
 		const errors: unknown[] = [];
 		for (const run of runs.filter((item) => item.kind !== "brain")) {
+			// Nothing to drain for a machine mfw cannot reach: it stays on record.
+			if (endedUnconfirmed(run) || (await this.outOfReach(run))) {
+				try {
+					await this.endUnconfirmed(run);
+				} catch (error) {
+					errors.push(error);
+				}
+				continue;
+			}
 			if (run.state === "starting" || run.state === "running") {
 				try {
 					await this.killRun(run.id, reason);
@@ -1416,6 +1576,83 @@ export class RunEngine {
 
 	// ---------- internals ----------
 
+	/** What a task run is granted: the project's grants and the task's own. */
+	private taskGrantIds(
+		task: { workloadSecretGrants?: readonly string[] | null } | null,
+	): string[] {
+		return [
+			...new Set([
+				...(this.deps.workloadSecretGrantIds ?? []),
+				...(task?.workloadSecretGrants ?? []),
+			]),
+		];
+	}
+
+	/** Asked before an admission takes any lease, so a wait leaves no trace. */
+	private async assertLoginFree(
+		route: RoutingDecision,
+		targetKind: string,
+		grantIds: readonly string[],
+	): Promise<void> {
+		const holder = await this.deps.loginWait?.(
+			route,
+			targetKind,
+			"task",
+			grantIds,
+		);
+		if (holder) {
+			throw loginBusy(
+				holder,
+				this.deps.loginWhy?.() ?? "one Codex uses it at a time",
+			);
+		}
+	}
+
+	/** Take the login for `runId` now, or refuse with who has it. */
+	private async claimLogin(
+		route: Pick<RoutingDecision, "provider" | "endpoint">,
+		targetKind: string,
+		runKind: string,
+		grantIds: readonly string[],
+		runId: string,
+	): Promise<void> {
+		const holder = await this.deps.loginClaim?.(
+			route,
+			targetKind,
+			runKind,
+			grantIds,
+			runId,
+		);
+		if (holder) {
+			throw loginBusy(
+				holder,
+				this.deps.loginWhy?.() ?? "one Codex uses it at a time",
+			);
+		}
+	}
+
+	/**
+	 * Run the next step of a start with the login claimed for it, so that what
+	 * was allowed to start cannot lose it on the way. A step that fails gives it
+	 * back.
+	 */
+	private async claimingLogin<T>(
+		route: Pick<RoutingDecision, "provider" | "endpoint">,
+		targetKind: string,
+		runKind: string,
+		grantIds: readonly string[],
+		runId: string,
+		step: () => Promise<T>,
+	): Promise<T> {
+		await this.claimLogin(route, targetKind, runKind, grantIds, runId);
+		try {
+			return await step();
+		} catch (error) {
+			this.deps.loginRelease?.(runId);
+			throw error;
+		}
+	}
+
 	private async launch(
 		spec: RunLaunchSpec,
 		targetResolution = resolveExecutionTarget({ kind: "local" }),
@@ -1453,12 +1690,17 @@ export class RunEngine {
 				who,
 			);
 		} catch (error) {
-			await this.deps.registry.recordExit(run.id, {
-				outcome: "start_failed",
-				evidence: { provenance: "host-observed", source: "finalize" },
-			});
+			await this.endUnstarted(run.id);
 			throw error;
 		}
+	}
+
+	private async endUnstarted(runId: string): Promise<void> {
+		this.deps.loginRelease?.(runId);
+		await this.deps.registry.recordExit(runId, {
+			outcome: "start_failed",
+			evidence: { provenance: "host-observed", source: "finalize" },
+		});
 	}
 
 	/** Every local kind has a sandbox role; a kind without one cannot start. */
@@ -1471,11 +1713,26 @@ export class RunEngine {
 		);
 	}
 
+	/** Before anything is written: a run that must wait leaves no row. */
 	private async prepareRun(
 		spec: RunLaunchSpec,
 		targetResolution: ResolvedExecutionTarget,
 	): Promise<PreparedTaskRun> {
 		this.assertKindMayRun(spec.kind);
+		return this.claimingLogin(
+			spec.route,
+			targetResolution.kind,
+			spec.kind,
+			spec.workloadSecretGrantIds ?? this.deps.workloadSecretGrantIds ?? [],
+			spec.runId,
+			() => this.prepareClaimedRun(spec, targetResolution),
+		);
+	}
+
+	private async prepareClaimedRun(
+		spec: RunLaunchSpec,
+		targetResolution: ResolvedExecutionTarget,
+	): Promise<PreparedTaskRun> {
 		const target = this.requireTarget(targetResolution.kind);
 		const requestedShape = {
 			...targetResolution.requestedShape,
@@ -1662,9 +1919,27 @@ export class RunEngine {
 		}
 		const target = this.requireTarget(run.executionTarget);
 		const owner = this.owner(run);
-		const ref = this.targetRef(run);
+		const ref = await this.targetRef(run);
 		// No process starts without this permit; every target asks for it.
 		const permit = await this.permitAtLaunch(run, who);
+		// The claim made when it was allowed, renewed for its launcher. Only a
+		// run whose claim lapsed (a restart long after) can find it taken.
+		try {
+			const provider = providerForRun(run, this.deps.routing());
+			await this.claimLogin(
+				{
+					provider: run.providerId ?? provider.id,
+					endpoint: provider.endpoint ?? null,
+				},
+				run.executionTarget,
+				run.kind,
+				run.workloadSecretGrantIds,
+				run.id,
+			);
+		} catch (error) {
+			await this.endUnstarted(run.id);
+			throw error;
+		}
 		await this.deps.registry.recordTargetLifecycle({
 			runId: run.id,
 			operationId: targetOperationId(owner, "launch/intent"),
@@ -1816,6 +2091,7 @@ export class RunEngine {
 				return { runId: run.id };
 			}
 			this.deps.log.error({ err: e, runId: run.id }, "run launch failed");
+			this.deps.loginRelease?.(run.id);
 			await this.deps.registry
 				.recordTargetLifecycle({
 					runId: run.id,
@@ -1874,7 +2150,53 @@ export class RunEngine {
 		};
 	}
 
-	private targetRef(run: RunRow) {
+	/**
+	 * Whether a run is not this repository's to act on (`ownership.ts`): it was
+	 * recorded for another project or repository path (a copied database, or an
+	 * old run nobody can attribute), its folder is another's, or its local
+	 * session was started elsewhere. mfw never contacts, watches, stops, sweeps
+	 * or finalizes such a run.
+	 */
+	/**
+	 * A run that waits for the owner: out of reach, or ended unconfirmed. Nothing
+	 * supervises it, so it is not an agent at work. Once the owner has said its
+	 * machine is gone it moves on like any other run.
+	 */
+	async waitsForOwner(run: RunRow): Promise<boolean> {
+		if (run.targetAbsenceConfirmedAt) return false;
+		return endedUnconfirmed(run) || (await this.outOfReach(run));
+	}
+
+	async outOfReach(
+		run: Pick<
+			RunRow,
+			"id" | "executionTarget" | "targetProjectId" | "foreignFolder"
+		>,
+	): Promise<boolean> {
+		if (
+			run.foreignFolder ||
+			recordedElsewhere(run, {
+				ref: this.deps.projectId,
+				legacy: this.deps.legacyProject,
+			})
+		)
+			return true;
+		if (run.executionTarget !== "local") return false;
+		return (
+			(await this.deps.host?.sessionElsewhere?.(
+				this.deps.registry.runDir(run.id),
+				run.id,
+			)) ?? false
+		);
+	}
+
+	private async targetRef(run: RunRow) {
+		// A machine, process or folder is acted on only for the repository that
+		// asked for it: a copied database must not reach the original's.
+		if (await this.outOfReach(run))
+			throw new Error(
+				"this run belongs to another project or repository path, so it is not touched from here",
+			);
 		return {
 			owner: this.owner(run),
 			runDir: this.deps.registry.runDir(run.id),
@@ -1893,7 +2215,7 @@ export class RunEngine {
 
 	private async targetRefWithSecrets(run: RunRow) {
 		const base = {
-			...this.targetRef(run),
+			...(await this.targetRef(run)),
 			secretNames: run.workloadSecretNames,
 		};
 		if (run.workloadSecretGrantIds.length === 0) return base;
@@ -1917,6 +2239,24 @@ export class RunEngine {
 			);
 			return { ...base, evidenceSecretsUnavailable: true };
 		}
+	}
+}
+
+/** What the run's own record says once mfw stopped tracking a machine it cannot reach. */
+const UNCONFIRMED_NOTE =
+	"Ended, unconfirmed: mfw could not reach this run's remote machine and did not stop it. It may still be working. See the note on the desk.";
+
+const LIVE_UNCONFIRMABLE: readonly string[] = [
+	"starting",
+	"running",
+	"ended",
+	"finalizing",
+];
+
+export class RunNotUnconfirmedError extends Error {
+	constructor(readonly runId: string) {
+		super(`run ${runId} is not waiting for its remote machine to be confirmed`);
+		this.name = "RunNotUnconfirmedError";
 	}
 }
 

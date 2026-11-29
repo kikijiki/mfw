@@ -50,6 +50,10 @@ export interface ProjectServices {
 	name: string;
 	/** Stable identity; names and paths are display/location metadata only. */
 	projectId: string;
+	/** `projectRef` of this id and root: the key of what is granted to this project (`project-binding.ts`). */
+	projectRef: string;
+	/** Runs recorded under the bare id before projects were bound, which are this project's (`legacy-runs.ts`). */
+	legacyRunIds: ReadonlySet<string>;
 	root: string;
 	mfwDir: string;
 	/** The folder holding board.yaml and tasks/ (the repo root unless a separate board folder was chosen). */
@@ -131,6 +135,15 @@ export interface DetachResult {
 }
 
 /** Everything the server process owns. */
+export interface IdentityRefusal {
+	/** The desk's configured name. */
+	project: string;
+	/** The other folder that states its identity, or that this machine knows it at. */
+	folder: string;
+	/** From the earlier version, which did not keep the two apart. */
+	shared: boolean;
+}
+
 export interface Orchestrator {
 	bootId: string;
 	startedAt: number;
@@ -160,6 +173,8 @@ export interface Orchestrator {
 	hosts: HostService;
 	get(name: string): ProjectServices;
 	list(): ProjectServices[];
+	/** Configured desks not attached because of the identity their folder states. */
+	refusedIdentities(): IdentityRefusal[];
 	/**
 	 * Attach a project to the running daemon and persist it to config.json.
 	 * Validates before writing.

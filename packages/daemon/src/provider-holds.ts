@@ -36,9 +36,43 @@ const REPORTED_HOLD_FALLBACK_MS = 15 * 60_000;
 export const REPORT_CONFIRM_WINDOW_MS = 15 * 60_000;
 const MAX_REPORTS_PER_KEY = 32;
 
-/** The hold of one account in one project. Never read as a machine-wide key. */
-export function projectHoldKey(key: string, project: string): string {
-	return `${key}#project:${project}`;
+/** The hold of one account in one project (`projectRef`). Never read as a machine-wide key. */
+export function projectHoldKey(key: string, ref: string): string {
+	return `${key}#ref:${ref}`;
+}
+
+/** How an earlier version keyed such a hold, by the project's name. */
+const NAME_KEYED = "#project:";
+
+/**
+ * Whether a stored hold applies to the project `ref`: a machine-wide one, its
+ * own, or one an earlier version keyed by name. Whose that last one was cannot
+ * be known (the name may since have been rewritten or taken by another), and a
+ * hold only restricts, so it holds every project until it expires.
+ */
+export function holdAppliesTo(key: string, ref: string): boolean {
+	if (key.includes(NAME_KEYED)) return true;
+	const at = key.indexOf("#ref:");
+	return at < 0 || key === projectHoldKey(key.slice(0, at), ref);
+}
+
+/** The account and the one project a stored key names, if it names one. */
+export function splitHoldKey(key: string): {
+	account: string;
+	ref: string | null;
+	nameKeyed: boolean;
+} {
+	const named = key.indexOf(NAME_KEYED);
+	if (named >= 0)
+		return { account: key.slice(0, named), ref: null, nameKeyed: true };
+	const at = key.indexOf("#ref:");
+	return at < 0
+		? { account: key, ref: null, nameKeyed: false }
+		: {
+				account: key.slice(0, at),
+				ref: key.slice(at + "#ref:".length),
+				nameKeyed: false,
+			};
 }
 
 const HoldDetailSchema = z.object({
@@ -236,8 +270,10 @@ export class ProviderHoldStore {
 	): Promise<{ scope: "project" | "machine"; key: string; until: number }> {
 		return this.serialized(async () => {
 			const now = this.now();
+			// Counted apart from the reports earlier versions stored by name: a
+			// renamed project must not confirm its own report.
 			const projects = await this.store.recordProviderReport({
-				key,
+				key: `ref ${key}`,
 				project: report.project,
 				windowMs: REPORT_CONFIRM_WINDOW_MS,
 				maxPerKey: MAX_REPORTS_PER_KEY,
@@ -263,18 +299,19 @@ export class ProviderHoldStore {
 		});
 	}
 
-	/** The routing view of one project: machine holds plus its own. */
-	forProject(project: string): {
+	/** The routing view of one project (`projectRef`): machine holds plus its own. */
+	forProject(ref: string): {
 		snapshot(): Promise<(key: string) => ProviderHold | null>;
 	} {
 		return {
 			snapshot: async () => {
-				const holds = await this.active();
+				const holds = Object.entries(await this.active()).filter(([stored]) =>
+					holdAppliesTo(stored, ref),
+				);
 				return (key) => {
-					const candidates = [
-						holds[key],
-						holds[projectHoldKey(key, project)],
-					].filter((h): h is StoredProviderHold => h !== undefined);
+					const candidates = holds
+						.filter(([stored]) => splitHoldKey(stored).account === key)
+						.map(([, hold]) => hold);
 					if (candidates.length === 0) return null;
 					const h = candidates.reduce((a, b) => (b.until > a.until ? b : a));
 					return { until: h.until, reason: h.reason };

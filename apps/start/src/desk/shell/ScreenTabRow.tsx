@@ -6,21 +6,23 @@ import {
 	useRef,
 	useState,
 } from "react";
-import { flushSync } from "react-dom";
 import { Menu } from "../ui/Menu";
 import { type TabItem, Tabs } from "../ui/Tabs";
 import { scrollEdges } from "./deskStrip";
-import { isResizing } from "./resizing";
+import { isResizing, onResizeEnd } from "./resizing";
+import { createRowSync, paintRow } from "./rowSync";
 import {
 	nextMeasure,
 	type RowMeasure,
 	revealScroll,
 	rowFit,
+	type TabFit,
 	tabKeyTarget,
 } from "./tabFit";
 
 /** The width of the edge fade on the phone's scrolling row (shell.css). */
 const FADE = 28;
+const ROLE_TAB = '[role="tab"]';
 
 /**
  * The screen's folder tabs: every page of the desk, in one row. "More" appears
@@ -29,13 +31,16 @@ const FADE = 28;
  * no More: the row scrolls sideways, fades at an edge with tabs beyond it, and
  * keeps the selected tab in view.
  *
+ * Every tab and More are always in the markup; which of them show is written
+ * onto the elements as the width is read (`rowSync.ts`), so a drag of the
+ * divider keeps the row right in every frame without drawing it in React.
+ *
  * Widths are measured from a hidden copy of the row, so a tab that is in More
  * still has a size and nothing depends on what is drawn now. The copy stays for
  * as long as the row does, at every width, and is watched together with the pane,
  * so any later resize or zoom is measured again. Before the first measure (and
- * in the server's HTML) every tab is in the markup, and on a desktop width the
- * row is not painted (`data-measured`, shell.css): no flash of a row that does
- * not fit.
+ * in the server's HTML) on a desktop width the row is not painted
+ * (`data-measured`, shell.css): no flash of a row that does not fit.
  */
 export function ScreenTabRow({
 	tabs,
@@ -58,45 +63,35 @@ export function ScreenTabRow({
 	const list = useRef<HTMLDivElement>(null);
 	const more = useRef<HTMLButtonElement>(null);
 	const [mounted, setMounted] = useState(false);
-	const [measure, setMeasure] = useState<RowMeasure | null>(null);
+	// The newest reading. Not state: the row follows it on the elements, and React draws again only when `rowSync` says so.
+	const measure = useRef<RowMeasure | null>(null);
+	const [, setDrawn] = useState(0);
 	const names = tabs.map((t) => t.label).join("\n");
-
-	// A layout effect, so the copy is measured before the first paint in the browser.
-	useLayoutEffect(() => setMounted(true), []);
-
-	// biome-ignore lint/correctness/useExhaustiveDependencies: another set of tabs is another measure
-	useLayoutEffect(() => {
-		if (!box || !copy) return;
-		const read = () => {
-			// Exact widths: rounding each up would lose a tab's worth of room a pixel at a time.
-			const sizes = Array.from(
-				copy.children,
-				(el) => el.getBoundingClientRect().width,
-			);
-			const next = {
-				widths: sizes.slice(0, -1),
-				more: sizes.at(-1) ?? 0,
-				available: box.getBoundingClientRect().width,
-			};
-			setMeasure((was) => nextMeasure(was, next));
-		};
-		read();
-		if (typeof ResizeObserver === "undefined") return;
-		// The pane's width (the window, leaning in, or the divider), and the labels' own (a font arriving).
-		// While the divider is dragged the new row is committed before this frame paints: a frame late would show the old tabs cut off by the narrower pane.
-		const watch = new ResizeObserver(() =>
-			isResizing() ? flushSync(read) : read(),
-		);
-		watch.observe(box);
-		watch.observe(copy);
-		return () => watch.disconnect();
-	}, [box, copy, names]);
 
 	const selected = tabs.some((t) => t.id === value) ? value : tabs[0]?.id;
 	const active = tabs.findIndex((t) => t.id === selected);
-	const fit = rowFit({ measure, phone, count: tabs.length, active });
-	const row = fit ? fit.shown.flatMap((i) => tabs[i] ?? []) : tabs;
-	const hidden = fit ? fit.overflow.flatMap((i) => tabs[i] ?? []) : [];
+	const now = useRef({ phone, count: tabs.length, active });
+	now.current = { phone, count: tabs.length, active };
+	const fitNow = useCallback(
+		() => rowFit({ measure: measure.current, ...now.current }),
+		[],
+	);
+	const paint = useCallback((fit: TabFit | null) => {
+		paintRow(
+			Array.from(list.current?.querySelectorAll<HTMLElement>(ROLE_TAB) ?? []),
+			more.current,
+			fit,
+		);
+	}, []);
+	const [sync] = useState(() =>
+		createRowSync({
+			current: fitNow,
+			paint,
+			commit: () => setDrawn((n) => n + 1),
+			resizing: isResizing,
+		}),
+	);
+	useEffect(() => onResizeEnd(() => sync.settled()), [sync]);
 
 	const edges = useCallback(() => {
 		const n = list.current;
@@ -106,8 +101,7 @@ export function ScreenTabRow({
 		n.dataset.fadeEnd = e.end ? "true" : "false";
 	}, []);
 	// Keep the selected tab in view where the row scrolls (the phone). The row's own scroll only: `scrollIntoView` would also move what holds the sheet.
-	// biome-ignore lint/correctness/useExhaustiveDependencies: the selection, the phone layout and the sizes are the triggers
-	useEffect(() => {
+	const reveal = useCallback(() => {
 		const n = list.current;
 		const tab = n?.querySelector<HTMLElement>('[aria-selected="true"]');
 		if (n && tab) {
@@ -124,7 +118,55 @@ export function ScreenTabRow({
 			);
 		}
 		edges();
-	}, [selected, phone, measure, edges]);
+	}, [edges]);
+
+	// A layout effect, so the copy is measured before the first paint in the browser.
+	useLayoutEffect(() => setMounted(true), []);
+
+	// Whatever React drew, the elements show the newest fit (the selection may have moved).
+	useLayoutEffect(() => {
+		const fit = fitNow();
+		paint(fit);
+		sync.rendered(fit);
+		if (box) box.dataset.measured = String(measure.current !== null);
+	});
+
+	// biome-ignore lint/correctness/useExhaustiveDependencies: another set of tabs is another measure
+	useLayoutEffect(() => {
+		if (!box || !copy) return;
+		const read = () => {
+			// Exact widths: rounding each up would lose a tab's worth of room a pixel at a time.
+			const sizes = Array.from(
+				copy.children,
+				(el) => el.getBoundingClientRect().width,
+			);
+			const was = measure.current;
+			measure.current = nextMeasure(was, {
+				widths: sizes.slice(0, -1),
+				more: sizes.at(-1) ?? 0,
+				available: box.getBoundingClientRect().width,
+			});
+			if (measure.current === was || measure.current === null) return;
+			box.dataset.measured = "true";
+			sync.measured();
+			reveal();
+		};
+		read();
+		if (typeof ResizeObserver === "undefined") return;
+		// The pane's width (the window, leaning in, or the divider), and the labels' own (a font arriving).
+		// The observer runs after layout and before paint, so the row is right in the very frame the pane changed: a frame late would show the old tabs cut off by the narrower pane.
+		const watch = new ResizeObserver(read);
+		watch.observe(box);
+		watch.observe(copy);
+		return () => watch.disconnect();
+	}, [box, copy, names]);
+
+	// biome-ignore lint/correctness/useExhaustiveDependencies: the selection and the phone layout are the triggers (a new width reveals from `read`)
+	useEffect(reveal, [selected, phone, reveal]);
+
+	const fit = fitNow();
+	const row = fit ? fit.shown.flatMap((i) => tabs[i] ?? []) : tabs;
+	const hidden = fit ? fit.overflow.flatMap((i) => tabs[i] ?? []) : [];
 
 	const onMoreKey = (key: string): boolean => {
 		const to = tabKeyTarget(key, row.length, row.length, true);
@@ -138,9 +180,10 @@ export function ScreenTabRow({
 	};
 
 	return (
-		<div className="dk-tabrow" ref={setBox} data-measured={measure !== null}>
+		// `data-measured` and each tab's `hidden` are written on the elements (above), so no render can put back an older row. The server draws "not measured".
+		<div className="dk-tabrow" ref={setBox} data-measured={false}>
 			<Tabs
-				tabs={row}
+				tabs={tabs}
 				value={value}
 				onValueChange={onValueChange}
 				label={label}
@@ -149,31 +192,31 @@ export function ScreenTabRow({
 				onScroll={edges}
 				onMore={hidden.length > 0 ? () => more.current?.focus() : undefined}
 			/>
-			{hidden.length > 0 ? (
-				<Menu
-					align="end"
-					trigger={
-						<button
-							type="button"
-							ref={more}
-							className="dk-tabrow__more"
-							onKeyDown={(e) => {
-								if (e.altKey || e.ctrlKey || e.metaKey) return;
-								if (onMoreKey(e.key)) e.preventDefault();
-							}}
-						>
-							More
-							<span className="dk-sr"> pages</span>
-							<ChevronDown size={13} aria-hidden="true" />
-						</button>
-					}
-					items={hidden.map((t) => ({
-						id: t.id,
-						label: t.label,
-						onSelect: () => onValueChange(t.id),
-					}))}
-				/>
-			) : null}
+			<Menu
+				align="end"
+				trigger={
+					<button
+						type="button"
+						ref={more}
+						// a constant: from here on the element is painted, never rendered
+						hidden
+						className="dk-tabrow__more"
+						onKeyDown={(e) => {
+							if (e.altKey || e.ctrlKey || e.metaKey) return;
+							if (onMoreKey(e.key)) e.preventDefault();
+						}}
+					>
+						More
+						<span className="dk-sr"> pages</span>
+						<ChevronDown size={13} aria-hidden="true" />
+					</button>
+				}
+				items={hidden.map((t) => ({
+					id: t.id,
+					label: t.label,
+					onSelect: () => onValueChange(t.id),
+				}))}
+			/>
 			{mounted ? (
 				<div className="dk-tabrow__measure" aria-hidden="true" ref={setCopy}>
 					{tabs.map((t) => (

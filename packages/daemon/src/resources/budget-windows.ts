@@ -26,7 +26,7 @@ import {
 	total,
 	type UnitSpend,
 } from "../spend-count.ts";
-import type { ResourceStore } from "./store.ts";
+import { ownedChargeKey, type ResourceStore } from "./store.ts";
 
 const DIMENSION = "spend";
 /** Token counts are stored in thousands, so a month of tokens stays exact. */
@@ -53,6 +53,12 @@ export interface BudgetWindowRef {
 	window: string;
 	unit: "usd" | "tokens" | "slot_hours";
 	limit: number;
+}
+
+/** One project's ledger, and the binding (`projectRef`) it is charged as. */
+export interface Ledger {
+	handle: ProjectDbHandle;
+	ref: string;
 }
 
 /** A unit as counted, and which of the ledgers it was read from. */
@@ -282,8 +288,10 @@ export class BudgetWindows {
 
 	constructor(private readonly store: ResourceStore) {}
 
-	private poolIdOf(budget: BudgetWindowRef, project: string): string {
-		const owner = budget.scope === "machine" ? "machine" : `project:${project}`;
+	private poolIdOf(budget: BudgetWindowRef, ref: string): string {
+		// A project's own budget is its binding's: a later project of the same
+		// name, or a copy, starts with nothing of it.
+		const owner = budget.scope === "machine" ? "machine" : `project:${ref}`;
 		const hash = createHash("sha256")
 			// "units": one charge per run. The pools of one charge per row are left behind.
 			.update(`units\0${owner}\0${budget.id}\0${budget.unit}\0${budget.window}`)
@@ -328,46 +336,62 @@ export class BudgetWindows {
 	async measure(
 		budget: BudgetWindowRef,
 		bounds: { start: number; end: number },
-		handles: readonly ProjectDbHandle[],
-		project: string,
+		ledgers: readonly Ledger[],
+		/** The binding whose budget this is, for a project-scoped one. */
+		ref: string,
 		opts: {
-			/** One unit's ceiling on this budget; `ledger` indexes `handles`. */
+			/** One unit's ceiling on this budget; `ledger` indexes `ledgers`. */
 			ceilingOf: (unit: UnitSpend, ledger: number) => number;
 			now: number;
 		},
 	): Promise<BudgetMeasure> {
-		const poolId = this.poolIdOf(budget, project);
+		const poolId = this.poolIdOf(budget, ref);
 		await this.ensurePool(poolId, budget);
 		const scale = budget.unit === "tokens" ? TOKENS_PER_UNIT : 1;
 		const units: LedgerUnit[] = [];
-		for (const [ledger, handle] of handles.entries()) {
-			const read = await readUnits(handle, budget, bounds, opts.now);
+		// A unit's id comes from a project database, so each binding's charge for
+		// it is a row of its own: none lowers or overwrites another's, attached or
+		// not. Two ledgers naming the same unit add up.
+		const charges = new Map<
+			string,
+			{ entryKey: string; amount: number; atMs: number }
+		>();
+		for (const [ledger, from] of ledgers.entries()) {
+			const read = await readUnits(from.handle, budget, bounds, opts.now);
 			const counted = read.map((u) => ({
 				...countUnit(u, opts.ceilingOf(u, ledger)),
 				ledger,
 			}));
 			units.push(...counted);
-			const charges = counted.map((u) => ({
-				entryKey: `spend:${poolId}:${bounds.start}:${u.unit}`,
-				amount: storable(u.counted / scale),
-				atMs: Math.min(Math.max(u.at, bounds.start), bounds.end - 1),
-			}));
-			const memo = `${poolId}\0${ledger}\0${bounds.start}`;
-			const signature = createHash("sha256")
-				.update(JSON.stringify(charges))
-				.digest("hex");
-			if (this.copied.get(memo) === signature) continue;
+			for (const u of counted) {
+				const entryKey = ownedChargeKey(poolId, bounds.start, from.ref, u.unit);
+				const prior = charges.get(entryKey);
+				charges.set(entryKey, {
+					entryKey,
+					amount: storable(u.counted / scale + (prior?.amount ?? 0)),
+					atMs: Math.max(
+						Math.min(Math.max(u.at, bounds.start), bounds.end - 1),
+						prior?.atMs ?? 0,
+					),
+				});
+			}
+		}
+		const memo = `${poolId}\0${bounds.start}`;
+		const signature = createHash("sha256")
+			.update(JSON.stringify([...charges.values()]))
+			.digest("hex");
+		if (this.copied.get(memo) !== signature) {
 			await this.store.syncCharges({
 				poolId,
 				dimension: DIMENSION,
-				projectId: budget.scope === "machine" ? "machine" : project,
-				charges,
+				projectId: budget.scope === "machine" ? "machine" : ref,
+				charges: [...charges.values()],
 			});
 			this.copied.set(memo, signature);
 		}
 		const attached = sumUnits(units);
 		const stored =
-			(await this.store.windowTotal(
+			(await this.store.budgetTotal(
 				poolId,
 				DIMENSION,
 				bounds.start,
