@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { rm } from "node:fs/promises";
 import { assertModelId } from "@mfw/core/model-id";
+import type { ProjectDb } from "@mfw/db/client";
 import type { ProviderConfig } from "./agents/adapter.ts";
 import {
 	type InferenceClient,
@@ -27,6 +28,8 @@ export interface CriticHost {
 	projectRoot: string;
 	mfwHome: string;
 	stateDir: string;
+	/** The project's open database; the launch records through it. */
+	db: ProjectDb;
 	bin?: string;
 	/** Test seam: the sandboxed launch. */
 	launch?: typeof runOneShotAgent;
@@ -61,6 +64,7 @@ export class SandboxedCriticInference implements InferenceClient {
 				projectRoot: this.host.projectRoot,
 				stateDir: this.host.stateDir,
 				mfwHome: this.host.mfwHome,
+				db: this.host.db,
 				// The prompt travels on stdin.
 				argv: [
 					this.host.bin ?? "claude",

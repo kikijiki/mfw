@@ -127,6 +127,9 @@ async function acceptAndMerge(
 	expect(await svc.mergeQueue.tick()).toBe("merged");
 }
 
+/** A bare repository by name: git takes none from the folder it is run in. */
+const inBare = (gitDir: string) => ({ env: { GIT_DIR: gitDir } });
+
 async function makeRepo(): Promise<string> {
 	const root = await mkdtemp(join(tmpdir(), "mfw-e2e-"));
 	await git(["init", "-q", "-b", "main"], root);
@@ -263,14 +266,17 @@ describe("v2 end-to-end: goal → verified → merged", () => {
 		expect(
 			(await git(["log", "--format=%s", "-3", "main"], root)).stdout,
 		).toContain("mfw: ");
-		expect((await git(["rev-parse", "main"], remote)).stdout.trim()).toBe(
-			(await git(["rev-parse", "main"], root)).stdout.trim(),
-		);
+		expect(
+			(
+				await git(["rev-parse", "main"], tmpdir(), inBare(remote))
+			).stdout.trim(),
+		).toBe((await git(["rev-parse", "main"], root)).stdout.trim());
 		expect(
 			(
 				await git(
 					["show", `main:tasks/${task.id}-add-the-feature/task.md`],
-					remote,
+					tmpdir(),
+					inBare(remote),
 				)
 			).stdout,
 		).toContain(`id: ${task.id}`);

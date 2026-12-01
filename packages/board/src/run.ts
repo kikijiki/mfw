@@ -1,4 +1,4 @@
-import { RuleViolationError } from "@mfw/board-core";
+import { errorText, RuleViolationError } from "@mfw/board-core";
 import { commands } from "./commands/index.ts";
 import {
 	lookupTransitionCommand,
@@ -209,6 +209,8 @@ async function printHelp(
 	} catch {
 		// no board: static usage only
 	}
+	// Only its settings are read from here on.
+	project?.release();
 	if (name === "help" || (!cmd && !project)) {
 		io.out(usageText(project));
 		return;
@@ -274,8 +276,10 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
 			);
 			return 1;
 		}
-		io.err(e instanceof Error ? e.message : String(e));
+		io.err(errorText(e));
 		return 1;
+	} finally {
+		loaded?.release();
 	}
 }
 
@@ -308,7 +312,7 @@ async function dispatch(
 		});
 	} catch (e) {
 		// No board, ambiguous board, unreadable or invalid board.yaml.
-		throw new CliError(e instanceof Error ? e.message : String(e), 3);
+		throw new CliError(errorText(e), 3);
 	}
 	setLoaded(project);
 	for (const r of args.override ?? []) {

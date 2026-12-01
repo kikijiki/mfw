@@ -104,7 +104,9 @@ export type KillReason =
 	/** Changed more files than the scope watchdog allows. */
 	| "watchdog-files"
 	/** Wrote more to the host than a run may (line length or total bytes). */
-	| "watchdog-output";
+	| "watchdog-output"
+	/** Its Pod passed a RunPod limit: stopped so its result can come back. */
+	| "watchdog-pod-limit";
 
 export type TargetLifecycleState =
 	| "legacy"

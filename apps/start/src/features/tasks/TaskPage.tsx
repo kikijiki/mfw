@@ -16,13 +16,19 @@ import { StatusPill, type TaskStatus } from "../../components/StatusPill";
 import { humanizeToken } from "../../lib/format";
 import { useGo } from "../../lib/nav";
 import { useAllTasks } from "../../lib/tasks";
-import { useToast } from "../../lib/toast";
+import { humanizeError, useToast } from "../../lib/toast";
 import { useTRPC } from "../../lib/trpc";
 import { href } from "../../routes";
 import { MessageBrain } from "../inspector/MessageBrain";
 import { TaskStory } from "../inspector/TaskStory";
 import { ReviewPage } from "../review/ReviewPage";
 import { ReviewTitle } from "../review/ReviewTitle";
+import {
+	CloseUnmergedDialog,
+	KEPT_CLONE_TOAST,
+	type UnmergedClose,
+	unmergedFacts,
+} from "./CloseUnmerged";
 import { TaskDefinition } from "./TaskDefinition";
 
 export { executionTargetOptions } from "./TaskDefinition";
@@ -88,9 +94,30 @@ export function TaskPage({
 		[allTasks.data, taskId],
 	);
 
+	const [unmergedClose, setUnmergedClose] = useState<
+		(UnmergedClose & { to: TaskStatus }) | null
+	>(null);
 	const move = useMutation(
 		trpc.tasks.move.mutationOptions({
-			meta: { label: "Move task" },
+			// A close refused over unlanded work is asked about here, with the
+			// action that answers it.
+			meta: { toast: false },
+			onError: (error, vars) => {
+				const unmerged = unmergedFacts(error);
+				if (unmerged && !vars.discard) {
+					setUnmergedClose({ id: vars.id, to: vars.to, facts: unmerged });
+					return;
+				}
+				toast({
+					tone: "error",
+					title: "Move task failed",
+					description: humanizeError(error),
+					duration: 0,
+				});
+			},
+			onSuccess: (moved) => {
+				if (moved.keptClone) toast(KEPT_CLONE_TOAST);
+			},
 			onSettled: () => {
 				void queryClient.invalidateQueries(
 					trpc.tasks.get.queryFilter({ project, id: taskId }),
@@ -346,6 +373,22 @@ export function TaskPage({
 					</p>
 				) : null}
 			</ConfirmDialog>
+
+			<CloseUnmergedDialog
+				close={unmergedClose}
+				pending={move.isPending}
+				onCancel={() => setUnmergedClose(null)}
+				onConfirm={() => {
+					if (!unmergedClose) return;
+					move.mutate({
+						project,
+						id: unmergedClose.id,
+						to: unmergedClose.to,
+						discard: true,
+					});
+					setUnmergedClose(null);
+				}}
+			/>
 
 			{tab === "story" ? (
 				<div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-auto">

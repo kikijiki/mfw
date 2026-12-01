@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseBoardConfig } from "../src/config.ts";
@@ -11,6 +11,7 @@ import {
 	InvalidFieldsError,
 	InvalidIdError,
 } from "../src/store.ts";
+import { configSaid } from "./support/said.ts";
 
 const CONFIG = parseBoardConfig({
 	mfw: 1,
@@ -520,21 +521,23 @@ describe("BoardStore: scalar type checks and pattern (R4)", () => {
 	});
 
 	test("config rejects pattern on a non-string scalar type", () => {
-		expect(() =>
-			parseBoardConfig({
-				mfw: 1,
-				types: {
-					task: {
-						layout: "flat",
-						dir: "tasks",
-						id: { strategy: "own-sequence", key: "TK" },
-						fields: {
-							count: { type: "number", pattern: "^[0-9]+$" },
+		expect(
+			configSaid(() =>
+				parseBoardConfig({
+					mfw: 1,
+					types: {
+						task: {
+							layout: "flat",
+							dir: "tasks",
+							id: { strategy: "own-sequence", key: "TK" },
+							fields: {
+								count: { type: "number", pattern: "^[0-9]+$" },
+							},
 						},
 					},
-				},
-			}),
-		).toThrow(/'pattern' only applies to type: string/);
+				}),
+			),
+		).toMatch(/'pattern' only applies to type: string/);
 	});
 });
 
@@ -849,5 +852,27 @@ describe("BoardStore: validate", () => {
 		const store = new BoardStore(root, CONFIG);
 		await store.createDocument("task", { fields: { title: "fine" } });
 		expect(await store.validate()).toEqual([]);
+	});
+});
+
+describe("a card whose file is a link out of the board", () => {
+	// A caller that reads "unreadable" as "deleted" drops the card's records.
+	test("is among the unreadable ones, never left out as a deleted one", async () => {
+		const outside = await freshRoot();
+		const theirs = "---\nmfw: 1\nid: MFW-2\n---\n";
+		await writeFile(join(outside, "card.md"), theirs);
+		const root = await freshRoot();
+		const store = new BoardStore(root, CONFIG);
+		await store.createDocument("card", { fields: { title: "kept" } });
+		const second = await store.createDocument("card", {
+			fields: { title: "swapped" },
+		});
+		await rm(second.path);
+		await symlink(join(outside, "card.md"), second.path);
+		const unreadable = await store.unreadableEntries("card");
+		expect(unreadable.map((e) => e.path)).toEqual([second.path]);
+		expect(unreadable[0]?.reason).toContain("mfw will not use");
+		// Nothing was read or written through the link.
+		expect(await readFile(join(outside, "card.md"), "utf8")).toBe(theirs);
 	});
 });

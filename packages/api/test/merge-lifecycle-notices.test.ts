@@ -123,7 +123,10 @@ describe("approving what is not waiting for it", () => {
 	test("with no checks named, for a project never accepted, says that", async () => {
 		f = await lifecycleFixture({ projectNeverAccepted: true });
 		const task = await f.seedReview();
-		const reply = await f.api("tasks.approve", { id: task.taskId });
+		const reply = await f.api("tasks.approve", {
+			id: task.taskId,
+			checksHash: undefined,
+		});
 		expect(reply.status).toBe(409);
 		expect(reply.message).toBe(
 			"You have not accepted these checks. Read them on the review screen and approve there.",

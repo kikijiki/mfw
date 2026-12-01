@@ -232,6 +232,12 @@ export const systemRouter = createTRPCRouter({
 		),
 	),
 
+	/**
+	 * Projects that did not open, and every path mfw is leaving alone in the
+	 * open ones: mfw's sentences, with what a repository chose only as quotes.
+	 */
+	notices: publicProcedure.query(({ ctx }) => ctx.orchestrator.notices()),
+
 	/** Configured desks not attached because of the identity their folder states, and which other folder states it. */
 	refusedDesks: publicProcedure.query(({ ctx }) =>
 		ctx.orchestrator.refusedIdentities(),

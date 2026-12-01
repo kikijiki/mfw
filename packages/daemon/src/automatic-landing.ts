@@ -39,7 +39,10 @@ export type LandingQuestion =
 	/** No check the owner accepted would run. */
 	| { scope: "project"; why: "no_accepted_check" }
 	/** What the task requires cannot be read. */
-	| { scope: "task"; why: "unreadable" };
+	| { scope: "task"; why: "unreadable" }
+	/** The task has a decision of the owner's (`owner-decision.ts`), which
+	 *  `MergeQueue.decide` asks before this rule. */
+	| { scope: "task"; why: "owners_decision" };
 
 export type LandingDecision =
 	| { ask: LandingQuestion }

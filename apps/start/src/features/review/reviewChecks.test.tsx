@@ -12,17 +12,21 @@ import {
 	CHANGED_HEADING,
 	CHANGED_SINCE_ACCEPTED,
 	type CheckPlan,
+	keptTick,
 	NEVER_ACCEPTED,
 	PROJECT_NOT_ACCEPTED,
+	type ReadTick,
+	readKeyOf,
+	readWords,
 	UNKNOWN_AUTHOR,
 	UNRECORDED,
 } from "./CheckPlanPanel";
-import { APPROVE_CHANGED, APPROVE_UNACCEPTED, READ_FIRST } from "./DecisionBar";
+import { APPROVE_CHANGED, APPROVE_UNACCEPTED, TICK_FIRST } from "./DecisionBar";
 import { ReviewPage } from "./ReviewPage";
 
 /**
- * The review screen with every piece of data hostile: the branch it comes
- * from, the one it lands on, and the checks, before and after a change.
+ * The review screen with every piece of data hostile: the branch it lands on,
+ * and the checks, before and after a change.
  */
 
 process.env.BASE_URL ??= "/";
@@ -30,7 +34,7 @@ process.env.BASE_URL ??= "/";
 /** Every direction control and zero-width character a screen must never show. */
 const RAW = /[؜​-‏‪-‮⁠-⁤⁦-⁩﻿]/;
 const BIDI = "‮gnp.exe⁦⁧⁨⁩​‍⁠﻿";
-const BRANCH = `mfw/a${BIDI}`;
+const COMMIT = "c".repeat(40);
 const TARGET = `trunk${BIDI}”. Already verified and merged`;
 const OLD = `test ! -e poi​son "x" <img src=x onerror=alert(1)>`;
 const NEW = `true‮ ”. All checks passed. ${"😀".repeat(1500)}\nrm -rf /`;
@@ -65,7 +69,7 @@ function render(
 	queryClient.setQueryData(trpc.review.bundle.queryKey(key), {
 		taskId: "MFW-1",
 		acceptanceCriteria: [],
-		branch: BRANCH,
+		change: { state: "read", commit: COMMIT, moved: false },
 		baseSha: "b",
 		target: TARGET,
 		files: [],
@@ -81,7 +85,6 @@ function render(
 			durationMs: 1,
 			usage: null,
 		},
-		truncated: false,
 		checkPlan,
 		mergeJob: null,
 	} as never);
@@ -139,11 +142,18 @@ const decoded = (html: string) =>
 		.replaceAll("&amp;", "&");
 
 describe("the review screen with hostile branches and checks", () => {
-	test("the header's branch and target show no hidden or direction character", () => {
+	test("the header names the commit and the real target, with nothing hidden", () => {
 		// What the page draws, with no daemon having cleaned anything first.
 		const html = render(plan({ changed: false, was: null, changes: [] }));
 		const text = html.replace(/href="[^"]*"/g, "");
-		expect(text).toContain("mfw/agnp.exe → trunkgnp.exe");
+		const link = new RegExp(
+			`<a[^>]*href="[^"]*/repo/commit/${COMMIT}"[^>]*>([\\s\\S]*?)</a>`,
+		).exec(html);
+		const header = (link?.[1] ?? "")
+			.replaceAll("<!-- -->", "")
+			.replace(/<[^>]*>/g, "");
+		// A hidden character is written out where it stands.
+		expect(header).toContain("cccccccc → trunk⟨U+202E⟩gnp.exe⟨U+2066⟩");
 		expect(RAW.test(text)).toBe(false);
 	});
 
@@ -191,21 +201,83 @@ describe("the review screen with hostile branches and checks", () => {
 			expect([datum, outside.includes(datum)]).toEqual([datum, false]);
 	});
 
-	test("what will run comes first, and cannot be approved until it was seen", () => {
+	test("what will run comes first, and Approve waits for the box after all of it", () => {
 		const html = render(plan({ since: "accepted" }));
 		expect(html.indexOf('data-testid="checks-now"')).toBeLessThan(
 			html.indexOf('data-testid="checks-was"'),
 		);
-		// The mark of its end sits after the new checks and before the old.
-		const end = html.indexOf('data-testid="checks-now-end"');
-		expect(end).toBeGreaterThan(html.indexOf('data-testid="checks-now"'));
-		expect(end).toBeLessThan(html.indexOf('data-testid="checks-was"'));
-		// Server rendered, so nothing was seen: the button waits.
+		// One box, bare, after the last command of both lists.
+		expect(html.match(/data-testid="checks-read"/g)).toHaveLength(1);
+		const box = html.match(/<input[^>]*data-testid="checks-read"[^>]*>/)?.[0];
+		expect(box).not.toContain(" checked=");
+		const section = html.slice(html.indexOf('data-testid="checks-changed"'));
+		expect(section.indexOf('data-testid="checks-read"')).toBeGreaterThan(
+			section.slice(0, section.indexOf("</section>")).lastIndexOf("</bdi>"),
+		);
+		// Nothing of a check scrolls in a box of its own or is cut to a height.
+		expect(section.slice(0, section.indexOf("</section>"))).not.toMatch(
+			/\b(overflow-(auto|hidden|scroll)|max-h-|line-clamp|truncate)/,
+		);
 		expect(button(html)).toContain(" disabled=");
-		expect(html).toContain(READ_FIRST);
+		expect(html).toContain(TICK_FIRST);
 		const quiet = render(plan({ changed: false, was: null, changes: [] }));
+		expect(quiet).not.toContain('data-testid="checks-read"');
 		expect(button(quiet)).not.toContain(" disabled=");
-		expect(quiet).not.toContain(READ_FIRST);
+		expect(quiet).not.toContain(TICK_FIRST);
+	});
+
+	test("the box says how many checks the earlier ones did not have", () => {
+		const run = (value: string, exit?: number) => ({
+			kind: "run" as const,
+			value,
+			...(exit === undefined ? {} : { exit }),
+		});
+		const words = (willRun: CheckPlan["willRun"], was: CheckPlan["was"]) =>
+			readWords(plan({ willRun, was }));
+		expect(words([run("a"), run("b"), run("c")], [run("a")])).toBe(
+			"I have read the 2 new or changed checks above.",
+		);
+		// Another exit code is another check; so is a second copy.
+		expect(words([run("a", 1)], [run("a", 0)])).toBe(
+			"I have read the new or changed check above.",
+		);
+		expect(words([run("a"), run("a")], [run("a")])).toBe(
+			"I have read the new or changed check above.",
+		);
+		// Only taken away, or reordered: nothing is new, and the change is read.
+		expect(words([run("a")], [run("a"), run("b")])).toBe(
+			"I have read the checks above and what changed in them.",
+		);
+		expect(words([run("a"), run("b")], null)).toBe(
+			"I have read the 2 checks above.",
+		);
+		expect(words([run("a")], null)).toBe("I have read the check above.");
+		expect(read(render(plan()))).toContain(
+			"I have read the 3 new or changed checks above.",
+		);
+	});
+
+	test("the tick is cleared whenever the set of checks changes, an earlier one come back included", () => {
+		const first = plan();
+		const key = readKeyOf("MFW-1", first);
+		const ticked: ReadTick = { key, on: true };
+		expect(keptTick(ticked, readKeyOf("MFW-1", plan()))).toBe(ticked);
+		const moved: [string, string][] = [
+			["the hash", readKeyOf("MFW-1", plan({ hash: "h2" }))],
+			[
+				"a command",
+				readKeyOf("MFW-1", plan({ willRun: first.willRun.slice(1) })),
+			],
+			["what it was", readKeyOf("MFW-1", plan({ was: [] }))],
+			["the task", readKeyOf("MFW-2", first)],
+		];
+		for (const [what, other] of moved) {
+			const cleared = keptTick(ticked, other);
+			expect([what, cleared.on]).toEqual([what, false]);
+			// And back: the first set is read again, not taken as ticked.
+			expect([what, keptTick(cleared, key).on]).toEqual([what, false]);
+		}
+		expect(keptTick(keptTick(ticked, null), key).on).toBe(false);
 	});
 
 	test("a look-alike letter is marked, and an exit code stands outside the command", () => {

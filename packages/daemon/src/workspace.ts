@@ -1,6 +1,10 @@
-import { lstat, open, readdir, realpath, stat } from "node:fs/promises";
+import { constants, type Stats } from "node:fs";
+import { realpath, stat } from "node:fs/promises";
 import { extname, join, relative, resolve, sep } from "node:path";
+import { isRefusedPath, treeFiles } from "@mfw/board-core";
 import { git, gitRaw } from "./git.ts";
+import { repoConfigRefusal } from "./host-git/repo-config.ts";
+import { PLAIN } from "./lead/plain-errors.ts";
 import type { RunRegistry } from "./run-registry.ts";
 
 /**
@@ -30,6 +34,28 @@ export class NotFoundError extends Error {
 		super(message);
 		this.name = "NotFoundError";
 	}
+}
+
+/**
+ * A read of the repository that a page depends on did not answer. It is said,
+ * never shown as an empty list, an empty diff or a clean tree. `detail` stays
+ * on the server.
+ */
+export class RepoUnreadableError extends Error {
+	constructor(readonly detail?: unknown) {
+		super(PLAIN.repoUnreadable);
+		this.name = "RepoUnreadableError";
+	}
+}
+
+/**
+ * What to throw where a status in `cwd` gave no answer: where mfw has a framed
+ * refusal of the repository, that one, which a screen shows with its fix; else
+ * that it could not be read, with the rest kept on the server.
+ */
+export async function unanswered(cwd: string, stderr: string): Promise<Error> {
+	const refused = await repoConfigRefusal(cwd);
+	return refused?.error ?? new RepoUnreadableError(refused?.message ?? stderr);
 }
 
 export type EntryKind = "file" | "dir" | "symlink" | "other";
@@ -160,15 +186,21 @@ export class WorkspaceService {
 			throw new NotFoundError(`${input.path ?? "."} is not a directory`);
 		}
 
-		const names = await readdir(dir);
+		const tree = treeFiles(base);
+		const names = (
+			await tree.readdir(dir).catch((e) => {
+				if (isRefusedPath(e)) throw new PathEscapeError(input.path ?? ".");
+				throw e;
+			})
+		).map((e) => e.name);
 		const truncated = names.length > MAX_ENTRIES;
 		const entries: DirEntry[] = [];
 		for (const name of names.sort().slice(0, MAX_ENTRIES)) {
 			const full = join(dir, name);
 			// lstat, never stat: symlinks must not be followed.
-			let info: Awaited<ReturnType<typeof lstat>>;
+			let info: Stats;
 			try {
-				info = await lstat(full);
+				info = await tree.lstat(full);
 			} catch {
 				continue; // vanished between readdir and lstat (live workspace)
 			}
@@ -220,13 +252,7 @@ export class WorkspaceService {
 		}
 
 		const want = Math.min(st.size, max);
-		const buf = new Uint8Array(want);
-		const fh = await open(file, "r");
-		try {
-			if (want > 0) await fh.read(buf, 0, want, 0);
-		} finally {
-			await fh.close();
-		}
+		const buf = await this.read(base, file, want, input.path);
 		const relPath = toPosix(relative(base, file));
 		if (buf.subarray(0, SNIFF_BYTES).includes(0)) {
 			return {
@@ -271,14 +297,8 @@ export class WorkspaceService {
 		if (st.size > MAX_IMAGE_BYTES) {
 			throw new NotFoundError(`${input.path} is too large to serve`);
 		}
-		const fh = await open(file, "r");
-		try {
-			const data = Buffer.alloc(st.size);
-			if (st.size > 0) await fh.read(data, 0, st.size, 0);
-			return { data, mime, size: st.size };
-		} finally {
-			await fh.close();
-		}
+		const data = await this.read(base, file, st.size, input.path);
+		return { data: Buffer.from(data), mime, size: st.size };
 	}
 
 	async gitStatus(input: { runId?: string } = {}): Promise<WorkspaceStatus> {
@@ -287,21 +307,23 @@ export class WorkspaceService {
 		// gitRaw, not `git()`: that trims stdout, and porcelain records start
 		// with a status character that is often a space (" M path").
 		const porcelain = await gitRaw(["status", "--porcelain", "-z"], base);
+		// A status git did not give whole is not one that found nothing changed.
+		if (!porcelain.ok || porcelain.truncated) {
+			throw await unanswered(base, porcelain.stderr);
+		}
 		const files: WorkspaceStatusFile[] = [];
-		if (porcelain.exitCode === 0) {
-			const parts = porcelain.stdout.split("\0").filter((p) => p.length > 0);
-			for (let i = 0; i < parts.length; i++) {
-				const record = parts[i] as string;
-				const index = record[0] ?? " ";
-				const worktree = record[1] ?? " ";
-				const path = record.slice(3);
-				// Renames/copies emit the original path as the next NUL-separated field.
-				let from: string | undefined;
-				if (index === "R" || index === "C") {
-					from = parts[++i] as string;
-				}
-				files.push({ path, index, worktree, ...(from ? { from } : {}) });
+		const parts = porcelain.stdout.split("\0").filter((p) => p.length > 0);
+		for (let i = 0; i < parts.length; i++) {
+			const record = parts[i] as string;
+			const index = record[0] ?? " ";
+			const worktree = record[1] ?? " ";
+			const path = record.slice(3);
+			// Renames/copies emit the original path as the next NUL-separated field.
+			let from: string | undefined;
+			if (index === "R" || index === "C") {
+				from = parts[++i] as string;
 			}
+			files.push({ path, index, worktree, ...(from ? { from } : {}) });
 		}
 		return {
 			base: input.runId ?? "root",
@@ -329,39 +351,38 @@ export class WorkspaceService {
 			? stripLeadingSlashes(input.fromPath)
 			: relPath;
 
-		const shown = await gitRaw(["show", `HEAD:${oldPath}`], base, {
-			maxOutputBytes: MAX_DIFF_BYTES,
-		});
-		const tracked = shown.exitCode === 0;
-
 		let newText = "";
 		let exists = true;
+		let oversize = false;
 		try {
 			const file = await this.resolveWithin(base, relPath);
 			const st = await stat(file);
 			if (st.isDirectory()) {
 				throw new NotFoundError(`${relPath} is a directory, not a file`);
 			}
+			if (st.size > MAX_DIFF_BYTES) oversize = true;
 			const want = Math.min(st.size, MAX_DIFF_BYTES);
-			const buf = new Uint8Array(want);
-			const fh = await open(file, "r");
-			try {
-				if (want > 0) await fh.read(buf, 0, want, 0);
-			} finally {
-				await fh.close();
-			}
-			newText = new TextDecoder().decode(buf);
+			newText = new TextDecoder().decode(
+				await this.read(base, file, want, relPath),
+			);
 		} catch (e) {
 			if (e instanceof NotFoundError) exists = false;
 			else throw e;
 		}
 
+		// After the containment check above, which refuses a path that leaves.
+		const head = await this.headSide(base, oldPath);
+		const tracked = head !== null;
+		if (head?.oversize) oversize = true;
+
 		if (!tracked && !exists) {
 			throw new NotFoundError(`no such path: ${relPath}`);
 		}
 
-		const oldText = tracked ? shown.stdout : "";
-		const binary = containsNul(oldText) || containsNul(newText);
+		const oldText = head?.text ?? "";
+		// A side too large to carry is not compared: a cut one would draw a
+		// difference that is not there, or hide one that is.
+		const binary = oversize || containsNul(oldText) || containsNul(newText);
 
 		return {
 			path: relPath,
@@ -370,6 +391,37 @@ export class WorkspaceService {
 			newText: binary ? "" : newText,
 			binary,
 		};
+	}
+
+	/** The file at HEAD; null only when HEAD is known not to have it. */
+	private async headSide(
+		base: string,
+		path: string,
+	): Promise<{ text: string; oversize: boolean } | null> {
+		const head = await gitRaw(["rev-parse", "--verify", "-q", "HEAD"], base);
+		// Exit 1: no commit yet.
+		if (head.exitCode === 1) return null;
+		if (head.exitCode !== 0) throw new RepoUnreadableError(head.stderr);
+		const entry = await gitRaw(
+			["--literal-pathspecs", "ls-tree", "-z", head.stdout.trim(), "--", path],
+			base,
+		);
+		if (entry.exitCode !== 0 || entry.truncated) {
+			throw new RepoUnreadableError(entry.stderr);
+		}
+		const [, type, oid] =
+			/^\d+ (blob|tree|commit) ([0-9a-f]+)\t/.exec(entry.stdout) ?? [];
+		if (!oid || type === "tree") return null;
+		if (type === "commit") {
+			return { text: `Subproject commit ${oid}\n`, oversize: false };
+		}
+		const body = await gitRaw(["cat-file", "blob", oid], base, {
+			maxOutputBytes: MAX_DIFF_BYTES,
+			partial: true,
+		});
+		if (body.truncated) return { text: "", oversize: true };
+		if (body.exitCode !== 0) throw new RepoUnreadableError(body.stderr);
+		return { text: body.stdout, oversize: false };
 	}
 
 	// ------------------------------------------------------------------
@@ -407,6 +459,32 @@ export class WorkspaceService {
 		} catch {
 			throw new NotFoundError(`${what} does not exist: ${path}`);
 		}
+	}
+
+	/**
+	 * The first `length` bytes of a file `resolveWithin` named. A live agent can
+	 * swap a folder for a link between that check and this open, so the open goes
+	 * through the tree's guard, which follows no link out of `base`.
+	 */
+	private async read(
+		base: string,
+		file: string,
+		length: number,
+		requested: string,
+	): Promise<Uint8Array> {
+		const buf = new Uint8Array(length);
+		const handle = await treeFiles(base)
+			.openFile(file, constants.O_RDONLY)
+			.catch((e) => {
+				if (isRefusedPath(e)) throw new PathEscapeError(requested);
+				throw e;
+			});
+		try {
+			if (length > 0) await handle.read(buf, 0, length, 0);
+		} finally {
+			await handle.close();
+		}
+		return buf;
 	}
 
 	/**

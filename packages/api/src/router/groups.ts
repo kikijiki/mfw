@@ -3,6 +3,7 @@ import { actorOf } from "@mfw/daemon/auth/actor";
 import { GroupActionRefusedError, groupView } from "@mfw/daemon/group-view";
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
+import { CommitId, UnshownKeys } from "../shown-change.ts";
 import { createTRPCRouter, projectProcedure } from "../trpc.ts";
 
 /**
@@ -85,6 +86,9 @@ export const groupsRouter = createTRPCRouter({
 				groupId: z.string().min(1),
 				runId: z.string().min(1),
 				reason: z.string().max(1000).optional(),
+				/** The commit of the diff that was shown, and the files it could not show. */
+				commit: CommitId,
+				unshown: UnshownKeys,
 			}),
 		)
 		.mutation(async ({ ctx, input }) => {
@@ -92,6 +96,7 @@ export const groupsRouter = createTRPCRouter({
 				by: actorOf(ctx.principal),
 				runId: input.runId,
 				groupId: input.groupId,
+				shown: { commit: input.commit, unshown: input.unshown },
 				...(input.reason ? { reason: input.reason } : {}),
 			});
 			if (!out.ok) {

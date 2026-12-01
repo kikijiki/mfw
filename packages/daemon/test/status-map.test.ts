@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { parseBoardConfig, type TypeSpec } from "@mfw/board-core";
+import { configSaid } from "../../board-core/test/support/said.ts";
 import { parseStatusMap, StatusMapError } from "../src/board-status-map.ts";
 
 /**
@@ -24,7 +25,7 @@ const PLANNING_YAML: Record<string, unknown> = {
 		task: {
 			layout: "flat",
 			dir: "tasks",
-			id: { strategy: "own-sequence", key: "POOT" },
+			id: { strategy: "own-sequence", key: "DEMO" },
 			fields: {
 				title: {},
 				status: {
@@ -104,7 +105,9 @@ describe("reading a board status", () => {
 			},
 		});
 		expect(() => map.toCanonical("dropped")).toThrow(StatusMapError);
-		expect(() => map.toCanonical("dropped")).toThrow(/x-mfw\.statusMap/);
+		expect(configSaid(() => map.toCanonical("dropped"))).toMatch(
+			/x-mfw\.statusMap/,
+		);
 	});
 });
 
@@ -120,9 +123,11 @@ describe("writing a daemon status", () => {
 		const map = planning();
 		for (const role of ["draft", "review"] as const) {
 			expect(() => map.toBoard(role)).toThrow(StatusMapError);
-			expect(() => map.toBoard(role)).toThrow(new RegExp(`'${role}'`));
-			expect(() => map.toBoard(role)).toThrow(/x-mfw\.statusMap/);
-			expect(() => map.toBoard(role)).toThrow(/Add/);
+			expect(configSaid(() => map.toBoard(role))).toMatch(
+				new RegExp(`'${role}'`),
+			);
+			expect(configSaid(() => map.toBoard(role))).toMatch(/x-mfw\.statusMap/);
+			expect(configSaid(() => map.toBoard(role))).toMatch(/Add/);
 		}
 	});
 
@@ -133,7 +138,7 @@ describe("writing a daemon status", () => {
 				statusMap: { ...PLANNING_STATUS_MAP, draft: [] },
 			},
 		});
-		expect(() => map.toBoard("draft")).toThrow(/'draft'/);
+		expect(configSaid(() => map.toBoard("draft"))).toMatch(/'draft'/);
 	});
 });
 
@@ -161,41 +166,47 @@ describe("with no statusMap", () => {
 		const raw = structuredClone(PLANNING_YAML) as Record<string, unknown>;
 		delete raw["x-mfw"];
 		expect(() => mapOf(raw)).toThrow(StatusMapError);
-		expect(() => mapOf(raw)).toThrow(/'planned'/);
-		expect(() => mapOf(raw)).toThrow(/'doing'/);
-		expect(() => mapOf(raw)).toThrow(/'deferred'/);
+		expect(configSaid(() => mapOf(raw))).toMatch(/'planned'/);
+		expect(configSaid(() => mapOf(raw))).toMatch(/'doing'/);
+		expect(configSaid(() => mapOf(raw))).toMatch(/'deferred'/);
 		// 'done' already is an mfw status, so it is not unmapped.
-		expect(() => mapOf(raw)).not.toThrow(/'done'/);
-		expect(() => mapOf(raw)).toThrow(/x-mfw:\n {2}statusMap:/);
-		expect(() => mapOf(raw)).toThrow(/ready: \[/);
+		expect(configSaid(() => mapOf(raw))).not.toMatch(/'done'/);
+		expect(configSaid(() => mapOf(raw))).toMatch(/x-mfw:\n {2}statusMap:/);
+		expect(configSaid(() => mapOf(raw))).toMatch(/ready: \[/);
 	});
 });
 
 describe("map validation", () => {
 	test("a role that is not one of the eight statuses is refused", () => {
-		expect(() =>
-			mapOf({
-				...structuredClone(PLANNING_YAML),
-				"x-mfw": { statusMap: { shipped: ["planned"] } },
-			}),
-		).toThrow(/'shipped' is not an mfw status/);
+		expect(
+			configSaid(() =>
+				mapOf({
+					...structuredClone(PLANNING_YAML),
+					"x-mfw": { statusMap: { shipped: ["planned"] } },
+				}),
+			),
+		).toMatch(/'shipped' is not an mfw status/);
 	});
 
 	test("a value the status field does not declare is refused", () => {
-		expect(() =>
-			mapOf({
-				...structuredClone(PLANNING_YAML),
-				"x-mfw": { statusMap: { ready: ["parked"] } },
-			}),
-		).toThrow(/'parked' is not a value of the task type's 'status' field/);
+		expect(
+			configSaid(() =>
+				mapOf({
+					...structuredClone(PLANNING_YAML),
+					"x-mfw": { statusMap: { ready: ["parked"] } },
+				}),
+			),
+		).toMatch(/'parked' is not a value of the task type's 'status' field/);
 	});
 
 	test("a statusMap that is not a mapping is refused", () => {
-		expect(() =>
-			mapOf({
-				...structuredClone(PLANNING_YAML),
-				"x-mfw": { statusMap: "ready" },
-			}),
-		).toThrow(/statusMap must be a mapping/);
+		expect(
+			configSaid(() =>
+				mapOf({
+					...structuredClone(PLANNING_YAML),
+					"x-mfw": { statusMap: "ready" },
+				}),
+			),
+		).toMatch(/statusMap must be a mapping/);
 	});
 });

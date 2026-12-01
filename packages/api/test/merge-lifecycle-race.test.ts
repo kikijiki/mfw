@@ -151,12 +151,17 @@ async function round(f: LifecycleFixture, seed: number) {
 	const inflight: Promise<void>[] = [];
 	let scriptDone = false;
 	let ticking = true;
+	// When a tick last found nothing to do, and when one last did something.
+	let idleAt = 0;
+	let workedAt = Date.now();
 	const worker = (async () => {
 		for (;;) {
 			const wasDone = scriptDone;
 			const r = await f.svc.mergeQueue.tick();
-			if (wasDone && (r === "idle" || r === "deferred" || r === "paused"))
-				break;
+			const idle = r === "idle" || r === "deferred" || r === "paused";
+			if (idle) idleAt = Date.now();
+			else workedAt = Date.now();
+			if (wasDone && idle) break;
 			await Bun.sleep(1);
 		}
 		ticking = false;
@@ -171,16 +176,20 @@ async function round(f: LifecycleFixture, seed: number) {
 			throw new Error(
 				`seed ${seed} stalled: ${script.join(",")}; waiting at ${waiting.map((w) => w.point)}`,
 			);
-		// An aimed operation waits for the queue to reach its step; one whose
-		// step never comes is sent once nothing has been waiting for a while.
+		// An aimed operation waits for the queue to reach its step. One whose
+		// step never comes is sent once every operation before it is answered and
+		// the queue has had nothing to do for a while. Silence alone does not say
+		// that: a step of the queue can take longer on a busy machine.
 		const aim = aims[next];
 		const there = waiting.some((w) => w.point === aim);
 		if (waiting.length > 0) quietSince = Date.now();
+		const neverComes =
+			answered === next && idleAt - Math.max(quietSince, workedAt) > 150;
 		const launch =
 			next < script.length &&
 			(aim === "any"
 				? next === 0 || pick(waiting.length === 0 ? 3 : 6) === 0
-				: there || Date.now() - quietSince > 150);
+				: there || neverComes);
 		if (launch) {
 			const op = script[next++] as Op;
 			const sentAt = ++clock;

@@ -1,6 +1,8 @@
-import { mkdir, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import type { FileHandle } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import type { FileSink } from "bun";
+import { type ConfinedDir, isRefusedPath, stateFiles } from "./confined.ts";
 
 export class KernelLockError extends Error {
 	constructor(
@@ -26,6 +28,8 @@ export interface KernelLockOptions {
 	metadata?: unknown;
 	/** Human-facing description used when a fail-fast acquisition is refused. */
 	busyMessage?: string;
+	/** Guards the lock file; default: no link below its folder (or `.mfw/`). */
+	files?: ConfinedDir;
 }
 
 async function firstLine(stream: ReadableStream<Uint8Array>): Promise<string> {
@@ -56,7 +60,36 @@ export async function acquireKernelLock(
 	options: KernelLockOptions = {},
 ): Promise<KernelLock> {
 	const lockPath = resolve(rawPath);
-	await mkdir(dirname(lockPath), { recursive: true });
+	// Opened here, through the guard: `flock` and the metadata write both
+	// create and write what a path names, and a repository can commit a link at
+	// a lock's name. The helper is handed this open file, never the path.
+	const files = options.files ?? stateFiles(dirname(lockPath));
+	let file: FileHandle;
+	try {
+		file = await files.openFile(
+			lockPath,
+			constants.O_RDWR | constants.O_CREAT,
+			{ parents: true },
+		);
+	} catch (error) {
+		if (isRefusedPath(error)) throw error;
+		throw new KernelLockError(
+			lockPath,
+			`cannot open the lock file ${lockPath}: ${error instanceof Error ? error.message : String(error)}`,
+		);
+	}
+	try {
+		return await lockOpenFile(file, lockPath, options);
+	} finally {
+		await file.close().catch(() => {});
+	}
+}
+
+async function lockOpenFile(
+	file: FileHandle,
+	lockPath: string,
+	options: KernelLockOptions,
+): Promise<KernelLock> {
 	const marker = `MFW_LOCKED_${crypto.randomUUID()}`;
 	let proc: ReturnType<typeof Bun.spawn>;
 	try {
@@ -65,7 +98,7 @@ export async function acquireKernelLock(
 				"flock",
 				"--exclusive",
 				...(options.wait ? [] : ["--nonblock"]),
-				lockPath,
+				`/proc/${process.pid}/fd/${file.fd}`,
 				"sh",
 				"-c",
 				'printf "%s\\n" "$1"; cat >/dev/null',
@@ -118,9 +151,8 @@ export async function acquireKernelLock(
 
 	if (options.metadata !== undefined) {
 		try {
-			await writeFile(lockPath, `${JSON.stringify(options.metadata)}\n`, {
-				mode: 0o600,
-			});
+			await file.truncate(0);
+			await file.write(`${JSON.stringify(options.metadata)}\n`, 0);
 		} catch (error) {
 			(proc.stdin as FileSink).end();
 			proc.kill();

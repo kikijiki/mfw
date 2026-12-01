@@ -1,6 +1,10 @@
-import { mkdir, readdir, readFile } from "node:fs/promises";
-import { basename, join } from "node:path";
-import { writeFileAtomic } from "@mfw/core/fsatomic";
+import { basename, dirname, join } from "node:path";
+import {
+	boardFiles,
+	isRefusedPath,
+	repoFiles,
+	stateFiles,
+} from "@mfw/board-core";
 import { deriveKey, KEY_RE } from "@mfw/db/ids";
 import { parse as parseYaml } from "yaml";
 
@@ -22,27 +26,34 @@ import { parse as parseYaml } from "yaml";
 
 const ID_PREFIX_RE = /^([A-Z][A-Z0-9]{1,9})-[1-9][0-9]*$/;
 
+/** An unreadable source is skipped; a refused one is told, never skipped. */
+function unlessRefused(e: unknown): null {
+	if (isRefusedPath(e)) throw e;
+	return null;
+}
+
 async function fromBoardState(mfwDir: string): Promise<string | null> {
 	try {
 		const raw = JSON.parse(
-			await readFile(join(mfwDir, "state", "board.json"), "utf8"),
+			await stateFiles(mfwDir).readText(join(mfwDir, "state", "board.json")),
 		) as { taskKey?: unknown };
 		const key = typeof raw.taskKey === "string" ? raw.taskKey : null;
 		return key && KEY_RE.test(key) ? key : null;
-	} catch {
-		return null;
+	} catch (e) {
+		return unlessRefused(e);
 	}
 }
 
+/** `.mfw/config.yaml` is one of the files a repository carries. */
 async function fromConfig(mfwDir: string): Promise<string | null> {
 	try {
 		const doc = parseYaml(
-			await readFile(join(mfwDir, "config.yaml"), "utf8"),
+			await repoFiles(dirname(mfwDir)).readText(join(mfwDir, "config.yaml")),
 		) as { taskKey?: unknown } | null;
 		const key = typeof doc?.taskKey === "string" ? doc.taskKey : null;
 		return key && KEY_RE.test(key) ? key : null;
-	} catch {
-		return null;
+	} catch (e) {
+		return unlessRefused(e);
 	}
 }
 
@@ -52,8 +63,9 @@ async function fromExistingFiles(boardDir: string): Promise<string | null> {
 	const counts = new Map<string, number>();
 	let names: string[];
 	try {
-		names = await readdir(tasksDir);
-	} catch {
+		names = (await boardFiles(boardDir).readdir(tasksDir)).map((e) => e.name);
+	} catch (e) {
+		unlessRefused(e);
 		names = [];
 	}
 	for (const name of names) {
@@ -89,19 +101,20 @@ export async function resolveTaskKey(
 	// Persist, merging so the counters written by the store survive.
 	const statePath = join(mfwDir, "state", "board.json");
 	let current: Record<string, unknown> = {};
+	const state = stateFiles(mfwDir);
 	try {
-		current = JSON.parse(await readFile(statePath, "utf8")) as Record<
+		current = JSON.parse(await state.readText(statePath)) as Record<
 			string,
 			unknown
 		>;
-	} catch {
-		// first boot for this project
+	} catch (e) {
+		unlessRefused(e); // otherwise: first boot for this project
 	}
 	if (current.taskKey !== key) {
-		await mkdir(join(mfwDir, "state"), { recursive: true });
-		await writeFileAtomic(
+		await state.writeAtomic(
 			statePath,
 			`${JSON.stringify({ ...current, taskKey: key }, null, 2)}\n`,
+			{ parents: true },
 		);
 	}
 	return key;

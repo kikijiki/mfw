@@ -1,10 +1,12 @@
-import { readFile } from "node:fs/promises";
+import { dirname } from "node:path";
 import {
 	type BoardConfig,
+	BoardConfigError,
+	boardFiles,
 	type ChecklistItem,
+	isRefusedPath,
 	nextChecklistId,
 	parseBoardConfig,
-	writeFileAtomic,
 } from "@mfw/board-core";
 import { isMap, isScalar, parseDocument } from "yaml";
 
@@ -47,7 +49,12 @@ function parseConfigText(path: string, text: string): BoardConfig {
 	try {
 		return parseBoardConfig(parseDocument(text).toJS());
 	} catch (e) {
-		throw new BoardUpgradeError(path, (e as Error).message);
+		// A refused path and a config error keep their kind: their message is
+		// mfw's, and what the file holds is shown as quotes.
+		if (isRefusedPath(e) || e instanceof BoardConfigError) throw e;
+		// The YAML library's own words, without the lines of the file it adds.
+		const first = (e as Error).message.split("\n", 1)[0] ?? "";
+		throw new BoardConfigError(first.replace(/:$/, ""), "not-yaml", path);
 	}
 }
 
@@ -131,10 +138,11 @@ export function addAcceptanceField(path: string, text: string): string {
  * different field of that name exists. Returns whether the file changed.
  */
 export async function upgradeBoardYaml(path: string): Promise<boolean> {
-	const text = await readFile(path, "utf8");
+	const board = boardFiles(dirname(path));
+	const text = await board.readText(path);
 	const out = addAcceptanceField(path, text);
 	if (out === text) return false;
-	await writeFileAtomic(path, out);
+	await board.writeAtomic(path, out);
 	return true;
 }
 

@@ -1,3 +1,4 @@
+import { showName, showRaw } from "@mfw/daemon/lead/quote-data";
 import { useQuery } from "@tanstack/react-query";
 import { ArrowLeftRight } from "lucide-react";
 
@@ -7,8 +8,8 @@ import { Empty } from "../../components/Empty";
 import { ErrorState } from "../../components/ErrorState";
 import { LoadingRows } from "../../components/Loading";
 import { Chip, Panel } from "../../components/Page";
+import { Said } from "../../components/Raw";
 import { useGo } from "../../lib/nav";
-import { shown } from "../../lib/shownData";
 import { useTRPC } from "../../lib/trpc";
 import { href } from "../../routes";
 import { CommitList, CompareSummary } from "./commits";
@@ -48,7 +49,7 @@ export function CompareResult({
 			return (
 				<Empty
 					title="One of those refs does not exist."
-					description={errorMessage(cmp.error)}
+					description={showRaw(errorMessage(cmp.error))}
 				/>
 			);
 		}
@@ -80,12 +81,12 @@ export function CompareResult({
 			) : null}
 			<Panel
 				pad={false}
-				title={`${c.commits.length}${c.commitsTruncated ? "+" : ""} commit${c.commits.length === 1 ? "" : "s"} on ${shown(b)} not on ${shown(a)}`}
+				title={`${c.commits.length}${c.commitsTruncated ? "+" : ""} commit${c.commits.length === 1 ? "" : "s"} on “${showName(b)}” not on “${showName(a)}”`}
 			>
 				{c.commits.length === 0 ? (
 					<Empty
 						title="Nothing to merge."
-						description={`Every commit of ${shown(b)} is already on ${shown(a)}.`}
+						description={`Every commit of “${showName(b)}” is already on “${showName(a)}”.`}
 					/>
 				) : (
 					<CommitList
@@ -240,14 +241,20 @@ export function ComparePage({
 						)
 					}
 				/>
+			) : refs.error ? (
+				<ErrorState
+					title="Could not list refs"
+					error={refs.error}
+					onRetry={() => void refs.refetch()}
+				/>
 			) : (
 				<Empty
 					title="Pick a ref to compare."
 					description={
 						<>
 							Choose the branch, tag or commit to compare against{" "}
-							{base ?? "the base"}. You can also start from a branch page or a
-							worktree.{" "}
+							<Said text={base ?? "the base"} />. You can also start from a
+							branch page or a worktree.{" "}
 							<AppLink to={href.repoBranches(project)}>Browse branches</AppLink>
 						</>
 					}

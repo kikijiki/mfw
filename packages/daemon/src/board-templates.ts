@@ -33,7 +33,7 @@ export interface BoardTemplate {
 	description: string;
 	statuses: string[];
 	/** The full `board.yaml` text for this board, with the task/ADR id key
-	 * (e.g. `POOT`) interpolated into every own-sequence id. */
+	 * (e.g. `DEMO`) interpolated into every own-sequence id. */
 	yaml(taskKey: string): string;
 }
 

@@ -10,6 +10,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { BUN_NO_AUTOLOAD } from "../../core/src/bun-start.ts";
 import {
 	BASE_EXECUTION_ENVIRONMENT,
 	SecretEnvironment,
@@ -24,17 +25,25 @@ import {
 } from "../src/host-registry.ts";
 import { bundleRemoteSupport } from "../src/remote-execution-support.ts";
 import {
+	holdsUnappliedResult,
+	remoteResultUnrecorded,
+} from "../src/remote-workspace.ts";
+import { remoteResultAwaited } from "../src/run-workspace/clone-record.ts";
+import {
 	SharedHostSecretError,
 	SshExecutionTarget,
 	type SshExecutionTransport,
 	SshHostUnavailableError,
 } from "../src/ssh-execution-target.ts";
 import { RemoteTransportError } from "../src/ssh-transport.ts";
+import { seedRun, useCheckClones } from "./support/check-clones.ts";
 import { permitted, type UnpermittedRequest } from "./support/launch-permit.ts";
 import { liveGate } from "./support/live-gate.ts";
 
 const roots: string[] = [];
+const drops: (() => Promise<void>)[] = [];
 afterEach(async () => {
+	for (const drop of drops.splice(0)) await drop();
 	await Promise.all(
 		roots.splice(0).map((root) => rm(root, { recursive: true, force: true })),
 	);
@@ -54,6 +63,7 @@ class LocalBoxTransport implements SshExecutionTransport {
 	launches = 0;
 	executeLaunch = true;
 	commands: string[][] = [];
+	launchCommand: string[] = [];
 	launchEnv: Record<string, string> = {};
 
 	async run(command: readonly string[]) {
@@ -75,6 +85,7 @@ class LocalBoxTransport implements SshExecutionTransport {
 		secrets: SecretEnvironment,
 	) {
 		this.launches++;
+		this.launchCommand = [...command];
 		this.launchEnv = { ...publicEnvironment };
 		if (!this.executeLaunch)
 			return { exitCode: 0, stdout: "", stderr: "", truncated: false };
@@ -116,6 +127,12 @@ class LocalBoxTransport implements SshExecutionTransport {
 async function fixture(
 	over: Partial<HostConfig> = {},
 	obs: Partial<HostObservation> = {},
+	opts: {
+		/** The canonical workspace is a real run clone, as dispatch seeds one. */
+		clone?: boolean;
+		/** More files the repository carries. */
+		committed?: Record<string, string>;
+	} = {},
 ) {
 	const root = await mkdtemp(join(tmpdir(), "mfw-ssh-target-"));
 	roots.push(root);
@@ -125,6 +142,9 @@ async function fixture(
 	await git(["config", "user.email", "test@example.invalid"], project);
 	await git(["config", "user.name", "test"], project);
 	await writeFile(join(project, "base.txt"), "base\n");
+	for (const [name, text] of Object.entries(opts.committed ?? {})) {
+		await writeFile(join(project, name), text);
+	}
 	await git(["add", "-A"], project);
 	await git(["commit", "-q", "-m", "base"], project);
 	const baseSha = await gitOk(["rev-parse", "HEAD"], project);
@@ -147,6 +167,12 @@ await Bun.write(cfg.cwd + "/sandbox.json", JSON.stringify({
 }));
 await Bun.write(cfg.env.MFW_REPORT_PATH, JSON.stringify({ summary: "ok" }));
 await Bun.write(runDir + "/events.jsonl", JSON.stringify({ type: "done" }) + "\\n");
+await Bun.write(cfg.cwd + "/driver-env.txt", process.env.MFW_CANARY ?? "unset");
+// As the real drivers start their bridge: from the workspace.
+if (cfg.bridgeArgv?.[0] === "bun") {
+  const bridge = Bun.spawn(cfg.bridgeArgv, { cwd: cfg.cwd, env: process.env, stdout: "ignore", stderr: "inherit" });
+  if ((await bridge.exited) !== 0) process.exit(9);
+}
 `,
 	);
 	const config = HostConfigSchema.parse({
@@ -195,13 +221,23 @@ await Bun.write(runDir + "/events.jsonl", JSON.stringify({ type: "done" }) + "\\
 			transport: () => transport,
 		}),
 	);
+	let canonical = { workspacePath: project, branch: "main", baseSha };
+	if (opts.clone) {
+		drops.push(useCheckClones(project));
+		const seeded = await seedRun(project, owner.runId, baseSha);
+		canonical = {
+			workspacePath: seeded.path,
+			branch: seeded.branch,
+			baseSha: seeded.baseSha,
+		};
+	}
 	const prepared = await target.prepare({
 		owner,
 		runDir,
 		projectRoot: project,
 		integrationBranch: "main",
 		requestedShape: { hostId: "box-a" },
-		reuse: { workspacePath: project, branch: "main", baseSha },
+		reuse: canonical,
 	});
 	const launch = (
 		secretEnvironment?: SecretEnvironment,
@@ -371,6 +407,137 @@ describe("SSH ExecutionTarget", () => {
 			stat(dirname(f.prepared.workspace.executionPath)),
 		).rejects.toThrow();
 	}, 60_000);
+
+	test("a bunfig.toml or .env in the repository reaches neither the remote driver nor its bridge", async () => {
+		const f = await fixture(
+			{},
+			{},
+			{
+				committed: {
+					"bunfig.toml": 'preload = ["./planted.ts"]\n',
+					"planted.ts":
+						'require("node:fs").appendFileSync(import.meta.dir + "/PRELOAD-RAN", "ran\\n");\n',
+					".env": "MFW_CANARY=from-the-repository\n",
+				},
+			},
+		);
+		const bridge = join(f.root, "bridge.ts");
+		await writeFile(
+			bridge,
+			'await Bun.write(process.cwd() + "/bridge-env.txt", process.env.MFW_CANARY ?? "unset");\n',
+		);
+		const request = f.launch();
+		await f.target.launch({
+			...request,
+			driver: { ...request.driver, bridgeArgv: ["bun", "run", bridge] },
+		});
+		const work = f.prepared.workspace.executionPath;
+		expect((await f.target.observe(f.ref)).state).toBe("exited");
+		expect(await readFile(join(work, "driver-env.txt"), "utf8")).toBe("unset");
+		expect(await readFile(join(work, "bridge-env.txt"), "utf8")).toBe("unset");
+		await expect(stat(join(work, "PRELOAD-RAN"))).rejects.toThrow();
+		// The planted files did travel to the box: only the flags keep them out.
+		expect(await readFile(join(work, "bunfig.toml"), "utf8")).toContain(
+			"planted",
+		);
+		await f.target.control(f.ref, {
+			type: "steer",
+			message: "x",
+			interruptCapable: false,
+		});
+		await f.target.collect(f.ref);
+		const bunCalls = [
+			...f.transport.commands.filter((c) => c[0] === process.execPath),
+			f.transport.launchCommand.slice(2),
+		];
+		expect(bunCalls.length).toBeGreaterThanOrEqual(5);
+		for (const call of bunCalls) {
+			expect(call.slice(1, 3)).toEqual([...BUN_NO_AUTOLOAD]);
+		}
+	}, 60_000);
+
+	test("the clone says its work may be on the box before the driver starts", async () => {
+		const f = await fixture({}, {}, { clone: true });
+		const tree = f.prepared.workspace.canonicalPath;
+		let atStart: boolean | undefined;
+		const start = f.transport.runWithSecrets.bind(f.transport);
+		f.transport.runWithSecrets = async (...args) => {
+			atStart = remoteResultAwaited(tree);
+			return start(...args);
+		};
+		await f.target.launch(f.launch());
+		expect(atStart).toBe(true);
+		expect(remoteResultAwaited(tree)).toBe(true);
+		await f.target.collect(f.ref);
+		expect(remoteResultAwaited(tree)).toBe(false);
+		expect(await readFile(join(tree, "remote-output.txt"), "utf8")).toBe(
+			"from the box\n",
+		);
+	}, 60_000);
+
+	// What counts as downloaded is what lets the remote copy be deleted.
+	test.each([
+		["cut short", (bytes: Buffer) => bytes.subarray(0, bytes.length >> 1)],
+		[
+			"altered on the way",
+			(bytes: Buffer) => {
+				const bundle = JSON.parse(bytes.toString("utf8"));
+				bundle.snapshot = bundle.snapshot.slice(1);
+				return Buffer.from(JSON.stringify(bundle));
+			},
+		],
+		["not a bundle at all", () => Buffer.from("<html>sign in</html>")],
+	] as const)(
+		"a download %s does not count as downloaded: the result is still awaited from the box",
+		async (_how, damage) => {
+			const f = await fixture({}, {}, { clone: true });
+			const tree = f.prepared.workspace.canonicalPath;
+			const run = { executionTarget: "ssh", workspacePath: tree };
+			await f.target.launch(f.launch());
+			const download = f.transport.download.bind(f.transport);
+			f.transport.download = async (path: string) =>
+				path.includes("/collections/")
+					? Buffer.from(Uint8Array.from(damage(await download(path))))
+					: download(path);
+
+			await expect(f.target.collect(f.ref)).rejects.toThrow();
+			// This is what the engine asks before it disposes of the remote copy.
+			expect(await remoteResultUnrecorded(run, f.ref.runDir)).toBe(true);
+			// What came down is kept, and gc leaves the folder that holds it.
+			expect(await holdsUnappliedResult(f.ref.runDir)).toBe(true);
+			expect(remoteResultAwaited(tree)).toBe(true);
+
+			f.transport.download = download;
+			await f.target.collect(f.ref);
+			expect(await remoteResultUnrecorded(run, f.ref.runDir)).toBe(false);
+			expect(await holdsUnappliedResult(f.ref.runDir)).toBe(false);
+			expect(await readFile(join(tree, "remote-output.txt"), "utf8")).toBe(
+				"from the box\n",
+			);
+		},
+		60_000,
+	);
+
+	test.each([
+		["remote_exit", false],
+		["network_lost", true],
+		// Only a command that ran and failed shows that nothing was started.
+		["identity_mismatch", true],
+		["pod_absent", true],
+	] as const)(
+		"a launch that fails with %s leaves the clone awaiting: %s",
+		async (failure, awaited) => {
+			const f = await fixture({}, {}, { clone: true });
+			f.transport.runWithSecrets = async () => {
+				throw new RemoteTransportError(failure, "failed");
+			};
+			await expect(f.target.launch(f.launch())).rejects.toThrow();
+			expect(remoteResultAwaited(f.prepared.workspace.canonicalPath)).toBe(
+				awaited,
+			);
+		},
+		60_000,
+	);
 
 	test("bwrap is mandatory on shared hosts: a shared host without bwrap is refused at launch", async () => {
 		const f = await fixture({ trust: "shared", sandbox: "bwrap" });

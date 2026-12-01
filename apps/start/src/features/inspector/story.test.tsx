@@ -276,7 +276,9 @@ describe("attempt groups in the Story", () => {
 		expect(out).toContain('data-group="group:G1"');
 		expect(out).toContain('data-glyph="compete"');
 		expect(out).toContain("Competing attempts");
-		expect(out).toContain("winner chosen, merging");
+		expect(out).toContain("winner chosen");
+		// Chosen is not on its way in: it may wait for the owner.
+		expect(out).not.toContain("merging");
 		expect(out).toContain('data-run="A1"');
 		expect(out).toContain('data-run="A2"');
 		// exactly one attempt wears the star

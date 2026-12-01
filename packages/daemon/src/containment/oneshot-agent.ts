@@ -9,7 +9,8 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, realpathSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { openProjectDb } from "@mfw/db/client";
+import { stateFiles } from "@mfw/board-core";
+import type { ProjectDb } from "@mfw/db/client";
 import { ingestRunEgress } from "../egress-ledger.ts";
 import type { ProcResult } from "../proc.ts";
 import { requireHostTool, SandboxUnavailableError } from "../sandbox.ts";
@@ -45,6 +46,12 @@ export interface OneShotAgentRequest {
 	projectRoot: string;
 	stateDir: string;
 	mfwHome: string;
+	/**
+	 * The project's open database. A second handle on the same file would not
+	 * take turns with this one's transactions: its writes, or theirs, would fail
+	 * as SQLITE_BUSY.
+	 */
+	db: ProjectDb;
 	argv: readonly string[];
 	prompt: string;
 	timeoutMs: number;
@@ -160,11 +167,14 @@ async function runClaimedAgent(
 	steps: LauncherSteps,
 	mfwHome: string,
 ): Promise<ProcResult> {
+	// Before it is resolved: resolving would follow a linked `.mfw` or `runs`,
+	// and the run folder below is bound into the sandbox. Asked here, after any
+	// wait for the login, since a pull can come during it.
+	stateFiles(req.stateDir).checkSync(join(req.stateDir, "runs"));
 	const stateDir = realpathSync(req.stateDir);
 	mkdirSync(join(stateDir, "runs"), { recursive: true, mode: 0o700 });
 	const runDir = join(stateDir, "runs", runId);
 	ensureRunDirLayout(runDir);
-	const handle = await openProjectDb(stateDir);
 	let stopProxy: (() => Promise<void>) | null = null;
 	try {
 		const egress = prepareRunEgress({
@@ -194,7 +204,7 @@ async function runClaimedAgent(
 		};
 		const launched = await launchAgentSandbox(request, req.argv, {
 			...steps,
-			db: handle.db,
+			db: req.db,
 			secretValue: () => undefined,
 			warn: (line) => console.warn(`mfw sandbox: ${line}`),
 		});
@@ -252,13 +262,12 @@ async function runClaimedAgent(
 		try {
 			await stopProxy?.();
 			if (stopProxy) {
-				await ingestRunEgress(handle.db, runId, runDir, new Date());
+				await ingestRunEgress(req.db, runId, runDir, new Date());
 				recorded = true;
 			}
 		} catch {
 			recorded = false;
 		}
-		handle.close();
 		if (recorded) rmSync(runDir, { recursive: true, force: true });
 	}
 }

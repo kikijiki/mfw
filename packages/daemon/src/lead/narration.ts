@@ -38,7 +38,8 @@ import {
  */
 
 export interface NarrationFacts {
-	/** The branch the project's work lands on (settings), quoted where named. */
+	/** The branch the red is about; else the one work lands on. Quoted where
+	 *  named. */
 	branch?: string;
 	/** The facts that override. `authHold` is the provider key, `brainFailed` the failed-turn count. */
 	mainRed: boolean;
@@ -71,6 +72,9 @@ export interface NarrationFacts {
 	sole: { title: string; taskId: string } | null;
 	/** Tasks waiting for the work in flight to land. */
 	waiting: number;
+	/** Pieces of finished work whose landing keeps failing. None of them is
+	 *  counted among the runs `unfinished.merging`. */
+	stuck?: number;
 	landed: {
 		count: number;
 		first: { title: string; taskId: string } | null;
@@ -89,6 +93,8 @@ export interface NarrationFacts {
 		critical: boolean;
 		/** A spending pause: it holds work, so it is never called a small thing. */
 		pause?: boolean;
+		/** It is the note of the stuck work, which then says it. */
+		stuck?: boolean;
 		/** The note is the item an override sentence already states. */
 		duplicatesOverride: boolean;
 	} | null;
@@ -186,12 +192,13 @@ export function toneOf(
 ): Tone {
 	if (overrides.length > 0) return "trouble";
 	// A failed run nobody has since got through is not a calm day, nor is a
-	// review that has waited long.
+	// review that has waited long, nor finished work that cannot land.
 	if (
 		f.note?.critical ||
 		f.note?.pause ||
 		f.failedSince > 0 ||
-		f.reviewWaits?.overdue
+		f.reviewWaits?.overdue ||
+		f.stuck
 	)
 		return "attention";
 	const open = openRuns(f);
@@ -440,6 +447,11 @@ function landedSpans(b: Builder, f: NarrationFacts): Span[] | null {
 	];
 }
 
+const stuckWords = (n: number) =>
+	n === 1
+		? "One piece of work keeps failing to land"
+		: `${cap(numberWord(n))} pieces of work keep failing to land`;
+
 const failedWords = (n: number) =>
 	`${cap(numberWord(n))} ${n === 1 ? "run" : "runs"} failed`;
 const failedText = (n: number) => `${failedWords(n)} in the last day`;
@@ -542,6 +554,13 @@ function sentencesOf(b: Builder, f: NarrationFacts, tone: Tone): Sentence[] {
 		}
 	}
 
+	// Whatever else is said, this is not left out, unless its own note is.
+	if (f.stuck && !f.note?.stuck)
+		out.push({
+			priority: 5,
+			spans: [b.host(stuckWords(f.stuck)), b.plain(": see its note.")],
+		});
+
 	const ask = askSpans(b, f);
 	if (ask) {
 		const entry = { priority: 5, spans: ask };
@@ -603,6 +622,7 @@ function meetingSpans(
 	if (f.note?.critical)
 		parts.push([b.host("one thing needs you now", f.note.ref)]);
 	if (f.paused) parts.push([b.host("on hold")]);
+	if (f.stuck) parts.push([b.host(stuckWords(f.stuck).toLowerCase())]);
 	if (f.failedSince > 0)
 		parts.push([b.host(failedText(f.failedSince).toLowerCase())]);
 	const reviews = f.reviewWaits?.count ?? 0;

@@ -109,7 +109,7 @@ types:
   task:
     layout: flat
     dir: tasks
-    id: { strategy: own-sequence, key: POOT }
+    id: { strategy: own-sequence, key: DEMO }
     fields:
       title: {}
       status: { values: [planned, doing, done], default: planned }

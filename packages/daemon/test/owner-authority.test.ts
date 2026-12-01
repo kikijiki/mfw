@@ -267,7 +267,11 @@ describe("the daemon refuses an owner's action from anyone else", () => {
 					approve: true,
 				}),
 			"pick a winner": (by) =>
-				svc.brainRuntime.actions.selectWinnerAsHuman({ by, runId: "any" }),
+				svc.brainRuntime.actions.selectWinnerAsHuman({
+					by,
+					runId: "any",
+					shown: { commit: "a".repeat(40), unshown: [] },
+				}),
 			"add an attempt": (by) =>
 				svc.brainRuntime.actions.addAttemptAsHuman({ by, groupId: "any" }),
 			"open a session": (by) => svc.sessions.open("any", { by }),

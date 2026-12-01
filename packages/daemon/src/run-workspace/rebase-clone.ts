@@ -97,11 +97,13 @@ export async function rebaseQuarantineInScratch(
 	}
 	const quarantine = quarantineRef(args.runId);
 
-	const run = (a: string[], cwd: string) =>
-		runProc(
+	// Only the two fetches between host-side repositories use a transport (`file`).
+	const run = (a: string[], cwd: string) => {
+		const allowFile = a[0] === "fetch";
+		return runProc(
 			[
 				gitBin,
-				...host.configArgs({ allowFile: true }),
+				...host.configArgs({ allowFile }),
 				"-c",
 				"user.name=mfw",
 				"-c",
@@ -110,8 +112,14 @@ export async function rebaseQuarantineInScratch(
 				"commit.gpgsign=false",
 				...a,
 			],
-			{ cwd, env: host.env(), timeoutMs: GIT_TIMEOUT_MS, hostGitChecked: true },
+			{
+				cwd,
+				env: host.env({ allowFile }),
+				timeoutMs: GIT_TIMEOUT_MS,
+				hostGitChecked: true,
+			},
 		);
+	};
 
 	await mkdir(scratchRoot, { recursive: true, mode: 0o700 });
 	const dir = await mkdtemp(join(scratchRoot, `rebase-${args.runId}-`));
@@ -206,11 +214,29 @@ export async function rebaseQuarantineInScratch(
 			["rev-parse", "--verify", "-q", `${quarantine}^{commit}`],
 			primary,
 		);
+		// 1 is "no such ref". Any other failure must not skip the saving of a
+		// tip that the publish below overwrites.
+		if (old.exitCode !== 0 && old.exitCode !== 1) {
+			return {
+				ok: false,
+				kind: "error",
+				detail: `could not read the pre-rebase tip: ${tail(old.stderr)}`,
+			};
+		}
 		if (old.exitCode === 0) {
 			const kept = await run(
 				["for-each-ref", "--format=%(refname)", preRebasePrefix(args.runId)],
 				primary,
 			);
+			// Numbered after the ones listed: a failed or cut list would reuse a
+			// number and overwrite the tip saved under it.
+			if (kept.exitCode !== 0 || kept.truncated) {
+				return {
+					ok: false,
+					kind: "error",
+					detail: `could not list the saved tips: ${tail(kept.stderr)}`,
+				};
+			}
 			const n =
 				Math.max(
 					0,

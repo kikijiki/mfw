@@ -155,6 +155,8 @@ async function world() {
 		await git(["commit", "-q", "-m", `work on ${name}`], wt);
 		const sha = await gitOk(["rev-parse", "HEAD"], wt);
 		const runId = ulid();
+		// The host holds a run's work as its quarantine ref.
+		await git(["update-ref", `refs/mfw/quarantine/${runId}`, sha], root);
 		await handle.db.insert(runs).values({
 			id: runId,
 			kind: "task",
@@ -224,13 +226,16 @@ async function world() {
 		for (const text of claims(id))
 			expect([text, await marked(text)]).toEqual([text, true]);
 	};
-	// As the review screen does: naming the checks it showed.
-	const approve = async (id: string) =>
-		caller.tasks.approve({
+	/** As the review screen approves: the commit and the checks it shows. */
+	const approve = async (id: string) => {
+		const { change, checkPlan } = await review.bundle(id);
+		return caller.tasks.approve({
 			project: "demo",
 			id,
-			checksHash: (await review.bundle(id)).checkPlan?.hash,
+			commit: change.state === "read" ? change.commit : "0".repeat(40),
+			checksHash: checkPlan?.hash ?? "none-shown",
 		});
+	};
 	const job = async (runId: string) => {
 		const [row] = await handle.db
 			.select()
@@ -402,6 +407,15 @@ describe("each way the work stops being what was approved withdraws it", () => {
 		await writeFile(join(w.run.wt, "more.txt"), "more\n");
 		await git(["add", "-A"], w.run.wt);
 		await git(["commit", "-q", "-m", "more"], w.run.wt);
+		// The host's next import moves the run's quarantine ref.
+		await git(
+			[
+				"update-ref",
+				`refs/mfw/quarantine/${w.run.runId}`,
+				await gitOk(["rev-parse", "HEAD"], w.run.wt),
+			],
+			w.root,
+		);
 		await w.expectMarked(w.id);
 	});
 

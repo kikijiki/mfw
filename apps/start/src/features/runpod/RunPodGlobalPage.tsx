@@ -30,15 +30,18 @@ import {
 	Scroller,
 } from "~/components/Page";
 import { Button } from "~/components/ui/button";
+import { HeldPods } from "~/desk/lead/HeldPods";
 import { useToast } from "~/lib/toast";
 import type { RouterOutputs } from "~/lib/trpc";
 import { useTRPC } from "~/lib/trpc";
 import { href } from "~/routes";
 import { shown } from "../../lib/shownData";
 import {
+	runPodBurnText,
 	runPodComputeText,
 	runPodDispatchStatus,
 	runPodErrorText,
+	runPodLastListedText,
 	runPodPhaseText,
 	runPodResumeDisabledReason,
 	runPodTerminationDisabledReason,
@@ -78,6 +81,12 @@ export function RunPodGlobalPage() {
 		// event. Keep this safety view live even when no project is attached.
 		refetchInterval: 15_000,
 	});
+	// The Pods mfw keeps for a run's result: the same list `HeldPods` draws.
+	const heldQuery = useQuery({
+		...trpc.runpod.held.queryOptions(),
+		refetchInterval: 15_000,
+	});
+	const heldPods = new Set((heldQuery.data ?? []).map((pod) => pod.podId));
 	const [auditOpen, setAuditOpen] = useState(false);
 	const [cleanupPod, setCleanupPod] = useState<Pod | null>(null);
 	const [conflict, setConflict] = useState<string | null>(null);
@@ -189,6 +198,7 @@ export function RunPodGlobalPage() {
 				}
 			/>
 			<Scroller className="flex flex-col gap-3 p-3">
+				<HeldPods />
 				{account.isPending ? <LoadingRows rows={8} /> : null}
 				{account.error ? (
 					<ErrorState
@@ -283,6 +293,18 @@ export function RunPodGlobalPage() {
 								<Field label="Estimated total">
 									{money(model.costs.providerInfrastructure.estimatedCost)}
 								</Field>
+								{runPodLastListedText(
+									model.costs.providerInfrastructure.lastListedPods,
+								) ? (
+									<p
+										className="mt-1 text-xs"
+										style={{ color: "var(--mfw-fg-muted)" }}
+									>
+										{runPodLastListedText(
+											model.costs.providerInfrastructure.lastListedPods,
+										)}
+									</p>
+								) : null}
 							</Panel>
 							<Panel title="Dispatch control">
 								<Field label="Status">
@@ -357,11 +379,17 @@ export function RunPodGlobalPage() {
 										</thead>
 										<tbody>
 											{model.pods.map((pod) => {
+												const listed = heldPods.has(pod.podId);
+												const gone = pod.desiredStatus === "ABSENT";
 												const disabledReason = runPodTerminationDisabledReason({
+													gone,
 													inventoryFresh: model.inventory.fresh,
 													live: pod.live,
 													owned: pod.ownership.startsWith("owned_"),
 													hasFingerprint: Boolean(pod.ownershipFingerprint),
+													// Every Pod with a result on it, healthy ones too.
+													held: pod.resultHeld || listed,
+													listed,
 												});
 												const mayDelete = disabledReason === null;
 												return (
@@ -415,7 +443,7 @@ export function RunPodGlobalPage() {
 															</div>
 														</td>
 														<td className="p-2">
-															{runPodPhaseText(pod.phase)}
+															{runPodPhaseText(pod.phase, listed, gone)}
 															<details className="text-xs">
 																<summary>Provider details</summary>
 																<div>Status: {pod.desiredStatus}</div>
@@ -432,10 +460,8 @@ export function RunPodGlobalPage() {
 															) : null}
 														</td>
 														<td className="p-2 mfw-num">
-															{money(pod.hourlyBurn)}/hr
-															<div>
-																{money(pod.estimatedInfrastructureCost)} est.
-															</div>
+															{runPodBurnText(pod).burn}
+															<div>{runPodBurnText(pod).estimate}</div>
 														</td>
 														<td className="p-2">
 															<Button
@@ -444,7 +470,7 @@ export function RunPodGlobalPage() {
 																disabled={!mayDelete}
 																title={
 																	mayDelete
-																		? "MFW created this Pod; terminate it and verify it is gone"
+																		? "MFW created this Pod. Terminating destroys the Pod and everything on it."
 																		: (disabledReason ?? undefined)
 																}
 																onClick={() => setCleanupPod(pod)}
@@ -486,7 +512,7 @@ export function RunPodGlobalPage() {
 					}
 				}}
 				title={`Terminate ${shown(cleanupPod?.podId) ?? "Pod"}`}
-				description="MFW will check the live account again, confirm it created this Pod, terminate only this Pod, and verify that it is gone."
+				description="MFW will check the live account again, confirm it created this Pod, terminate only this Pod, and verify that it is gone. Terminating destroys the Pod and everything on it."
 				confirmText={cleanupPod?.podId}
 				confirmLabel="Terminate and verify"
 				pending={cleanup.isPending}

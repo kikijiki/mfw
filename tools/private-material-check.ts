@@ -17,12 +17,15 @@ export interface Rule {
 
 export const RULES: readonly Rule[] = [
 	{ name: "private knowledge repository", pattern: /backstage/i },
-	{ name: "private project name", pattern: /\bpoot\b/ },
+	// Every name here matches however it is capitalised.
+	{ name: "private project name", pattern: /\bpoot\b/i },
 	{
 		name: "a real home path",
-		pattern: /\/home\/(?!me\b|user\b|agent\b|example\b|runner\b)[a-z][\w.-]*\//,
+		pattern:
+			/\/home\/(?!me\b|user\b|agent\b|example\b|runner\b)[a-z][\w.-]*\//i,
 	},
 	{
+		// macOS's folder is capitalised so: `/users/<name>/` is a web path.
 		name: "a real home path",
 		pattern: /\/Users\/(?!me\b|user\b)[A-Za-z][\w.-]*\//,
 	},

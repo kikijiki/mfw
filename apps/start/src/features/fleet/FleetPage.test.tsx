@@ -192,6 +192,68 @@ describe("FleetView", () => {
 		expect(html).toContain("ssh (experimental)");
 	});
 
+	// A Pod a listing left out may be billing: nothing may read as free.
+	test("a RunPod price that is not current says so, and an unknown one is not left blank", () => {
+		const fleet = summary();
+		const row = (podId: string, priceBasis: string, costPerHr: number | null) =>
+			({
+				podId,
+				name: podId,
+				live: false,
+				phase: "executing",
+				costPerHr,
+				priceBasis,
+				runId: null,
+				project: null,
+			}) as const;
+		const node = {
+			kind: "runpod",
+			id: "runpod:a",
+			label: "RunPod",
+			detailPath: "/fleet/runpod",
+			balance: null,
+			hourlyBurn: 1.5,
+			lastListedPods: 1,
+			dispatchPaused: false,
+			livePods: 1,
+			pods: [
+				row("now", "listing", 0.5),
+				row("left-out", "last_listed", 1),
+				row("gone", "gone", 2),
+				row("never-priced", "last_listed", null),
+			],
+			occupants: [],
+			budgets: [],
+			spend,
+			hold: null,
+			unavailableUntil: null,
+			health,
+		};
+		const draw = (over: Record<string, unknown>) =>
+			renderToStaticMarkup(
+				<FleetView
+					summary={
+						{
+							...fleet,
+							resources: [{ ...node, ...over }],
+						} as unknown as Fleet
+					}
+					now={NOW}
+					onNavigate={() => {}}
+					timeZone="UTC"
+				/>,
+			).replace(/<[^>]+>/g, " ");
+		const text = draw({}).replace(/\s+/g, " ");
+		expect(text).toContain("$1.50/h (with last listed prices)");
+		expect(text).toMatch(/left-out executing \$1\.00 last listed price/);
+		expect(text).toMatch(/gone executing \$2\.00 when last listed/);
+		expect(text).toMatch(/never-priced executing price unknown/);
+		expect(text).toMatch(/now executing \$0\.50 (?!last|when)/);
+		expect(
+			draw({ hourlyBurn: null, lastListedPods: 0 }).replace(/\s+/g, " "),
+		).toContain("hourly price unknown");
+	});
+
 	test("a held account says when it is available again, and its budget is a full meter", () => {
 		expect(html).toContain("unavailable until 12:14 (in 14m)");
 		expect(html).toContain('data-budget="agent:codex-cli@or"');

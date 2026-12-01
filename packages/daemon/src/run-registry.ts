@@ -1,11 +1,10 @@
-import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
+import { stateFiles } from "@mfw/board-core";
 import {
 	isRunActivity,
 	type RunActivity,
 	type RunActivityDetail,
 } from "@mfw/core/activity";
-import { writeFileAtomic } from "@mfw/core/fsatomic";
 import type { ProjectDbHandle, ProjectDbTx } from "@mfw/db/client";
 import { appendEvent, type EventBus, type StoredEvent } from "@mfw/db/eventlog";
 import { ulid } from "@mfw/db/ids";
@@ -54,6 +53,7 @@ import type { SubagentFold } from "./agents/activity.ts";
 import { isBrainTurnRun } from "./brain-runtime/turn-run.ts";
 import { runEventsPath } from "./containment/run-dir.ts";
 import { readRegularFile } from "./containment/safe-file.ts";
+import { assertRunId } from "./host-git/fetch.ts";
 import {
 	assertSafeName,
 	isOwnRunPath,
@@ -287,6 +287,15 @@ export interface RunRegistryDeps {
 	places?: RepositoryPlaces;
 }
 
+/** The account a run's spend is counted against. */
+const accountKeyOf = (row: {
+	routing: { holdKey?: unknown } | null;
+	providerId: string | null;
+}): string =>
+	typeof row.routing?.holdKey === "string"
+		? row.routing.holdKey
+		: (row.providerId ?? "unknown");
+
 /** The L1 facts a transition carries, tagged, in the transition's own tx. */
 async function recordTransitionFacts(
 	tx: ProjectDbTx,
@@ -456,10 +465,10 @@ export class RunRegistry {
 
 		// Dir + meta exist before the row commits, so both exist before any git work.
 		const dir = this.runDir(id);
-		await mkdir(dir, { recursive: true });
-		await writeFileAtomic(
+		await stateFiles(dir).writeAtomic(
 			join(dir, "meta.json"),
 			`${JSON.stringify({ ...values, startedAt: now }, null, "\t")}\n`,
+			{ parents: true },
 		);
 
 		// What this run's work will be judged by, taken before anything of it
@@ -764,10 +773,7 @@ export class RunRegistry {
 			// The ledger is written in the same tx as the usage it mirrors, so a
 			// run's spend can never be on the row and missing from the ledger.
 			if (fields.usage) {
-				const accountKey =
-					typeof row.routing?.holdKey === "string"
-						? row.routing.holdKey
-						: (row.providerId ?? "unknown");
+				const accountKey = accountKeyOf(row);
 				if (isBrainTurnRun(row)) {
 					// A resumed project-brain turn reports its conversation's running
 					// total. `BrainRuntime` writes the delta when it closes the turn.
@@ -779,6 +785,7 @@ export class RunRegistry {
 						taskId: row.taskId,
 						accountKey,
 						cumulative: fields.usage,
+						running: true,
 					});
 				} else {
 					await recordRunUsage(tx, {
@@ -806,6 +813,32 @@ export class RunRegistry {
 				}),
 			);
 			return this.bounded(row);
+		});
+	}
+
+	/**
+	 * What a one-shot brain run has spent so far, over all its calls: on the
+	 * row and in the ledger before it makes another.
+	 */
+	async recordBrainSpend(
+		runId: string,
+		usage: Record<string, number>,
+	): Promise<void> {
+		await this.handle.withTx(async (tx) => {
+			const [row] = await tx
+				.update(runs)
+				.set({ usage })
+				.where(eq(runs.id, runId))
+				.returning();
+			if (!row) return;
+			await recordTransitionFacts(tx, runId, { usage }, undefined);
+			await recordBrainUsage(tx, {
+				runId,
+				taskId: row.taskId,
+				accountKey: accountKeyOf(row),
+				cumulative: usage,
+				running: true,
+			});
 		});
 	}
 
@@ -1396,8 +1429,19 @@ export class RunRegistry {
 
 	// ---------- run dir access ----------
 
+	/**
+	 * Where a run's files are: the one place a run's folder is named. The id is
+	 * one plain file name, and `.mfw/runs` (which a pull can replace with a
+	 * link) is refused each time. A holder of the string does not ask again.
+	 */
 	runDir(runId: string): string {
-		return join(this.runsDir, assertSafeName("run id", runId));
+		// A name that can only be a folder directly here, in the shape a run id
+		// has, and no link on the way to it.
+		const name = assertSafeName("run id", runId);
+		assertRunId(name);
+		const dir = join(this.runsDir, name);
+		stateFiles(dir).checkSync(dir);
+		return dir;
 	}
 
 	/** Byte-offset read for UI polling: never loads more than the delta.

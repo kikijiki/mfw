@@ -65,9 +65,11 @@ describe("the history line of a cancelled landing", () => {
 		});
 		expect(bundle.mergeJob).toEqual({
 			state: "cancelled",
-			paused: false,
+			paused: null,
 			cancelCause: "rejected",
 			target: "main",
+			blocked: null,
+			waits: null,
 		});
 
 		const [event] = await f.eventsOfType("merge.cancelled");

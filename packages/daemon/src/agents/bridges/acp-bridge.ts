@@ -370,6 +370,8 @@ async function verifyIdentity(): Promise<{
 	let helpText = "";
 	try {
 		const run = Bun.spawn([real, ...identity.args], {
+			// Only its own help is asked for, so it starts where no settings are.
+			cwd: "/",
 			stdout: "pipe",
 			stderr: "pipe",
 			stdin: "ignore",

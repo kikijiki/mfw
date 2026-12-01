@@ -19,10 +19,7 @@ import {
 } from "../src/board-layout.ts";
 import { MAX_PROJECT_FILE_BYTES } from "../src/containment/safe-file.ts";
 import { liveDoctorProbes, withDeadline } from "../src/doctor/live-probes.ts";
-import {
-	discoverGitDirs,
-	repoConfigRefusal,
-} from "../src/host-git/repo-config.ts";
+import { repoConfigRefusal } from "../src/host-git/repo-config.ts";
 import { requireHostTool } from "../src/sandbox.ts";
 import { loadTriggerDefs } from "../src/triggers/def.ts";
 
@@ -113,18 +110,22 @@ describe("the board location cannot exhaust or hang the host", () => {
 });
 
 describe("git discovery cannot hang the host", () => {
-	test("a FIFO at .git does not block", () => {
-		const root = tmp();
-		mkfifo(join(root, ".git"));
-		expect(discoverGitDirs(root)?.gitDir ?? null).not.toBe(join(root, ".git"));
-	}, 4_000);
-
-	test("a FIFO at .git/commondir does not block", () => {
-		const root = tmp();
-		mkdirSync(join(root, ".git"));
-		mkfifo(join(root, ".git", "commondir"));
-		expect(discoverGitDirs(root)?.commonDir).toBe(join(root, ".git"));
-	}, 4_000);
+	for (const [where, at] of [
+		["at .git", [".git"]],
+		["at .git/commondir", [".git", "commondir"]],
+		["at .git/HEAD", [".git", "HEAD"]],
+	] as const) {
+		test(`a FIFO ${where} is a refusal, quickly`, async () => {
+			const root = tmp();
+			if (at.length > 1) mkdirSync(join(root, ".git"));
+			mkfifo(join(root, ...at));
+			const started = Date.now();
+			expect((await repoConfigRefusal(root))?.keys).toEqual([
+				join(root, ...at),
+			]);
+			expect(Date.now() - started).toBeLessThan(2_000);
+		}, 4_000);
+	}
 
 	test("a FIFO at .git/config is a refusal, quickly", async () => {
 		const root = tmp();

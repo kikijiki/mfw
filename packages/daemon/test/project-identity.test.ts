@@ -27,6 +27,7 @@ import {
 } from "../src/project-binding.ts";
 import { RunEngine } from "../src/run-engine.ts";
 import type { Orchestrator, ProjectServices } from "../src/services.ts";
+import { LOCAL_TRANSPORT } from "./support/local-transport.ts";
 
 /**
  * A repository carries its identity in `.mfw/state/project.json`, so a copy, or
@@ -176,7 +177,7 @@ describe("a copy never takes over a project's identity", () => {
 		await git(["add", "-f", ".mfw/state/project.json"], original);
 		await git(["commit", "-qm", "ship the identity"], original);
 		const clone = join(await temp("mfw-id-clone-"), "repo");
-		await git(["clone", "-q", original, clone], original);
+		await git(["clone", "-q", original, clone], original, LOCAL_TRANSPORT);
 		expect(await identity(clone)).toBe(first.projectId);
 
 		await o.detach("original");

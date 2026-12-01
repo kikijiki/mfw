@@ -1,5 +1,6 @@
 import { isAbsolute, join } from "node:path";
 import { writeFileAtomic } from "@mfw/core/fsatomic";
+import { BUN_NO_AUTOLOAD } from "../../core/src/bun-start.ts";
 import {
 	hostScript,
 	isHostEntryRef,
@@ -38,6 +39,20 @@ export async function bundleRemoteSupport(
 		throw new Error("could not bundle remote execution support");
 	}
 	return new Uint8Array(await built.outputs[0].arrayBuffer());
+}
+
+/**
+ * The box's bun, made to read nothing of the folder it starts in: that is the
+ * login's home, or for the driver and its bridge the workspace, which holds the
+ * repository while the run's secrets are in the environment.
+ */
+export const remoteBun = (bun: string): string[] => [bun, ...BUN_NO_AUTOLOAD];
+
+/** A bridge command for the box: a `bun ...` one gains the flags. */
+export function remoteBridgeArgv(argv: readonly string[]): string[] {
+	return argv[0] === "bun"
+		? [...remoteBun("bun"), ...argv.slice(1)]
+		: [...argv];
 }
 
 /** From the bundle this is the verified built copy: no source sits beside a chunk. */

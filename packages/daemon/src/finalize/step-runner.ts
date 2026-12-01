@@ -122,6 +122,7 @@ const KILL_REASONS: ReadonlySet<string> = new Set([
 	"watchdog-turns",
 	"watchdog-timebox",
 	"watchdog-output",
+	"watchdog-pod-limit",
 	...SCOPE_KILL_REASONS,
 ]);
 
@@ -169,7 +170,12 @@ export interface BrainCallCtx {
 }
 
 export interface CriticResult {
-	status: "ok" | "failed";
+	/**
+	 * "waiting": the review began and cannot go on yet (`waits`). Nothing of it
+	 * is a verdict or a failed try; asked again, it goes on from what it kept.
+	 */
+	status: "ok" | "failed" | "waiting";
+	waits?: Extract<ReviewHold, { waits: unknown }>["waits"];
 	flagged?: boolean;
 	accepted?: boolean;
 	criteria?: {
@@ -214,10 +220,24 @@ export type ReviewHold =
 	| { waits: { holder: CodexLoginHolder; words: string } }
 	| { reviewerRunId: string };
 
-/** What `finalize` leaves when its next step cannot start yet. */
+/**
+ * What `finalize` leaves when its run cannot go further yet: another has the
+ * login the review needs, or a review (its own, or the one it is behind) is
+ * still going on.
+ */
 interface FinalizeWait {
-	waitingFor: CodexLoginHolder;
+	/** `read`: the run could not be read, and is asked again later. */
+	waitingFor: CodexLoginHolder | "review" | "read";
 }
+
+const REVIEW_WAIT: FinalizeWait = { waitingFor: "review" };
+
+/**
+ * How long `finalize` waits for a review before it leaves it running and
+ * returns. A review in parts can take hours, and its caller is the loop that
+ * watches every other run, merges, triggers, budgets and the lead.
+ */
+const REVIEW_GRACE_MS = 5_000;
 
 /** The one call finalization makes into the clarify gate. */
 export interface ClarifyPort {
@@ -230,6 +250,10 @@ export interface ClarifyPort {
 }
 
 export interface StepRunnerDeps {
+	/** The clock the retries of a run that cannot be read go by. */
+	now?: () => number;
+	/** Overrides how long `finalize` waits for a review before it returns. */
+	reviewGraceMs?: number;
 	/**
 	 * Machine-wide sink for Claude's observed `rate_limit` events; the usage
 	 * monitor's weekly meter reads the same observer (`usage/claude-weekly.ts`).
@@ -331,6 +355,8 @@ interface ScopeCheckResult {
 	truncated?: boolean;
 	/** The live watchdog could not sample the run: likewise sent to review. */
 	unsampled?: boolean;
+	/** The run's result could not be listed at all: likewise. */
+	unreadable?: boolean;
 }
 
 /** `archive_wip`: where a scope-killed run's work was saved (null = nothing beyond base). */
@@ -642,9 +668,43 @@ function foldReportIdentity(result: unknown): ReportIdentity | undefined {
 	return undefined;
 }
 
+/** SQLite's busy error, however deeply the query layer wrapped it. */
+function databaseBusy(e: unknown): boolean {
+	for (let at = e, depth = 0; at && depth < 4; depth++) {
+		const { code, cause } = at as { code?: unknown; cause?: unknown };
+		if (typeof code === "string" && code.startsWith("SQLITE_BUSY")) return true;
+		at = cause;
+	}
+	return false;
+}
+
+/**
+ * What a failed step says in the journal feed and on a parked run. A review
+ * never throws for its verdict, so its step fails only when the result cannot
+ * be saved, and the raw error is then the whole failed query, review text
+ * included: it gets a plain sentence, and the log keeps the error.
+ */
+function failureReason(step: string, e: unknown): string {
+	if (step !== "critic") return e instanceof Error ? e.message : String(e);
+	return databaseBusy(e)
+		? "the review's result could not be saved because the database was busy"
+		: "the review's result could not be saved; the server log has the error";
+}
+
 // ---------------------------------------------------------------------------
 // StepRunner
 // ---------------------------------------------------------------------------
+
+/** What a run that keeps failing to be read is parked as: no step of the machine. */
+const READ_RUN = "read_run";
+/**
+ * How long after each failed read the next is made. A busy database or disk is
+ * gone long before these run out, so only a run that stays unreadable, for
+ * seven and a half minutes, is handed to the owner.
+ */
+const READ_RETRY_MS = [30, 60, 120, 240].map((s) => s * 1000);
+const UNREAD_RUN =
+	"the run could not be read to finish it; the server log has the error";
 
 /** Past this a report is not parsed: its bytes are the agent's to inflate. */
 const MAX_REPORT_BYTES = 4 * 1024 * 1024;
@@ -674,6 +734,21 @@ export class StepRunner {
 	private readonly tail: RunEventTail;
 	/** In-process single-flight. */
 	private readonly inflight = new Map<string, Promise<FinalizeWait | null>>();
+	/**
+	 * Steps that threw here and have not succeeded or parked since. The journal's
+	 * `failed` row says the same across restarts, but it is lost when the write
+	 * that records it fails too, and then nothing would ever park.
+	 */
+	private readonly threw = new Map<string, { times: number; reason: string }>();
+	/** Runs that could not be read: how often, and when to ask again. */
+	private readonly unread = new Map<string, { times: number; at: number }>();
+	/**
+	 * The one review under way, whether or not a caller still waits for it:
+	 * reviews run one at a time, as they did when each was waited for.
+	 */
+	private review: { runId: string; ended: Promise<void> } | null = null;
+	/** Runs whose next step is the review another run has the turn for. */
+	private readonly queuedForReview = new Set<string>();
 
 	constructor(deps: StepRunnerDeps) {
 		this.deps = deps;
@@ -698,6 +773,11 @@ export class StepRunner {
 		return p;
 	}
 
+	/** Settles when no review is under way: what closes the stores waits for it. */
+	reviewSettled(): Promise<void> {
+		return this.review?.ended ?? Promise.resolve();
+	}
+
 	private async drive(runId: string): Promise<FinalizeWait | null> {
 		const log = this.log.child({ runId });
 		const first = await this.deps.registry.get(runId);
@@ -705,13 +785,26 @@ export class StepRunner {
 			log.warn("finalize called for unknown run");
 			return null;
 		}
-		if (SETTLED_STATES.has(first.state)) return null;
+		if (SETTLED_STATES.has(first.state)) {
+			this.queuedForReview.delete(runId);
+			return null;
+		}
+		// Nothing of a run moves while its review is under way. One waiting its
+		// turn is not read again until the turn is free.
+		if (
+			this.review &&
+			(this.review.runId === runId || this.queuedForReview.has(runId))
+		)
+			return REVIEW_WAIT;
+		this.queuedForReview.delete(runId);
 		// classify needs the pre-finalization state to tell start_failed from
 		// interrupted; capture it before any transition.
 		const initialState = first.state;
 
 		for (let i = 0; i < MAX_DIRECTIVES; i++) {
-			const built = await this.buildCtx(runId);
+			const built = await this.readRun(first, log);
+			if (!built) return null;
+			if ("waitingFor" in built) return built;
 			const d = next(built.ctx);
 			if (d.kind === "terminal") {
 				if (d.note === "merging") {
@@ -727,28 +820,85 @@ export class StepRunner {
 				return null;
 			}
 			log.debug({ step: d.step, row: d.row }, "finalize step");
-			let reviewerRunId: string | undefined;
+			let ok: boolean | FinalizeWait;
 			if (d.step === "critic") {
-				const hold = await this.holdReview(built);
-				if (hold && "waits" in hold) {
-					await this.noteReviewWait(built, hold.waits);
-					return { waitingFor: hold.waits.holder };
+				if (this.review) {
+					this.queuedForReview.add(runId);
+					return REVIEW_WAIT;
 				}
-				reviewerRunId = hold?.reviewerRunId;
-			}
-			const ok = await this.executeStep(
-				built,
-				d,
-				initialState,
-				log,
-				reviewerRunId,
-			);
-			if (!ok) return null;
+				const review = await this.besideCaller(runId, async () => {
+					const hold = await this.holdReview(built);
+					if (hold && "waits" in hold) {
+						await this.noteReviewWait(
+							built,
+							hold.waits,
+							await this.reviewFailedBefore(runId),
+						);
+						return { waitingFor: hold.waits.holder };
+					}
+					return this.executeStep(
+						built,
+						d,
+						initialState,
+						log,
+						hold?.reviewerRunId,
+					);
+				});
+				if (review === "still going") return REVIEW_WAIT;
+				ok = review;
+			} else ok = await this.executeStep(built, d, initialState, log);
+			if (ok !== true) return ok || null;
 		}
 		const msg = `finalize exceeded ${MAX_DIRECTIVES} directives (machine/journal disagreement)`;
 		log.error(msg);
 		await this.park(first, "loop", msg);
 		return null;
+	}
+
+	/**
+	 * Run a review with the turn taken, and wait for it a short while. One that
+	 * takes longer goes on by itself: what it concludes, or that it failed, is
+	 * in the run's journal, where the next `finalize` reads it.
+	 */
+	private async besideCaller<T>(
+		runId: string,
+		work: () => Promise<T>,
+	): Promise<T | "still going"> {
+		let free = () => {};
+		const ended = new Promise<void>((resolve) => {
+			free = resolve;
+		});
+		// Taken before anything is awaited, so no second review can start.
+		this.review = { runId, ended };
+		let waited = false;
+		const done = work().finally(() => {
+			this.review = null;
+			free();
+		});
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const grace = new Promise<"still going">((resolve) => {
+			timer = setTimeout(
+				() => resolve("still going"),
+				this.deps.reviewGraceMs ?? REVIEW_GRACE_MS,
+			);
+		});
+		try {
+			const first = await Promise.race([done, grace]);
+			waited = first !== "still going";
+			return first;
+		} catch (e) {
+			waited = true;
+			throw e;
+		} finally {
+			clearTimeout(timer);
+			if (!waited)
+				done.catch((err) =>
+					this.log.error(
+						{ err, runId },
+						"a review running beside the supervisor failed",
+					),
+				);
+		}
 	}
 
 	/** A hold that cannot be read is none: the review then says why it fails. */
@@ -766,10 +916,28 @@ export class StepRunner {
 		}
 	}
 
+	/**
+	 * Whether the review's try before this one failed, waits in between or not:
+	 * a wait is no try, so it must not give a failing review a fresh start.
+	 */
+	private async reviewFailedBefore(runId: string): Promise<boolean> {
+		if (this.threw.has(`${runId}\0critic`)) return true;
+		const row = (await this.deps.registry.steps(runId)).find(
+			(s) => s.step === "critic",
+		);
+		return (
+			row?.status === "failed" ||
+			(row?.status === "waiting" &&
+				(row.result as { afterFailure?: unknown } | null)?.afterFailure ===
+					true)
+		);
+	}
+
 	/** Journal what the review waits for, and announce it once per holder. */
 	private async noteReviewWait(
 		built: Built,
 		waits: { holder: CodexLoginHolder; words: string },
+		afterFailure: boolean,
 	): Promise<void> {
 		const { run } = built;
 		const before = (await this.deps.registry.steps(run.id)).find(
@@ -786,6 +954,7 @@ export class StepRunner {
 			// A change of holder is the same wait: how long it has been stands.
 			since: typeof earlier?.since === "number" ? earlier.since : Date.now(),
 			says: `the review waits for the codex login: ${waits.words}. It runs on its own once the login is free`,
+			...(afterFailure ? { afterFailure } : {}),
 		});
 		const stored = await this.deps.handle.withTx((tx) =>
 			appendEvent(tx, {
@@ -798,23 +967,70 @@ export class StepRunner {
 		this.deps.bus.publish([stored]);
 	}
 
+	/**
+	 * The facts the machine decides from. Reading them imports the run's work,
+	 * so it can fail like a step does. A failed read is made again later
+	 * (`READ_RETRY_MS`), and the run is parked, null, once those run out.
+	 */
+	private async readRun(
+		run: RunRow,
+		log: Logger,
+	): Promise<Built | FinalizeWait | null> {
+		const now = () => this.deps.now?.() ?? Date.now();
+		const here = this.unread.get(run.id);
+		const spent = here !== undefined && here.times > READ_RETRY_MS.length;
+		if (here && !spent && now() < here.at) return { waitingFor: "read" };
+		// All spent and the park did not take: park, never another try.
+		if (!spent) {
+			try {
+				const built = await this.buildCtx(run.id);
+				this.unread.delete(run.id);
+				return built;
+			} catch (e) {
+				const err = e instanceof Error ? e.message : String(e);
+				log.warn({ err }, "finalize could not read the run");
+				const times = (here?.times ?? 0) + 1;
+				const wait = READ_RETRY_MS[times - 1];
+				this.unread.set(run.id, { times, at: now() + (wait ?? 0) });
+				await this.audit(run.id, READ_RUN, false, UNREAD_RUN);
+				if (wait !== undefined) return { waitingFor: "read" };
+			}
+		}
+		await this.park(run, READ_RUN, UNREAD_RUN);
+		this.unread.delete(run.id);
+		return null;
+	}
+
 	/** Execute one directive. Returns false when this finalization must stop
-	 *  (step failed once → supervisor retries; failed twice → parked). */
+	 *  (step failed once → supervisor retries; failed twice → parked), or what
+	 *  the step has to wait for. */
 	private async executeStep(
 		built: Built,
 		d: Directive,
 		initialState: RunState,
 		log: Logger,
 		reviewerRunId?: string,
-	): Promise<boolean> {
+	): Promise<boolean | FinalizeWait> {
 		const { run } = built;
+		const key = `${run.id}\0${d.step}`;
+		const here = this.threw.get(key);
+		// Twice already and the park did not take: park, never a third try.
+		if (here && here.times >= 2) {
+			await this.park(run, d.step, here.reason);
+			this.threw.delete(key);
+			return false;
+		}
 		// Journal status BEFORE beginStep resets it: a prior `failed` row means
 		// this execution is already the retry.
-		const priorFailed = built.statuses.get(d.step) === "failed";
+		const priorFailed =
+			here !== undefined ||
+			built.statuses.get(d.step) === "failed" ||
+			(d.step === "critic" && (await this.reviewFailedBefore(run.id)));
 		const waited = built.statuses.get(d.step) === "waiting";
 		const begin = await this.deps.registry.beginStep(run.id, d.step);
 		if (begin.resumed === "done") {
 			// Side effect already completed, fold the stored result on rebuild.
+			this.threw.delete(key);
 			return true;
 		}
 		if (waited) await this.noteWaitOver(run);
@@ -826,20 +1042,69 @@ export class StepRunner {
 				initialState,
 				reviewerRunId,
 			);
+			// A review stopped part way by what another has is the same wait as
+			// one that could not begin.
+			const part = d.step === "critic" ? (result as CriticResult) : null;
+			if (part?.status === "waiting" && part.waits) {
+				await this.noteReviewWait(built, part.waits, priorFailed);
+				return { waitingFor: part.waits.holder };
+			}
 			await this.deps.registry.finishStep(run.id, d.step, result);
+			this.threw.delete(key);
 			await this.audit(run.id, d.step, true, auditDetail(d.step, result));
 			return true;
 		} catch (e) {
 			const msg = e instanceof Error ? e.message : String(e);
 			log.warn({ step: d.step, err: msg }, "finalize step failed");
+			const reason = failureReason(d.step, e);
+			this.threw.set(key, { times: priorFailed ? 2 : 1, reason });
 			await this.deps.registry.failStep(run.id, d.step, msg).catch(() => {
-				// best-effort: the abort below already stops this finalization; a
-				// lost failStep only delays the twice-consecutive parking by one pass
+				// best-effort: `threw` above counts this failure when the journal
+				// cannot
 			});
-			await this.audit(run.id, d.step, false, msg);
-			if (priorFailed) await this.park(run, d.step, msg);
+			await this.audit(run.id, d.step, false, reason);
+			if (priorFailed) {
+				await this.park(run, d.step, reason);
+				this.threw.delete(key);
+			}
 			return false;
 		}
+	}
+
+	/**
+	 * Park a run whose result could not be brought back from its remote host,
+	 * which was left holding it. Nothing of the run is judged: what is here is
+	 * not its work.
+	 */
+	async parkHeldResult(runId: string): Promise<void> {
+		const run = await this.deps.registry.get(runId);
+		if (!run || SETTLED_STATES.has(run.state)) return;
+		// Saved with the run and read much later: what happened, and no advice,
+		// which may have stopped being true. mfw's notes of the Pod say that.
+		await this.park(
+			run,
+			"collect",
+			`mfw could not bring this run's result back from the remote host, so it left what is there in place; the server log has the error.${
+				run.executionTarget === "runpod"
+					? " When the run was parked, mfw had not deleted its Pod. How the Pod stands now is said on the project's desk, on Home and on the RunPod page."
+					: ""
+			}`,
+		);
+	}
+
+	/**
+	 * Park a remote run whose result came back and could not be put into its
+	 * copy. What is in the copy is not the run's work, so nothing of it is
+	 * checked or reviewed.
+	 */
+	async parkUnappliedResult(runId: string): Promise<void> {
+		const run = await this.deps.registry.get(runId);
+		if (!run || SETTLED_STATES.has(run.state)) return;
+		await this.park(
+			run,
+			"collect",
+			"mfw downloaded this run's result from the remote host and could not apply all of it to the run's copy, so the run was not checked or reviewed. The download is kept in the run's folder, under remote-workspace/collections; the server log has the error.",
+		);
 	}
 
 	/**
@@ -2186,6 +2451,8 @@ export class StepRunner {
 			truncated: false,
 		};
 		const workspace = createRunWorkspace(this.deps.projectRoot);
+		// No base, or nothing imported: there is no list, which is not an empty one.
+		let unreadable = true;
 		if (run.baseSha) {
 			const imported = await workspace.fetchResult({
 				path: run.workspacePath ?? workspace.paths(run.id).workPath,
@@ -2198,10 +2465,12 @@ export class StepRunner {
 					run.baseSha,
 					imported.ref,
 				);
+				unreadable = false;
 			}
 		}
 		return finishScope(owns, listed, {
 			unsampled: asScopeSample(run.scopeSample)?.unsampled === true,
+			unreadable,
 		});
 	}
 

@@ -15,7 +15,7 @@ import {
 	latestAnswers,
 	type Standing,
 } from "../src/claims-approval-validity.ts";
-import { loadHostEvidence, registerGuardRepo } from "../src/claims-evidence.ts";
+import { loadHostEvidence } from "../src/claims-evidence.ts";
 import { git, gitOk } from "../src/git.ts";
 import { quarantineRef } from "../src/host-git/fetch.ts";
 
@@ -459,7 +459,9 @@ async function db(): Promise<ProjectDbHandle> {
 		() => rm(dir, { recursive: true, force: true }),
 		() => h.close(),
 	);
-	registerGuardRepo(h.db, join(dir, "no-repository"));
+	// No repository is registered, so the queue's own pin is what holds: these
+	// tests judge the decision rows. (A registered repository that cannot show
+	// the work withdraws the approval; `unreadable-gates` covers that.)
 	await h.db.insert(runs).values({
 		id: "run-1",
 		kind: "task",

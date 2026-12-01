@@ -236,8 +236,13 @@ describe("the Flow caches follow the event stream", () => {
 			project: "demo",
 			ref: "task:A",
 		});
+		const reviewKey = t.trpc.review.bundle.queryKey({
+			project: "demo",
+			taskId: "A",
+		});
 		t.queryClient.setQueryData(groupKey, { id: "g1" } as never);
 		t.queryClient.setQueryData(storyKey, { entries: [] } as never);
+		t.queryClient.setQueryData(reviewKey, { pick: null } as never);
 		t.apply({
 			type: "run.group_changed",
 			taskId: "A",
@@ -247,6 +252,8 @@ describe("the Flow caches follow the event stream", () => {
 		expect(t.stale(t.liveKey)).toBe(true);
 		expect(t.stale(groupKey)).toBe(true);
 		expect(t.stale(storyKey)).toBe(true);
+		// The review shows the picked attempt.
+		expect(t.stale(reviewKey)).toBe(true);
 		t.queryClient.clear();
 	});
 

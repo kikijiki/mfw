@@ -13,6 +13,9 @@ export interface DiffRow {
 	newLine: number | null;
 	oldText: string | null;
 	newText: string | null;
+	/** That side's last line, with no line break after it. */
+	oldOpen?: boolean;
+	newOpen?: boolean;
 }
 
 /** Max DP cells; ~4M takes a few tens of ms. */
@@ -26,19 +29,35 @@ export function splitLines(text: string): string[] {
 	return lines;
 }
 
+/** Whether every line of `text` but none after it ends with a line break. */
+const endsOpen = (text: string) => text !== "" && !text.endsWith("\n");
+
+/**
+ * What lines are compared by. A last line with no line break differs from the
+ * same one that has it, as git counts it: removing it is a change.
+ */
+function comparable(lines: string[], open: boolean): string[] {
+	if (!open) return lines;
+	return [...lines.slice(0, -1), `${lines.at(-1) ?? ""}\n`];
+}
+
 export function diffLines(oldText: string, newText: string): DiffRow[] {
 	const a = splitLines(oldText);
 	const b = splitLines(newText);
+	const aOpen = endsOpen(oldText);
+	const bOpen = endsOpen(newText);
+	const ka = comparable(a, aOpen);
+	const kb = comparable(b, bOpen);
 
 	let prefix = 0;
-	while (prefix < a.length && prefix < b.length && a[prefix] === b[prefix]) {
+	while (prefix < a.length && prefix < b.length && ka[prefix] === kb[prefix]) {
 		prefix++;
 	}
 	let suffix = 0;
 	while (
 		suffix < a.length - prefix &&
 		suffix < b.length - prefix &&
-		a[a.length - 1 - suffix] === b[b.length - 1 - suffix]
+		ka[a.length - 1 - suffix] === kb[b.length - 1 - suffix]
 	) {
 		suffix++;
 	}
@@ -48,8 +67,8 @@ export function diffLines(oldText: string, newText: string): DiffRow[] {
 		rows.push(context(i + 1, i + 1, a[i] ?? ""));
 	}
 
-	const midA = a.slice(prefix, a.length - suffix);
-	const midB = b.slice(prefix, b.length - suffix);
+	const midA = ka.slice(prefix, a.length - suffix);
+	const midB = kb.slice(prefix, b.length - suffix);
 	const ops =
 		midA.length * midB.length > MAX_CELLS
 			? coarseOps(midA.length, midB.length)
@@ -117,7 +136,48 @@ export function diffLines(oldText: string, newText: string): DiffRow[] {
 		rows.push(context(oldLine, newLine, a[oldLine - 1] ?? ""));
 	}
 
+	for (const row of rows) {
+		if (aOpen && row.oldLine === a.length) row.oldOpen = true;
+		if (bOpen && row.newLine === b.length) row.newOpen = true;
+	}
 	return rows;
+}
+
+/** How a text's lines end; null when none of them ends. */
+function endingsOf(text: string): "crlf" | "lf" | "mixed" | null {
+	const ended = text.split("\n").slice(0, -1);
+	if (ended.length === 0) return null;
+	const crlf = ended.filter((line) => line.endsWith("\r")).length;
+	return crlf === 0 ? "lf" : crlf === ended.length ? "crlf" : "mixed";
+}
+
+/**
+ * A change's two sides as they are drawn, and what is said of their line
+ * endings. Only where every line of every side ends with CRLF are the carriage
+ * returns left undrawn, said once; wherever they differ, each is written out.
+ */
+export function readEndings(
+	oldText: string,
+	newText: string,
+): { oldText: string; newText: string; note: string | null } {
+	const before = endingsOf(oldText);
+	const after = endingsOf(newText);
+	const kinds = [before, after].filter((kind) => kind !== null);
+	if (kinds.length > 0 && kinds.every((kind) => kind === "crlf")) {
+		return {
+			oldText: oldText.replaceAll("\r\n", "\n"),
+			newText: newText.replaceAll("\r\n", "\n"),
+			note: "Every line ends with CRLF (Windows line endings), so that is not drawn on each.",
+		};
+	}
+	const note = kinds.includes("mixed")
+		? "Some lines end with CRLF and some do not: each that does shows its carriage return."
+		: before === "lf" && after === "crlf"
+			? "Line endings changed from LF to CRLF: each new line shows its carriage return."
+			: before === "crlf" && after === "lf"
+				? "Line endings changed from CRLF to LF: each old line shows its carriage return."
+				: null;
+	return { oldText, newText, note };
 }
 
 function context(oldLine: number, newLine: number, text: string): DiffRow {

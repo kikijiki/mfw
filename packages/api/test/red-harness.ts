@@ -3,6 +3,7 @@ import { engineKv } from "@mfw/db/schema";
 import { eq } from "drizzle-orm";
 import { mutateConfig } from "../../daemon/src/config.ts";
 import type { Maintenance } from "../../daemon/src/maintenance.ts";
+import { dismissTheRed, redWayOut } from "./hold-way-out.ts";
 import { type RepairHarness, repairHarness } from "./repair-task-harness.ts";
 
 /** A branch that is red, for the tests of what may lift it. */
@@ -74,11 +75,18 @@ export async function redHarness(
 		).flatMap((r) => (r.check?.run ? [r.check.run] : []));
 	};
 
-	/** Red before and after one more sweep, and for the same check. */
+	/** Red before and after one more sweep, and for the same check; and, with
+	 *  both of the owner's dismissals tried each time, the way out is in front
+	 *  of them both before and after it. */
 	const stillRed = async () => {
 		expect([await isRed(), await redFor()]).toEqual([true, [check]]);
+		await redWayOut(h);
+		await dismissTheRed(h);
+		await redWayOut(h);
 		expect((await sweep()).mainRed).toBe(true);
 		expect([await isRed(), await redFor()]).toEqual([true, [check]]);
+		await dismissTheRed(h);
+		await redWayOut(h);
 	};
 
 	/** Ordinary work asks to land: whether it did. */

@@ -277,8 +277,8 @@ export function FleetView({
 								r.kind === "runpod"
 									? `${r.livePods} live pod${r.livePods === 1 ? "" : "s"}${
 											r.hourlyBurn !== null
-												? ` · ${formatCost(r.hourlyBurn)}/h`
-												: ""
+												? ` · ${formatCost(r.hourlyBurn)}/h${r.lastListedPods > 0 ? " (with last listed prices)" : ""}`
+												: " · hourly price unknown"
 										}${r.balance !== null ? ` · ${formatCost(r.balance)} credit` : ""}`
 									: [
 											r.remainingCredits !== null
@@ -312,7 +312,7 @@ export function FleetView({
 											<span style={{ color: "var(--mfw-fg-muted)" }}>
 												{p.phase}
 											</span>
-											{p.costPerHr !== null ? <Cost usd={p.costPerHr} /> : null}
+											<PodPrice pod={p} />
 										</li>
 									))}
 								</ul>
@@ -339,6 +339,27 @@ export function FleetView({
 					</ul>
 				)}
 			</Panel>
+		</>
+	);
+}
+
+/** A Pod's hourly price. One that is not current says so. */
+function PodPrice({
+	pod,
+}: {
+	pod: { costPerHr: number | null; priceBasis: string };
+}) {
+	const old =
+		pod.priceBasis === "last_listed"
+			? "last listed price"
+			: pod.priceBasis === "gone"
+				? "when last listed"
+				: null;
+	if (pod.costPerHr === null) return old ? <span>price unknown</span> : null;
+	return (
+		<>
+			<Cost usd={pod.costPerHr} />
+			{old ? <span>{old}</span> : null}
 		</>
 	);
 }

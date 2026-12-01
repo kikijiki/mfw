@@ -15,6 +15,7 @@
  *
  * Hooks in the operator's own global config still run: they are theirs.
  */
+import { NO_TRANSPORT_ENV } from "@mfw/board-core";
 import { gitOk } from "../git.ts";
 import { runProc } from "../proc.ts";
 import { requireHostTool } from "../sandbox.ts";
@@ -85,13 +86,25 @@ function hasControlChar(text: string): boolean {
 	return false;
 }
 
+const REMOTE_URL = /^(?:https|ssh):\/\/[^/]/;
+const isRemote = (url: string): boolean =>
+	REMOTE_URL.test(url) || SCP_URL.test(url);
+
+/**
+ * The transports a push to `url` may use, in place of "none". https and ssh both,
+ * since the operator's own `url.insteadOf` may turn one into the other. A local
+ * path needs `file`, and keeps the two: its hooks inherit this, and may mirror.
+ */
+const pushTransports = (url: string): string =>
+	isRemote(url) ? "https:ssh" : "file:https:ssh";
+
 /** Why `url` may not be pushed to, or null. */
 export function pushUrlRefusal(target: ApprovedPushTarget): string | null {
 	const { url } = target;
 	if (url.startsWith("-") || hasControlChar(url)) {
 		return "the approved push URL contains an option prefix or a control character";
 	}
-	if (/^(?:https|ssh):\/\/[^/]/.test(url) || SCP_URL.test(url)) return null;
+	if (isRemote(url)) return null;
 	const local =
 		url.startsWith("/") || url.startsWith("file://") || !url.includes(":");
 	if (!local) return `the approved push URL has an unsupported scheme (${url})`;
@@ -144,7 +157,12 @@ export async function hardenedPush(opts: {
 			projectRoot,
 		);
 		const repo = await ensureLandingRepo(projectRoot, opts.landingRoot);
-		const env = { ...pushEnv(opts.environment), ...landingRepoEnv(repo) };
+		const env = {
+			...pushEnv(opts.environment),
+			...landingRepoEnv(repo),
+			...NO_TRANSPORT_ENV,
+			GIT_ALLOW_PROTOCOL: pushTransports(target.url),
+		};
 		const argv = [gitBin, ...LANDING_OVERRIDES];
 		for (const override of PUSH_OVERRIDES) argv.push("-c", override);
 		argv.push(

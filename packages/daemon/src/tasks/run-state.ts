@@ -1,6 +1,5 @@
-import { mkdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { writeFileAtomic } from "@mfw/board-core";
+import { documentIdSegment, isRefusedPath, stateFiles } from "@mfw/board-core";
 import type { ReopenCondition } from "./types.ts";
 
 /**
@@ -60,19 +59,21 @@ export function emptyRunState(): RunState {
 }
 
 function runStateFile(root: string, id: string): string {
-	return join(root, "state", "tasks", `${id}.run.json`);
+	return join(root, "state", "tasks", `${documentIdSegment(id)}.run.json`);
 }
 
 export async function readRunState(
 	root: string,
 	id: string,
 ): Promise<RunState> {
+	const path = runStateFile(root, id);
 	try {
 		const raw = JSON.parse(
-			await readFile(runStateFile(root, id), "utf8"),
+			await stateFiles(root).readText(path),
 		) as Partial<RunState>;
 		return { ...emptyRunState(), ...raw };
-	} catch {
+	} catch (e) {
+		if (isRefusedPath(e)) throw e;
 		return emptyRunState();
 	}
 }
@@ -82,10 +83,10 @@ export async function writeRunState(
 	id: string,
 	state: RunState,
 ): Promise<void> {
-	await mkdir(join(root, "state", "tasks"), { recursive: true });
-	await writeFileAtomic(
+	await stateFiles(root).writeAtomic(
 		runStateFile(root, id),
 		`${JSON.stringify(state, null, 2)}\n`,
+		{ parents: true },
 	);
 }
 

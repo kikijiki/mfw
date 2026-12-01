@@ -35,7 +35,12 @@ export function mirrorGate(
 	if (!f.verified) return "not_verified";
 	if (!f.settled) return "run_not_settled";
 	if (f.scopeOutside > 0) return "scope_outside";
-	if (f.review && (f.review.status !== "ok" || f.review.verdict !== "merge")) {
+	// This view is the owner's: what no reviewer could be given is theirs to judge.
+	if (
+		f.review &&
+		f.review.cause !== "change_not_whole" &&
+		(f.review.status !== "ok" || f.review.verdict !== "merge")
+	) {
 		return "review_not_passed";
 	}
 	return null;
@@ -85,6 +90,41 @@ export function selectGate(
 	};
 }
 
+/** The diff of one attempt the owner has been shown. */
+export interface ShownDiff {
+	commit: string;
+	/** The files it could not show. */
+	unshown: RouterOutputs["review"]["bundle"]["files"];
+}
+
+/**
+ * Whether the owner's pick can be sent: the server's gate allows it, the
+ * attempt's diff has been shown, and what could not be shown is acknowledged.
+ */
+export function pickState(
+	gate: SelectGate,
+	shown: ShownDiff | undefined,
+	acknowledged: boolean,
+): { enabled: boolean; acknowledged: boolean; hint: string | null } {
+	const done = shown !== undefined && shown.unshown.length > 0 && acknowledged;
+	if (!gate.enabled) return { enabled: false, acknowledged: done, hint: null };
+	if (!shown) {
+		return {
+			enabled: false,
+			acknowledged: false,
+			hint: "Show its diff first: you choose what you have been shown.",
+		};
+	}
+	if (shown.unshown.length > 0 && !acknowledged) {
+		return {
+			enabled: false,
+			acknowledged: false,
+			hint: "Acknowledge the files that cannot be shown.",
+		};
+	}
+	return { enabled: true, acknowledged: done, hint: null };
+}
+
 /** The run ids of an attempt group's live attempts: what "Stop all" stops. */
 export function liveAttemptIds(group: Pick<GroupData, "attempts">): string[] {
 	return group.attempts
@@ -97,15 +137,16 @@ export function liveAttemptIds(group: Pick<GroupData, "attempts">): string[] {
 /** Total lines added and removed over a bundle's files. */
 export function diffTotals(
 	files: readonly {
-		added: number;
-		removed: number;
+		added: number | null;
+		removed: number | null;
 	}[],
-): { added: number; removed: number; files: number } {
-	const total = { added: 0, removed: 0, files: 0 };
+): { added: number; removed: number; files: number; uncounted: number } {
+	const total = { added: 0, removed: 0, files: 0, uncounted: 0 };
 	for (const f of files) {
-		total.added += f.added;
-		total.removed += f.removed;
+		total.added += f.added ?? 0;
+		total.removed += f.removed ?? 0;
 		total.files += 1;
+		if (f.added === null) total.uncounted += 1;
 	}
 	return total;
 }

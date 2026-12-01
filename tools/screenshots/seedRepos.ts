@@ -238,8 +238,12 @@ async function buildRun(
 		};
 	}
 
-	// Review and failed runs keep a branch for the diff; the checkout is not needed.
+	// Review and failed runs keep a branch for the repository pages; the checkout
+	// is not needed. The review reads what a real run leaves: the imported result.
 	await gitOk(["worktree", "remove", "--force", worktree], root);
+	if (headSha) {
+		await gitOk(["update-ref", `refs/mfw/quarantine/${id}`, headSha], root);
+	}
 	return {
 		branch,
 		baseSha,

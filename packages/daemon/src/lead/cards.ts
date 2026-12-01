@@ -22,6 +22,7 @@ import {
 	holdSay,
 	type LandingNow,
 	projectSay,
+	RED,
 } from "./red-hold.ts";
 import { lastTried } from "./run-phase.ts";
 import { spendPauseBody } from "./spend-pause-card.ts";
@@ -213,6 +214,8 @@ type LoginFacts =
 /** Structured facts the collector already holds, so the card never parses a sentence. */
 export type CardFacts =
 	| { kind: "held"; call: HeldCall }
+	/** A review the merge queue handed back; `why` is mfw's own words. */
+	| { kind: "returned"; why: string }
 	| { kind: "spend_pause"; pause: SpendPause; taskTitle: string | null }
 	| { kind: "auth_hold"; provider: string; until: number }
 	| {
@@ -473,6 +476,38 @@ const HOST_NOTE_CARDS: Record<
 	HostNoteKind,
 	(note: HostNote) => { title: string; why: string; options: CardOption[] }
 > = {
+	checkout_elsewhere: (note) => {
+		const at = note.checkout;
+		const lands = at ? branchPhrase(at.branch) : "one branch here";
+		const found = at?.found ? branchPhrase(at.found) : null;
+		return {
+			title: "Merges are on hold: the branch I land on is not checked out",
+			why: `I land finished work on ${lands}. When I started, ${found ? `${found} was` : "something else was"} checked out in this folder instead, so I hold every merge until ${lands} is checked out again.`,
+			options: [],
+		};
+	},
+	landing_blocked: (note) => {
+		const at = note.blocked;
+		const branch = at ? branchPhrase(at.branch) : "the branch";
+		const why = {
+			git: `git refuses each time I try to put it on ${branch}. What git said is below. Clear what it names in your project folder: move, commit or remove your own files, or delete a leftover lock file once no git command is running. Then I land the work. To drop it instead, move its task.`,
+			check: `I will not run git where putting it on ${branch} would take it. What my check says is below, with what to do about it. Then I land the work. To drop it instead, move its task.`,
+			error: `Each try to put it on ${branch} fails, and the server log says why. I keep trying, and say so until it lands. To drop the work instead, move its task.`,
+		};
+		return {
+			title: "I can’t put work on its branch",
+			why: why[at?.by ?? "error"],
+			options: [OPEN("the run", "See the run")],
+		};
+	},
+	decision_ended: (note) => ({
+		title:
+			note.decision === "pick"
+				? "Your pick of an attempt no longer stands"
+				: "The run you chose to merge no longer stands",
+		why: "It was ended without you closing or sending back the task, so mfw now waits for you before it lands anything of it.",
+		options: [OPEN("the run", "See the run")],
+	}),
 	held_merge: () => ({
 		title: "A finished run's merge is held here",
 		why: "This machine's records give the run to another repository, so mfw does not merge or push its work from this one.",
@@ -495,7 +530,7 @@ const HOST_NOTE_CARDS: Record<
 			: note.remote === "unconfirmed"
 				? {
 						title: "A run ended without its machine being checked",
-						why: "mfw could not reach the machine. It may be costing money until you remove it.",
+						why: "mfw could not reach the machine. It may still be running and costing money.",
 						options: [CONFIRM_GONE, OPEN("the run", "See the run")],
 					}
 				: {
@@ -508,11 +543,18 @@ const HOST_NOTE_CARDS: Record<
 		why: "They may be costing money. mfw will not stop, delete or take over a Pod it cannot tie to an attached project and its repository.",
 		options: [OPEN("the Pods", "Look at them")],
 	}),
-	runpod_cap: () => ({
-		title: "RunPod spend caps need you",
-		why: "mfw cannot bring the account within its caps by itself, so it may be spending more than you allowed.",
-		options: [OPEN("the Pods", "Look at the Pods")],
-	}),
+	runpod_cap: (note) =>
+		note.informs
+			? {
+					title: "RunPod caps are not enforced against Pods kept for a result",
+					why: "mfw may be spending more than you allowed. What is asked of you about such a Pod, if anything, is said in its own note.",
+					options: [OPEN("the Pods", "Look at the Pods")],
+				}
+			: {
+					title: "RunPod spend caps need you",
+					why: "mfw cannot bring the account within its caps by itself, so it may be spending more than you allowed.",
+					options: [OPEN("the Pods", "Look at the Pods")],
+				},
 	leases: () => ({
 		title: "Old resource leases still hold capacity",
 		why: "mfw cannot tell whose they are, so it counts each one against every limit it could belong to.",
@@ -538,9 +580,28 @@ const HOST_NOTE_CARDS: Record<
 		why: "mfw did not create it for this project and repository, so nothing in it is used. It is kept, and this desk starts fresh.",
 		options: [DISMISS()],
 	}),
+	pod_held: (note) => ({
+		title: "mfw is keeping a RunPod Pod for a run's result",
+		why:
+			note.held === "act"
+				? // mfw may still be trying: only what is asked is said.
+					"It may be costing money, and mfw asks you to act."
+				: note.held === "unsure"
+					? "mfw cannot tell how it stands just now. It has not deleted it."
+					: "It costs money until it is deleted. mfw is working on bringing the result back.",
+		options: [OPEN("the Pods", "Look at the Pods")],
+	}),
+	pod_lost: (note) => ({
+		title: "A RunPod Pod is gone, and a run's result may be with it",
+		why: "mfw did not delete it, and had not brought the result back.",
+		options: [
+			OPEN("the Pods", "Look at the Pods"),
+			...(note.dismissable ? [DISMISS()] : []),
+		],
+	}),
 	pod_deleted: () => ({
-		title: "mfw deleted a RunPod Pod to keep your spend caps",
-		why: "The account was over its caps, or a price could not be trusted. mfw deletes only Pods it may delete, even one that was working.",
+		title: "mfw deleted a RunPod Pod",
+		why: "This was not the end of its run. The note says why, for each Pod.",
 		options: [
 			OPEN("the Pods", "Look at the Pods"),
 			DISMISS(
@@ -1109,10 +1170,8 @@ const BUILDERS: Record<InboxKind, Builder> = {
 		const branch = branchPhrase(item.onBranch);
 		const said = holdSay(hold);
 		return base({
-			title: `${capital(branch)} is failing its checks`,
-			why:
-				said.says.join(" ") ||
-				"I have marked the branch red for checks that failed on it at my last sweep.",
+			title: `${capital(branch)} is red`,
+			why: said.says.join(" ") || RED,
 			facts: [
 				...holdRows(said),
 				...(facts?.stoppedBefore
@@ -1154,10 +1213,13 @@ const BUILDERS: Record<InboxKind, Builder> = {
 			quotes: compact([quote("The goal", item.detail, "agent", 300)]),
 		});
 	},
-	review: (item) =>
+	review: (item, f) =>
 		base({
 			title: "Work is ready for your eyes",
-			why: "It is finished and waits for you to look before it lands.",
+			why:
+				f?.kind === "returned"
+					? f.why
+					: "It is finished and waits for you to look before it lands.",
 			options: [
 				{
 					...OPEN("the changes", "Look at the changes"),
@@ -1721,7 +1783,7 @@ function loginWaitCard(facts: CardFacts | undefined): Body {
 		return base({
 			title: said.title,
 			why: `${said.why} Until you fix it, nothing that needs this login starts, on any desk of this machine.`,
-			options: [OPEN("this desk's plan", "Look at the plan")],
+			options: [OPEN("what has happened here")],
 			facts: [{ label: "Since", value: when(facts.since) }],
 			// Whole: it names up to three paths, and its way out may come last.
 			quotes: compact([quote("What you can do", facts.fix, "host", 2000)]),
@@ -1736,7 +1798,7 @@ function loginWaitCard(facts: CardFacts | undefined): Body {
 			why: facts.survived
 				? "A run that is over left this behind. mfw tries again by itself, keeping a record of each time, and a second note says what to do if this does not end."
 				: "A run that was over left this behind. mfw ends what a run leaves behind by itself and keeps a record of each time. There is nothing you need to do.",
-			options: [OPEN("this desk's plan", "Look at the plan"), DISMISS()],
+			options: [OPEN("what has happened here"), DISMISS()],
 			facts: [
 				{ label: "Last", value: when(facts.at) },
 				{ label: "Times in the last day", value: String(facts.times) },
@@ -1750,7 +1812,7 @@ function loginWaitCard(facts: CardFacts | undefined): Body {
 			why: facts.unrecorded
 				? "mfw signals nothing now, because it cannot write its record of what it ends. Until it is gone, nothing that needs this login starts, on any desk of this machine."
 				: "mfw tried to end it and could not. Until it is gone, nothing that needs this login starts, on any desk of this machine.",
-			options: [OPEN("this desk's plan", "Look at the plan")],
+			options: [OPEN("what has happened here")],
 			facts: [{ label: "Since", value: when(facts.since) }],
 			quotes: compact([
 				quote("What you can do", facts.fix, "host", 600),
@@ -1845,10 +1907,13 @@ export function describeCard(
 	const builder = (BUILDERS as Partial<Record<string, Builder>>)[item.kind];
 	const body = builder ? builder(item, facts) : genericCard(item);
 	const critical = item.severity === "critical";
-	// A critical note is never hidden by a click: it clears when it is cured.
+	// A critical note, and a hold's way out, are never hidden by a click: each
+	// clears when what it is about is cured.
 	const options = [
 		...body.options.filter(
-			(o) => o.id !== "dismiss" || (!critical && !NO_DISMISS.has(item.kind)),
+			(o) =>
+				o.id !== "dismiss" ||
+				(!critical && !item.holds && !NO_DISMISS.has(item.kind)),
 		),
 		...(DEFERRABLE_KINDS.has(item.kind) ? [NOT_NOW] : []),
 	];

@@ -7,17 +7,26 @@
  * or a check that is gone fails here until somebody has said WHOSE thing it
  * acts on and why that is this repository's to act on.
  *
+ * Writes, deletes and moves made through the path guard (`ConfinedDir`, in
+ * board-core's confined.ts) are counted too, by the guard's own method names:
+ * `writeAtomic`, `appendWithin`, `removeWithin`, `removeEmptyDir`,
+ * `renameWithin`, and `openFile` with a flag that can write; so are the calls
+ * of `removeStateFile`, the one helper that deletes for several callers. The
+ * guard keeps a call inside the folder it was given; whose that folder is
+ * stays a question for this list.
+ *
  * WHAT IT DOES NOT SEE, so that nothing leans on it for these:
  * - it reads text, not types or values: a call under another name (`const del =
- *   rm`), through an object (`transport.exec(...)`), or inside a shell or
+ *   rm`), through any other object (`transport.exec(...)`), or inside a shell or
  *   remote script is not seen, nor is a target that keeps its spelling while
  *   what the variable holds changes;
  * - reading a file (`readFile(row.path)`), `mkdir`, `chmod`, writes through an
- *   open handle, and git commands other than a push;
+ *   open handle, an `openFile` whose flags are held in a variable, and git
+ *   commands other than a push;
  * - code outside the roots in `source-scan.ts` (the web app, the CLI, tools);
  * - whether a reason below is true: a person checks that when the line changes.
- * `board.yaml`'s own paths and links deeper in a board are not checked where
- * they are used (see docs/threat-model.md).
+ * Which paths are kept inside the project, and which are not yet, is in
+ * docs/threat-model.md and `path-containment-scan.test.ts`.
  */
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
@@ -44,14 +53,14 @@ const SCANS = {
 	deletes: {
 		pattern: call(
 			"rm|rmSync|unlink|unlinkSync|rmdir|rmdirSync|rename|renameSync|removeTree",
-			"|\\.(?:delete|unlink)\\(\\)",
+			"|\\.(?:delete|unlink)\\(\\)|\\.(?:removeWithin|removeEmptyDir|renameWithin|removeStateFile)\\(",
 		),
 		targets: (found) => (found.includes("rename") ? 2 : 1),
 	},
 	writes: {
 		pattern: call(
 			"writeFile|writeFileSync|appendFile|appendFileSync|writeFileAtomic|createWriteStream|cp|cpSync|copyFile|copyFileSync|symlink|symlinkSync|link|linkSync|truncate|truncateSync",
-			"|\\bBun\\.write\\(",
+			"|\\bBun\\.write\\(|\\.(?:writeAtomic|appendWithin)\\(|\\.openFile\\((?=[^;]*?\\bO_(?:WRONLY|RDWR|APPEND|CREAT|TRUNC)\\b)",
 		),
 		targets: (found) => (/cp|copyFile|link/.test(found) ? 2 : 1),
 	},
@@ -80,9 +89,15 @@ const OWN_TEMP = "only a temporary file or folder the same code made";
 const HOST_FILES = "the host's own files, named from nothing a project records";
 const OWN_CHILD = "only a child process this code started";
 const BOARD_FILES =
-	"files of this project's board, at paths its board.yaml names: NOT checked here for leaving the project";
+	"files of this project's board, at paths its board.yaml names, through the board's guard, which refuses a path or a link that leads out of the board";
+const MARKER_WRITER =
+	"the host's marker beside a run clone: `CloneWorkspace` writes the one in its own folder; otherwise only one already beside the run folder a caller is about to use is rewritten, changing what it says of work not in the project and nothing else. WHOSE the clone is is NOT checked here: callers pass a run's folder as the registry admits it";
 const STATE_FILES =
-	"mfw's own files under .mfw, checked for links when the project is attached";
+	"mfw's own files under .mfw: links are refused when the project is attached (ownership.ts) and again here, by the state guard";
+const THE_GUARD =
+	"the guard itself: it acts on a name in a folder it reached under its root and holds open, never through a link out of it; whose root that is, is for each caller listed here";
+const LOCK_FILE =
+	"the lock file its caller names, opened through the guard to take the holder's note";
 
 const REVIEWED: Record<keyof typeof SCANS, Reviewed> = {
 	signals: {
@@ -139,12 +154,12 @@ const REVIEWED: Record<keyof typeof SCANS, Reviewed> = {
 			"the process group of a command this call spawned",
 		],
 		"daemon/repo-view.ts": [1, "b4b6c6a0", OWN_CHILD],
+		"daemon/run-change.ts": [2, "6cbcf819", OWN_CHILD],
 		"daemon/run-workspace/clone-owner.ts": [
 			1,
 			"b16d434c",
 			"signal 0: asks, sends nothing",
 		],
-		"daemon/run-workspace/seed.ts": [1, "c1ffc349", OWN_CHILD],
 		"daemon/run-workspace/verifier-clone.ts": [
 			1,
 			"b9b50eff",
@@ -158,19 +173,20 @@ const REVIEWED: Record<keyof typeof SCANS, Reviewed> = {
 			"runs inside the Pod, on the process group it started there",
 		],
 		"daemon/supervisor.ts": [
-			6,
-			"a5cab46e",
+			7,
+			"02890b65",
 			"its own method, for a run `waitsForOwner` did not hold, and AgentHost, which signals only this folder's session",
 		],
 		"daemon/usage/codex-usage.ts": [2, "7fe39103", OWN_CHILD],
 	},
 	deletes: {
+		"board-core/confined.ts": [11, "d4c8da18", THE_GUARD],
 		"board-core/fsatomic.ts": [
 			2,
 			"acb19e41",
 			"the temporary file of the write it was asked for",
 		],
-		"board-core/store.ts": [1, "3d6c0fda", BOARD_FILES],
+		"board-core/store.ts": [1, "e2a4716a", BOARD_FILES],
 		"core/fsatomic.ts": [
 			2,
 			"acb19e41",
@@ -285,14 +301,14 @@ const REVIEWED: Record<keyof typeof SCANS, Reviewed> = {
 		"daemon/host-registry.ts": [2, "9d3324a5", HOST_FILES],
 		"daemon/maintenance.ts": [
 			1,
-			"84275343",
-			"a run folder inside .mfw, after `assertPlainStateDir`; the id is checked by `registry.runDir`",
+			"e81dbad9",
+			"a run folder inside .mfw, after `assertPlainStateDir`; the id is checked by `registry.runDir`, and the state guard follows no link",
 		],
 		"daemon/remote-agent-host.ts": [4, "907817f0", HOST_FILES],
 		"daemon/remote-workspace.ts": [
-			7,
-			"e6d50b94",
-			"its own temporaries and the run's mirror, whose path the registry and `outOfReach` admit",
+			10,
+			"c48bf5e1",
+			"its own temporaries and the run's mirror, whose path the registry and `outOfReach` admit; `rmdir` takes only folders that are empty; a download in this run's folder, named by a checked digest, takes its final name once it is shown whole",
 		],
 		"daemon/run-engine.ts": [
 			1,
@@ -309,6 +325,7 @@ const REVIEWED: Record<keyof typeof SCANS, Reviewed> = {
 			"6f0ce8c4",
 			"a clone whose host-only marker names this repository, or one this call just made",
 		],
+		"daemon/run-workspace/clone-record.ts": [1, "49e2c7a5", MARKER_WRITER],
 		"daemon/run-workspace/rebase-clone.ts": [1, "84275343", OWN_TEMP],
 		"daemon/run-workspace/remove-tree.ts": [
 			2,
@@ -321,9 +338,9 @@ const REVIEWED: Record<keyof typeof SCANS, Reviewed> = {
 			"a read-only clone whose marker names this repository",
 		],
 		"daemon/run-workspace/seed.ts": [
-			3,
-			"20d5c4d3",
-			"only a folder this call created exclusively",
+			5,
+			"5fa4445b",
+			"only a folder this call created exclusively, and the list and pack it wrote in it",
 		],
 		"daemon/run-workspace/verifier-clone.ts": [
 			2,
@@ -343,8 +360,8 @@ const REVIEWED: Record<keyof typeof SCANS, Reviewed> = {
 		],
 		"daemon/runpod-remote-runtime.ts": [2, "ec4a1fdb", "runs inside the Pod"],
 		"daemon/ssh-transport.ts": [1, "81641712", OWN_TEMP],
-		"daemon/tasks/extras.ts": [3, "4670ba95", BOARD_FILES],
-		"daemon/tasks/index.ts": [3, "8a09c3da", STATE_FILES],
+		"daemon/tasks/extras.ts": [3, "151d08d7", BOARD_FILES],
+		"daemon/tasks/index.ts": [4, "0b9d865f", STATE_FILES],
 		"daemon/verify-host-amd.ts": [1, "833fd1b6", OWN_TEMP],
 		"daemon/verify-runpod-live.ts": [1, "561c54d0", OWN_TEMP],
 		"db/maintenance.ts": [
@@ -355,17 +372,22 @@ const REVIEWED: Record<keyof typeof SCANS, Reviewed> = {
 		"db/migration-source.ts": [5, "f7cad7a6", "the host's unpacked migrations"],
 	},
 	writes: {
-		"board-core/fsatomic.ts": [1, "959eb567", "the definition"],
-		"board-core/kernel-lock.ts": [
+		"board-core/confined.ts": [
 			1,
-			"6554db46",
-			"the lock file its caller names",
+			"238c1ccd",
+			"the guard itself: the open its own append goes through",
 		],
-		"board-core/store.ts": [2, "1643c951", BOARD_FILES],
+		"board-core/fsatomic.ts": [1, "959eb567", "the definition"],
+		"board-core/kernel-lock.ts": [1, "2d07ac3d", LOCK_FILE],
+		"board-core/store.ts": [
+			2,
+			"e0e67b33",
+			"a board document through the board's guard; the id counter through the state guard",
+		],
 		"core/fsatomic.ts": [1, "959eb567", "the definition"],
 		"daemon/agent-host.ts": [
 			12,
-			"e7eb0cd4",
+			"f5af6bcb",
 			"files in the run's own folder, and in the control folder only under records that name this folder",
 		],
 		"daemon/agents/bridges/acp-bridge.ts": [
@@ -385,12 +407,12 @@ const REVIEWED: Record<keyof typeof SCANS, Reviewed> = {
 		],
 		"daemon/auth/cli.ts": [1, "165c9fc4", HOST_FILES],
 		"daemon/auth/service.ts": [1, "165c9fc4", HOST_FILES],
-		"daemon/board-config-edit.ts": [2, "0b1fdd82", BOARD_FILES],
-		"daemon/board-layout.ts": [1, "cd2f546a", STATE_FILES],
+		"daemon/board-config-edit.ts": [2, "c86658e7", BOARD_FILES],
+		"daemon/board-layout.ts": [1, "fbda5551", STATE_FILES],
 		"daemon/boot.ts": [
 			1,
-			"377bce68",
-			"this repository's own .git/info/exclude",
+			"238c1ccd",
+			"this repository's own .git/info/exclude, through the guard for its .git folder",
 		],
 		"daemon/brain-runtime/brain-socket.ts": [
 			1,
@@ -405,12 +427,12 @@ const REVIEWED: Record<keyof typeof SCANS, Reviewed> = {
 		],
 		"daemon/brain-runtime/runtime.ts": [
 			2,
-			"d5f4df4c",
+			"ce7afadc",
 			"files of a turn run this server made",
 		],
 		"daemon/brain-runtime/turn-run.ts": [
 			1,
-			"2f682b5e",
+			"6a274f6a",
 			"files of a turn run this server made",
 		],
 		"daemon/brain.ts": [
@@ -483,7 +505,7 @@ const REVIEWED: Record<keyof typeof SCANS, Reviewed> = {
 		],
 		"daemon/containment/seccomp.ts": [1, "efb661e8", OWN_TEMP],
 		"daemon/credentials.ts": [2, "3ddd75d7", HOST_FILES],
-		"daemon/default-board-config.ts": [1, "075cc416", BOARD_FILES],
+		"daemon/default-board-config.ts": [1, "3956ae2a", BOARD_FILES],
 		"daemon/deploy-mfw.ts": [
 			3,
 			"f9bae1e4",
@@ -491,7 +513,7 @@ const REVIEWED: Record<keyof typeof SCANS, Reviewed> = {
 		],
 		"daemon/deployment-smoke.ts": [2, "4547c58c", OWN_TEMP],
 		"daemon/host-registry.ts": [1, "b365e52d", HOST_FILES],
-		"daemon/kernel-lock.ts": [1, "6554db46", "the lock file its caller names"],
+		"daemon/kernel-lock.ts": [1, "2d07ac3d", LOCK_FILE],
 		"daemon/ownership.ts": [
 			1,
 			"377bce68",
@@ -503,9 +525,9 @@ const REVIEWED: Record<keyof typeof SCANS, Reviewed> = {
 			"the local folder of a run being launched or collected",
 		],
 		"daemon/remote-workspace.ts": [
-			7,
-			"e8b6b952",
-			"the run's mirror, whose path the registry and `outOfReach` admit",
+			8,
+			"1949baf7",
+			"the run's mirror, whose path the registry and `outOfReach` admit; a download into this run's folder, named by a checked digest",
 		],
 		"daemon/reopen-policy.ts": [
 			1,
@@ -514,12 +536,12 @@ const REVIEWED: Record<keyof typeof SCANS, Reviewed> = {
 		],
 		"daemon/resources/identity.ts": [
 			1,
-			"075cc416",
+			"3956ae2a",
 			"project.json of the repository being attached or adopted, and of no other",
 		],
 		"daemon/run-registry.ts": [
 			1,
-			"0bdcdc11",
+			"0d7bff66",
 			"meta.json in a run folder named by a checked id",
 		],
 		"daemon/run-workspace/caches.ts": [
@@ -528,10 +550,11 @@ const REVIEWED: Record<keyof typeof SCANS, Reviewed> = {
 			"inside a clone being seeded",
 		],
 		"daemon/run-workspace/clone-impl.ts": [
-			3,
-			"5cdcf55e",
-			"a clone this call makes, and its marker",
+			2,
+			"b4152883",
+			"a clone this call makes",
 		],
+		"daemon/run-workspace/clone-record.ts": [1, "b6cbd267", MARKER_WRITER],
 		"daemon/run-workspace/role-clone.ts": [
 			2,
 			"2154c91b",
@@ -558,24 +581,14 @@ const REVIEWED: Record<keyof typeof SCANS, Reviewed> = {
 			"5bfa40e4",
 			"the request file in a run folder the registry admits",
 		],
-		"daemon/runpod-execution-target.ts": [
-			1,
-			"2af10621",
-			"the collection record in this run's local folder",
-		],
 		"daemon/runpod-remote-runtime.ts": [5, "ca14bca6", "runs inside the Pod"],
-		"daemon/ssh-execution-target.ts": [
-			1,
-			"2af10621",
-			"the collection record in this run's local folder",
-		],
 		"daemon/ssh-transport.ts": [1, "3a5e47fe", HOST_FILES],
-		"daemon/tasks/acceptance.ts": [1, "075cc416", BOARD_FILES],
-		"daemon/tasks/extras.ts": [2, "fb85144a", BOARD_FILES],
-		"daemon/tasks/key.ts": [1, "0a93d8a6", STATE_FILES],
-		"daemon/tasks/provenance-fields.ts": [1, "075cc416", BOARD_FILES],
-		"daemon/tasks/routing-fields.ts": [1, "075cc416", BOARD_FILES],
-		"daemon/tasks/run-state.ts": [1, "4a620112", STATE_FILES],
+		"daemon/tasks/acceptance.ts": [1, "3956ae2a", BOARD_FILES],
+		"daemon/tasks/extras.ts": [2, "f4345dd6", BOARD_FILES],
+		"daemon/tasks/key.ts": [1, "2cd0940e", STATE_FILES],
+		"daemon/tasks/provenance-fields.ts": [1, "3956ae2a", BOARD_FILES],
+		"daemon/tasks/routing-fields.ts": [1, "3956ae2a", BOARD_FILES],
+		"daemon/tasks/run-state.ts": [1, "a512a2ec", STATE_FILES],
 		"daemon/triggers/arming.ts": [1, "b365e52d", HOST_FILES],
 		"db/migration-source.ts": [3, "884958c8", "the host's unpacked migrations"],
 	},
@@ -641,8 +654,8 @@ const REVIEWED: Record<keyof typeof SCANS, Reviewed> = {
 			"refuses a launch over another folder's session; says whose processes are whose",
 		],
 		"daemon/boot.ts": [
-			9,
-			"f9530dcf",
+			10,
+			"35c062dc",
 			"the wiring: links, who is the newcomer, which folders are one (a configured one is only read), whose lease, run paths, held runs",
 		],
 		"daemon/database-binding.ts": [
@@ -662,9 +675,9 @@ const REVIEWED: Record<keyof typeof SCANS, Reviewed> = {
 			"plain .mfw before anything there is pruned",
 		],
 		"daemon/merge-queue.ts": [
-			6,
-			"c79215e0",
-			"a held job is not settled, taken, ended as landed or withdrawn by the host, whatever a red branch or a new check would let through; a rebase folder is bounded",
+			7,
+			"ac12e5a6",
+			"a held job is not settled, taken, ended as landed or withdrawn by the host, whatever a red branch or a new check would let through, and the review says it is held; a rebase folder is bounded",
 		],
 		"daemon/ownership.ts": [8, "fded22e9", "the definitions"],
 		"daemon/project-dispatch-admission.ts": [
@@ -732,6 +745,19 @@ describe("every way the daemon can act outside a project has been looked at", ()
 			["writes", "await cp(a, b);"],
 			["writes", "await copyFile(a, b);"],
 			["writes", 'await Bun.write(p, "x");'],
+			["writes", "await stateFiles(dir).writeAtomic(path, text);"],
+			["writes", "await files.appendWithin(path, line);"],
+			[
+				"writes",
+				"await files.openFile(path, constants.O_RDWR | constants.O_CREAT);",
+			],
+			[
+				"writes",
+				"await files\n.openFile(\npath,\nconstants.O_WRONLY | constants.O_TRUNC,\n);",
+			],
+			["deletes", "await own.removeWithin(path, { force: true });"],
+			["deletes", "await own.removeEmptyDir(dir);"],
+			["deletes", "await files.renameWithin(from, to);"],
 			["signals", "process.kill(pid, 9);"],
 			["signals", 'child.kill("SIGKILL");'],
 			["signals", 'Bun.spawn(["tmux", "-L", s, "kill-server"]);'],
@@ -744,6 +770,18 @@ describe("every way the daemon can act outside a project has been looked at", ()
 			expect([text, seen(what, text)]).toEqual([text, 1]);
 		// A comment is not a call, and `map.delete(key)` removes no file.
 		expect(seen("deletes", "// rm(everything)\nseen.delete(key);")).toBe(0);
+		// Opening to read writes nothing, whatever the next statement opens.
+		expect(
+			seen(
+				"writes",
+				"await files.openFile(path, constants.O_RDONLY);\nconst f = constants.O_WRONLY;",
+			),
+		).toBe(0);
+		// A move through the guard keeps both ends in the digest.
+		const moved = (to: string) =>
+			scanned([["x", `await f.renameWithin(a, ${to});`]], SCANS.deletes).x
+				?.digest;
+		expect(moved("b")).not.toBe(moved("c"));
 		// The same call aimed at something else has another digest.
 		const digest = (text: string) =>
 			scanned([["x", text]], SCANS.deletes).x?.digest;

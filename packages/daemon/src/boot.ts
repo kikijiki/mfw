@@ -1,9 +1,14 @@
 import { randomUUID } from "node:crypto";
-import { realpathSync } from "node:fs";
-import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { constants, realpathSync } from "node:fs";
+import { stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
-import { loadBoardConfig } from "@mfw/board-core";
+import { join, resolve, sep } from "node:path";
+import {
+	declareHostHome,
+	loadBoardConfig,
+	RefusedPathError,
+	stateFiles,
+} from "@mfw/board-core";
 import type { CodexLoginHolder } from "@mfw/core/events";
 import type { openProjectDb } from "@mfw/db/client";
 import { EventBus, eventsSince, latestSeq, listEvents } from "@mfw/db/eventlog";
@@ -58,6 +63,7 @@ import {
 	normalizeRoot,
 	PROJECT_DEFAULTS,
 } from "./config.ts";
+import type { LauncherSteps } from "./containment/agent-launch.ts";
 import { agentSandboxRefusal } from "./containment/agent-preflight.ts";
 import { createCheckSandbox } from "./containment/check-sandbox.ts";
 import {
@@ -92,6 +98,11 @@ import {
 	openBoundDatabase,
 } from "./database-binding.ts";
 import { ensureBoardConfig } from "./default-board-config.ts";
+import {
+	type DeskNotice,
+	RefusalLedger,
+	unopenedNotice,
+} from "./desk-notices.ts";
 import { readMemAvailable } from "./dispatch-preflight.ts";
 import { DocsService } from "./docs.ts";
 import {
@@ -104,6 +115,8 @@ import { git } from "./git.ts";
 import { GlobalDispatch } from "./global-dispatch.ts";
 import { Health } from "./health.ts";
 import { quarantineRef, sweepIncomingRefs } from "./host-git/fetch.ts";
+import { resolveReal } from "./host-git/paths.ts";
+import { repoConfigRefusal } from "./host-git/repo-config.ts";
 import { collectHostNotes, type HostNoteSources } from "./host-notes.ts";
 import type { HostObservationServiceOptions } from "./host-observation-service.ts";
 import {
@@ -128,6 +141,7 @@ import {
 	type KernelLock,
 	KernelLockError,
 } from "./kernel-lock.ts";
+import { blockedLandings } from "./landing-block.ts";
 import { landingVerification } from "./landing-verify.ts";
 import { deskNameKey } from "./lead/desk-name.ts";
 import { captureCardCommands } from "./lead-commands.ts";
@@ -137,8 +151,9 @@ import { LifetimeManager } from "./lifetime.ts";
 import { createLocalExecutionTarget } from "./local-execution-target.ts";
 import { type Logger, rootLogger } from "./log.ts";
 import { Maintenance } from "./maintenance.ts";
-import { cancelSentence } from "./merge-approval.ts";
+import { cancelSentence, goesToReview } from "./merge-approval.ts";
 import { hostExecutedChange } from "./merge-gate.ts";
+import { checkoutHold, settleLandingBranch } from "./merge-holds.ts";
 import { type MergeJobView, MergeQueue } from "./merge-queue.ts";
 import { makeNotifier, type NotifyConfig } from "./notify.ts";
 import { OpenAICompatibleInference } from "./openai-compatible-inference.ts";
@@ -151,6 +166,11 @@ import {
 } from "./openrouter-client.ts";
 import { OutcomeRecorder } from "./outcome-recorder.ts";
 import { hostLine, said } from "./outward.ts";
+import {
+	adoptOwnerDecisions,
+	ownerDecisions,
+	standingDecision,
+} from "./owner-decision.ts";
 import {
 	assertBoardStaysInside,
 	assertPlainStateDir,
@@ -170,12 +190,18 @@ import {
 	workloadSecretResolver,
 } from "./project-binding.ts";
 import {
+	acceptBoardFolder,
+	assertRealStateFolder,
+	gitDirFiles,
+} from "./project-boundaries.ts";
+import {
 	type AdmissionRecord,
 	type AdmissionTransition,
 	ProjectDispatchAdmission,
 } from "./project-dispatch-admission.ts";
 import { holdAppliesTo } from "./provider-holds.ts";
 import { noteLandedDefinitions } from "./recurring-checks.ts";
+import { remoteResultUnrecorded } from "./remote-workspace.ts";
 import { RepoViewService } from "./repo-view.ts";
 import { BudgetWindows, type Ledger } from "./resources/budget-windows.ts";
 import {
@@ -229,6 +255,7 @@ import {
 } from "./runpod-account-service.ts";
 import { RunPodClient, runPodCredentialSource } from "./runpod-client.ts";
 import { createRunPodExecutionTarget } from "./runpod-execution-target.ts";
+import { heldDetachAdvice } from "./runpod-held.ts";
 import type {
 	RunPodMachinePolicy,
 	RunPodPlacementRequest,
@@ -263,6 +290,7 @@ import { createCreateTaskAction } from "./triggers/create-task-action.ts";
 import { createNotifyAction } from "./triggers/notify-action.ts";
 import { createScriptAction, Semaphore } from "./triggers/script-action.ts";
 import { TriggerService } from "./triggers/service.ts";
+import { orUnreadable } from "./unreadable-card.ts";
 import { RateLimitObserver } from "./usage/claude-weekly.ts";
 import {
 	defaultUsageProbes,
@@ -390,6 +418,11 @@ export interface BootOptions {
 	 * Production never sets it; the real launch still probes and attests.
 	 */
 	sandboxPreflight?: typeof agentSandboxRefusal;
+	/**
+	 * Test seam: the host steps of the reviewer's launch (agent review and the
+	 * sandboxed critic). Production never sets it.
+	 */
+	reviewerSteps?: LauncherSteps;
 	/** Recovery seams for deterministic boot/reboot tests. */
 	hostLiveness?: LeaseLiveness;
 	kernelBootId?: string | null;
@@ -429,20 +462,102 @@ const DEFAULTS = PROJECT_DEFAULTS;
 
 /** Reason stored with the master stop; reported by every project's status. */
 const STOPPED_EVERYWHERE = "mfw is stopped everywhere (global stop)";
-/** How long a desk keeps saying that a spend cap made mfw delete a Pod. */
-const CAP_DELETION_SHOWN_MS = 7 * 24 * 60 * 60_000;
+/** How long a desk keeps saying that mfw deleted a Pod. */
+const POD_DELETION_SHOWN_MS = 7 * 24 * 60 * 60_000;
 
-/** Resolve the merge target once, at attach, and record it. */
-async function resolveIntegrationBranch(root: string): Promise<string> {
+/**
+ * mfw's own home holds what it trusts. Among a project's files it would take
+ * whatever a clone, a copy or a merge put there, so no folder of a project
+ * (`.mfw/` is the repository's too) may be it or hold it. Judged both as the
+ * paths are written, since a link in a project is the project's to change, and
+ * as where they lead.
+ */
+function assertHomeOutsideProject(
+	project: { root: string; boardRoot: string; mfwDir: string },
+	home: string,
+): void {
+	const same = (a: string, b: string) =>
+		resolve(a) === resolve(b) || resolveReal(a) === resolveReal(b);
+	if (same(project.mfwDir, home)) {
+		throw new Error(
+			"this repository's .mfw folder is mfw's own home. Fix: set MFW_HOME to a folder outside the project",
+		);
+	}
+	const holds = (folder: string, path: string) =>
+		path === folder || path.startsWith(`${folder}${sep}`);
+	for (const [what, folder] of [
+		["this project", project.root],
+		["this project's board folder", project.boardRoot],
+	] as const) {
+		if (
+			holds(resolve(folder), resolve(home)) ||
+			holds(resolveReal(folder), resolveReal(home))
+		) {
+			throw new Error(
+				`mfw's own home is inside ${what}, where the repository's files would lie among what mfw trusts. Fix: set MFW_HOME to a folder outside it`,
+			);
+		}
+	}
+}
+
+/**
+ * The merge target a start picks from the checkout alone: the branch checked
+ * out, else, with a detached HEAD, one there is, `origin/HEAD`'s first. Only a
+ * repository with no branch at all gets a made-up name, which `exists` says.
+ */
+async function resolveIntegrationBranch(
+	root: string,
+): Promise<{ name: string; exists: boolean }> {
 	const head = await git(["symbolic-ref", "--short", "-q", "HEAD"], root);
-	if (head.exitCode === 0 && head.stdout.trim()) return head.stdout.trim();
+	if (head.exitCode === 0 && head.stdout.trim())
+		return { name: head.stdout.trim(), exists: true };
 	const remote = await git(
 		["symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD"],
 		root,
 	);
-	if (remote.exitCode === 0 && remote.stdout.trim())
-		return remote.stdout.trim().replace(/^origin\//, "");
-	return "main";
+	const origin =
+		remote.exitCode === 0 && remote.stdout.trim()
+			? remote.stdout.trim().replace(/^origin\//, "")
+			: null;
+	const locals = await git(
+		[
+			"for-each-ref",
+			"--sort=-committerdate",
+			"--format=%(refname:lstrip=2)",
+			"refs/heads",
+		],
+		root,
+	);
+	const there = async (ref: string) =>
+		(await git(["rev-parse", "--verify", "-q", ref], root)).exitCode === 0;
+	for (const name of [
+		origin,
+		"main",
+		"master",
+		...(locals.exitCode === 0 ? locals.stdout.split("\n") : []),
+	])
+		if (
+			name &&
+			((await there(`refs/heads/${name}`)) ||
+				(await there(`refs/remotes/origin/${name}`)))
+		)
+			return { name, exists: true };
+	return { name: origin ?? "main", exists: false };
+}
+
+/**
+ * The branch name comes from the repository's `HEAD`, which a clone takes from
+ * its remote, and it is handed to git as an argument: one starting with `-` is
+ * read as an option (`--output=<file>` makes `git diff` write that file).
+ */
+function assertBranchName(name: string, repo: string): string {
+	if (name.startsWith("-") || /[\p{Cc}\s]/u.test(name)) {
+		throw new RefusedPathError("reads-as-option", "branch", {
+			root: repo,
+			branch: name,
+		});
+	}
+	return name;
 }
 
 const EXCLUDE_BEGIN = "# --- mfw (managed; rewritten on every attach) ---";
@@ -461,6 +576,8 @@ const EXCLUDE_END = "# --- end mfw ---";
  */
 async function ensureGitExclude(root: string, log: Logger): Promise<void> {
 	const path = join(root, ".git", "info", "exclude");
+	// A copied repository brings its `.git`: a link in it is not written through.
+	const files = gitDirFiles(root);
 	const block = [
 		EXCLUDE_BEGIN,
 		"MFW_REPORT.json",
@@ -474,9 +591,9 @@ async function ensureGitExclude(root: string, log: Logger): Promise<void> {
 
 	let cur = "";
 	try {
-		cur = await readFile(path, "utf8");
+		cur = await files.readText(path);
 	} catch {
-		// no exclude file yet; created below
+		// no exclude file yet (created below), or one the write below refuses too
 	}
 
 	// Strip any previous managed block; keep the human's lines in order.
@@ -500,8 +617,16 @@ async function ensureGitExclude(root: string, log: Logger): Promise<void> {
 	const next = `${[...kept, ...block].join("\n")}\n`;
 	if (next === cur) return;
 	try {
-		await mkdir(join(root, ".git", "info"), { recursive: true });
-		await writeFile(path, next);
+		const file = await files.openFile(
+			path,
+			constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC,
+			{ parents: true },
+		);
+		try {
+			await file.writeFile(next);
+		} finally {
+			await file.close();
+		}
 		log.info("git exclude block rewritten");
 	} catch (e) {
 		// Not a standard repo layout (bare, workspace, permissions), worth
@@ -528,6 +653,7 @@ export async function attachProject(
 		runpodCore?: RunPodCoreBridge;
 		mfwHome: string;
 		sandboxPreflight?: BootOptions["sandboxPreflight"];
+		reviewerSteps?: BootOptions["reviewerSteps"];
 		afterAdmissionTransition?: BootOptions["afterAdmissionTransition"];
 		/** The one process-global RunPod control plane. */
 		runpod?: RunPodAccountService;
@@ -554,7 +680,9 @@ export async function attachProject(
 			| "leases"
 			| "unownedPods"
 			| "capProblem"
-			| "capDeleted"
+			| "unrentedPods"
+			| "deletedPods"
+			| "heldPods"
 			| "lostTokens"
 			| "projects"
 		>;
@@ -593,11 +721,26 @@ export async function attachProject(
 	const boardRoot = cfg.boardRoot ? normalizeRoot(cfg.boardRoot) : root;
 	const boardDir = boardRoot;
 	// Before anything is written: a link there would send it somewhere else.
+	assertHomeOutsideProject({ root, boardRoot, mfwDir }, opts.mfwHome);
 	await assertPlainStateDir(root);
 	await assertBoardStaysInside(boardDir);
-	await ensureGitExclude(root, log);
-	await mkdir(mfwDir, { recursive: true });
-	const releaseLock = await acquireProjectLock(mfwDir, bootId);
+	// Where the board folder really is, judged and then held to: a repository
+	// may not put a link on the way to it. And `.mfw/` must be real folders.
+	const releaseBoard = await acceptBoardFolder(root, boardDir);
+	let releaseProject: () => Promise<void>;
+	try {
+		assertRealStateFolder(mfwDir);
+		await ensureGitExclude(root, log);
+		await stateFiles(mfwDir).mkdir(mfwDir);
+		releaseProject = await acquireProjectLock(mfwDir, bootId);
+	} catch (error) {
+		releaseBoard();
+		throw error;
+	}
+	const releaseLock = async (): Promise<void> => {
+		releaseBoard();
+		await releaseProject();
+	};
 	let projectIdentity: ProjectIdentity;
 	let taskKey: string;
 	let handle: Awaited<ReturnType<typeof openProjectDb>>;
@@ -693,15 +836,33 @@ export async function attachProject(
 	const binding = projectBinding(projectIdentity.id, root);
 	const ownRef = projectRefOf(binding);
 
-	const integrationBranch =
-		cfg.integrationBranch ?? (await resolveIntegrationBranch(root));
-	// When the board lives in its own checkout, it commits to THAT repo's
-	// history, on whatever branch is checked out there — it has nothing to do
-	// with the code repo's integration branch once the two are split.
-	const boardIntegrationBranch =
-		boardRoot === root
-			? integrationBranch
-			: await resolveIntegrationBranch(boardRoot);
+	let integrationBranch: string;
+	let boardIntegrationBranch: string;
+	try {
+		// Recorded by the host: a start with another branch checked out moves
+		// neither where work lands nor what a red branch is red about. A name
+		// git would read as an option is refused before anything records it.
+		integrationBranch = await settleLandingBranch(handle, {
+			root,
+			saved: cfg.integrationBranch,
+			checkout: () => resolveIntegrationBranch(root),
+			accept: (name) => assertBranchName(name, root),
+		});
+		// When the board lives in its own checkout, it commits to THAT repo's
+		// history, on whatever branch is checked out there — it has nothing to do
+		// with the code repo's integration branch once the two are split.
+		boardIntegrationBranch =
+			boardRoot === root
+				? integrationBranch
+				: assertBranchName(
+						(await resolveIntegrationBranch(boardRoot)).name,
+						boardRoot,
+					);
+	} catch (error) {
+		handle.close();
+		await releaseLock();
+		throw error;
+	}
 
 	// The one source of the project's saved checks (`check-policy.ts`).
 	const projectChecks = savedChecksFrom(
@@ -842,7 +1003,6 @@ export async function attachProject(
 		handle,
 		bus,
 		log: plog,
-		projectKey: projectIdentity.id,
 		tasks,
 		registry,
 	});
@@ -902,6 +1062,8 @@ export async function attachProject(
 				projectRoot: root,
 				mfwHome: opts.mfwHome,
 				stateDir: mfwDir,
+				db: handle.db,
+				...(opts.reviewerSteps ? { steps: opts.reviewerSteps } : {}),
 			});
 		const grant = liveRouting.routing?.endpoints?.[endpoint.id]?.grant;
 		return new OpenAICompatibleInference({
@@ -927,15 +1089,22 @@ export async function attachProject(
 	const brain = new BrainService({
 		review: reviewPolicy,
 		// Agent review runs the project's current harness (read live, like the
-		// brain's own transport), read-only, in a throwaway checkout of the run
-		// branch (see agent-review.ts). Other harnesses fall back to the critic.
+		// brain's own transport), read-only, in a throwaway checkout of the run's
+		// imported result (see agent-review.ts). Other harnesses fall back to the
+		// critic.
 		agentReview: (subject, reviewerRunId) => {
 			const type = liveRouting.provider.type;
 			if (type !== "claude-cli" && type !== "codex-cli") return null;
 			return new AgentReviewInference({
-				subject: { projectRoot: root, ...subject },
+				subject: {
+					projectRoot: root,
+					ref: quarantineRef(subject.runId),
+					baseSha: subject.baseSha,
+					runWorkspace: subject.runWorkspace,
+				},
 				harness: type,
-				host: { mfwHome: opts.mfwHome, stateDir: mfwDir },
+				host: { mfwHome: opts.mfwHome, stateDir: mfwDir, db: handle.db },
+				...(opts.reviewerSteps ? { steps: opts.reviewerSteps } : {}),
 				...(reviewerRunId ? { reviewerRunId } : {}),
 			});
 		},
@@ -1037,10 +1206,11 @@ export async function attachProject(
 		approvalTask: (taskId) => tasks.approvalTask(taskId),
 		boardTrusted: async () =>
 			!tasks.isBoardSuspended && (await board.onIntegrationBranch()),
-		onChecksHeld: async ({ runId, taskId }, sentence) => {
+		onChecksHeld: async ({ runId, taskId }, sentence, ownersDecision) => {
 			const run = await registry.get(runId);
-			const reason =
-				"checks gate → review: the run's checks are no longer ones it may be approved under";
+			const reason = ownersDecision
+				? "review gate: the task waits on your earlier pick or approval"
+				: "checks gate → review: the run's checks are no longer ones it may be approved under";
 			if (run?.kind === "repair") {
 				// A repair has no review of its own: a person is told instead.
 				await registry.finish(runId, "failed", reason);
@@ -1083,17 +1253,17 @@ export async function attachProject(
 		onCancelled: async (job, cause, actor) => {
 			const run = await registry.get(job.runId);
 			let note = cancelSentence(cause);
-			if (job.taskId && run) {
+			// Another attempt's job: its group's claim is the pick's, and stays.
+			if (job.taskId && run && cause !== "other_attempt") {
 				// A claim kept only for this landing goes back with it. A card that
 				// cannot be read must not leave the run `merging`, holding a slot.
 				try {
 					const task = await tasks.approvalTask(job.taskId);
 					if (task && task.claimedByGroupId === groupIdOf(run)) {
-						// Work that now needs the owner waits where they will see it.
 						const moved = await tasks.giveBack(
 							job.taskId,
 							job.runId,
-							cause === "needs_owner" && run.kind !== "repair"
+							goesToReview(cause) && run.kind !== "repair"
 								? "review"
 								: task.status === "in_progress"
 									? "ready"
@@ -1720,6 +1890,7 @@ export async function attachProject(
 							projectRoot: root,
 							mfwHome: opts.mfwHome,
 							stateDir: mfwDir,
+							db: handle.db,
 						}),
 			refusesTransport: chatTransportRefused,
 			budget: new ChatBudget(chatBudgetPath(opts.mfwHome)),
@@ -1785,11 +1956,19 @@ export async function attachProject(
 					message,
 				});
 				for (const id of taskIds) {
-					await tasks
-						.move(id, "blocked", "brain", `${kind}: ${title}`)
-						.catch(() => {
-							// a task with a live run keeps it; the hold still stops new spawns
-						});
+					// Moving a task off what the owner decided on would end their
+					// decision: it stays, and the message reaches them all the same.
+					const decided = await standingDecision(
+						handle.db,
+						id,
+						await orUnreadable(tasks.approvalTask(id)),
+					);
+					if (!decided)
+						await tasks
+							.move(id, "blocked", "brain", `${kind}: ${title}`)
+							.catch(() => {
+								// a task with a live run keeps it; the hold still stops new spawns
+							});
 					await sessions
 						.raise({
 							source: "blocked",
@@ -1833,6 +2012,12 @@ export async function attachProject(
 					...ctx,
 					...(hold ? { reviewerRunId: hold.reviewerRunId } : {}),
 				});
+				if (result.status === "waiting") {
+					return {
+						status: "failed",
+						reason: `the review stopped part way: the codex login is taken, ${result.waits?.words}. Ask for it again once that has ended, and it goes on from the parts already reviewed`,
+					};
+				}
 				return {
 					status: result.status,
 					...(result.verdict ? { verdict: result.verdict } : {}),
@@ -1872,6 +2057,9 @@ export async function attachProject(
 					args,
 					approved,
 				),
+			assertApprovable: async (run, commit, unshown) => {
+				await review.assertApprovable(run.taskId, commit, unshown, run.id);
+			},
 			hostExecutedChange: async (run) => {
 				if (!run.baseSha) return null;
 				// No imported ref makes the diff throw: unknown is never "unprotected".
@@ -2060,6 +2248,16 @@ export async function attachProject(
 						codexRunId: () => opts.codexLane?.holder()?.runId ?? null,
 					}),
 				heldMerges: () => mergeQueue.heldJobs(),
+				checkoutHold: () => checkoutHold(handle.db, root),
+				blockedLandings: () => blockedLandings(handle.db),
+				// A task no longer on the board has no later result to wait for.
+				ownerDecisions: async () => {
+					const all = await ownerDecisions(handle.db);
+					const tasksOf = await Promise.all(
+						all.map((d) => orUnreadable(tasks.approvalTask(d.taskId))),
+					);
+					return all.filter((_, i) => tasksOf[i] !== null);
+				},
 				setAside: async () =>
 					databaseSetAside !== null &&
 					(await stat(databaseSetAside).catch(() => null))
@@ -2096,8 +2294,10 @@ export async function attachProject(
 		registry,
 		tasks,
 		projectRoot: root,
+		log: plog,
 		mergeQueue,
 		maxReviewRounds: reviewPolicy.maxRounds,
+		closePicks: (taskId) => brainRuntime.executor.closeEndedPicks(taskId),
 	});
 	const lifecycle = new LifecycleService({
 		handle,
@@ -2186,6 +2386,7 @@ export async function attachProject(
 
 	// Load before any service can query the shared in-memory index.
 	const scan = await tasks.load();
+	await tasks.checkTemplates();
 	plog.info(
 		{
 			tasks: scan.loaded,
@@ -2194,6 +2395,11 @@ export async function attachProject(
 			versioned: board.isEnabled,
 		},
 		"board loaded from disk",
+	);
+	// Before anything is queued, judged or recovered: what the owner decided
+	// before it was recorded (`owner-decision.ts`).
+	await adoptOwnerDecisions(handle, bus, (taskId) =>
+		orUnreadable(tasks.approvalTask(taskId)),
 	);
 
 	if (boardYamlUpgraded) {
@@ -2888,6 +3094,7 @@ export async function boot(opts: BootOptions): Promise<Orchestrator> {
 	const startedAt = Date.now();
 	const log = (opts.log ?? rootLogger()).child({ bootId });
 	const home = resolve(opts.mfwHome ?? configuredMfwHome());
+	declareHostHome(home);
 	// Before anything is touched: a production launch may not ask for the scripted chat model without this boot's nonce.
 	assertFakeBrainLaunch(process.env, home);
 	// Nor may the owner's own codex, which the usage meter runs, be pointed at the agents' login.
@@ -3116,7 +3323,17 @@ export async function boot(opts: BootOptions): Promise<Orchestrator> {
 					reason: "project_unavailable",
 				};
 			}
-			const run = await project.registry.get(owner.run).catch(() => null);
+			let run: Awaited<ReturnType<typeof project.registry.get>>;
+			try {
+				run = await project.registry.get(owner.run);
+			} catch {
+				// "Could not read" is not "no such run": nothing is deleted on it.
+				return {
+					state: "unavailable",
+					projectName: project.name,
+					reason: "records_unreadable",
+				};
+			}
 			if (!run) {
 				return {
 					state: "unrecoverable",
@@ -3124,6 +3341,29 @@ export async function boot(opts: BootOptions): Promise<Orchestrator> {
 					reason: "run_missing",
 				};
 			}
+			// Asked first, and of a Pod with no lease too: whether what this run
+			// left may be only on the Pod. Of a run that waits for the owner that
+			// cannot be told (its folder may not even be this repository's), so it
+			// is taken to hold one.
+			const thisPod =
+				run.executionTarget === "runpod" &&
+				(leaseRef === null || run.targetLeaseRef === leaseRef);
+			if (thisPod && (await project.engine.waitsForOwner(run))) {
+				return {
+					state: "holding",
+					projectName: project.name,
+					reason: "waits_for_owner",
+				};
+			}
+			const holdsResult =
+				thisPod &&
+				(run.foreignFolder === true ||
+					(await remoteResultUnrecorded(run, project.registry.runDir(run.id))));
+			const holding = {
+				state: "holding",
+				projectName: project.name,
+				reason: "result_not_recorded",
+			} as const;
 			if (
 				run.executionTarget !== "runpod" ||
 				run.targetProjectId !== owner.project ||
@@ -3132,22 +3372,26 @@ export async function boot(opts: BootOptions): Promise<Orchestrator> {
 				run.attempt !== owner.attempt ||
 				executionOwnerKey(owner.project, run.id, run.attempt) !== owner.owner
 			) {
+				if (holdsResult) return holding;
 				return {
 					state: "unrecoverable",
 					projectName: project.name,
 					reason: "identity_mismatch",
 				};
 			}
+			// Every state says it, so that no state is one in which it is not known.
 			if (run.state === "starting" || run.state === "running") {
-				return { state: "active", projectName: project.name };
+				return { state: "active", projectName: project.name, holdsResult };
 			}
 			if (run.state === "ended" || run.state === "finalizing") {
 				return {
 					state: "ended",
 					projectName: project.name,
+					holdsResult,
 					resumeFinalization: () => project.supervisor.wake(),
 				};
 			}
+			if (holdsResult) return holding;
 			return {
 				state: "unrecoverable",
 				projectName: project.name,
@@ -3201,11 +3445,23 @@ export async function boot(opts: BootOptions): Promise<Orchestrator> {
 					.filter((pod) => mine(pod, (d, p) => p.project === d.projectId))
 					// No command: no attached project made these.
 					.map((pod) => ({ podId: pod.podId })),
-			capDeleted: async () =>
-				(await runpod.capDeletions(Date.now() - CAP_DELETION_SHOWN_MS)).filter(
-					(pod) => mine(pod, (d, p) => p.projectId === d.ref),
+			deletedPods: async () =>
+				(await runpod.deletions(Date.now() - POD_DELETION_SHOWN_MS)).filter(
+					(pod) =>
+						mine(
+							pod,
+							(d, p) => p.projectId === d.ref || p.projectId === d.projectId,
+						),
+				),
+			heldPods: async () =>
+				(await runpod.heldPods()).filter((pod) =>
+					mine(
+						pod,
+						(d, p) => p.projectId === d.ref || p.projectId === d.projectId,
+					),
 				),
 			capProblem: () => (desk.ref === first() ? runpod.capNotEnforced() : null),
+			unrentedPods: () => runpod.unrentedListed(),
 			lostTokens: async () =>
 				(await nameOnlyTokens(home)).filter((token) =>
 					mine(token, (d, t) => deskNameKey(t.project) === deskNameKey(d.name)),
@@ -3219,6 +3475,9 @@ export async function boot(opts: BootOptions): Promise<Orchestrator> {
 		home,
 	);
 
+	// Why each configured project that failed to open did, for the owner to see.
+	const unopened = new Map<string, DeskNotice[]>();
+	const refusals = new RefusalLedger();
 	/** Configured desks refused over their identity: the owner's to settle, and told to them. */
 	const identityRefusals = new Map<string, IdentityRefusal>();
 
@@ -3242,6 +3501,7 @@ export async function boot(opts: BootOptions): Promise<Orchestrator> {
 				runpodCore,
 				mfwHome: home,
 				sandboxPreflight: opts.sandboxPreflight,
+				reviewerSteps: opts.reviewerSteps,
 				afterAdmissionTransition: opts.afterAdmissionTransition,
 				runpod,
 				hosts,
@@ -3280,6 +3540,10 @@ export async function boot(opts: BootOptions): Promise<Orchestrator> {
 		} catch (e) {
 			// Fail loudly: never run on a half-migrated schema or a missing repo.
 			log.error({ err: e, project: cfg.name }, "project attach FAILED");
+			unopened.set(cfg.name, [
+				...(unopened.get(cfg.name) ?? []),
+				unopenedNotice(cfg.name, e),
+			]);
 			if (e instanceof ProjectIdentityTakenError)
 				identityRefusals.set(cfg.name, {
 					project: cfg.name,
@@ -3329,6 +3593,46 @@ export async function boot(opts: BootOptions): Promise<Orchestrator> {
 				);
 			}
 		}
+	};
+
+	/** Throws while a run's result is still only on its RunPod Pod. */
+	const refuseHeldPods = async (svc: ProjectServices): Promise<void> => {
+		for (const run of await svc.registry.list()) {
+			if (run.executionTarget !== "runpod" || run.targetAbsenceConfirmedAt) {
+				continue;
+			}
+			if (
+				!run.foreignFolder &&
+				!(await remoteResultUnrecorded(run, svc.registry.runDir(run.id)))
+			) {
+				continue;
+			}
+			await refuseWhilePod(svc.name, run.targetLeaseRef);
+		}
+	};
+
+	/**
+	 * With no Pod there is nothing to lose by detaching. That has to be shown:
+	 * no recorded lease, or a listing that cannot be had, shows nothing, so it
+	 * refuses.
+	 */
+	const refuseWhilePod = async (
+		name: string,
+		leaseRef: string | null,
+	): Promise<void> => {
+		if (leaseRef) {
+			// What the project says is recorded first, so that one listing without
+			// the Pod concludes nothing about it either (`leaseHasNoPod`).
+			await runpod.holdResult(leaseRef).catch(() => {});
+			if (await runpod.leaseHasNoPod(leaseRef).catch(() => false)) return;
+		}
+		// What to do, if anything, is what is true of the Pod now.
+		const verdict = leaseRef
+			? await runpod.heldVerdictOf(leaseRef).catch(() => null)
+			: null;
+		throw new Error(
+			`not detached: a run of '${name}' has a result that is, as far as mfw knows, still only on its RunPod Pod, and with the project detached mfw could not bring it back. ${heldDetachAdvice(verdict)} mfw takes a Pod as gone once RunPod has not listed it for 10 minutes.`,
+		);
 	};
 
 	/** Stop everything this project owns, in the order shutdown uses. */
@@ -3393,6 +3697,7 @@ export async function boot(opts: BootOptions): Promise<Orchestrator> {
 		for (const svc of projects.values()) await spinUp(svc);
 	} catch (error) {
 		const failures: unknown[] = [error];
+		await runpod.quiesce().catch((cleanupError) => failures.push(cleanupError));
 		for (const svc of projects.values()) {
 			await windDown(svc).catch((cleanupError) => failures.push(cleanupError));
 		}
@@ -3406,6 +3711,7 @@ export async function boot(opts: BootOptions): Promise<Orchestrator> {
 		await daemonLock
 			.release()
 			.catch((cleanupError) => failures.push(cleanupError));
+		refusals.close();
 		throw new AggregateError(failures, "server boot failed");
 	}
 
@@ -3441,6 +3747,12 @@ export async function boot(opts: BootOptions): Promise<Orchestrator> {
 			return svc;
 		},
 		list: () => [...projects.values()],
+		notices: () => [
+			...[...unopened.values()].flat(),
+			...[...projects.values()].flatMap((svc) =>
+				refusals.notices(svc.name, [svc.root, svc.boardDir]),
+			),
+		],
 		refusedIdentities: () => [...identityRefusals.values()],
 
 		/** Attach at runtime: validate, attach, then persist, so a failed attach never leaves a config.json entry that fails every boot. */
@@ -3491,6 +3803,7 @@ export async function boot(opts: BootOptions): Promise<Orchestrator> {
 						runpodCore,
 						mfwHome: home,
 						sandboxPreflight: opts.sandboxPreflight,
+						reviewerSteps: opts.reviewerSteps,
 						afterAdmissionTransition: opts.afterAdmissionTransition,
 						runpod,
 						hosts,
@@ -3585,6 +3898,8 @@ export async function boot(opts: BootOptions): Promise<Orchestrator> {
 		async detach(name) {
 			return serializeProjectLifecycle(name, async () => {
 				const svc = projects.get(name);
+				// The mark below has RunPod delete the project's Pods.
+				if (svc) await refuseHeldPods(svc);
 				const detachedProjectIds = svc
 					? [
 							svc.projectRef,
@@ -3595,6 +3910,14 @@ export async function boot(opts: BootOptions): Promise<Orchestrator> {
 					: [...configuredRunpodOwners]
 							.filter(([, owner]) => owner.projectName === name)
 							.map(([projectId]) => projectId);
+				// What the account itself records, which needs no attached project:
+				// one that failed to attach is checked too.
+				for (const leaseRef of await runpod.heldLeases(
+					new Set(detachedProjectIds),
+					name,
+				)) {
+					await refuseWhilePod(name, leaseRef);
+				}
 				for (const projectId of detachedProjectIds) {
 					await runpod.markProjectDetached(projectId, name);
 				}
@@ -3620,6 +3943,7 @@ export async function boot(opts: BootOptions): Promise<Orchestrator> {
 				// In-memory transition right after the config commit, before fallible
 				// cleanup, so a partial windDown cannot leave a config-less service reachable.
 				projects.delete(name);
+				unopened.delete(name);
 				projectGenerations.delete(name);
 				unavailableConfiguredProjects.delete(name);
 				identityRefusals.delete(name);
@@ -3663,8 +3987,11 @@ export async function boot(opts: BootOptions): Promise<Orchestrator> {
 		async shutdown() {
 			if (shutDown) return;
 			shutDown = true;
+			refusals.close();
 			const failures: unknown[] = [];
 			try {
+				// No RunPod pass may read a project database while it closes.
+				await runpod.quiesce().catch((error) => failures.push(error));
 				for (const svc of projects.values()) {
 					await windDown(svc).catch((error) => failures.push(error));
 				}
@@ -3689,8 +4016,10 @@ export async function boot(opts: BootOptions): Promise<Orchestrator> {
 	};
 }
 
-/** A project must be a git repository (workspaces, merge queue, tracked board). Checked before anything is written. */
-/** The board folder must already exist; it is not required to be a git repository. */
+/**
+ * The board folder must already exist; it is not required to be a git
+ * repository. One git would take a refused repository from is refused here.
+ */
 async function assertBoardRoot(
 	rawBoardRoot: string,
 	rawRoot: string,
@@ -3705,8 +4034,16 @@ async function assertBoardRoot(
 		);
 	}
 	if (boardRoot === normalizeRoot(rawRoot)) return; // same as the repo: the default layout
+	await assertUsableRepository(boardRoot);
 }
 
+/** Throws what the audit of `folder` refuses, in the refusal's own words. */
+async function assertUsableRepository(folder: string): Promise<void> {
+	const refused = await repoConfigRefusal(folder);
+	if (refused) throw refused.error ?? new Error(refused.message);
+}
+
+/** A project must be a git repository (workspaces, merge queue, tracked board). Checked before anything is written. */
 async function assertGitRepo(rawRoot: string): Promise<void> {
 	// Normalize so a trailing slash from a hand-edited config does not fail the toplevel comparison.
 	const root = normalizeRoot(rawRoot);
@@ -3716,6 +4053,8 @@ async function assertGitRepo(rawRoot: string): Promise<void> {
 	} catch {
 		throw new Error(`${root} does not exist or is not a directory`);
 	}
+	// First: a refused repository is one, and saying it is none would be wrong.
+	await assertUsableRepository(root);
 	const inside = await git(["rev-parse", "--is-inside-work-tree"], root);
 	// 127 = `runProc` could not spawn git at all (no git on PATH, or no Bun.spawn
 	// under a Node `vite dev` server); don't misreport it as "not a git repository".

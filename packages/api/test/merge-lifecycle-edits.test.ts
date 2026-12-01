@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { utimes, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { git, gitOk } from "@mfw/daemon/git";
+import { PLAIN } from "../../daemon/src/lead/plain-errors.ts";
 import { causeOfSentence } from "../../daemon/src/merge-approval.ts";
 import { pauseAt } from "./merge-lifecycle-faults.ts";
 import {
@@ -153,23 +154,55 @@ const brainEdit = async (
 		actionId: "a1",
 	});
 
+/** What a token's edit route writes: refused while the approval waits, so the
+ *  withdrawal of one written all the same is tried at the service. */
+const token = { id: "t1", mayDispatch: true };
+const tokenWrite = (id: string, patch: { title?: string; body?: string }) =>
+	f.svc.tasks.edit(id, patch, { source: "api", token });
+const tokenOp = async (
+	id: string,
+	op: Parameters<LifecycleFixture["svc"]["tasks"]["editCriteria"]>[1],
+) => f.svc.tasks.editCriteria(id, op, { source: "api", token });
+
 /** Every way someone else can make one, and the actor the history names. */
 const OTHERS: [string, string, Change][] = [
-	// A token with runs:act, over the real API.
-	...OWNER.filter(
-		([field]) => field !== "spec" && field !== "criteria list",
-	).map(([field, change]): [string, string, Change] => [
-		`an API token: ${field}`,
+	[
+		"an API token: title",
 		"an API token",
-		async (id) => {
-			asToken();
-			try {
-				await change(id);
-			} finally {
-				asOwner();
-			}
-		},
-	]),
+		(id) => tokenWrite(id, { title: "new" }),
+	],
+	[
+		"an API token: description",
+		"an API token",
+		(id) => tokenWrite(id, { body: "More detail." }),
+	],
+	[
+		"an API token: a criterion added",
+		"an API token",
+		(id) => tokenOp(id, { op: "add", text: "one more" }),
+	],
+	[
+		"an API token: a criterion reworded",
+		"an API token",
+		async (id) =>
+			tokenOp(id, {
+				op: "edit",
+				selector: await criterionId(id),
+				text: "reworded",
+			}),
+	],
+	[
+		"an API token: a criterion removed",
+		"an API token",
+		async (id) =>
+			tokenOp(id, { op: "remove", selector: await criterionId(id) }),
+	],
+	[
+		"an API token: a criterion ticked",
+		"an API token",
+		async (id) =>
+			tokenOp(id, { op: "toggle", selector: await criterionId(id) }),
+	],
 	[
 		"the lead: title",
 		"the lead",
@@ -277,6 +310,26 @@ describe("the owner's own edits keep the approval", () => {
 			const run = await approvedAndWaiting();
 			await change(run.taskId);
 			await f.svc.tasks.refresh();
+			expect((await f.job(run.runId))?.state).toBe("queued");
+			await expectLands(run);
+		},
+		60_000,
+	);
+});
+
+describe("a token's edit over the API is refused while the approval waits", () => {
+	test.each(
+		OWNER.filter(([field]) => field !== "spec" && field !== "criteria list"),
+	)(
+		"%s",
+		async (_field, change) => {
+			f = await lifecycleFixture();
+			const run = await approvedAndWaiting();
+			asToken();
+			await expect(change(run.taskId)).rejects.toThrow(
+				PLAIN.ownersDecisionToken,
+			);
+			asOwner();
 			expect((await f.job(run.runId))?.state).toBe("queued");
 			await expectLands(run);
 		},
@@ -395,12 +448,8 @@ describe("changes that alter nothing the approval covers keep it", () => {
 		],
 		[
 			"a token writes the same title again",
-			async (id) => {
-				const title = (await f.svc.tasks.get(id))?.title;
-				asToken();
-				await f.ok("tasks.update", { id, patch: { title } });
-				asOwner();
-			},
+			async (id) =>
+				tokenWrite(id, { title: (await f.svc.tasks.get(id))?.title }),
 		],
 		[
 			"the claim is taken back and given up",

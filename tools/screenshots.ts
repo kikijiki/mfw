@@ -38,6 +38,7 @@ import {
 	spendLedger,
 } from "@mfw/db/schema";
 import { and, desc, eq, gte, isNull, lt, lte, sql } from "drizzle-orm";
+import { BUN_NO_AUTOLOAD } from "../packages/core/src/bun-start.ts";
 import {
 	buildScaleBoard,
 	writeScaleBoard,
@@ -175,7 +176,8 @@ async function cli(
 	boardYaml: string,
 	args: string[],
 ): Promise<{ code: number; out: string; err: string }> {
-	const p = Bun.spawn(["bun", BOARD_CLI, "--config", boardYaml, ...args], {
+	const argv = ["bun", ...BUN_NO_AUTOLOAD, BOARD_CLI];
+	const p = Bun.spawn([...argv, "--config", boardYaml, ...args], {
 		stdout: "pipe",
 		stderr: "pipe",
 		env: { ...process.env, MFW_BOARD: "" },

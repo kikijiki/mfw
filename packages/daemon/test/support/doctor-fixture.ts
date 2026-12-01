@@ -80,6 +80,7 @@ export function fixture(over: Partial<DoctorProbes> = {}): DoctorProbes {
 	return {
 		env: { HOST: "127.0.0.1", XDG_RUNTIME_DIR: "/run/user/1000" },
 		home: HOME,
+		keptClones: async () => ({ count: 0, bytes: 0, partial: false }),
 		uid: 1000,
 		bunVersion: "1.3.13",
 		host: fixtureHost(),

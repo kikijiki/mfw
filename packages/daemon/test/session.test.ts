@@ -39,7 +39,6 @@ async function freshEnv(): Promise<Env> {
 		handle,
 		bus,
 		log: silentLogger(),
-		projectKey: "demo",
 		tasks,
 		registry,
 	});
@@ -465,7 +464,7 @@ describe("SessionService.resolve: closing must resolve something", () => {
 		expect(session?.resolution).toBe("fixed"); // first resolution sticks
 	});
 
-	test("the three sources map to InboxService's own item ids", async () => {
+	test("dismissing a session dismisses its own note, and never a red branch's", async () => {
 		const env = await freshEnv();
 		const dismissed: string[] = [];
 		env.sessions.dismissInboxItem = async (itemId) => {
@@ -502,11 +501,7 @@ describe("SessionService.resolve: closing must resolve something", () => {
 		await env.sessions.resolve(parked?.id as string, "dismissed", "r");
 		await env.sessions.resolve(blocked?.id as string, "dismissed", "r");
 
-		expect(dismissed).toEqual([
-			"main_red:demo:MFW-14",
-			"merge_parked:99",
-			"blocked:MFW-15",
-		]);
+		expect(dismissed).toEqual(["merge_parked:99", "blocked:MFW-15"]);
 	});
 
 	test("an unknown session id is rejected as NOT_FOUND", async () => {

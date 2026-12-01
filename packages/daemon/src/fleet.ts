@@ -13,7 +13,10 @@ import type { OpenRouterAccountReadModel } from "./openrouter-account-service.ts
 import type { StoredProviderHold } from "./provider-holds.ts";
 import type { HostResourceReadModel } from "./resources/host-types.ts";
 import { parseRoutingRecord } from "./routing.ts";
-import type { RunPodAccountReadModel } from "./runpod-account-service.ts";
+import type {
+	RunPodAccountReadModel,
+	RunPodPriceBasis,
+} from "./runpod-account-service.ts";
 import type { Orchestrator, ProjectServices } from "./services.ts";
 
 /**
@@ -229,6 +232,8 @@ export interface FleetPodRow {
 	live: boolean;
 	phase: string;
 	costPerHr: number | null;
+	/** What that price is: current only when it is of the latest listing. */
+	priceBasis: RunPodPriceBasis;
 	runId: string | null;
 	project: string | null;
 }
@@ -240,6 +245,8 @@ export interface FleetRunpodNode extends FleetNodeBase {
 	detailPath: "/fleet/runpod";
 	balance: number | null;
 	hourlyBurn: number | null;
+	/** Pods in that sum at a last listed price, not a current one. */
+	lastListedPods: number;
 	dispatchPaused: boolean;
 	livePods: number;
 	pods: FleetPodRow[];
@@ -325,6 +332,7 @@ export interface FleetInputs {
 					| "live"
 					| "phase"
 					| "costPerHr"
+					| "priceBasis"
 					| "runId"
 					| "projectName"
 				>
@@ -808,6 +816,7 @@ export function buildFleetSummary(input: FleetInputs): FleetSummary {
 		detailPath: "/fleet/runpod",
 		balance: rp.balance?.remainingCredits ?? null,
 		hourlyBurn: rp.costs?.providerInfrastructure.hourlyBurn ?? null,
+		lastListedPods: rp.costs?.providerInfrastructure.lastListedPods ?? 0,
 		dispatchPaused: rpPaused,
 		livePods: livePods.length,
 		pods: rp.pods.map((p) => ({
@@ -816,6 +825,7 @@ export function buildFleetSummary(input: FleetInputs): FleetSummary {
 			live: p.live,
 			phase: p.phase,
 			costPerHr: p.costPerHr,
+			priceBasis: p.priceBasis,
 			runId: p.runId,
 			project: p.projectName,
 		})),

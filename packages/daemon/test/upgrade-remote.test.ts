@@ -465,7 +465,11 @@ describe("a RunPod Pod nobody can attribute", () => {
 				mfwHome: seeded.home,
 				policy: { ...reconcilePolicy, maxConcurrentPods },
 				isBoundOwner: (owner) => owner.projectId !== "nobody",
-				resolveOwner: async () => ({ state: "active", projectName: "mine" }),
+				resolveOwner: async () => ({
+					state: "active",
+					projectName: "mine",
+					holdsResult: false,
+				}),
 			})
 		).account;
 

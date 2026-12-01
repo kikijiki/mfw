@@ -363,11 +363,6 @@ export function kindCounts<T extends BranchLike>(
 	return out;
 }
 
-/** The branch a run's `mfw/<id>` name implies, for links that only know a run id. */
-export function runBranchName(runId: string): string {
-	return `mfw/${runId}`;
-}
-
 // ---------------------------------------------------------------------------
 // graph
 // ---------------------------------------------------------------------------

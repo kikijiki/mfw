@@ -19,7 +19,6 @@
  */
 import {
 	lstat,
-	mkdir,
 	readdir,
 	readFile,
 	readlink,
@@ -28,6 +27,7 @@ import {
 	writeFile,
 } from "node:fs/promises";
 import { dirname, isAbsolute, join, normalize, resolve, sep } from "node:path";
+import { isRefusedPath, treeFiles } from "@mfw/board-core";
 import { runProc } from "../proc.ts";
 
 export type CacheKind = "rust-target" | "node-modules" | "venv" | "direnv";
@@ -311,9 +311,12 @@ export async function seedCaches(
 			outcomes.push(skip("unsafe_symlink", unsafe));
 			continue;
 		}
-		await mkdir(dirname(dst), { recursive: true });
-		// The parent, resolved, must still be inside the tree (a tracked symlink).
-		if (!under(await realpath(dirname(dst)), tree)) {
+		// The tree is the repository's own content: a tracked link on the way
+		// must not take even the folders made for the cache out of it.
+		try {
+			await treeFiles(tree).mkdir(dirname(dst));
+		} catch (e) {
+			if (!isRefusedPath(e)) throw e;
 			outcomes.push(skip("symlink_path"));
 			continue;
 		}

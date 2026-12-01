@@ -36,6 +36,8 @@ export type ReviewMode = (typeof REVIEW_MODES)[number];
 export type ReviewFailureCause =
 	| "reviewer_not_independent"
 	| "reviewer_modified_checkout"
+	/** No reviewer can be given all of the change: a person judges it. */
+	| "change_not_whole"
 	/** The account's spending limit is reached: no reviewer was asked. */
 	| "spending_limit";
 
@@ -122,15 +124,19 @@ export function floorVerdict(input: FloorInput): FloorResult {
 const VERDICT_LINE = /^\s*VERDICT:\s*(merge|fix|reject)\s*$/i;
 
 export const AgentReviewBodySchema = z.object({
+	/** The prompt's markers, repeated (`markersProblem`). */
+	markers: z.array(z.string()).optional(),
 	summary: z.string().default(""),
 	findings: z.array(FindingSchema).default([]),
 	criteria: z
 		.array(
 			z.object({
 				criterion: z.string().min(1),
-				verdict: z.enum(["met", "unmet", "uncertain"]),
+				// "partial" is for one part of a long change (`combineParts`).
+				verdict: z.enum(["met", "unmet", "partial", "uncertain"]),
 				evidenceClass: z.enum(["reproduced", "source-confirmed", "claimed"]),
 				evidence: z.string().default(""),
+				files: z.array(z.string()).optional(),
 			}),
 		)
 		.default([]),

@@ -2,6 +2,7 @@ import type { ProjectDb } from "@mfw/db/client";
 import { runs } from "@mfw/db/schema";
 import { and, desc, inArray, isNotNull, sql } from "drizzle-orm";
 import type { InboxItem } from "../inbox.ts";
+import { blockedLandings } from "../landing-block.ts";
 import type { RunListFilter } from "../run-registry.ts";
 import type { TaskRecord } from "../tasks/index.ts";
 import {
@@ -85,11 +86,13 @@ export async function collectPlan(
 	items: readonly InboxItem[],
 	now: number,
 ): Promise<DeskPlan | null> {
-	const [live, failed, waits] = await Promise.all([
+	const [live, failed, waits, blocked] = await Promise.all([
 		src.registry.list({ states: LIVE_STATES, atWork: true }),
 		failedTasks(src.handle.db),
 		reviewWaits(src.handle.db),
+		blockedLandings(src.handle.db),
 	]);
+	const stuck = new Set(blocked.map((b) => b.runId));
 	const held = new Map<string, string>();
 	for (const i of items) {
 		if (i.project !== src.name || i.attention !== "act" || !i.taskId) continue;
@@ -107,6 +110,7 @@ export async function collectPlan(
 				model: r.model,
 				startedAt: +r.startedAt,
 				waits: r.state === "finalizing" ? (waits.get(r.id) ?? null) : null,
+				stuck: stuck.has(r.id),
 			}),
 		),
 		failedTaskIds: failed,

@@ -10,6 +10,7 @@ import {
 	neutralizeRun,
 	quoteData,
 	sanitizeData,
+	showName,
 } from "../src/lead/quote-data.ts";
 import { u as cp, hasQuote } from "./support/hostile.ts";
 
@@ -122,6 +123,17 @@ describe("no text the model reads can hold a phrase marker", () => {
 			expect(AS_WRITTEN.list([raw])).toEqual([raw]);
 			expect(AS_WRITTEN.deep({ at: [raw] })).toEqual({ at: [raw] });
 		}
+	});
+
+	// A file name is drawn between “ ”: nothing in it may look like the end.
+	test.each([
+		0x201c, 0x201d, 0x2033, 0x2034, 0x2036, 0x2037, 0x2057, 0x3003, 0x02ba,
+		0xff02, 0x0022,
+	])("a file name writes out U+%s-like quotation marks", (code) => {
+		const shown = showName(`a${cp(code)}b`);
+		expect(shown).toBe(
+			`a⟨U+${code.toString(16).toUpperCase().padStart(4, "0")}⟩b`,
+		);
 	});
 
 	test("the chat clip counts only what can be seen", () => {

@@ -727,7 +727,6 @@ describe("regression sweep: the red-main safety net", () => {
 			handle: f.handle,
 			bus: f.bus,
 			log: silentLogger(),
-			projectKey: "demo",
 			tasks: f.tasks,
 			registry: f.registry,
 		});
@@ -1177,6 +1176,36 @@ describe("gc", () => {
 		expect(
 			await Bun.file(join(f.registry.runDir(live.id), "meta.json")).exists(),
 		).toBe(true);
+		await f.cleanup();
+	});
+
+	test("keeps a run folder holding a downloaded result that never reached its clone", async () => {
+		const f = await fixture();
+		const made = [];
+		for (const label of ["unapplied", "plain"]) {
+			const r = await f.registry.create({
+				kind: "task",
+				label,
+				model: "s",
+				cwd: f.root,
+			});
+			await f.registry.finish(r.id, "completed");
+			made.push(f.registry.runDir(r.id));
+		}
+		const [unapplied, plain] = made as [string, string];
+		const download = join(
+			unapplied,
+			"remote-workspace",
+			"collections",
+			"aaaa.json",
+		);
+		await mkdir(dirname(download), { recursive: true });
+		await writeFile(download, "{}");
+		f.now.value = Date.now() + 1;
+		const res = await f.maint.gc({ keepRuns: 0, retentionDays: 0 });
+		expect(res.runDirsPruned).toBe(1);
+		expect(await Bun.file(download).exists()).toBe(true);
+		expect(await Bun.file(join(plain, "meta.json")).exists()).toBe(false);
 		await f.cleanup();
 	});
 

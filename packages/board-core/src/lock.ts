@@ -1,4 +1,5 @@
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { type ConfinedDir, stateFiles } from "./confined.ts";
 import { acquireKernelLock } from "./kernel-lock.ts";
 
 /**
@@ -15,16 +16,22 @@ export interface LockOptions {
 	/** Give up waiting after this long. */
 	timeoutMs?: number;
 	log?: { warn: (o: Record<string, unknown>, m: string) => void };
+	/** Guards the lock files; default: no link below the lock folder's parent. */
+	files?: ConfinedDir;
 }
 
 export class KeyedLock {
 	private readonly chains = new Map<string, Promise<unknown>>();
 	private readonly timeoutMs: number;
+	private readonly dir: string;
+	private readonly files: ConfinedDir;
 
 	constructor(
-		private readonly dir: string,
+		dir: string,
 		private readonly opts: LockOptions = {},
 	) {
+		this.dir = resolve(dir);
+		this.files = opts.files ?? stateFiles(dirname(this.dir));
 		this.timeoutMs = opts.timeoutMs ?? 15_000;
 	}
 
@@ -45,6 +52,7 @@ export class KeyedLock {
 
 	private async exclusive<T>(key: string, fn: () => Promise<T>): Promise<T> {
 		const lock = await acquireKernelLock(this.path(key), {
+			files: this.files,
 			wait: true,
 			timeoutMs: this.timeoutMs,
 			metadata: { pid: process.pid, at: Date.now(), key },

@@ -167,8 +167,14 @@ so there is still only one source of truth. Create a token first
 ([API tokens](#api-tokens)), then add it to any MCP-capable agent:
 
 ```json
-{ "mcpServers": { "mfw": { "command": "bun", "args": ["run", "packages/cli/src/main.ts", "mcp"] } } }
+{ "mcpServers": { "mfw": { "command": "bun", "args": ["--config=/dev/null", "--no-env-file", "/path/to/mfw/packages/cli/src/main.ts", "mcp"] } } }
 ```
+
+Keep the two flags: an agent starts this in its own project folder, and without
+them bun reads that folder's `.env` and `bunfig.toml` into the process that holds
+your token. (A compiled install needs neither: `"command": "mfw", "args": ["mcp"]`.)
+Set this up, or ran mfw from a checkout, before the flags were needed? Do the
+[one-time steps](packages/board/README.md#if-you-ran-mfw-from-a-checkout-before-once).
 
 It offers tools to list and read tasks, see the dependency graph, create, edit
 and move tasks, check the inbox and health, and look at runs.
@@ -205,7 +211,7 @@ setup.
 bun install
 bun run build
 bun run start
-alias mfw="bun run $PWD/packages/cli/src/main.ts"   # in another shell, from the checkout
+alias mfw="$PWD/packages/cli/src/main.ts"   # in another shell, from the checkout
 ```
 
 **2. Create the owner account.** Open **http://localhost:7777/mfw/**. On first start
@@ -260,8 +266,21 @@ and the choice is remembered across restarts.
 To use only the board tool, you do not need any of that:
 
 ```sh
-bun packages/board/src/cli.ts --help
+packages/board/src/cli.ts --help
+packages/board/src/cli.ts shim install   # puts `mfw-board` on PATH
 ```
+
+Used it from a checkout before? Some old launchers, aliases, agent configs and
+service files need a
+[change once](packages/board/README.md#if-you-ran-mfw-from-a-checkout-before-once).
+
+Run mfw's own files like this, never as `bun <file>`. Bun reads `.env` and
+`bunfig.toml` from the folder you are in before the first line of any script, so
+a repository you are standing in could run code as you or point the command at
+other files. The first line of these files tells bun to read neither
+(`--config=/dev/null --no-env-file`); pass both flags if you must call `bun`
+yourself. Started without them, the command warns, and refuses to run in a folder
+that holds one of those files.
 
 ### Reach it from your phone
 

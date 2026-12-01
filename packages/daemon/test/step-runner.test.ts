@@ -1498,6 +1498,71 @@ describe("scope watchdog: T4s kill and the finish-time scope gate", () => {
 	});
 });
 
+describe("a run whose result cannot be read passes no gate", () => {
+	/** A change the importer refuses, so the host holds none of the run's work. */
+	async function refusedRun(
+		env: Env,
+		spec: { name: string; owns?: string[]; exit: string; events: string },
+	) {
+		const wt = await addWorkspace(env.root, spec.name);
+		await commitIn(wt.path, ".gitattributes", "* -text\n");
+		await commitIn(wt.path, "docs/only-copy.md", "stray\n");
+		const runId = ulid();
+		const t = await env.tasks.create({
+			title: "scoped work",
+			status: "ready",
+			verification: null,
+			...(spec.owns ? { owns: spec.owns } : {}),
+		});
+		expect(await env.tasks.tryClaim(t.id, runId, 60_000)).toBe(true);
+		const run = await seedRun(env, {
+			kind: "task",
+			runId,
+			taskId: t.id,
+			wt,
+			events: spec.events,
+			exit: spec.exit,
+			report: { summary: "did it" },
+		});
+		return { run, wt, taskId: t.id };
+	}
+
+	test("the finish-time scope check counts it as outside, and nothing merges", async () => {
+		const env = await makeEnv({ mergeChecks: null });
+		const { run } = await refusedRun(env, {
+			name: "t-unread-scope",
+			owns: ["src/**"],
+			exit: "exit:0",
+			events: doneEvent("done"),
+		});
+		await env
+			.makeRunner({ scopePolicy: () => ({ onFinish: "review" }) })
+			.finalize(run.id);
+		const steps = await env.registry.steps(run.id);
+		expect(steps.find((s) => s.step === "scope_check")?.result).toMatchObject({
+			outside: 1,
+			unreadable: true,
+		});
+		expect(env.merges).toEqual([]);
+		expect((await env.registry.get(run.id))?.state).toBe("needs_review");
+		await env.cleanup();
+	});
+
+	test("a scope kill keeps the clone it could not save, and parks", async () => {
+		const env = await makeEnv();
+		const { run, wt } = await refusedRun(env, {
+			name: "t-unread-kill",
+			exit: "killed:watchdog-scope",
+			events: ev({ type: "message", role: "assistant", text: "editing" }),
+		});
+		for (let pass = 0; pass < 4; pass++) await env.runner.finalize(run.id);
+		expect(existsSync(join(wt.path, "docs/only-copy.md"))).toBe(true);
+		expect((await env.registry.get(run.id))?.state).toBe("finalize_error");
+		expect(await journal(env, run.id)).not.toContain("gc_workspace");
+		await env.cleanup();
+	});
+});
+
 describe("the task-level review gate (requireReview, T11)", () => {
 	test("a no-DoD task merges on a passing exit code when nobody asked to look", async () => {
 		const env = await makeEnv();
@@ -2623,6 +2688,422 @@ describe("StepRunner: review verdicts", () => {
 	});
 });
 
+describe("a review whose result cannot be saved never loops", () => {
+	/** What the query layer throws when SQLite is busy. */
+	const busy = () =>
+		new Error('Failed query: update "run_steps" set "result" = ?', {
+			cause: Object.assign(new Error("database is locked"), {
+				code: "SQLITE_BUSY",
+			}),
+		});
+
+	async function unsaved(
+		opts: {
+			/** How many saves of the review step fail before one works. */
+			losses?: number;
+		} = {},
+	) {
+		const env = await makeEnv();
+		let reviews = 0;
+		let losses = opts.losses ?? Number.POSITIVE_INFINITY;
+		const runner = env.makeRunner({
+			brain: {
+				...env.brain,
+				enabled: true,
+				criticEnabled: true,
+				critic: async () => {
+					reviews++;
+					return { status: "failed", reason: "the sandbox was refused" };
+				},
+			},
+		});
+		const finish = env.registry.finishStep.bind(env.registry);
+		const fail = env.registry.failStep.bind(env.registry);
+		env.registry.finishStep = async (runId, step, result) => {
+			if (step === "critic" && losses > 0) throw busy();
+			return finish(runId, step, result);
+		};
+		// The record of the failure is lost the same way.
+		env.registry.failStep = async (runId, step, error) => {
+			if (step === "critic" && losses > 0) {
+				losses--;
+				throw busy();
+			}
+			return fail(runId, step, error);
+		};
+		const wt = await addWorkspace(env.root, `nl-${ulid().slice(-6)}`);
+		await commitIn(wt.path, "a.txt", "work\n");
+		const runId = ulid();
+		const taskId = await claimedTask(env, runId, {
+			title: "unsaved review",
+			verification: PASSING_DOD,
+		});
+		await seedRun(env, {
+			kind: "task",
+			runId,
+			taskId,
+			wt,
+			events: doneEvent("done"),
+			exit: "exit:0",
+		});
+		return { env, runner, runId, taskId, reviews: () => reviews };
+	}
+
+	test("two tries, then the run is parked with a plain reason and the task is blocked", async () => {
+		const u = await unsaved();
+		for (let pass = 0; pass < 5; pass++) await u.runner.finalize(u.runId);
+		expect(u.reviews()).toBe(2);
+		const run = await u.env.registry.get(u.runId);
+		expect(run?.state).toBe("finalize_error");
+		expect((await u.env.tasks.get(u.taskId))?.status).toBe("blocked");
+		const parked = (await eventsSince(u.env.handle.db, 0, 5000)).filter(
+			(e) =>
+				e.type === "run.state_changed" &&
+				(e.payload as { to?: string }).to === "finalize_error",
+		);
+		expect(parked.map((e) => (e.payload as { note?: string }).note)).toEqual([
+			"finalize_error at critic: the review's result could not be saved because the database was busy",
+		]);
+		expect(u.env.merges).toEqual([]);
+		expect(u.env.notifications.map((n) => n.kind)).toEqual(["finalize_error"]);
+		await u.env.cleanup();
+	});
+
+	test("a park that does not take is retried without asking the reviewer again", async () => {
+		const u = await unsaved();
+		const transition = u.env.registry.transition.bind(u.env.registry);
+		let refusals = 1;
+		u.env.registry.transition = async (id, to, ...rest) => {
+			if (to === "finalize_error" && refusals-- > 0) throw busy();
+			return transition(id, to, ...rest);
+		};
+		await u.runner.finalize(u.runId);
+		await expect(u.runner.finalize(u.runId)).rejects.toThrow("Failed query");
+		expect((await u.env.registry.get(u.runId))?.state).toBe("finalizing");
+		await u.runner.finalize(u.runId);
+		expect(u.reviews()).toBe(2);
+		expect((await u.env.registry.get(u.runId))?.state).toBe("finalize_error");
+		await u.env.cleanup();
+	});
+
+	test("one lost save is retried, and a save that works ends the run normally", async () => {
+		const u = await unsaved({ losses: 1 });
+		await u.runner.finalize(u.runId);
+		await u.runner.finalize(u.runId);
+		expect(u.reviews()).toBe(2);
+		expect((await u.env.registry.get(u.runId))?.state).toBe("needs_review");
+		const [settled] = await settledEvents(u.env, u.runId);
+		expect(settled?.payload.class).toBe("infra_failure");
+		await u.env.cleanup();
+	});
+});
+
+describe("a remote run whose result could not be brought back", () => {
+	test.each([
+		["ssh", false],
+		["runpod", true],
+	])("on %s is parked with plain words, and the task blocked", async (kind, billed) => {
+		const env = await makeEnv();
+		const wt = await addWorkspace(env.root, `rb-${ulid().slice(-6)}`);
+		const runId = ulid();
+		const taskId = await claimedTask(env, runId, { title: "remote" });
+		await seedRun(env, {
+			kind: "task",
+			runId,
+			taskId,
+			wt,
+			events: doneEvent("done"),
+			exit: "exit:0",
+		});
+		await env.handle.db
+			.update(runs)
+			.set({ executionTarget: kind })
+			.where(eq(runs.id, runId));
+		await env.runner.parkHeldResult(runId);
+		expect((await env.registry.get(runId))?.state).toBe("finalize_error");
+		expect((await env.tasks.get(taskId))?.status).toBe("blocked");
+		const note = (await eventsSince(env.handle.db, 0, 5000))
+			.map((e) => (e.payload as { note?: string }).note ?? "")
+			.find((n) => n.startsWith("finalize_error"));
+		expect(note).toContain(
+			"could not bring this run's result back from the remote host, so it left what is there in place",
+		);
+		// Saved, and read much later: what happened then, and no advice, which
+		// may have stopped being true.
+		expect(
+			note?.includes("When the run was parked, mfw had not deleted its Pod."),
+		).toBe(billed);
+		expect(note).not.toMatch(
+			/take what you need|then delete|delete it|remove it|bills|until it is deleted/i,
+		);
+		expect(env.notifications.map((n) => n.kind)).toEqual(["finalize_error"]);
+		await env.cleanup();
+	});
+});
+
+describe("a remote run whose downloaded result could not be applied", () => {
+	test("is parked with what happened and where the download is, unjudged", async () => {
+		const env = await makeEnv();
+		const runId = ulid();
+		const taskId = await claimedTask(env, runId, {
+			title: "remote work",
+			verification: PASSING_DOD,
+		});
+		await seedRun(env, { kind: "task", runId, taskId });
+		await env.runner.parkUnappliedResult(runId);
+		expect((await env.registry.get(runId))?.state).toBe("finalize_error");
+		expect((await env.tasks.get(taskId))?.status).toBe("blocked");
+		const note = (await eventsSince(env.handle.db, 0, 5000))
+			.map((e) => (e.payload as { note?: string }).note ?? "")
+			.find((n) => n.startsWith("finalize_error"));
+		expect(note).toBe(
+			"finalize_error at collect: mfw downloaded this run's result from the remote host and could not apply all of it to the run's copy, so the run was not checked or reviewed. The download is kept in the run's folder, under remote-workspace/collections; the server log has the error.",
+		);
+		expect(await journal(env, runId)).not.toContain("verify");
+		expect(env.merges).toEqual([]);
+		expect(env.notifications.map((n) => n.kind)).toEqual(["finalize_error"]);
+		await env.cleanup();
+	});
+});
+
+describe("a run whose facts cannot be read never loops", () => {
+	/** An ended run, in a project whose repository host git refuses to touch. */
+	async function unreadable() {
+		const env = await makeEnv();
+		const wt = await addWorkspace(env.root, `nr-${ulid().slice(-6)}`);
+		await commitIn(wt.path, "a.txt", "work\n");
+		const runId = ulid();
+		const taskId = await claimedTask(env, runId, {
+			title: "unreadable run",
+			verification: PASSING_DOD,
+		});
+		await seedRun(env, {
+			kind: "task",
+			runId,
+			taskId,
+			wt,
+			events: doneEvent("done"),
+			exit: "exit:0",
+		});
+		// A key outside the host's allowlist: every host git call then throws.
+		await git(["config", "core.pager", "cat"], env.root);
+		const clock = { at: Date.now() };
+		const runner = env.makeRunner({ now: () => clock.at });
+		/** A pass every two seconds for this long. */
+		const pass = async (ms: number) => {
+			for (let waited = 0; waited <= ms; waited += 2_000) {
+				await runner.finalize(runId);
+				clock.at += 2_000;
+			}
+		};
+		const state = async () => (await env.registry.get(runId))?.state;
+		return { env, wt, runId, taskId, clock, runner, pass, state };
+	}
+
+	// A database or disk that is busy for a moment must not cost the owner
+	// an action.
+	test("a minute of failed reads parks nothing", async () => {
+		const u = await unreadable();
+		await u.pass(60_000);
+		expect(await u.state()).not.toBe("finalize_error");
+		expect(u.env.notifications).toEqual([]);
+		await u.env.cleanup();
+	});
+
+	test("after minutes of them the run is parked with a plain reason and the task is blocked", async () => {
+		const u = await unreadable();
+		await u.pass(10 * 60_000);
+		const run = await u.env.registry.get(u.runId);
+		expect(run?.state).toBe("finalize_error");
+		expect((await u.env.tasks.get(u.taskId))?.status).toBe("blocked");
+		const parked = (await eventsSince(u.env.handle.db, 0, 5000)).filter(
+			(e) =>
+				e.type === "run.state_changed" &&
+				(e.payload as { to?: string }).to === "finalize_error",
+		);
+		expect(parked.map((e) => (e.payload as { note?: string }).note)).toEqual([
+			"finalize_error at read_run: the run could not be read to finish it; the server log has the error",
+		]);
+		expect(u.env.merges).toEqual([]);
+		expect(u.env.notifications.map((n) => n.kind)).toEqual(["finalize_error"]);
+		// Nothing was lost: the clone and its work stand.
+		expect(existsSync(join(u.wt.path, "a.txt"))).toBe(true);
+		await u.env.cleanup();
+	});
+
+	test("one failed read is tried again, and a read that works finishes the run", async () => {
+		const u = await unreadable();
+		expect(await u.runner.finalize(u.runId)).toEqual({ waitingFor: "read" });
+		expect((await u.env.registry.get(u.runId))?.state).not.toBe(
+			"finalize_error",
+		);
+		await git(["config", "--unset", "core.pager"], u.env.root).catch(() => {});
+		await writeFile(
+			join(u.env.root, ".git/config"),
+			(await readFile(join(u.env.root, ".git/config"), "utf8")).replace(
+				/^\s*pager = cat\n/m,
+				"",
+			),
+		);
+		u.clock.at += 60_000;
+		await u.runner.finalize(u.runId);
+		expect((await u.env.registry.get(u.runId))?.state).toBe("merging");
+		await u.env.cleanup();
+	});
+
+	test("a park that does not take is tried again, and the run still parks", async () => {
+		const u = await unreadable();
+		const transition = u.env.registry.transition.bind(u.env.registry);
+		let refusals = 1;
+		u.env.registry.transition = async (id, to, ...rest) => {
+			if (to === "finalize_error" && refusals-- > 0) throw new Error("busy");
+			return transition(id, to, ...rest);
+		};
+		await expect(u.pass(10 * 60_000)).rejects.toThrow("busy");
+		await u.runner.finalize(u.runId);
+		expect((await u.env.registry.get(u.runId))?.state).toBe("finalize_error");
+		await u.env.cleanup();
+	});
+});
+
+/** A review in parts can take hours: nothing else may wait behind it. */
+describe("StepRunner: a long review runs beside the caller", () => {
+	const merge = {
+		status: "ok",
+		flagged: false,
+		verdict: "merge",
+		round: 1,
+	} as const;
+
+	async function world() {
+		const env = await makeEnv();
+		/** One per review asked for, in order: ends it when the test says. */
+		const asked: { runId: string; end: () => void }[] = [];
+		const make = () =>
+			env.makeRunner({
+				reviewGraceMs: 20,
+				brain: {
+					...env.brain,
+					enabled: true,
+					criticEnabled: true,
+					critic: (ctx) =>
+						new Promise((resolve) => {
+							asked.push({
+								runId: ctx.runId,
+								end: () => resolve({ ...merge }),
+							});
+						}),
+				},
+			});
+		const reviewable = async (name: string, dod = PASSING_DOD) => {
+			const wt = await addWorkspace(env.root, `lr-${name}-${ulid().slice(-6)}`);
+			await commitIn(wt.path, `${name}.txt`, "work\n");
+			const runId = ulid();
+			const t = await env.tasks.create({
+				title: `reviewed work ${name}`,
+				status: "ready",
+				verification: dod,
+			});
+			expect(await env.tasks.tryClaim(t.id, runId, 60_000)).toBe(true);
+			return seedRun(env, {
+				kind: "task",
+				runId,
+				taskId: t.id,
+				wt,
+				events: doneEvent("done"),
+				exit: "exit:0",
+				report: { summary: "did it" },
+			});
+		};
+		const state = async (runId: string) =>
+			(await env.registry.get(runId))?.state;
+		return { env, asked, make, reviewable, state };
+	}
+
+	test("the caller gets a wait, the review is asked once, and its result is used when it ends", async () => {
+		const w = await world();
+		const runner = w.make();
+		const run = await w.reviewable("one");
+		const waiting = { waitingFor: "review" } as const;
+		expect(await runner.finalize(run.id)).toEqual(waiting);
+		for (let i = 0; i < 3; i++)
+			expect(await runner.finalize(run.id)).toEqual(waiting);
+		expect(w.asked).toHaveLength(1);
+		expect(await w.state(run.id)).toBe("finalizing");
+		w.asked[0]?.end();
+		await runner.reviewSettled();
+		expect(await runner.finalize(run.id)).toBeNull();
+		expect(await w.state(run.id)).toBe("merging");
+		expect(w.asked).toHaveLength(1);
+		await w.env.cleanup();
+	});
+
+	test("one review at a time: another run does everything before its review, then takes its turn", async () => {
+		const w = await world();
+		const runner = w.make();
+		const first = await w.reviewable("first");
+		const second = await w.reviewable("second");
+		await runner.finalize(first.id);
+		expect(await runner.finalize(second.id)).toEqual({ waitingFor: "review" });
+		expect(await journal(w.env, second.id)).toContain("verify");
+		expect(await runner.finalize(second.id)).toEqual({ waitingFor: "review" });
+		expect(w.asked.map((a) => a.runId)).toEqual([first.id]);
+		// A run with nothing to review is not held behind it.
+		const failed = await w.reviewable("failed", FAILING_DOD);
+		expect(await runner.finalize(failed.id)).toBeNull();
+		expect(await w.state(failed.id)).not.toBe("finalizing");
+		w.asked[0]?.end();
+		await runner.reviewSettled();
+		expect(await runner.finalize(second.id)).toEqual({ waitingFor: "review" });
+		expect(w.asked.map((a) => a.runId)).toEqual([first.id, second.id]);
+		w.asked[1]?.end();
+		await runner.reviewSettled();
+		await runner.finalize(first.id);
+		await runner.finalize(second.id);
+		expect(await w.state(first.id)).toBe("merging");
+		expect(await w.state(second.id)).toBe("merging");
+		await w.env.cleanup();
+	});
+
+	test("a failure out of the caller's sight is counted like any other, and parks at the second", async () => {
+		const w = await world();
+		// A review never throws for its verdict: the step fails when what it
+		// concluded cannot be saved.
+		const finish = w.env.registry.finishStep.bind(w.env.registry);
+		w.env.registry.finishStep = async (id, step, result) => {
+			if (step === "critic") throw new Error("the save failed");
+			return finish(id, step, result);
+		};
+		const runner = w.make();
+		const run = await w.reviewable("fails");
+		await runner.finalize(run.id);
+		w.asked[0]?.end();
+		await runner.reviewSettled();
+		expect(await w.state(run.id)).toBe("finalizing");
+		await runner.finalize(run.id);
+		expect(w.asked).toHaveLength(2);
+		w.asked[1]?.end();
+		await runner.reviewSettled();
+		expect(await w.state(run.id)).toBe("finalize_error");
+		await w.env.cleanup();
+	});
+
+	test("a restart during the review asks again, as it did before", async () => {
+		const w = await world();
+		const run = await w.reviewable("restart");
+		await w.make().finalize(run.id);
+		// The process died: a new one finds the step begun and not finished.
+		const restarted = w.make();
+		expect(await restarted.finalize(run.id)).toEqual({ waitingFor: "review" });
+		expect(w.asked).toHaveLength(2);
+		w.asked[1]?.end();
+		await restarted.reviewSettled();
+		await restarted.finalize(run.id);
+		expect(await w.state(run.id)).toBe("merging");
+		await w.env.cleanup();
+	});
+});
+
 /** A review whose agent needs the one login another consumer has. */
 describe("StepRunner: a review that has to wait", () => {
 	async function waitingReview(brain: Partial<BrainPort>) {
@@ -2656,6 +3137,77 @@ describe("StepRunner: a review that has to wait", () => {
 			(await env.registry.steps(run.id)).find((s) => s.step === "critic");
 		return { env, runner, run, taskId: t.id, waits, criticStep };
 	}
+
+	// Else a review that fails and waits by turns would never reach a person.
+	test.each([
+		["in the same process", false],
+		["across restarts", true],
+	])("a wait does not forget the failed try before it, %s", async (_name, restarts) => {
+		let holder: "brain" | null = null;
+		let calls = 0;
+		const brain: Partial<BrainPort> = {
+			holdReview: async () =>
+				holder
+					? { waits: { holder, words: "brain words" } }
+					: { reviewerRunId: "review-claimed" },
+			critic: async () => {
+				calls++;
+				return { status: "ok", flagged: false, verdict: "merge", round: 1 };
+			},
+		};
+		const w = await waitingReview(brain);
+		const finish = w.env.registry.finishStep.bind(w.env.registry);
+		w.env.registry.finishStep = async (id, step, result) => {
+			if (step === "critic") throw new Error("the save failed");
+			return finish(id, step, result);
+		};
+		const next = () =>
+			restarts
+				? w.env.makeRunner({
+						brain: {
+							...w.env.brain,
+							enabled: true,
+							criticEnabled: true,
+							...brain,
+						},
+					})
+				: w.runner;
+		await next().finalize(w.run.id);
+		holder = "brain";
+		for (let i = 0; i < 3; i++) await next().finalize(w.run.id);
+		holder = null;
+		await next().finalize(w.run.id);
+		expect(calls).toBe(2);
+		expect((await w.env.registry.get(w.run.id))?.state).toBe("finalize_error");
+		await w.env.cleanup();
+	});
+
+	// The same, where the review itself stops part way to wait.
+	test("a review that stops part way does not forget it either", async () => {
+		const answers: ("fail" | "wait")[] = ["fail", "wait", "wait", "fail"];
+		let calls = 0;
+		const w = await waitingReview({
+			holdReview: async () => ({ reviewerRunId: "review-claimed" }),
+			critic: async () => {
+				const answer = answers[calls++];
+				return answer === "wait"
+					? {
+							status: "waiting",
+							waits: { holder: "brain", words: "brain words" },
+						}
+					: { status: "ok", flagged: false, verdict: "merge", round: 1 };
+			},
+		});
+		const finish = w.env.registry.finishStep.bind(w.env.registry);
+		w.env.registry.finishStep = async (id, step, result) => {
+			if (step === "critic") throw new Error("the save failed");
+			return finish(id, step, result);
+		};
+		for (let i = 0; i < 4; i++) await w.runner.finalize(w.run.id);
+		expect(calls).toBe(4);
+		expect((await w.env.registry.get(w.run.id))?.state).toBe("finalize_error");
+		await w.env.cleanup();
+	});
 
 	test("is left for a later pass, says why once per holder, then runs under the claim it was given", async () => {
 		let holder: "brain" | "agent" | null = "brain";
@@ -2715,6 +3267,45 @@ describe("StepRunner: a review that has to wait", () => {
 			"run.wait_over",
 		]);
 		expect(await w.criticStep()).toMatchObject({ status: "done", error: null });
+		expect((await w.env.registry.get(w.run.id))?.state).toBe("merging");
+		await w.env.cleanup();
+	});
+
+	// A review in parts launches its reviewer once a part, and the login can be
+	// taken between two of them.
+	test("a review that finds the login taken part way is left waiting, not failed", async () => {
+		let taken = true;
+		let reviews = 0;
+		const w = await waitingReview({
+			holdReview: async () => ({ reviewerRunId: "review-claimed" }),
+			critic: async () => {
+				reviews++;
+				return taken
+					? {
+							status: "waiting",
+							reason: "part 2 of 3: waits for the codex login",
+							waits: { holder: "task", words: "a task run has it" },
+						}
+					: { status: "ok", flagged: false, verdict: "merge", round: 1 };
+			},
+		});
+		// However often: a wait is never a failed try, so nothing parks.
+		for (let i = 0; i < 3; i++) {
+			expect(await w.runner.finalize(w.run.id)).toEqual({
+				waitingFor: "task",
+			});
+		}
+		expect(reviews).toBe(3);
+		expect((await w.env.registry.get(w.run.id))?.state).toBe("finalizing");
+		expect((await w.env.tasks.get(w.taskId))?.status).toBe("in_progress");
+		expect(await w.criticStep()).toMatchObject({
+			status: "waiting",
+			error: null,
+			result: { waitingFor: "codex_login", holder: "task" },
+		});
+		taken = false;
+		expect(await w.runner.finalize(w.run.id)).toBeNull();
+		expect(await w.criticStep()).toMatchObject({ status: "done" });
 		expect((await w.env.registry.get(w.run.id))?.state).toBe("merging");
 		await w.env.cleanup();
 	});
@@ -3013,10 +3604,13 @@ describe("a run on the default config", () => {
 		const { run } = await endedRun(t.env, "d-none", dod, "good\n");
 		clearRunWorkspace(t.env.root);
 
-		await expect(t.runner.finalize(run.id)).rejects.toThrow(
-			"no run workspace settings",
-		);
+		const clock = { at: Date.now() };
+		const runner = t.env.makeRunner({ now: () => clock.at });
+		for (let pass = 0; pass < 10; pass++, clock.at += 5 * 60_000)
+			await runner.finalize(run.id);
 
+		// Refused every time, then parked: not an error on every pass for ever.
+		expect((await t.env.registry.get(run.id))?.state).toBe("finalize_error");
 		expect(existsSync(marker)).toBe(false);
 		expect(t.env.merges).toEqual([]);
 		await t.done();

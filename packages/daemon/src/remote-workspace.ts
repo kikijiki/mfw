@@ -9,6 +9,7 @@ import {
 	readlink,
 	rename,
 	rm,
+	rmdir,
 	symlink,
 } from "node:fs/promises";
 import {
@@ -22,9 +23,16 @@ import {
 } from "node:path";
 import { writeFileAtomic } from "@mfw/core/fsatomic";
 import { z } from "zod";
+// By path: this file is bundled for remote machines, and that module imports nothing.
+import { NO_IMPLICIT_BARE } from "../../board-core/src/quiet-git.ts";
 import { ExecutionEnvironmentBuilder } from "./execution-environment.ts";
 import { git, gitRaw } from "./git.ts";
 import { runProc } from "./proc.ts";
+import {
+	recordCloneUntaken,
+	recordRemoteBroughtNothing,
+	remoteResultAwaited,
+} from "./run-workspace/clone-record.ts";
 
 const DEFAULT_MAX_TRANSFER_BYTES = 64 * 1024 * 1024;
 const DEFAULT_MAX_FILE_BYTES = 16 * 1024 * 1024;
@@ -203,7 +211,10 @@ export function isRemoteWorkspacePathAllowed(path: string): boolean {
 	} catch {
 		return false;
 	}
-	if (safe === ".git" || safe.startsWith(".git/")) return false;
+	// At any depth: a folder with a `.git` in it is a repository to git.
+	if (safe.split("/").some((part) => part.toLowerCase() === ".git")) {
+		return false;
+	}
 	if (safe === ".mfw/AGENTS.md") return true;
 	if (safe === ".mfw/triggers" || safe.startsWith(".mfw/triggers/")) {
 		return true;
@@ -471,6 +482,9 @@ async function listedSnapshot(
 	for (const [path, source] of [...paths].sort(([left], [right]) =>
 		left.localeCompare(right),
 	)) {
+		// Still in the index, but its place is now a folder, or a parent of it a
+		// file: the tracked file is gone, and what replaced it is listed itself.
+		if (source === "tracked" && (await replaced(root, path))) continue;
 		const entry = await readEntry(root, path, source, maxFileBytes);
 		if (entry) entries.push(entry);
 	}
@@ -543,6 +557,75 @@ async function loadBundle(
 	limits: RemoteWorkspaceLimits = {},
 ): Promise<RemoteWorkspaceBundle> {
 	return validateBundle(await readFile(path, "utf8"), limits);
+}
+
+const downloads = (runDir: string) =>
+	join(runDir, "remote-workspace", "collections");
+
+/** Added to the name of a download until it has been shown to be whole. */
+const UNVERIFIED = ".unverified";
+
+/**
+ * The downloads in a run's folder; null when that cannot be told. Only `whole`
+ * ones are results this machine has. The rest are kept to be looked at.
+ */
+async function downloaded(
+	runDir: string,
+): Promise<{ whole: string[]; unverified: string[] } | null> {
+	try {
+		const names = await readdir(downloads(runDir));
+		return {
+			whole: names.filter((name) => name.endsWith(".json")),
+			unverified: names.filter((name) => name.endsWith(`.json${UNVERIFIED}`)),
+		};
+	} catch (error) {
+		return isMissingPath(error) ? { whole: [], unverified: [] } : null;
+	}
+}
+
+/**
+ * A result downloaded from a remote host that was never wholly applied: the run
+ * folder may then be its only copy on this machine. Yes whenever it cannot be
+ * told.
+ */
+export async function holdsUnappliedResult(runDir: string): Promise<boolean> {
+	const found = await downloaded(runDir);
+	if (found === null) return true;
+	const names = [...found.whole, ...found.unverified];
+	if (names.length === 0) return false;
+	try {
+		const path = join(runDir, "remote-workspace", "collection-receipt.json");
+		const receipt = JSON.parse(await readFile(path, "utf8")) as {
+			collectionDigest?: unknown;
+		};
+		const applied = `${String(receipt.collectionDigest)}.json`;
+		if (!found.whole.includes(applied)) return true;
+		const at = (await lstat(path)).mtimeMs;
+		for (const name of names) {
+			if (name === applied) continue;
+			// One that arrived after the last whole application.
+			if ((await lstat(join(downloads(runDir), name))).mtimeMs > at) {
+				return true;
+			}
+		}
+		return false;
+	} catch {
+		return true;
+	}
+}
+
+/**
+ * Whether a remote run's work may exist only on the remote host: its agent was
+ * let start, its result is not applied, and no download of it has been shown to
+ * be whole. The remote copy must not be disposed of while this holds.
+ */
+export async function remoteResultUnrecorded(
+	run: { executionTarget: string; workspacePath: string | null },
+	runDir: string,
+): Promise<boolean> {
+	if (run.executionTarget === "local" || !run.workspacePath) return false;
+	if (!remoteResultAwaited(run.workspacePath)) return false;
+	return ((await downloaded(runDir))?.whole.length ?? 0) === 0;
 }
 
 /** Capture the canonical workspace without ignored files or protected .mfw state. */
@@ -649,14 +732,14 @@ export async function materializeRemoteStage(
 		);
 	}
 	const commands: string[][] = [
-		[gitPath, "init", "-b", bundle.branch],
-		[gitPath, "config", "user.name", "mfw remote mirror"],
-		[gitPath, "config", "user.email", "mfw@invalid"],
-		[gitPath, "add", "-A"],
-		[gitPath, "commit", "--allow-empty", "-m", `mfw staged ${bundle.baseSha}`],
+		["init", "-b", bundle.branch],
+		["config", "user.name", "mfw remote mirror"],
+		["config", "user.email", "mfw@invalid"],
+		["add", "-A"],
+		["commit", "--allow-empty", "-m", `mfw staged ${bundle.baseSha}`],
 	];
-	for (const argv of commands) {
-		const result = await runProc(argv, {
+	for (const command of commands) {
+		const result = await runProc([gitPath, ...NO_IMPLICIT_BARE, ...command], {
 			cwd: opts.executionPath,
 			env: environment,
 			timeoutMs: 60_000,
@@ -736,12 +819,105 @@ export async function createRemoteCollection(
 	return { collectionPath, digest: bundle.digest };
 }
 
+/** What is at `path` without following anything, or null when nothing is. */
+async function kindAt(path: string): Promise<"folder" | "other" | null> {
+	try {
+		return (await lstat(path)).isDirectory() ? "folder" : "other";
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === "ENOENT" || code === "ENOTDIR") return null;
+		throw error;
+	}
+}
+
+/**
+ * The file or link at `path`, or null when there is none: also when a folder
+ * stands there, or a file stands where one of its parents would be. Both are
+ * what a result that turns one into the other finds.
+ */
 async function currentEntryForPath(
 	root: string,
 	path: string,
 	maxFileBytes: number,
 ): Promise<RemoteWorkspaceEntry | null> {
+	await assertNoSymlinkParents(root, path).catch(async (error) => {
+		if (!(await fileAbove(root, path))) throw error;
+	});
+	if (await fileAbove(root, path)) return null;
+	if ((await kindAt(resolve(root, path))) === "folder") return null;
 	return readEntry(root, path, "required", maxFileBytes);
+}
+
+/** Whether a folder now stands at `path`, or a file where a parent was. */
+async function replaced(root: string, path: string): Promise<boolean> {
+	if (!isRemoteWorkspacePathAllowed(path)) return false;
+	if ((await fileAbove(root, path)) !== null) return true;
+	return (await kindAt(resolve(root, path))) === "folder";
+}
+
+/** The nearest parent of `path` that is a file or link rather than a folder. */
+async function fileAbove(root: string, path: string): Promise<string | null> {
+	const parts = path.split("/");
+	for (let i = 1; i < parts.length; i++) {
+		const parent = parts.slice(0, i).join("/");
+		const kind = await kindAt(resolve(root, parent));
+		if (kind === null) return null;
+		if (kind === "other") {
+			const link = (await lstat(resolve(root, parent))).isSymbolicLink();
+			return link ? null : parent;
+		}
+	}
+	return null;
+}
+
+/**
+ * The paths to be written that something local is in the way of: a file where a
+ * folder must be, or a folder holding anything the result does not remove.
+ */
+async function blocked(
+	root: string,
+	written: readonly string[],
+	removed: ReadonlySet<string>,
+): Promise<string[]> {
+	const out: string[] = [];
+	const goes = async (dir: string): Promise<boolean> => {
+		for (const name of await readdir(resolve(root, dir))) {
+			const child = `${dir}/${name}`;
+			if ((await kindAt(resolve(root, child))) === "folder") {
+				if (!(await goes(child))) return false;
+			} else if (!removed.has(child)) return false;
+		}
+		return true;
+	};
+	for (const path of written) {
+		const above = await fileAbove(root, path);
+		if (above !== null && !removed.has(above)) out.push(path);
+		else if (above === null) {
+			const there = await kindAt(resolve(root, path));
+			if (there === "folder" && !(await goes(path))) out.push(path);
+		}
+	}
+	return out;
+}
+
+/** Remove the folders a removal left empty, up to the root. */
+async function pruneEmpty(root: string, path: string): Promise<void> {
+	for (let at = dirname(path); at !== "."; at = dirname(at)) {
+		try {
+			await rmdir(resolve(root, at));
+		} catch {
+			return;
+		}
+	}
+}
+
+/** Remove a folder that now holds only empty folders, and nothing else. */
+async function removeEmptyTree(path: string): Promise<void> {
+	if ((await kindAt(path)) !== "folder") return;
+	for (const name of await readdir(path)) {
+		await removeEmptyTree(join(path, name));
+	}
+	await rmdir(path);
 }
 
 async function replaceEntry(
@@ -754,8 +930,10 @@ async function replaceEntry(
 	await assertNoSymlinkParents(root, entry.path);
 	await mkdir(dirname(destination), { recursive: true, mode: 0o755 });
 	const bytes = decoded(entry, maxFileBytes);
+	// Never a recursive removal: what is in a folder in the way stays.
+	await removeEmptyTree(destination);
 	if (entry.type === "file") {
-		await rm(destination, { recursive: true, force: true });
+		await rm(destination, { force: true });
 		await writeFileAtomic(destination, bytes, { mode: entry.mode });
 		await chmod(destination, entry.mode);
 		return;
@@ -766,21 +944,17 @@ async function replaceEntry(
 	const temporary = join(tempDir, "link");
 	try {
 		await symlink(target, temporary);
-		await rm(destination, { recursive: true, force: true });
+		await rm(destination, { force: true });
 		await rename(temporary, destination);
 	} finally {
 		await rm(tempDir, { recursive: true, force: true });
 	}
 }
 
-/**
- * Three-way application against the staged snapshot. A retry sees local equal
- * to remote and is a no-op; independent local+remote edits conflict before any
- * write. The downloaded collection remains as review evidence on every path.
- */
-export async function applyRemoteCollection(
-	opts: ApplyRemoteCollectionOptions,
-): Promise<CollectionApplyResult> {
+/** The staged snapshot and a collection of it, each whole and of one another. */
+async function loadResult(
+	opts: Omit<ApplyRemoteCollectionOptions, "canonicalPath" | "runDir">,
+) {
 	const [stage, collection] = await Promise.all([
 		loadBundle(opts.stagePath, opts),
 		loadBundle(opts.collectionPath, opts),
@@ -797,6 +971,65 @@ export async function applyRemoteCollection(
 			"collection does not belong to the recorded stage",
 		);
 	}
+	return { stage, collection };
+}
+
+/**
+ * Puts a downloaded result into the run's folder. It takes the name that counts
+ * only when it is all there: it reads as one bundle, its digests hold, it is of
+ * this run's stage, and it is the one the remote side named. Only then does this
+ * machine have the result, whether or not it can be applied; until then the
+ * remote copy is the only good one. Throws otherwise, and keeps what came down.
+ */
+export async function keepDownload(opts: {
+	runDir: string;
+	digest: string;
+	bytes: Uint8Array;
+	maxTransferBytes?: number;
+}): Promise<{
+	stagePath: string;
+	collectionPath: string;
+	maxTransferBytes?: number;
+}> {
+	// The remote side named it, and it becomes a file name here.
+	if (!/^[a-f0-9]{64}$/.test(opts.digest)) {
+		throw new RemoteWorkspaceError(
+			"hash_mismatch",
+			"the remote collection's digest is not a digest",
+		);
+	}
+	await mkdir(downloads(opts.runDir), { recursive: true, mode: 0o700 });
+	const collectionPath = join(downloads(opts.runDir), `${opts.digest}.json`);
+	const unverified = `${collectionPath}${UNVERIFIED}`;
+	await writeFileAtomic(unverified, opts.bytes, { mode: 0o600 });
+	const result = {
+		stagePath: join(opts.runDir, "remote-workspace", "stage.json"),
+		collectionPath,
+		maxTransferBytes: opts.maxTransferBytes,
+	};
+	const { collection } = await loadResult({
+		...result,
+		collectionPath: unverified,
+	});
+	if (collection.digest !== opts.digest) {
+		throw new RemoteWorkspaceError(
+			"hash_mismatch",
+			"the download is not the collection the remote host named",
+		);
+	}
+	await rename(unverified, collectionPath);
+	return result;
+}
+
+/**
+ * Three-way application against the staged snapshot. A retry sees local equal
+ * to remote and is a no-op; independent local+remote edits conflict before any
+ * write. The downloaded collection remains as review evidence on every path.
+ */
+export async function applyRemoteCollection(
+	opts: ApplyRemoteCollectionOptions,
+): Promise<CollectionApplyResult> {
+	const { stage, collection } = await loadResult(opts);
 	const maxFileBytes = checkedLimit(opts.maxFileBytes, DEFAULT_MAX_FILE_BYTES);
 	const baseline = indexEntries(collection.baseline);
 	const remote = indexEntries(collection.snapshot);
@@ -822,22 +1055,35 @@ export async function applyRemoteCollection(
 		if (current === before) changes.push(path);
 		else conflicts.push(path);
 	}
+	// Removals first, so what becomes a file or a folder finds its place free.
+	const removed = new Set(changes.filter((path) => !remote.has(path)));
+	const written = changes.filter((path) => remote.has(path));
+	conflicts.push(...(await blocked(opts.canonicalPath, written, removed)));
 	if (conflicts.length > 0) {
 		throw new RemoteCollectionConflictError(conflicts, opts.collectionPath);
 	}
+	// Nothing imports a remote result: once applied, the clone may be its only
+	// copy on this machine. A result the same as what the agent was given has
+	// none of its work in it.
+	const brought = paths.some(
+		(path) =>
+			entryIdentity(baseline.get(path)) !== entryIdentity(remote.get(path)),
+	);
+	if (brought) recordCloneUntaken(opts.canonicalPath);
 	const applied: string[] = [];
 	try {
-		for (const path of changes) {
-			const desired = remote.get(path);
-			if (desired)
-				await replaceEntry(opts.canonicalPath, desired, maxFileBytes);
-			else {
-				await assertNoSymlinkParents(opts.canonicalPath, path);
-				await rm(resolve(opts.canonicalPath, path), {
-					recursive: true,
-					force: true,
-				});
-			}
+		for (const path of removed) {
+			await assertNoSymlinkParents(opts.canonicalPath, path);
+			await rm(resolve(opts.canonicalPath, path), { force: true });
+			await pruneEmpty(opts.canonicalPath, path);
+			applied.push(path);
+		}
+		for (const path of written) {
+			await replaceEntry(
+				opts.canonicalPath,
+				remote.get(path) as RemoteWorkspaceEntry,
+				maxFileBytes,
+			);
 			applied.push(path);
 		}
 	} catch {
@@ -858,6 +1104,7 @@ export async function applyRemoteCollection(
 		})}\n`,
 		{ mode: 0o600 },
 	);
+	if (!brought) recordRemoteBroughtNothing(opts.canonicalPath);
 	return {
 		changed: changes,
 		unchanged,

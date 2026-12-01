@@ -11,10 +11,13 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, realpathSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
+import { NO_IMPLICIT_BARE, NO_TRANSPORT_ENV } from "@mfw/board-core";
 import { mfwHome } from "../config.ts";
 import { runProc } from "../proc.ts";
 import { requireHostTool } from "../sandbox.ts";
-import { discoverGitDirs } from "./repo-config.ts";
+import { hostGitEnv } from "./environment.ts";
+import { auditRepository } from "./repo-config.ts";
+import { seeSubmodules } from "./seal-listing.ts";
 
 export interface LandingRepo {
 	gitDir: string;
@@ -23,6 +26,7 @@ export interface LandingRepo {
 
 /** Pinned on every call. The landing config is empty, so these are belts. */
 export const LANDING_OVERRIDES: readonly string[] = [
+	...NO_IMPLICIT_BARE,
 	"-c",
 	"core.hooksPath=/dev/null",
 	"-c",
@@ -44,9 +48,14 @@ export async function ensureLandingRepo(
 	projectRoot: string,
 	landingRoot: string = join(mfwHome(), "landing"),
 ): Promise<LandingRepo> {
-	const dirs = discoverGitDirs(projectRoot);
-	if (!dirs) throw new Error(`${projectRoot} is not a git repository`);
-	const objects = join(realpathSync(dirs.commonDir), "objects");
+	const audit = await auditRepository(projectRoot, hostGitEnv());
+	if ("refusal" in audit) {
+		throw audit.refusal.error ?? new Error(audit.refusal.message);
+	}
+	if (!audit.repository) {
+		throw new Error(`${projectRoot} is not a git repository`);
+	}
+	const objects = join(realpathSync(audit.repository.commonDir), "objects");
 	const id = createHash("sha256")
 		.update(realpathSync(projectRoot))
 		.digest("hex")
@@ -55,7 +64,15 @@ export async function ensureLandingRepo(
 	if (!existsSync(join(gitDir, "HEAD"))) {
 		mkdirSync(landingRoot, { recursive: true, mode: 0o700 });
 		const init = await runProc(
-			[requireHostTool("git"), "init", "-q", "--bare", "--", gitDir],
+			[
+				requireHostTool("git"),
+				...NO_IMPLICIT_BARE,
+				"init",
+				"-q",
+				"--bare",
+				"--",
+				gitDir,
+			],
 			{
 				cwd: landingRoot,
 				env: {
@@ -65,6 +82,7 @@ export async function ensureLandingRepo(
 					GIT_CONFIG_NOSYSTEM: "1",
 					// No template: a template directory could carry hooks.
 					GIT_TEMPLATE_DIR: "",
+					...NO_TRANSPORT_ENV,
 				},
 			},
 		);
@@ -100,7 +118,7 @@ export async function landingGit(
 	opts: { env?: Record<string, string>; input?: string } = {},
 ): Promise<LandingResult> {
 	const r = await runProc(
-		[requireHostTool("git"), ...LANDING_OVERRIDES, ...args],
+		[requireHostTool("git"), ...LANDING_OVERRIDES, ...seeSubmodules(args)],
 		{
 			cwd: repo.gitDir,
 			env: {
@@ -109,6 +127,7 @@ export async function landingGit(
 				GIT_CONFIG_GLOBAL: "/dev/null",
 				GIT_CONFIG_NOSYSTEM: "1",
 				GIT_TERMINAL_PROMPT: "0",
+				...NO_TRANSPORT_ENV,
 				...landingRepoEnv(repo),
 				...opts.env,
 			},

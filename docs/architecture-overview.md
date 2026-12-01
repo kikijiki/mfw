@@ -145,6 +145,64 @@ Each role gets its own profile
 - Failed runs are not retried by fixed policy. They settle and wake the brain,
   within its action caps and the act breaker.
 
+## How a change is reviewed
+
+The reviewer, whether the critic or an agent reviewer, is given the whole change
+or none of it. The patch is read by the host from the project's own repository.
+
+- **One call** takes a patch of up to 256 KiB. A larger one, **up to 2 MiB**, is
+  reviewed **in parts** of at most 256 KiB, cut between files where it can be,
+  else between hunks, else between lines, and only ever after a line feed. Every
+  part is told of every file and of its own place.
+- Every call is given three random markers around what it is shown and must
+  repeat them in order. A reply without them is refused.
+- The answers are combined: the strictest verdict, every finding, and any part's
+  report of faked or out-of-scope work. A criterion any part finds broken is
+  unmet. It is met only when every part answered for it and one found it met on
+  evidence more than a claim.
+- A criterion that parts show only pieces of is judged by **one more call, given
+  files whole**. No call decides it from another call's notes. The call's own
+  verdict and findings count like a part's, and if it answers a criterion twice,
+  any answer but met wins.
+- **Which files it is given.** Where every file of the parts that showed pieces
+  fits in 256 KiB, all of those. Otherwise **the files the part reviewers
+  named**, with all of a part's files where its names cannot be used. If those
+  are over 256 KiB, a person judges the change. A file named from another part
+  is given either way. A part whose reviewer reported no pieces adds none of its
+  other files, even where they would fit. The whole change never fits this call,
+  because parts are only used above its limit.
+- **So which code it sees can rest on the part reviewers' word.** A reviewer that
+  is misled or mistaken about where the pieces are can leave relevant code out of
+  the combined call, and that call can then find the criterion met. The part
+  that held the left-out code was still read by its own reviewer, whose verdict,
+  findings and "unmet" answers all count. A reviewer misled this far could also
+  have answered "met" for its own part, which needs no combined call.
+- **A person judges it** (`change_not_whole`) when the patch is over 2 MiB, one
+  line is over 256 KiB, parts are needed and the file list alone is over 64 KiB,
+  or something in it is not shown by a patch: a binary file, content that is not
+  text, a submodule move, or changed files with no patch.
+- Spend is counted after each call, and the spending limit is asked before the
+  next. When a review fails or has to wait part way, the parts already answered
+  are kept for the next try of the same change. A finished review leaves nothing
+  to build on.
+- A review that takes more than a few seconds goes on beside the supervisor,
+  which keeps watching runs, merging, firing triggers and checking budgets.
+  Reviews still run one at a time in a project.
+- A run's **verification checks still run inside the supervisor pass**. Until
+  they finish, or reach their time limits, that project's pass does nothing else.
+
+**What cannot be checked.** A model server can drop part of a prompt and answer
+anyway. For an OpenAI-compatible endpoint, mfw refuses a reply only when the
+endpoint reports fewer than one prompt token for every 10 bytes of a prompt over
+8 KiB. That catches only gross cuts. A full 256 KiB part passes with about 26,300
+reported tokens, while that much code is usually about three times as many, so **a
+server with a 32,000-token window could drop much of a part and pass**. Without
+reported usage there is no such check. The markers show only that the three
+marker lines reached the model: a cut that keeps all three, or a server that
+summarises the prompt and copies them into the summary, passes. Give a reviewing
+model a context window that holds a whole 256 KiB part and the question around
+it.
+
 ## Where state lives
 
 | Path | Contents |

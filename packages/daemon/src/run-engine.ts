@@ -24,6 +24,8 @@ import type { SecretEnvironment } from "./execution-environment.ts";
 import {
 	ExecutionLaunchUncertainError,
 	type ExecutionOwnership,
+	type ExecutionTarget,
+	type ExecutionTargetRef,
 	ExecutionTargetRegistry,
 	type ExecutionTargetSelector,
 	executionOwnerKey,
@@ -40,6 +42,10 @@ import {
 } from "./local-execution-target.ts";
 import type { Logger } from "./log.ts";
 import { recordedElsewhere } from "./ownership.ts";
+import {
+	holdsUnappliedResult,
+	remoteResultUnrecorded,
+} from "./remote-workspace.ts";
 import {
 	type ProviderHold,
 	parseRoutingRecord,
@@ -192,6 +198,8 @@ export interface RunEngineDeps {
 	globalPaused?: () => { reason: string } | null;
 	/** The sandbox every local run launches in. There is no unsandboxed run. */
 	isolation: BwrapIsolation;
+	/** The clock of the waits between tries to bring a remote result back. */
+	now?: () => number;
 	/** Dispatch preflight for local task runs (`dispatch-preflight.ts`). Absent = no preflight. */
 	preflight?: Pick<
 		DispatchPreflightDeps,
@@ -214,6 +222,20 @@ export interface RunEngineDeps {
 			opts?: { autonomous?: boolean },
 		) => Promise<string>;
 	};
+}
+
+/**
+ * The waits between tries to bring a result back from a remote host, about half
+ * an hour in all. After the last, a person is asked; the remote copy stays.
+ */
+const HELD_RETRY_MS = [30, 60, 120, 240, 480, 960].map((s) => s * 1000);
+
+export interface FinalizedTarget {
+	collectionError: unknown | null;
+	/** The remote copy was left: it holds the only copy of the result. */
+	held?: { giveUp: boolean };
+	/** A result was downloaded and is not, or not wholly, in the run's copy. */
+	unapplied?: boolean;
 }
 
 /**
@@ -1384,17 +1406,31 @@ export class RunEngine {
 		);
 	}
 
+	/** When a result that did not come back may be asked for again. */
+	private readonly retryHeld = new Map<string, number>();
+
 	/**
 	 * Pull remote evidence into the local workspace, then dispose the provider
-	 * allocation even if collection failed. Only confirmed absence counts as
+	 * allocation. A collection that failed still disposes, except while a
+	 * remote agent's result is nowhere on this machine: then the remote copy is
+	 * the only one, and it stays (`held`). Only confirmed absence counts as
 	 * cleaned up; a provider error leaves the intent for boot/shutdown retry.
 	 */
-	async finalizeExecutionTarget(runId: string): Promise<{
-		collectionError: unknown | null;
-	}> {
+	async finalizeExecutionTarget(runId: string): Promise<FinalizedTarget> {
 		const run = await this.deps.registry.get(runId);
 		if (!run) throw new Error(`unknown run ${runId}`);
-		if (run.targetAbsenceConfirmedAt) return { collectionError: null };
+		if (run.targetAbsenceConfirmedAt) {
+			// Told by what is on disk, so that it holds on every later pass and
+			// after a restart.
+			return {
+				collectionError: null,
+				...(await this.unappliedResult(run)),
+			};
+		}
+		const wait = this.retryHeld.get(runId);
+		if (wait !== undefined && this.now() < wait) {
+			return { collectionError: null, held: { giveUp: false } };
+		}
 		const target = this.requireTarget(run.executionTarget);
 		const owner = this.owner(run);
 		const ref = await this.targetRefWithSecrets(run);
@@ -1440,6 +1476,22 @@ export class RunEngine {
 			});
 		}
 
+		if (
+			collectionError &&
+			(await remoteResultUnrecorded(run, this.deps.registry.runDir(runId))) &&
+			// A provider that says nothing is there has nothing left to keep.
+			(await target.observe(ref).then(
+				(o) => o.state !== "absent",
+				() => true,
+			))
+		) {
+			return {
+				collectionError,
+				held: await this.keepRemoteCopy(run, owner, target, ref),
+			};
+		}
+		this.retryHeld.delete(runId);
+
 		await this.deps.registry.recordTargetLifecycle({
 			runId,
 			operationId: targetOperationId(owner, "dispose/intent"),
@@ -1467,6 +1519,9 @@ export class RunEngine {
 					: null,
 			});
 		} catch (error) {
+			// The provider will not delete over a result that may be only there.
+			const refused =
+				(error as { code?: unknown } | null)?.code === "result_held";
 			await this.deps.registry.recordTargetLifecycle({
 				runId,
 				operationId: targetOperationId(owner, "dispose/failed"),
@@ -1475,8 +1530,14 @@ export class RunEngine {
 				lifecycleState: "cleanup_pending",
 				targetKind: target.kind,
 				targetLeaseRef: run.targetLeaseRef,
-				detail: { code: "absence_unproven" },
+				detail: { code: refused ? "result_held" : "absence_unproven" },
 			});
+			if (refused) {
+				return {
+					collectionError: collectionError ?? error,
+					held: await this.keepRemoteCopy(run, owner, target, ref),
+				};
+			}
 			throw collectionError
 				? new AggregateError(
 						[collectionError, error],
@@ -1484,7 +1545,52 @@ export class RunEngine {
 					)
 				: error;
 		}
-		return { collectionError };
+		return { collectionError, ...(await this.unappliedResult(run)) };
+	}
+
+	private async unappliedResult(run: RunRow): Promise<{ unapplied?: true }> {
+		return run.executionTarget !== "local" &&
+			(await holdsUnappliedResult(this.deps.registry.runDir(run.id)))
+			? { unapplied: true }
+			: {};
+	}
+
+	/**
+	 * Count one try that left the result on the remote host alone, and say when
+	 * the next may be made, or that no more are. The count is the journal's, so
+	 * a restart goes on from it.
+	 */
+	private async keepRemoteCopy(
+		run: RunRow,
+		owner: ExecutionOwnership,
+		target: ExecutionTarget,
+		ref: ExecutionTargetRef,
+	): Promise<{ giveUp: boolean }> {
+		const tries =
+			(await this.deps.registry.targetJournal(run.id)).filter(
+				(entry) =>
+					(entry.detail as { code?: unknown } | null)?.code ===
+					"result_not_recorded",
+			).length + 1;
+		await this.deps.registry.recordTargetLifecycle({
+			runId: run.id,
+			operationId: targetOperationId(owner, `collect/held/${tries}`),
+			phase: "collect",
+			status: "failed",
+			lifecycleState: "cleanup_pending",
+			targetKind: target.kind,
+			targetLeaseRef: run.targetLeaseRef,
+			detail: { code: "result_not_recorded" },
+		});
+		const wait = HELD_RETRY_MS[tries - 1];
+		await target.keepingResult?.(ref, wait === undefined);
+		if (wait === undefined) return { giveUp: true };
+		this.retryHeld.set(run.id, this.now() + wait);
+		return { giveUp: false };
+	}
+
+	private now(): number {
+		return this.deps.now?.() ?? Date.now();
 	}
 
 	/** Best-effort process control followed by mandatory target cleanup. */
@@ -1516,6 +1622,11 @@ export class RunEngine {
 			}
 			try {
 				const result = await this.finalizeExecutionTarget(run.id);
+				if (result.held) {
+					errors.push(
+						new Error("a remote result is still only on the remote host"),
+					);
+				}
 				if (result.collectionError) errors.push(result.collectionError);
 			} catch (error) {
 				errors.push(error);
@@ -2162,6 +2273,13 @@ export class RunEngine {
 	 * supervises it, so it is not an agent at work. Once the owner has said its
 	 * machine is gone it moves on like any other run.
 	 */
+	/** Why a remote run should be stopped so its result can come back, or null. */
+	async stopRequested(run: RunRow): Promise<string | null> {
+		const target = this.requireTarget(run.executionTarget);
+		if (!target.stopRequested) return null;
+		return target.stopRequested(await this.targetRef(run));
+	}
+
 	async waitsForOwner(run: RunRow): Promise<boolean> {
 		if (run.targetAbsenceConfirmedAt) return false;
 		return endedUnconfirmed(run) || (await this.outOfReach(run));

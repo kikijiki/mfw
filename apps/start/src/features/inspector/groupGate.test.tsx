@@ -7,7 +7,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 
 import { ToastProvider } from "../../lib/toast";
 import { TRPCProvider } from "../../lib/trpc";
-import { DiffView, type ReviewFile } from "../review/DiffView";
+import { type DiffFile, DiffView } from "../review/DiffView";
 import { GroupCompareView } from "./GroupCompare";
 import {
 	diffTotals,
@@ -15,6 +15,7 @@ import {
 	type GroupData,
 	liveAttemptIds,
 	mirrorGate,
+	pickState,
 	type SelectBlock,
 	selectGate,
 } from "./groupGate";
@@ -106,17 +107,24 @@ describe("select gate mirrors the server's I2 check", () => {
 		},
 		{
 			name: "reviewed down",
-			facts: { review: { status: "ok", verdict: "fix" } },
+			facts: { review: { status: "ok", verdict: "fix", cause: null } },
 			code: "review_not_passed",
 		},
 		{
 			name: "the critic failed",
-			facts: { review: { status: "failed", verdict: null } },
+			facts: { review: { status: "failed", verdict: null, cause: null } },
 			code: "review_not_passed",
 		},
 		{
+			name: "no reviewer could be given it whole: the owner judges",
+			facts: {
+				review: { status: "failed", verdict: null, cause: "change_not_whole" },
+			},
+			code: null,
+		},
+		{
 			name: "review allows it",
-			facts: { review: { status: "ok", verdict: "merge" } },
+			facts: { review: { status: "ok", verdict: "merge", cause: null } },
 			code: null,
 		},
 		{
@@ -194,8 +202,40 @@ describe("group helpers", () => {
 			diffTotals([
 				{ added: 3, removed: 1 },
 				{ added: 0, removed: 4 },
+				{ added: null, removed: null },
 			]),
-		).toEqual({ added: 3, removed: 5, files: 2 });
+		).toEqual({ added: 3, removed: 5, files: 3, uncounted: 1 });
+	});
+
+	test("a pick waits for the diff to be shown, then for what it could not show", () => {
+		const gate = selectGate(group({}), attempt("A1"));
+		expect(gate.enabled).toBe(true);
+		const unshown = [{ key: "6c6f676f", path: "logo.bin" }] as never;
+		const commit = "c".repeat(40);
+		expect(pickState(gate, undefined, false)).toMatchObject({
+			enabled: false,
+			hint: "Show its diff first: you choose what you have been shown.",
+		});
+		expect(pickState(gate, { commit, unshown: [] }, false)).toMatchObject({
+			enabled: true,
+			hint: null,
+		});
+		expect(pickState(gate, { commit, unshown }, false)).toMatchObject({
+			enabled: false,
+			hint: "Acknowledge the files that cannot be shown.",
+		});
+		expect(pickState(gate, { commit, unshown }, true)).toMatchObject({
+			enabled: true,
+			acknowledged: true,
+		});
+		// Nothing the owner does gets past the server's own refusal.
+		const refused = selectGate(
+			group({}),
+			attempt("A2", { select: reject("not_verified", "no", "fix") }),
+		);
+		expect(pickState(refused, { commit, unshown: [] }, true).enabled).toBe(
+			false,
+		);
 	});
 });
 
@@ -267,8 +307,12 @@ describe("GroupCompareView", () => {
 			const open = html.lastIndexOf("<button", at);
 			return html.slice(open, html.indexOf(">", at));
 		};
-		expect(button("A1")).not.toContain('disabled=""');
+		// Neither can be picked before its diff has been shown.
+		expect(button("A1")).toContain('disabled=""');
+		expect(html).toContain('data-testid="pick-hint-A1"');
+		expect(html).toContain("Show its diff first");
 		expect(button("A2")).toContain('disabled=""');
+		expect(html).not.toContain('data-testid="pick-hint-A2"');
 		expect(html).toContain('data-testid="blocked-A2"');
 		expect(html).toContain("changed files outside its scope");
 		expect(html).toContain(
@@ -304,7 +348,15 @@ describe("GroupCompareView", () => {
 		expect(html).toContain('data-testid="winner"');
 		expect(html).toContain("You selected");
 		expect(html).toContain("cleaner diff");
-		expect(html).toContain("winner chosen, merging");
+		expect(html).toContain("winner chosen");
+		// Chosen is not on its way in: it may wait for the owner. The screen says
+		// only the chosen one can land, and links to what it waits on.
+		expect(html).not.toContain("merging");
+		const note =
+			/data-testid="picked-note">([\s\S]*?)<\/p>/.exec(html)?.[1] ?? "";
+		expect(note).toContain("Only the chosen attempt can be approved or merged");
+		expect(note).toContain("href=");
+		expect(note).toContain("review says what it waits on");
 		// a decided group offers no more attempts
 		expect(html).not.toContain("Add attempt…");
 		expect(html).toContain('data-testid="blocked-A2"');
@@ -342,12 +394,13 @@ describe("GroupCompareView", () => {
 });
 
 describe("DiffView for the compare columns", () => {
-	const file: ReviewFile = {
+	const file: DiffFile = {
 		path: "src/a.ts",
 		status: "modified",
 		oldText: "one\ntwo\n",
 		newText: "one\nthree\n",
 		binary: false,
+		mode: null,
 	};
 	const draw = (extra: { readOnly?: boolean }) =>
 		render(

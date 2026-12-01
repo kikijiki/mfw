@@ -32,7 +32,9 @@ import {
 	writeFile,
 } from "node:fs/promises";
 import { isAbsolute, join, resolve, sep } from "node:path";
+import { errorText } from "@mfw/board-core";
 import { assertRunId } from "../host-git/fetch.ts";
+import { findRepository } from "../host-git/repository.ts";
 import { HostGit } from "../host-git/runner.ts";
 import { runProc } from "../proc.ts";
 import {
@@ -77,6 +79,11 @@ export interface SeedOptions {
 	 * or checks it, so deleted history cannot be read or sent anywhere.
 	 */
 	history?: "full" | "tip";
+	/**
+	 * With `tip` only: more commits, full object ids, each held the same way as
+	 * the base (its own tree, no history).
+	 */
+	alsoCommits?: readonly string[];
 	/** An absolute path to git; resolved from PATH when omitted. */
 	gitBin?: string;
 	/** Injected for tests; default one rooted at `workspaceRoot`. */
@@ -153,14 +160,18 @@ class Seeder {
 		this.gitBin = bin;
 	}
 
-	/** Host git over the trusted primary or the fresh clone, under the HostGit env and `-c` prelude. */
+	/**
+	 * Host git over the trusted primary or the fresh clone, under the HostGit env
+	 * and `-c` prelude. A seed reads and packs objects that are there: it uses no
+	 * transport.
+	 */
 	async git(
 		args: string[],
 		cwd: string,
 		timeoutMs = GIT_TIMEOUT_MS,
 	): Promise<string> {
 		const r = await runProc(
-			[this.gitBin, ...this.host.configArgs({ allowFile: true }), ...args],
+			[this.gitBin, ...this.host.configArgs({}), ...args],
 			{ cwd, env: this.host.env(), timeoutMs, hostGitChecked: true },
 		);
 		if (r.exitCode !== 0) {
@@ -172,6 +183,12 @@ class Seeder {
 		return r.stdout.trim();
 	}
 
+	/** The extra commits of a tip-only store; a full one has its history already. */
+	private alsoCommits(): readonly string[] {
+		if (this.opts.history !== "tip") return [];
+		return (this.opts.alsoCommits ?? []).filter((c) => c !== this.opts.baseSha);
+	}
+
 	async hasAlternates(gitDir: string): Promise<boolean> {
 		for (const f of ["alternates", "http-alternates"]) {
 			if (await exists(join(gitDir, "objects", "info", f))) return true;
@@ -179,21 +196,27 @@ class Seeder {
 		return false;
 	}
 
-	/** The object store of the primary: its common dir, so a linked worktree works too. */
+	/**
+	 * The object store of the primary: its common dir, so a linked worktree
+	 * works too. One the primary cannot be shown to own is refused: its objects
+	 * would be packed into the run's clone.
+	 */
 	async primaryObjectsOwner(): Promise<string> {
-		let common: string;
-		try {
-			common = await this.git(
-				["rev-parse", "--path-format=absolute", "--git-common-dir"],
-				this.opts.primaryRoot,
-			);
-		} catch (e) {
+		const found = await findRepository(this.opts.primaryRoot, this.host.env());
+		if ("refusal" in found) {
+			const { reason } = found.refusal;
 			throw new SeedError(
-				"primary_unusable",
-				`${this.opts.primaryRoot} is not a git repository: ${(e as Error).message}`,
+				reason === "git-borrowed-objects" ? "alternates" : "primary_unusable",
+				errorText(found.refusal),
 			);
 		}
-		return common;
+		if (!found.repository) {
+			throw new SeedError(
+				"primary_unusable",
+				`${this.opts.primaryRoot} is not a git repository`,
+			);
+		}
+		return found.repository.commonDir;
 	}
 
 	/**
@@ -218,62 +241,66 @@ class Seeder {
 			],
 			this.opts.workspaceRoot,
 		);
-		const prefix = [this.gitBin, ...this.host.configArgs({ allowFile: true })];
+		const prefix = [this.gitBin, ...this.host.configArgs({})];
 		const env = this.host.env();
-		const list = Bun.spawn(
-			[
-				...prefix,
-				`--git-dir=${primaryGit}`,
-				"rev-list",
-				"--objects",
-				...(tipOnly ? ["--no-walk"] : []),
-				baseSha,
-			],
-			{ cwd: this.opts.workspaceRoot, env, stdout: "pipe", stderr: "pipe" },
-		);
-		const pack = Bun.spawn(
-			[
-				...prefix,
-				`--git-dir=${primaryGit}`,
-				"pack-objects",
-				"--stdout",
-				"--quiet",
-			],
-			{
+		// Each git hands the next a file, which the kernel writes and reads. Bun,
+		// joining two children, copies from one to the other in this process, and
+		// that copy can lose what it carries, or never end. Beside the gitdir, in
+		// the run's folder, which only the host reads.
+		const listed = `${gitDir}.objects`;
+		const packed = `${gitDir}.packed`;
+		const deadline = Date.now() + CHECKOUT_TIMEOUT_MS;
+		const run = async (
+			args: string[],
+			stdin: Bun.BunFile | "ignore",
+			stdout: Bun.BunFile | "ignore",
+		) => {
+			const child = Bun.spawn([...prefix, ...args], {
 				cwd: this.opts.workspaceRoot,
 				env,
-				stdin: list.stdout,
-				stdout: "pipe",
+				stdin,
+				stdout,
 				stderr: "pipe",
-			},
-		);
-		const index = Bun.spawn(
-			[...prefix, `--git-dir=${gitDir}`, "index-pack", "--stdin"],
-			{
-				cwd: this.opts.workspaceRoot,
-				env,
-				stdin: pack.stdout,
-				stdout: "ignore",
-				stderr: "pipe",
-			},
-		);
-		const procs = [list, pack, index];
-		const timer = setTimeout(() => {
-			for (const p of procs) p.kill("SIGKILL");
-		}, CHECKOUT_TIMEOUT_MS);
-		try {
-			const [codes, errors] = await Promise.all([
-				Promise.all(procs.map((p) => p.exited)),
-				Promise.all(procs.map((p) => new Response(p.stderr).text())),
+				timeout: Math.max(1, deadline - Date.now()),
+				killSignal: "SIGKILL",
+			});
+			const [code, error] = await Promise.all([
+				child.exited,
+				new Response(child.stderr).text(),
 			]);
-			if (codes.some((c) => c !== 0)) {
+			if (code !== 0) {
 				throw new SeedError(
 					"seed_failed",
-					`packing the commit's objects failed (${codes.join(",")}): ${errors.join(" ").trim().slice(0, 500)}`,
+					`packing the commit's objects failed (${args[1]} ended with ${code}): ${error.trim().slice(0, 500)}`,
 				);
 			}
+		};
+		try {
+			await run(
+				[
+					`--git-dir=${primaryGit}`,
+					"rev-list",
+					"--objects",
+					...(tipOnly ? ["--no-walk"] : []),
+					baseSha,
+					...this.alsoCommits(),
+				],
+				"ignore",
+				Bun.file(listed),
+			);
+			await run(
+				[`--git-dir=${primaryGit}`, "pack-objects", "--stdout", "--quiet"],
+				Bun.file(listed),
+				Bun.file(packed),
+			);
+			await run(
+				[`--git-dir=${gitDir}`, "index-pack", "--stdin"],
+				Bun.file(packed),
+				"ignore",
+			);
 		} finally {
-			clearTimeout(timer);
+			await rm(listed, { force: true });
+			await rm(packed, { force: true });
 		}
 		return { strategy: "pack", reason: tipOnly ? "tip" : "reachable" };
 	}
@@ -315,6 +342,12 @@ class Seeder {
 				`baseSha must be a full object id: ${JSON.stringify(baseSha)}`,
 			);
 		}
+		if (this.alsoCommits().some((c) => !OBJECT_ID.test(c))) {
+			throw new SeedError(
+				"bad_argument",
+				"alsoCommits must be full object ids",
+			);
+		}
 		const root = resolve(this.opts.workspaceRoot);
 		const primary = await realpath(this.opts.primaryRoot).catch(() => {
 			throw new SeedError(
@@ -338,16 +371,18 @@ class Seeder {
 				"the primary repository uses alternates; run workspaces cannot be seeded from it (repack with `git repack -a -d` and remove objects/info/alternates)",
 			);
 		}
-		try {
-			await this.git(
-				["cat-file", "-e", `${baseSha}^{commit}`],
-				this.opts.primaryRoot,
-			);
-		} catch {
-			throw new SeedError(
-				"base_missing",
-				`commit ${baseSha} is not in the primary repository`,
-			);
+		for (const commit of [baseSha, ...this.alsoCommits()]) {
+			try {
+				await this.git(
+					["cat-file", "-e", `${commit}^{commit}`],
+					this.opts.primaryRoot,
+				);
+			} catch {
+				throw new SeedError(
+					"base_missing",
+					`commit ${commit} is not in the primary repository`,
+				);
+			}
 		}
 
 		await mkdir(root, { recursive: true, mode: 0o700 });
@@ -383,7 +418,10 @@ class Seeder {
 		await this.rebuildGitDir(gitDir, runId);
 		// The commit's parents are absent on purpose: tell git it is a boundary.
 		if (this.opts.history === "tip") {
-			await writeFile(join(gitDir, "shallow"), `${baseSha}\n`);
+			await writeFile(
+				join(gitDir, "shallow"),
+				[baseSha, ...this.alsoCommits()].map((c) => `${c}\n`).join(""),
+			);
 		}
 		await chmod(gitDir, 0o700);
 		if (await this.hasAlternates(gitDir)) {

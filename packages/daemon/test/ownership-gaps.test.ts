@@ -16,7 +16,7 @@ import { join } from "node:path";
 import { openProjectDb } from "@mfw/db/client";
 import { EventBus } from "@mfw/db/eventlog";
 import { dispatchAdmissions, engineKv, runs } from "@mfw/db/schema";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { runAdoptCommand } from "../src/adopt-cli.ts";
 import { boot } from "../src/boot.ts";
 import {
@@ -92,6 +92,13 @@ async function put(
 	db.close();
 }
 
+/** All of the project database's write-ahead log, written into its file. */
+async function logWritten(root: string): Promise<void> {
+	const db = await openProjectDb(join(root, ".mfw"));
+	await db.db.run(sql`PRAGMA wal_checkpoint(TRUNCATE)`);
+	db.close();
+}
+
 describe("which bindings a desk counts as its own history", () => {
 	test("the ones its database had been through by then, not the ones it was taken to since", async () => {
 		const store = await host();
@@ -142,6 +149,11 @@ describe("which database is opened as a binding's own", () => {
 		const root = await repo();
 		await opened(store, root);
 		await put(root, "mine", {});
+		// `close()` leaves a connection open until it is collected, and its last
+		// close writes the log into the file it holds. That file is about to move,
+		// and SQLite, finding it again through the link, would take it for unmoved.
+		// With the log written now, a late close has nothing left to write.
+		await logWritten(root);
 		const outside = join(await temp("mfw-outside-"), "mfw.db");
 		await rename(join(root, ".mfw", "mfw.db"), outside);
 		await symlink(outside, join(root, ".mfw", "mfw.db"));

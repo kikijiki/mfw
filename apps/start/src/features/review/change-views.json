@@ -1,0 +1,17 @@
+[
+	"apps/start/src/components/Raw.tsx",
+	"apps/start/src/features/review/ChangeFiles.tsx",
+	"apps/start/src/features/review/ChangeState.tsx",
+	"apps/start/src/features/review/DecisionBar.tsx",
+	"apps/start/src/features/review/DiffView.tsx",
+	"apps/start/src/features/review/ReviewPage.tsx",
+	"apps/start/src/features/review/ReviewTitle.tsx",
+	"apps/start/src/features/review/VerdictHistory.tsx",
+	"apps/start/src/features/inspector/GroupCompare.tsx",
+	"apps/start/src/features/files/FileDiffView.tsx",
+	"apps/start/src/features/triggers/ArmReview.tsx",
+	"apps/start/src/features/tasks/CloseUnmerged.tsx",
+	"apps/start/src/features/repo/parts.tsx",
+	"apps/start/src/features/repo/commits.tsx",
+	"apps/start/src/features/repo/compare.tsx"
+]

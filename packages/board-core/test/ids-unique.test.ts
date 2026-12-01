@@ -8,6 +8,7 @@ import {
 	DocumentExistsError,
 	InvalidIdError,
 } from "../src/store.ts";
+import { configSaid } from "./support/said.ts";
 
 const dirs: string[] = [];
 async function freshRoot(): Promise<string> {
@@ -40,9 +41,9 @@ describe("shared sequence config", () => {
 		expect(() => parseBoardConfig(raw({}, { key: "XX" }))).toThrow(
 			BoardConfigError,
 		);
-		expect(() => parseBoardConfig(raw({}, { suffix: "A" }))).toThrow(
-			/same id.key and id.suffix/,
-		);
+		expect(
+			configSaid(() => parseBoardConfig(raw({}, { suffix: "A" }))),
+		).toMatch(/same id.key and id.suffix/);
 		parseBoardConfig(raw({ pad: 6 }));
 	});
 });

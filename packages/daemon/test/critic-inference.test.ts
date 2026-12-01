@@ -49,6 +49,7 @@ describe("the critic runs through the sandboxed reviewer launch", () => {
 			projectRoot: project,
 			mfwHome: home,
 			stateDir: join(project, ".mfw"),
+			db: {} as never,
 			launch: async (req) => {
 				seen.push({
 					tree: req.tree,
@@ -94,6 +95,7 @@ describe("the critic runs through the sandboxed reviewer launch", () => {
 				projectRoot: project,
 				mfwHome: home,
 				stateDir: join(project, ".mfw"),
+				db: {} as never,
 				launch: async () => {
 					launched++;
 					throw new Error("must not launch");
@@ -113,6 +115,7 @@ describe("the critic runs through the sandboxed reviewer launch", () => {
 			projectRoot: project,
 			mfwHome: home,
 			stateDir: join(project, ".mfw"),
+			db: {} as never,
 			launch: async () => {
 				throw new SandboxUnavailableError("no sandbox");
 			},

@@ -13,6 +13,7 @@ import {
 	writeFile,
 } from "node:fs/promises";
 import { join } from "node:path";
+import { BUN_NO_AUTOLOAD } from "../../core/src/bun-start.ts";
 import { processStartTime } from "./containment/run-liveness.ts";
 import {
 	redactSecretValues,
@@ -174,6 +175,9 @@ async function run(configPath: string): Promise<void> {
 			[
 				...(config.sandboxArgv ?? []),
 				config.bunPath ?? "bun",
+				// The workspace holds the repository: bun must not read its `.env`
+				// or `bunfig.toml` into a driver that holds the run's secrets.
+				...BUN_NO_AUTOLOAD,
 				"run",
 				config.driverScript,
 				config.runDir,

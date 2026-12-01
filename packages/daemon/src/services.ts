@@ -12,6 +12,7 @@ import type { BrainService } from "./brain.ts";
 import type { BrainRuntime } from "./brain-runtime/runtime.ts";
 import type { BudgetService } from "./budgets.ts";
 import type { ClarifyService } from "./clarify.ts";
+import type { DeskNotice } from "./desk-notices.ts";
 import type { DocsService } from "./docs.ts";
 import type { GlobalDispatch } from "./global-dispatch.ts";
 import type { Health } from "./health.ts";
@@ -173,6 +174,8 @@ export interface Orchestrator {
 	hosts: HostService;
 	get(name: string): ProjectServices;
 	list(): ProjectServices[];
+	/** Projects that did not open, and what is being left out of the open ones. */
+	notices(): DeskNotice[];
 	/** Configured desks not attached because of the identity their folder states. */
 	refusedIdentities(): IdentityRefusal[];
 	/**

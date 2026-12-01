@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { TypeSpec } from "./config.ts";
 import { validateOwnsPattern } from "./ownership.ts";
+import { insidePath } from "./paths.ts";
 
 /**
  * The top-level sections of `board.yaml` that look outside the board:
@@ -40,7 +41,7 @@ const rawFieldRef = z
 
 const rawTableRef = z
 	.object({
-		file: z.string().min(1),
+		file: insidePath(),
 		id_column: z.string().min(1),
 	})
 	.strict();
@@ -49,7 +50,7 @@ const rawCoverageRule = z
 	.object({
 		id: z.string().regex(RULE_ID_RE, "must be lowercase letters, digits, '-'"),
 		/** Table of rows (TSV, header line first), relative to the board or `root`. */
-		source: z.string().min(1),
+		source: insidePath(),
 		root: z.string().regex(NAME_RE).optional(),
 		id_column: z.string().min(1),
 		/** Only rows where `column` equals `equals` need covering. */
@@ -71,7 +72,20 @@ const rawCoverageRule = z
 	.strict();
 
 export const rawExternalShape = {
-	roots: z.record(z.string().regex(NAME_RE), z.string().min(1)).optional(),
+	// A root may name a folder outside the board (that is what it is for), so
+	// where it leads is judged when it is used: see `locateRoot` in checks.ts.
+	roots: z
+		.record(
+			z.string().regex(NAME_RE),
+			z
+				.string()
+				.min(1)
+				.refine(
+					(v) => !/\p{Cc}/u.test(v),
+					"may not contain control characters",
+				),
+		)
+		.optional(),
 	refs: z.array(rawRefsRule).optional(),
 	coverage: z.array(rawCoverageRule).optional(),
 };

@@ -27,6 +27,7 @@ import {
 } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { openProjectDb, type ProjectDbHandle } from "@mfw/db/client";
+import { BUN_NO_AUTOLOAD } from "../../core/src/bun-start.ts";
 import { CodexLane } from "../src/codex-lane.ts";
 import { AGENT_BASE_TOOLS } from "../src/containment/agent-profile.ts";
 import {
@@ -306,7 +307,7 @@ async function expectHealthy(
 	expect(existsSync(join(loan.root, "auth.json"))).toBe(true);
 	// The terminal takes MFW_HOME as it is set.
 	const status = Bun.spawnSync(
-		[process.execPath, CLI, "agents", "status", "codex"],
+		[process.execPath, ...BUN_NO_AUTOLOAD, CLI, "agents", "status", "codex"],
 		{ env: { ...process.env, MFW_HOME: w.spelled, HOME: w.cage.home } },
 	);
 	const said = `${status.stdout}${status.stderr}`;

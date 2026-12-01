@@ -1,6 +1,6 @@
-import { mkdir, writeFile } from "node:fs/promises";
 import { hostname as osHostname } from "node:os";
 import { join } from "node:path";
+import { stateFiles } from "@mfw/board-core";
 import {
 	CODEX_LOGIN_HOLDERS,
 	type CodexLoginHolder,
@@ -51,6 +51,7 @@ import {
 } from "../config.ts";
 import { removeBrainTranscripts } from "../containment/brain-transcript.ts";
 import { CodexLoginBusyError } from "../containment/codex-checkout.ts";
+import { HOST_BUN_FLAGS } from "../containment/host-script.ts";
 import { ensureRunDirLayout } from "../containment/run-dir.ts";
 import { DispatchPreflightError } from "../dispatch-preflight.ts";
 import { HumanOverrideService } from "../human-override.ts";
@@ -993,17 +994,20 @@ export class BrainRuntime {
 
 		try {
 			const runDir = this.deps.registry.runDir(runId);
-			await mkdir(runDir, { recursive: true });
-			await writeFile(join(runDir, "digest.md"), markdown);
+			const runFiles = stateFiles(runDir);
+			await runFiles.writeAtomic(join(runDir, "digest.md"), markdown, {
+				parents: true,
+			});
 			const scratchDir = join(this.deps.mfwDir, "brain", session.id);
-			await mkdir(scratchDir, { recursive: true });
+			await stateFiles(scratchDir).mkdir(scratchDir);
 			const mcp = await this.mcpServer(session.id, runId);
 			// Read by the agent inside the sandbox, which sees only control/ and outbox/.
+			runFiles.checkSync(runDir);
 			const mcpConfigPath = join(
 				ensureRunDirLayout(runDir).control,
 				"mcp.json",
 			);
-			await writeFile(
+			await runFiles.writeAtomic(
 				mcpConfigPath,
 				`${JSON.stringify({ mcpServers: { [mcp.name]: { command: mcp.command, args: mcp.args, env: mcp.env } } }, null, "\t")}\n`,
 			);
@@ -1066,10 +1070,7 @@ export class BrainRuntime {
 		return {
 			name: "mfw_brain",
 			...(mcp.command || mcp.script
-				? {
-						command: mcp.command ?? "bun",
-						args: ["run", mcp.script ?? mcpMainScript(), "--brain", sessionId],
-					}
+				? namedMcpCommand(mcp, sessionId)
 				: brainMcpCommand(sessionId)),
 			env: {
 				MFW_SOCKET: access.socketPath,
@@ -1787,4 +1788,22 @@ export class BrainRuntime {
 				}
 			: null;
 	}
+}
+
+/** The MCP server a test or a development setting named, started like any other. */
+function namedMcpCommand(
+	mcp: { command?: string; script?: string },
+	sessionId: string,
+): { command: string; args: string[] } {
+	const command = mcp.command ?? "bun";
+	return {
+		command,
+		args: [
+			...(command === "bun" ? HOST_BUN_FLAGS : []),
+			"run",
+			mcp.script ?? mcpMainScript(),
+			"--brain",
+			sessionId,
+		],
+	};
 }

@@ -11,10 +11,13 @@ import {
 } from "@mfw/daemon/claims-evidence";
 import { LIVE_RUN_STATES } from "@mfw/daemon/flow";
 import { recordHumanAction } from "@mfw/daemon/human-actions";
+import { ChecksUnreadError } from "@mfw/daemon/merge-queue";
+import { ownerDecisions } from "@mfw/daemon/owner-decision";
 import { isDefinition } from "@mfw/daemon/recurring-checks";
 import { RoutingError, resolveProviderRef } from "@mfw/daemon/routing";
 import type { ProjectServices } from "@mfw/daemon/services";
 import {
+	type MovedTask,
 	NotInReviewError,
 	TaskClaimedError,
 	type TokenAuthor,
@@ -35,6 +38,12 @@ import {
 } from "@mfw/daemon/tasks/types";
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
+import {
+	ownerEnds,
+	refuseTokenOverOwner,
+	stillWaits,
+} from "../owner-decision.ts";
+import { CommitId, UnshownKeys } from "../shown-change.ts";
 import { createTRPCRouter, projectProcedure, tokenAuthor } from "../trpc.ts";
 
 /** Tasks router. Inputs are validated here; the server owns markdown serialization. */
@@ -97,7 +106,7 @@ async function moveTask(
 	input: MoveInput,
 	actor: PersonStatusActor,
 	token?: TokenAuthor,
-) {
+): Promise<MovedTask> {
 	try {
 		return await svc.tasks.move(input.id, input.to, actor, input.reason, {
 			discard: input.discard,
@@ -164,6 +173,13 @@ const criteriaOpInput = z.discriminatedUnion("op", [
 
 /** Shared core schema: the parser, verifier and this endpoint all validate against it. */
 const verificationInput = VerificationPlanSchema.nullable();
+
+/** The fields of a patch that change what the task asks for. */
+const CONTENT_FIELDS = ["title", "body", "type", "criteria", "verification"];
+
+/** A task closed is one the owner is finished deciding about. */
+const closes = (to: z.infer<typeof statusEnum>) =>
+	to === "done" || to === "archived";
 
 /** One thing the branch is red for, as `Maintenance.redItems` names it. */
 const RedItemKey = z
@@ -402,6 +418,8 @@ export const tasksRouter = createTRPCRouter({
 			await assertRoutable(ctx.svc, input.patch.provider);
 			const token = tokenAuthor(ctx.principal);
 			const by = actorOf(ctx.principal);
+			if (CONTENT_FIELDS.some((field) => field in input.patch))
+				await refuseTokenOverOwner(ctx.svc, token, input.id);
 			const edited = await ctx.svc.tasks.edit(input.id, input.patch, {
 				baseRev: input.baseRev,
 				source: "api",
@@ -489,8 +507,9 @@ export const tasksRouter = createTRPCRouter({
 				op: criteriaOpInput,
 			}),
 		)
-		.mutation(({ ctx, input }) => {
+		.mutation(async ({ ctx, input }) => {
 			const token = tokenAuthor(ctx.principal);
+			await refuseTokenOverOwner(ctx.svc, token, input.id);
 			return ctx.svc.tasks.editCriteria(input.id, input.op, {
 				baseRev: input.baseRev,
 				source: "api",
@@ -514,12 +533,15 @@ export const tasksRouter = createTRPCRouter({
 		)
 		.mutation(async ({ ctx, input }) => {
 			const by = actorOf(ctx.principal);
-			const moved = await moveTask(
-				ctx.svc,
-				input,
-				statusActorOf(by),
-				tokenAuthor(ctx.principal),
-			);
+			const token = tokenAuthor(ctx.principal);
+			await refuseTokenOverOwner(ctx.svc, token, input.id);
+			const move = () => moveTask(ctx.svc, input, statusActorOf(by), token);
+			const moved = token
+				? await move()
+				: await ownerEnds(ctx.svc, [input.id], move, {
+						closes: closes(input.to),
+						keeps: (decision) => stillWaits(ctx.svc, decision),
+					});
 			await recordHumanAction(ctx.svc, {
 				by,
 				action: "tasks.move",
@@ -545,11 +567,22 @@ export const tasksRouter = createTRPCRouter({
 		)
 		.mutation(async ({ ctx, input }) => {
 			const by = actorOf(ctx.principal);
-			const result = await ctx.svc.tasks.moveMany(
+			const result = await ownerEnds(
+				ctx.svc,
 				input.ids,
-				input.from,
-				input.to,
-				statusActorOf(by),
+				() =>
+					ctx.svc.tasks.moveMany(
+						input.ids,
+						input.from,
+						input.to,
+						statusActorOf(by),
+					),
+				{
+					closes: closes(input.to),
+					keeps: async (decision, { moved }) =>
+						!moved.includes(decision.taskId) ||
+						(await stillWaits(ctx.svc, decision)),
+				},
 			);
 			for (const id of result.moved) {
 				await recordHumanAction(ctx.svc, {
@@ -562,12 +595,22 @@ export const tasksRouter = createTRPCRouter({
 			return result;
 		}),
 
-	/** Approval goes through the merge queue, the single serialized path to the integration branch. */
+	/**
+	 * Approval goes through the merge queue, the single serialized path to the
+	 * integration branch. It names the commit the review showed: a change mfw
+	 * cannot read, or one that is no longer that commit, is refused.
+	 */
 	approve: projectProcedure
 		.input(
 			z.object({
 				id: z.string(),
-				/** `review.bundle`'s `checkPlan.hash`: the checks the caller saw. */
+				commit: CommitId,
+				unshown: UnshownKeys,
+				/**
+				 * `review.bundle`'s `checkPlan.hash`: the checks the caller saw.
+				 * Without it nothing is queued. Optional here only so that its
+				 * absence is answered in mfw's own words.
+				 */
 				checksHash: z.string().max(128).optional(),
 			}),
 		)
@@ -581,13 +624,19 @@ export const tasksRouter = createTRPCRouter({
 				const task = await ctx.svc.tasks.get(input.id);
 				if (!task) throw new TaskGoneError(input.id);
 				if (task.status !== "review") throw new NotInReviewError();
-				// Newest first: a re-dispatched task has older stale branches, and
-				// ReviewService shows the newest; merge the diff that was reviewed.
-				const runs = await ctx.svc.registry.list({ taskId: input.id });
-				const run = runs
-					.filter((r) => r.branch)
-					.sort((a, b) => b.startedAt.getTime() - a.startedAt.getTime())[0];
-				if (!run?.branch) throw new NotInReviewError("nothingToApprove");
+				if (!(await ctx.svc.review.reviewedRun(input.id)))
+					throw new NotInReviewError("nothingToApprove");
+				// The run the review shows, its change read again in full, and still
+				// the commit the owner was shown.
+				const run = await ctx.svc.review.assertApprovable(
+					input.id,
+					input.commit,
+					input.unshown,
+				);
+				if (!run.branch) throw new NotInReviewError("nothingToApprove");
+				// An approval names the checks it was shown, or is none.
+				const seenChecks = input.checksHash;
+				if (!seenChecks) throw new ChecksUnreadError();
 				// Read first: whatever happens after this click can take the approval back.
 				seen = await latestEventSeq(ctx.svc.handle.db);
 				await ctx.svc.mergeQueue.enqueue({
@@ -598,7 +647,9 @@ export const tasksRouter = createTRPCRouter({
 					// Owner-only procedure: this click is also the answer to the
 					// host-executed merge gate for the same content.
 					ownerApproved: "review",
-					seenChecks: input.checksHash,
+					seenChecks,
+					// The job is pinned to what was shown, or not made.
+					reviewedCommit: input.commit,
 				});
 				return run;
 			});
@@ -616,7 +667,9 @@ export const tasksRouter = createTRPCRouter({
 	reject: projectProcedure
 		.input(z.object({ id: z.string(), reason: z.string().min(1) }))
 		.mutation(async ({ ctx, input }) => {
-			const rejected = await ctx.svc.review.reject(input.id, input.reason);
+			const rejected = await ownerEnds(ctx.svc, [input.id], () =>
+				ctx.svc.review.reject(input.id, input.reason),
+			);
 			await recordHumanAction(ctx.svc, {
 				by: actorOf(ctx.principal),
 				action: "tasks.reject",
@@ -630,9 +683,11 @@ export const tasksRouter = createTRPCRouter({
 	discard: projectProcedure
 		.input(z.object({ id: z.string() }))
 		.mutation(({ ctx, input }) =>
-			ctx.svc.lifecycle.discardTask(
-				input.id,
-				statusActorOf(actorOf(ctx.principal)),
+			ownerEnds(ctx.svc, [input.id], () =>
+				ctx.svc.lifecycle.discardTask(
+					input.id,
+					statusActorOf(actorOf(ctx.principal)),
+				),
 			),
 		),
 
@@ -645,7 +700,12 @@ export const tasksRouter = createTRPCRouter({
 		.input(z.object({ id: z.string() }))
 		.mutation(async ({ ctx, input }) => {
 			const by = actorOf(ctx.principal);
-			const removed = await ctx.svc.tasks.remove(input.id, contentAuthorOf(by));
+			const removed = await ownerEnds(
+				ctx.svc,
+				[input.id],
+				() => ctx.svc.tasks.remove(input.id, contentAuthorOf(by)),
+				{ closes: true, keeps: (_, gone) => !gone },
+			);
 			if (removed) {
 				await recordHumanAction(ctx.svc, {
 					by,
@@ -664,7 +724,13 @@ export const tasksRouter = createTRPCRouter({
 	wipe: projectProcedure
 		.input(z.object({ confirm: z.literal("wipe the board") }))
 		.mutation(async ({ ctx }) => {
-			const { deleted } = await ctx.svc.tasks.wipe();
+			const decided = await ownerDecisions(ctx.svc.handle.db);
+			const { deleted } = await ownerEnds(
+				ctx.svc,
+				decided.map((d) => d.taskId),
+				() => ctx.svc.tasks.wipe(),
+				{ closes: true },
+			);
 			const versioned = ctx.svc.board.isEnabled;
 			return {
 				deleted: deleted.length,

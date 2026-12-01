@@ -3,6 +3,7 @@ import {
 	applyTransition,
 	ChildrenOpenError,
 	documentToJson,
+	errorText,
 	printDocument,
 	statusClassOf,
 	TransitionArgError,
@@ -11,13 +12,7 @@ import {
 	UnknownTransitionError,
 } from "@mfw/board-core";
 import { withClaimLock } from "../claim.ts";
-import {
-	commitFile,
-	commitMessage,
-	GitError,
-	isInsideWorkTree,
-	push,
-} from "../git.ts";
+import { commitFile, commitMessage, commitTarget, push } from "../git.ts";
 import type { MfwProject } from "../project.ts";
 import { clearLease } from "../state.ts";
 import { CliError, type Command, UsageError } from "./types.ts";
@@ -162,21 +157,29 @@ function transitionCommand(verb: string): Command {
 			if (args.commit || args.push) {
 				const cwd = dirname(doc.path);
 				const applied = `${type} ${id} was transitioned and ${doc.path} written, but`;
-				if (!(await isInsideWorkTree(cwd))) {
+				const inTree = await commitTarget(cwd, project.root).catch((e) => {
+					throw new CliError(
+						`${applied} nothing was committed: ${errorText(e)}`,
+					);
+				});
+				if (!inTree) {
 					throw new CliError(
 						`${applied} ${cwd} is not inside a git work tree, so nothing was committed`,
 					);
 				}
 				const prefix =
 					project.config.types[type]?.workflow?.commit.prefix ?? type;
-				try {
-					await commitFile(
-						doc.path,
-						commitMessage(prefix, id, verb, text),
-						cwd,
-					);
-				} catch (e) {
+				const committed = await commitFile(
+					doc.path,
+					commitMessage(prefix, id, verb, text),
+					cwd,
+				).catch((e) => {
 					throw new CliError(`${applied} the commit failed: ${gitMsg(e)}`);
+				});
+				if (!committed) {
+					throw new CliError(
+						`${applied} there was nothing to commit: git has no change to it from HEAD`,
+					);
 				}
 				if (args.push) {
 					try {
@@ -192,8 +195,9 @@ function transitionCommand(verb: string): Command {
 	};
 }
 
+/** What git said, or why mfw did not ask it. */
 function gitMsg(e: unknown): string {
-	return e instanceof GitError ? e.message : String(e);
+	return e instanceof Error ? e.message : String(e);
 }
 
 /** The dynamic command for transition `verb`, if any type of the board declares it. */

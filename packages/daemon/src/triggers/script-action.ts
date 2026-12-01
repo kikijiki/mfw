@@ -5,7 +5,7 @@ import {
 	sealShellEntry,
 	verifyExecPin,
 } from "../containment/exec-pin.ts";
-import { headSha } from "../git.ts";
+import { git } from "../git.ts";
 import { type SealedCheckout, sealCheckout } from "../host-git/landing.ts";
 import type { Logger } from "../log.ts";
 import { runProc } from "../proc.ts";
@@ -156,10 +156,24 @@ async function runScript(
 				"refusing to execute: the event's sha is not a full commit id. Fix: emit the full hash.",
 		};
 	}
-	const sha =
-		typeof payload.sha === "string" && payload.sha.length > 0
-			? payload.sha
-			: await headSha(dispatch.projectRoot).catch(() => "");
+	let sha = typeof payload.sha === "string" ? payload.sha : "";
+	if (!sha) {
+		// `-q` exits 1 for "no commit yet", which the pin check judges itself. A
+		// repository that cannot be asked runs nothing: the script would be
+		// handed an empty commit.
+		const head = await git(
+			["rev-parse", "--verify", "-q", "HEAD^{commit}"],
+			dispatch.projectRoot,
+		);
+		if (head.exitCode !== 0 && head.exitCode !== 1) {
+			return {
+				ok: false,
+				detail:
+					"refusing to execute: the repository's current commit cannot be read. Fix: repair the repository or its config.",
+			};
+		}
+		sha = head.exitCode === 0 ? head.stdout : "";
+	}
 
 	const env: Record<string, string> = {};
 	const sourceEnv = deps.environment ?? process.env;

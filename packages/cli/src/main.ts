@@ -1,6 +1,8 @@
-#!/usr/bin/env bun
+#!/usr/bin/env -S bun --config=/dev/null --no-env-file
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { buildKind } from "../../core/src/build-info.ts";
+import { BUN_NO_AUTOLOAD, unflaggedStart } from "../../core/src/bun-start.ts";
 import { pinnedToolIn } from "../../daemon/src/sandbox.ts";
 import { runForwarding } from "./run-child.ts";
 
@@ -9,8 +11,10 @@ import { runForwarding } from "./run-child.ts";
  * either another executable (`board` -> `mfw-board`, so the board tool stays
  * usable without the server) or a module run in this process (`mcp`).
  *
- * The same code runs from a checkout (`bun packages/cli/src/main.ts`) and as
- * the compiled executable (`compiled-main.ts`); `Deps` carries the difference.
+ * The same code runs from a checkout (this file, run as it is) and as the
+ * compiled executable (`compiled-main.ts`); `Deps` carries the difference. From
+ * a checkout every bun it starts, itself included, must not read the start
+ * folder's `.env` or `bunfig.toml` (core's `bun-start.ts`).
  */
 
 const SUBCOMMANDS = [
@@ -115,7 +119,7 @@ export function boardMissingMessage(): string {
 		"mfw: cannot find the `mfw-board` executable (looked next to mfw, and on PATH",
 		"in directories agents cannot write).",
 		"Fix: install it next to `mfw` (they ship together), or in a source checkout",
-		"run `bun install` and use `bun packages/board/src/cli.ts` directly.",
+		"run `bun install` and run the checkout's `packages/board/src/cli.ts` itself.",
 	].join("\n");
 }
 
@@ -173,7 +177,13 @@ export async function dispatch(argv: string[], d: Deps): Promise<number> {
 				return d.run([exe, ...rest]);
 			}
 			if (d.sourceBoardCli)
-				return d.run([d.bun, "run", d.sourceBoardCli, ...rest]);
+				return d.run([
+					d.bun,
+					...BUN_NO_AUTOLOAD,
+					"run",
+					d.sourceBoardCli,
+					...rest,
+				]);
 			d.err(boardMissingMessage());
 			return 127;
 		}
@@ -211,7 +221,10 @@ export async function dispatch(argv: string[], d: Deps): Promise<number> {
 			}
 			// The server refuses an unset HOST (Bun would bind every interface).
 			if (!d.env.NITRO_HOST && !d.env.HOST) d.env.HOST = "127.0.0.1";
-			return d.run([d.bun, "run", d.serverEntry], d.repoRoot);
+			return d.run(
+				[d.bun, ...BUN_NO_AUTOLOAD, "run", d.serverEntry],
+				d.repoRoot,
+			);
 		}
 		case "version": {
 			const lines = d.versionLines
@@ -384,4 +397,15 @@ export async function main(argv: string[], deps: Deps): Promise<void> {
 	if (!stays || (argv[0] === "mcp" && wantsHelp)) process.exit(code);
 }
 
-if (import.meta.main) await main(process.argv.slice(2), sourceDeps());
+if (import.meta.main) {
+	const unflagged = unflaggedStart("mfw", import.meta.path, {
+		execArgv: process.execArgv,
+		cwd: process.cwd(),
+		compiled: buildKind() === "compiled",
+	});
+	if (unflagged) {
+		console.error(unflagged.message);
+		if (unflagged.refuse) process.exit(78);
+	}
+	await main(process.argv.slice(2), sourceDeps());
+}

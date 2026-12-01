@@ -16,10 +16,16 @@ import { spendTotals } from "@mfw/db/spend";
 import { and, desc, eq, gte, or } from "drizzle-orm";
 import { z } from "zod";
 import { parseAgentEvents } from "../agents/events.ts";
-import { git } from "../git.ts";
 import type { Logger } from "../log.ts";
 import type { HostExecutedChange } from "../merge-gate.ts";
 import type { ProviderHold } from "../routing.ts";
+import {
+	ChangeUnreadableError,
+	changedEntries,
+	PLAIN_DIFF,
+	readWhole,
+	runResultCommit,
+} from "../run-change.ts";
 import type { RunRegistry, RunRow } from "../run-registry.ts";
 import type { TaskService, TaskWithRefs } from "../task-service.ts";
 import type { UsageSubscription } from "../usage-monitor.ts";
@@ -86,6 +92,16 @@ export interface BrainWorld {
 	): Promise<{ key: string; until: number; reason: string } | null>;
 	/** Every file a run changed, or null when they cannot be listed (read as protected). */
 	changedFiles?(run: RunRow): Promise<string[] | null>;
+	/**
+	 * The review's own rule for an approval (`ReviewService.assertApprovable`):
+	 * the run's change reads whole, is `commit`, and `unshown` names exactly the
+	 * files that cannot be shown. Throws otherwise. A person's pick needs it.
+	 */
+	assertApprovable?(
+		run: RunRow & { taskId: string },
+		commit: string,
+		unshown: readonly string[],
+	): Promise<void>;
 	/** The run's host-executed content, to bind an approved `select_winner` to it. */
 	hostExecutedChange?(run: RunRow): Promise<HostExecutedChange | null>;
 	/**
@@ -103,6 +119,28 @@ export interface BrainWorld {
 		| Promise<{ reason: string } | null>;
 }
 
+/**
+ * The paths to read for one file of a change. A moved file is read under both
+ * its names: under the new one alone it looks written from nothing, and what
+ * was taken from where it stood is not said.
+ */
+async function withOldName(
+	root: string,
+	base: string,
+	commit: string,
+	path: string,
+): Promise<string[]> {
+	const key = Buffer.from(path).toString("hex");
+	const moved = (await changedEntries(root, base, commit)).find(
+		(e) => e.code.startsWith("R") && e.newPath.key === key,
+	);
+	if (!moved) return [path];
+	const bytes = Buffer.from(moved.oldPath.key, "hex");
+	const old = bytes.toString("utf8");
+	// A name that is not text cannot be passed to git as it is.
+	return Buffer.from(old).equals(bytes) ? [old, path] : [path];
+}
+
 export class BrainReadError extends Error {
 	constructor(
 		readonly code:
@@ -115,6 +153,15 @@ export class BrainReadError extends Error {
 		super(message);
 		this.name = "BrainReadError";
 	}
+}
+
+/** What the lead is told of a change it cannot be shown. */
+function changeUnreadableForLead(e: unknown): string {
+	const why =
+		e instanceof ChangeUnreadableError && e.why === "not_imported"
+			? "mfw holds no imported work for this run (it is imported when the run ends; a refused or discarded one has none)"
+			: "the project repository did not give a complete answer (a very large change can be read one path at a time)";
+	return `the run's change cannot be read: ${why}. This is not an empty change.`;
 }
 
 export interface BrainReadDeps {
@@ -597,12 +644,17 @@ export class BrainReadService {
 			.from(reviewVerdicts)
 			.where(eq(reviewVerdicts.subjectRunId, runId));
 		let diffStat: string | null = null;
+		let diffUnreadable: string | null = null;
 		if (run.workspacePath && run.baseSha && run.kind !== "brain") {
-			const r = await git(
-				["diff", "--stat", run.baseSha, "HEAD"],
-				run.workspacePath,
-			).catch(() => null);
-			diffStat = r && r.exitCode === 0 ? c.text(r.stdout, 4000) : null;
+			try {
+				// Wide, so that a move's two names are not cut short.
+				const { text } = await this.runChange(run.id, run.baseSha, [
+					"--stat=200",
+				]);
+				diffStat = c.text(text.trim() || "no files changed", 4000);
+			} catch (e) {
+				diffUnreadable = changeUnreadableForLead(e);
+			}
 		}
 		return {
 			run: runSummary(run, c, await this.deps.registry.waits(run)),
@@ -620,6 +672,7 @@ export class BrainReadService {
 			})),
 			steps: steps.map((s) => ({ step: s.step, status: s.status })),
 			diffStat,
+			diffUnreadable,
 			costUsd: run.usage?.costUsd ?? null,
 			nativeSessionId: run.nativeSessionId,
 		};
@@ -672,19 +725,49 @@ export class BrainReadService {
 				`run ${runId} has no workspace diff`,
 			);
 		}
-		const r = await git(
-			["diff", run.baseSha, "HEAD", ...(path ? ["--", path] : [])],
-			run.workspacePath,
-		);
-		if (r.exitCode !== 0) {
-			throw new BrainReadError("not_found", `diff unavailable: ${r.stderr}`);
-		}
+		const { text, commit } = await this.runChange(
+			runId,
+			run.baseSha,
+			[],
+			path,
+		).catch((e: unknown) => {
+			throw new BrainReadError("not_found", changeUnreadableForLead(e));
+		});
 		return {
 			runId,
-			bytes: r.stdout.length,
-			truncated: r.stdout.length > maxBytes,
-			diff: c.text(r.stdout, maxBytes),
+			commit,
+			bytes: text.length,
+			truncated: text.length > maxBytes,
+			diff: c.text(text, maxBytes),
 		};
+	}
+
+	/**
+	 * The run's change as the host holds it: the imported commit against the
+	 * run's base, read in the project repository. The run's workspace is
+	 * agent-written, so no git runs there. Throws unless the whole answer came.
+	 */
+	private async runChange(
+		runId: string,
+		baseSha: string,
+		flags: readonly string[],
+		path?: string,
+	): Promise<{ text: string; commit: string }> {
+		const root = this.deps.projectRoot;
+		const commit = await runResultCommit(root, runId);
+		const text = await readWhole(root, [
+			// A path is a name here, never a pattern.
+			"--literal-pathspecs",
+			"diff",
+			...PLAIN_DIFF,
+			"-M",
+			...flags,
+			baseSha,
+			commit,
+			"--",
+			...(path ? await withOldName(root, baseSha, commit, path) : []),
+		]);
+		return { text, commit };
 	}
 
 	async capacity() {

@@ -1,11 +1,12 @@
-import { readdir } from "node:fs/promises";
 import { basename, join } from "node:path";
 import {
 	type BoardDocument,
 	BoardStore,
+	boardFiles,
 	DocumentNotFoundError,
 	formatId,
 	idPattern,
+	isRefusedPath,
 	loadBoardConfig,
 	parseIdNum,
 	type UpdateInput,
@@ -230,9 +231,12 @@ export class AdrService {
 	/** Markdown files in the ADR directory; null when it cannot be listed. */
 	private async adrFileCount(): Promise<number | null> {
 		try {
-			const names = await readdir(join(this.deps.boardDir, this.adrDir));
-			return names.filter((n) => n.endsWith(".md")).length;
-		} catch {
+			const entries = await boardFiles(this.deps.boardDir).readdir(
+				join(this.deps.boardDir, this.adrDir),
+			);
+			return entries.filter((e) => e.name.endsWith(".md")).length;
+		} catch (e) {
+			if (isRefusedPath(e)) throw e;
 			return null;
 		}
 	}

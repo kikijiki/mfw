@@ -1,49 +1,175 @@
-import { repoConfigRefusal } from "./host-git/repo-config.ts";
+import {
+	errorText,
+	type FoundRepository,
+	gitReportedError,
+} from "@mfw/board-core";
+import { HOST_GIT_OVERRIDES, hostGitEnv } from "./host-git/environment.ts";
+import { auditRepository } from "./host-git/repo-config.ts";
+import { findRepository } from "./host-git/repository.ts";
+import {
+	sealListing,
+	seeSubmodules,
+	subcommandAt,
+} from "./host-git/seal-listing.ts";
 import { runProc } from "./proc.ts";
 import { requireHostTool } from "./sandbox.ts";
 
-/**
- * The hardened runner for host git in a repository the daemon did not create
- *. Each call refuses a
- * repository config outside the allowlist, pins the keys below, and ignores
- * `refs/replace`, so a planted replacement cannot forge what a commit contains.
+export { HOST_GIT_OVERRIDES, hostGitEnv };
+
+/*
+ * The hardened runner for host git in a repository the daemon did not create.
+ * Each call asks which repository git would take, refuses one mfw will not use
+ * or whose config is outside the allowlist, then names that repository to git,
+ * so the command runs on what was audited. A command git may take further, into
+ * a repository inside the work tree, has those audited too: the ones recorded
+ * there, or for a command it has not been tried with, every one. It pins the
+ * keys in `HOST_GIT_OVERRIDES` and ignores `refs/replace`, so a planted
+ * replacement cannot forge what a commit contains. A command that compares
+ * trees is told to show a moved submodule (`seeSubmodules`).
  */
-export const HOST_GIT_OVERRIDES: readonly string[] = [
-	"-c",
-	"core.hooksPath=/dev/null",
-	"-c",
-	"core.fsmonitor=false",
-	"-c",
-	"core.alternateRefsCommand=",
-	"-c",
-	"protocol.ext.allow=never",
-];
 
-export function hostGitEnv(
-	extra?: Record<string, string>,
-): Record<string, string> {
-	return {
-		...(process.env as Record<string, string>),
-		GIT_NO_REPLACE_OBJECTS: "1",
-		...extra,
-	};
-}
+/** These open no repository of the folder's: nothing to audit. */
+const UNAUDITED = new Set(["clone", "version"]);
 
-/** These read or write the config itself, or create a repository: nothing to audit. */
-const UNAUDITED = new Set(["config", "init", "clone", "version"]);
+/**
+ * These read or write the config itself, or create a repository: its keys are
+ * what they are about, so only which repository git would take is checked.
+ */
+const ABOUT_CONFIG = new Set(["config", "init"]);
 
-function subcommand(args: readonly string[]): string | undefined {
-	for (let i = 0; i < args.length; i++) {
-		const a = args[i] as string;
-		if (a === "-c" || a === "-C") i++;
-		else if (!a.startsWith("-")) return a;
+/**
+ * Subcommands that read objects, refs, config or lists of names and never go
+ * into a repository inside the work tree, with `HOST_GIT_OVERRIDES` in front.
+ * `worktree` removes none that holds one without `--force`, and with it looks
+ * into none. Held, as `GOES_IN` is, by `nested-repository.test.ts`.
+ */
+const STAYS_OUT: ReadonlySet<string> = new Set([
+	"cat-file",
+	"check-ignore",
+	"commit-tree",
+	"count-objects",
+	"diff-tree",
+	"for-each-ref",
+	"hash-object",
+	"log",
+	"ls-files",
+	"ls-tree",
+	"merge-base",
+	"merge-tree",
+	"remote",
+	"rev-list",
+	"rev-parse",
+	"show",
+	"show-ref",
+	"symbolic-ref",
+	"update-ref",
+	"worktree",
+	"write-tree",
+]);
+
+/**
+ * Subcommands that, with the same in front, go only into what the index or
+ * `HEAD` records as they start, so those repositories are audited first. Not
+ * every command is like this: `checkout` without `-q` and `stash apply` also go
+ * into what they have just recorded. So for a name in neither list, every
+ * repository anywhere in the work tree is audited.
+ */
+const GOES_IN: ReadonlySet<string> = new Set([
+	"add",
+	"commit",
+	"diff",
+	"merge",
+	"rebase",
+	"status",
+]);
+
+/**
+ * Options that have a command go into what only a commit it names records, or
+ * what it has only just recorded.
+ */
+const TAKES_FURTHER = /^--(?:submodule|autostash)(?:=|$)/;
+
+/**
+ * Which repositories inside the work tree a command is audited for first:
+ * none, the `recorded` ones or every one `present`. `unseen` for what can give
+ * a repository stored under `.git/modules` a work tree where there is none yet,
+ * and so run what its config names where no audit of the tree would look.
+ */
+function reach(
+	args: readonly string[],
+	at: number,
+): "none" | "recorded" | "present" | "unseen" {
+	const command = args[at] ?? "";
+	// What follows `--` is a path, whatever it looks like.
+	const end = args.indexOf("--", at);
+	const options = args.slice(at + 1, end < 0 ? args.length : end);
+	if (
+		command === "submodule" ||
+		options.some((a) => /^--recurse-submodules(?:=|$)/.test(a))
+	) {
+		return "unseen";
 	}
-	return undefined;
+	if (options.some((a) => TAKES_FURTHER.test(a))) return "present";
+	if (STAYS_OUT.has(command)) return "none";
+	return GOES_IN.has(command) ? "recorded" : "present";
 }
 
-async function refusal(args: string[], cwd: string): Promise<string | null> {
-	if (UNAUDITED.has(subcommand(args) ?? "")) return null;
-	return (await repoConfigRefusal(cwd))?.message ?? null;
+/** Options that choose a repository or a work tree: the runner's to give. */
+const CHOOSES_REPOSITORY = /^(?:-C$|--git-dir(?:=|$)|--work-tree(?:=|$))/;
+
+/**
+ * The audited repository by name. Not for a command run inside a git
+ * directory, where git would take the folder it is in for the work tree, nor
+ * over a caller's own `GIT_DIR`, which the audit was asked with.
+ */
+function named(
+	repository: FoundRepository | null,
+	extra: Record<string, string> | undefined,
+): string[] {
+	if (!repository?.workTree || extra?.GIT_DIR) return [];
+	return [
+		`--git-dir=${repository.gitDir}`,
+		...(extra?.GIT_WORK_TREE ? [] : [`--work-tree=${repository.workTree}`]),
+	];
+}
+
+/** The command line and environment of one audited call, or why there is none. */
+async function prepared(
+	args: readonly string[],
+	cwd: string,
+	extra: Record<string, string> | undefined,
+): Promise<
+	{ refused: string } | { argv: string[]; env: Record<string, string> }
+> {
+	const env = hostGitEnv(extra);
+	const base = [requireHostTool("git"), ...HOST_GIT_OVERRIDES];
+	const at = subcommandAt(args);
+	if (args.slice(0, at).some((a) => CHOOSES_REPOSITORY.test(a))) {
+		return {
+			refused:
+				"refusing to run git: the caller may not choose the repository itself",
+		};
+	}
+	const command = args[at] ?? "";
+	if (UNAUDITED.has(command)) return { argv: [...base, ...args], env };
+	if (ABOUT_CONFIG.has(command)) {
+		const found = await findRepository(cwd, env);
+		return "refusal" in found
+			? { refused: errorText(found.refusal) }
+			: { argv: [...base, ...args], env };
+	}
+	const inside = reach(args, at);
+	if (inside === "unseen") {
+		return {
+			refused:
+				"refusing to run git: mfw runs no such git command in a project, since it can reach repositories mfw has not checked",
+		};
+	}
+	const audit = await auditRepository(cwd, env, { inside });
+	if ("refusal" in audit) return { refused: audit.refusal.message };
+	// Added after `reach`: it is the runner's, not an option of the caller's.
+	const argv = [...base, ...named(audit.repository, extra)];
+	return { argv: [...argv, ...seeSubmodules(args)], env };
 }
 
 /** Thin git helper: run a git command in a cwd, capture stdout/exit. */
@@ -51,20 +177,43 @@ export async function git(
 	args: string[],
 	cwd: string,
 	opts: { env?: Record<string, string> } = {},
-): Promise<{ exitCode: number; stdout: string; stderr: string }> {
-	const refused = await refusal(args, cwd);
-	if (refused) return { exitCode: 128, stdout: "", stderr: refused };
+): Promise<{
+	exitCode: number;
+	stdout: string;
+	stderr: string;
+	/** mfw did not run git: `stderr` is why, in mfw's words, not git's. */
+	notRun?: true;
+}> {
+	const call = await prepared(args, cwd, opts.env);
+	if ("refused" in call) {
+		// Set on the sealed result, never copied: reading a refused listing's
+		// `stdout` throws.
+		return Object.assign(
+			sealListing(
+				{ exitCode: 128, stdout: "", stderr: call.refused },
+				args,
+				{ exitCode: 128, cut: false },
+				false,
+			),
+			{ notRun: true as const },
+		);
+	}
 	// Git is fast and bounded; a hung invocation must not wedge a finalize
 	// step, so it inherits runProc's mandatory timeout.
-	const r = await runProc(
-		[requireHostTool("git"), ...HOST_GIT_OVERRIDES, ...args],
-		{ cwd, env: hostGitEnv(opts.env) },
+	const r = await runProc(call.argv, { cwd, env: call.env });
+	return sealListing(
+		{
+			exitCode: r.exitCode ?? -1,
+			stdout: r.stdout.trim(),
+			stderr: r.stderr.trim(),
+		},
+		args,
+		{
+			exitCode: r.timedOut ? null : r.exitCode,
+			cut: r.truncated === true,
+		},
+		false,
 	);
-	return {
-		exitCode: r.exitCode ?? -1,
-		stdout: r.stdout.trim(),
-		stderr: r.stderr.trim(),
-	};
 }
 
 export async function gitOk(
@@ -83,20 +232,18 @@ export async function gitOk(
 
 /**
  * `gitOk` for an answer that backs a decision: the output is tail-kept, so a
- * listing past the cap has lost its first entries and is an error here.
+ * listing past the cap has lost its first entries and is an error here. So is
+ * one git reported an error about: git can end well with part of a listing.
  */
 export async function gitComplete(
 	args: string[],
 	cwd: string,
 	opts: { env?: Record<string, string> } = {},
 ): Promise<string> {
-	const refused = await refusal(args, cwd);
-	if (refused) throw new Error(refused);
-	const r = await runProc(
-		[requireHostTool("git"), ...HOST_GIT_OVERRIDES, ...args],
-		{ cwd, env: hostGitEnv(opts.env) },
-	);
-	if (r.exitCode !== 0) {
+	const call = await prepared(args, cwd, opts.env);
+	if ("refused" in call) throw new Error(call.refused);
+	const r = await runProc(call.argv, { cwd, env: call.env });
+	if (r.exitCode !== 0 || gitReportedError(r.stderr)) {
 		throw new Error(
 			`git ${args[0]} failed (${r.exitCode ?? r.signalCode}): ${r.stderr.trim() || r.stdout.trim()}`,
 		);
@@ -117,21 +264,21 @@ export interface GitRawResult {
 	timedOut: boolean;
 }
 
-/** The hardened argv and env, for a caller that must spawn git itself. Throws on a refused config. */
+/** The hardened argv and env, for a caller that must spawn git itself, in `cwd`. Throws on a refusal. */
 export async function hostGitCommand(
 	args: string[],
 	cwd: string,
 	env?: Record<string, string>,
 ): Promise<{ argv: string[]; env: Record<string, string> }> {
-	const refused = await refusal(args, cwd);
-	if (refused) throw new Error(refused);
-	return {
-		argv: [requireHostTool("git"), ...HOST_GIT_OVERRIDES, ...args],
-		env: hostGitEnv(env),
-	};
+	const call = await prepared(args, cwd, env);
+	if ("refused" in call) throw new Error(call.refused);
+	return call;
 }
 
-/** Hardened git whose output is not trimmed. A refused config is a failed result. */
+/**
+ * Hardened git whose output is not trimmed. A refusal is a failed result, and
+ * so is an answer git reported an error about: it may be part of one.
+ */
 export async function gitRaw(
 	args: string[],
 	cwd: string,
@@ -140,39 +287,51 @@ export async function gitRaw(
 		timeoutMs?: number;
 		maxOutputBytes?: number;
 		input?: string;
+		/** The caller reads `truncated` and wants a cut answer anyway. */
+		partial?: boolean;
 	} = {},
 ): Promise<GitRawResult> {
-	const refused = await refusal(args, cwd);
-	if (refused) {
-		return {
-			ok: false,
-			exitCode: 128,
-			stdout: "",
-			stderr: refused,
-			truncated: false,
-			timedOut: false,
-		};
+	const call = await prepared(args, cwd, opts.env);
+	if ("refused" in call) {
+		return sealListing(
+			{
+				ok: false,
+				exitCode: 128,
+				stdout: "",
+				stderr: call.refused,
+				truncated: false,
+				timedOut: false,
+			},
+			args,
+			{ exitCode: 128, cut: false },
+			false,
+		);
 	}
-	const r = await runProc(
-		[requireHostTool("git"), ...HOST_GIT_OVERRIDES, ...args],
+	const r = await runProc(call.argv, {
+		cwd,
+		env: call.env,
+		...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+		...(opts.maxOutputBytes !== undefined
+			? { maxOutputBytes: opts.maxOutputBytes }
+			: {}),
+		...(opts.input !== undefined ? { input: opts.input } : {}),
+	});
+	return sealListing(
 		{
-			cwd,
-			env: hostGitEnv(opts.env),
-			...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
-			...(opts.maxOutputBytes !== undefined
-				? { maxOutputBytes: opts.maxOutputBytes }
-				: {}),
-			...(opts.input !== undefined ? { input: opts.input } : {}),
+			ok: r.exitCode === 0 && !r.timedOut && !gitReportedError(r.stderr),
+			exitCode: r.exitCode,
+			stdout: r.stdout,
+			stderr: r.stderr,
+			truncated: r.truncated === true,
+			timedOut: r.timedOut === true,
 		},
+		args,
+		{
+			exitCode: r.timedOut ? null : r.exitCode,
+			cut: r.truncated === true,
+		},
+		opts.partial === true,
 	);
-	return {
-		ok: r.exitCode === 0 && !r.timedOut,
-		exitCode: r.exitCode,
-		stdout: r.stdout,
-		stderr: r.stderr,
-		truncated: r.truncated === true,
-		timedOut: r.timedOut === true,
-	};
 }
 
 export async function isGitRepo(cwd: string): Promise<boolean> {

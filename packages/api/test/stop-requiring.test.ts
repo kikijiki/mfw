@@ -486,6 +486,26 @@ describe("what gets the check after the owner stopped it", () => {
 		expect(await judged(await made("lifetime", "nightly", [R]))).toContain(R);
 	}, 240_000);
 
+	test("a definition that only handed the check on is held to it once its file lists it", async () => {
+		const red = await redHarness({ holders: 1 });
+		h = red.h;
+		// It lists nothing; its next task takes the check from its last one.
+		await define("lifetime", "nightly", []);
+		const last = await made("lifetime", "nightly", []);
+		await h.ownerSets(last, h.plan(R));
+		const carries = async () =>
+			(await h.f.svc.tasks.carriedChecks()).carriers
+				.find((c) => c.id === "recurring:lifetime:nightly")
+				?.checks.some((c) => "run" in c && c.run === R) === true;
+		expect(await carries()).toBe(true);
+		await stop(await onlyItem(red));
+		expect(await carries()).toBe(false);
+		// The file lists it now, which it did not then: it counts, at the next
+		// reading, before any task is made.
+		await define("lifetime", "nightly", [R]);
+		expect(await carries()).toBe(true);
+	}, 240_000);
+
 	test("a lifetime definition and a trigger with one id are two places", async () => {
 		const red = await redHarness({ holders: 1 });
 		h = red.h;

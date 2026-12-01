@@ -13,6 +13,7 @@ import {
 	CLAUDE_BRIDGE,
 	CODEX_BRIDGE,
 	CODEX_EXEC_BRIDGE,
+	HOST_BUN_FLAGS,
 	type HostScript,
 	hostEntry,
 	hostScript,
@@ -210,7 +211,8 @@ export function brainMcpCommand(sessionId: string): {
 	}
 	return {
 		command: "bun",
-		args: ["run", mcpMainScript(), "--brain", sessionId],
+		// The harness starts it where the turn works, which holds the repository.
+		args: [...HOST_BUN_FLAGS, "run", mcpMainScript(), "--brain", sessionId],
 	};
 }
 

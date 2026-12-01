@@ -304,6 +304,48 @@
 	flex: none;
 }
 
+/* ---- what mfw is leaving out: never more than a part of the screen ---- */
+
+.dk-notices {
+	flex: none;
+	max-height: 28dvh;
+	overflow-y: auto;
+	margin: 6px 28px 0;
+}
+
+/* The desks that did not open, named before the list scrolls. */
+.dk-notices__shut {
+	margin: 0 0 6px;
+	padding: 5px 13px;
+	border-left: 3px solid var(--warm);
+	background: color-mix(in srgb, var(--warm) 18%, transparent);
+	border-radius: 0 var(--r-s) var(--r-s) 0;
+	font-size: var(--fs-s);
+	overflow-wrap: anywhere;
+}
+
+.dk-notices ul {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	margin: 0;
+	padding: 0;
+	list-style: none;
+}
+
+.dk-notice {
+	padding: 7px 13px;
+	border-left: 3px solid var(--warm);
+	background: color-mix(in srgb, var(--warm) 10%, transparent);
+	border-radius: 0 var(--r-s) var(--r-s) 0;
+	font-size: var(--fs-s);
+}
+
+.dk-notice p {
+	margin: 0 0 3px;
+	overflow-wrap: anywhere;
+}
+
 /* ---- the desk: the lead's side and the lead's screen ---- */
 
 .dk-desk__main {
@@ -717,6 +759,49 @@ html[data-boot-lean] .dk-screen__lean svg,
 	overflow: auto;
 }
 
+/* ---- the review on a short screen ----
+   The old task page stands headers and tabs above what the review scrolls and
+   the decision bar below it. On a short screen (a phone, one on its side) they
+   leave it no height, and nothing in it can be read. There the whole of it
+   flows in the desk's panel, which scrolls it, and the decision bar stands at
+   its end, over none of it.
+   A review with checks to read before it is approved (`mfw-review-checks`)
+   does the same at EVERY height, so that how tall the window is, or how large
+   the type, never leaves it no room: the second block is the same three rules
+   as the first, for that review alone (`reviewFlow.test.ts` holds them equal). */
+@media (max-height: 879px) {
+	.dk-scaffold:has(.mfw-review-scroll) {
+		height: auto;
+		min-height: 100%;
+		overflow: visible;
+	}
+	.dk-scaffold :has(.mfw-review-scroll),
+	.dk-scaffold .mfw-review-scroll {
+		flex: none;
+		height: auto;
+		min-height: auto;
+		overflow: visible;
+	}
+	.dk-scaffold .mfw-decision-bar {
+		position: static;
+	}
+}
+.dk-scaffold:has(.mfw-review-checks) {
+	height: auto;
+	min-height: 100%;
+	overflow: visible;
+}
+.dk-scaffold :has(.mfw-review-checks),
+.dk-scaffold .mfw-review-checks {
+	flex: none;
+	height: auto;
+	min-height: auto;
+	overflow: visible;
+}
+.dk-scaffold:has(.mfw-review-checks) .mfw-decision-bar {
+	position: static;
+}
+
 /* ---- a laptop and narrower: the bar's own actions give the desks their room ---- */
 
 @media (min-width: 821px) and (max-width: 1366px) {
@@ -836,6 +921,9 @@ html[data-boot-lean] .dk-screen__lean svg,
 	}
 	.dk-banner {
 		margin: 0 12px;
+	}
+	.dk-notices {
+		margin: 6px 12px 0;
 	}
 	.dk-desk__main {
 		display: block;

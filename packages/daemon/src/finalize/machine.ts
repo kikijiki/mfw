@@ -493,6 +493,20 @@ function nextTask(ctx: FinalizeCtx): Directive | Terminal {
 		// T14, no usable verdict (review failed, reviewer not independent, a
 		// verdict discarded) or a pre-verdict flag; T14r reject; T14f fix. The
 		// floor stays: none of these merge. What follows is the brain's.
+		// T14w, no reviewer can be given all of it. Nothing an agent does next
+		// changes that, so it goes to a person, not to the brain.
+		if (criticOn && ctx.critic?.cause === "change_not_whole") {
+			return seq(
+				"T14w",
+				ctx,
+				[
+					["clear_stall"],
+					["release_task", { to: "review" }],
+					["notify", { reason: "review" }],
+				],
+				{ state: "completed", note: "review gate: change_not_whole" },
+			);
+		}
 		const review = criticOn ? reviewClass(ctx) : null;
 		if (review) {
 			const critic = ctx.critic;

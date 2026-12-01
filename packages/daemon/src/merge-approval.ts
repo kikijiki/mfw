@@ -53,6 +53,13 @@ export type MergeApproval = {
 	 * no longer lands unattended, however it was first queued.
 	 */
 	ownerReviewed?: boolean;
+	/**
+	 * A person picked this attempt while its task waited in review with no
+	 * claim, as it does when no reviewer could be given the attempts whole. The
+	 * job travels as a review's does. It is no review: the pick showed no
+	 * checks, so it lands only under the rule for an unattended landing.
+	 */
+	waitsInReview?: boolean;
 };
 
 export const mergeApprovalKey = (runId: string): string =>
@@ -80,6 +87,7 @@ export function readMergeApproval(value: unknown): MergeApproval | null {
 			? v.policies.filter((p): p is string => typeof p === "string")
 			: [],
 		ownerReviewed: v.ownerReviewed === true,
+		waitsInReview: v.waitsInReview === true,
 	};
 }
 
@@ -91,6 +99,7 @@ export const CANCEL_CAUSES = [
 	"discarded",
 	"deleted",
 	"new_run",
+	"other_attempt",
 	"abandoned",
 	"run_gone",
 	"claim_lost",
@@ -133,23 +142,22 @@ const CHANGED_BY: Record<ChangeCause, string> = {
 	changed_elsewhere: "someone other than you",
 };
 
-type ChecksCause = "checks_changed" | "checks_unrecorded";
-
-const WITHDRAWN: Record<ChecksCause, string> = {
-	checks_changed: "the project’s checks changed after it was given",
-	checks_unrecorded: "it was given before mfw kept the checks it covers",
-};
+const CHECKS_CHANGED = "the project’s checks changed after it was given";
 
 const BECAUSE: Record<
-	Exclude<CancelCause, ChangeCause | ChecksCause>,
+	Exclude<CancelCause, ChangeCause | "checks_changed">,
 	string
 > = {
+	// Of a landing nobody approved too: no "again".
+	checks_unrecorded:
+		"it was lined up before mfw kept the checks a landing covers",
 	rejected: "you rejected it",
 	moved: "the task was moved",
 	archived: "the task was archived",
 	discarded: "the work was discarded",
 	deleted: "the task was deleted",
 	new_run: "a newer run replaced the approved one",
+	other_attempt: "another attempt was picked for the task",
 	abandoned: "you abandoned it",
 	run_gone: "the approved run is gone",
 	claim_lost: "the task no longer belongs to the approved run",
@@ -165,8 +173,8 @@ const BECAUSE: Record<
 export function cancelSentence(cause: CancelCause): string {
 	if (isChangeCause(cause))
 		return withdrawn(`the task was changed by ${CHANGED_BY[cause]}`);
-	return isChecksCause(cause)
-		? withdrawn(WITHDRAWN[cause])
+	return cause === "checks_changed"
+		? withdrawn(CHECKS_CHANGED)
 		: `Landing is cancelled because ${BECAUSE[cause]}.`;
 }
 
@@ -176,8 +184,20 @@ const withdrawn = (why: string): string =>
 const isChangeCause = (cause: CancelCause): cause is ChangeCause =>
 	Object.hasOwn(CHANGED_BY, cause);
 
-const isChecksCause = (cause: CancelCause): cause is ChecksCause =>
-	Object.hasOwn(WITHDRAWN, cause);
+/**
+ * Whether the cancelled work goes to the owner's review rather than back to
+ * be run. One that needs the owner waits where they will see it. One lined up
+ * before its checks were kept is finished and verified at its commit: the
+ * owner looks at it there, and no agent runs again.
+ */
+export const goesToReview = (cause: CancelCause): boolean =>
+	cause === "needs_owner" || cause === "checks_unrecorded";
+
+/** What the review card of a task whose landing was cancelled says. */
+export const returnedSentence = (cause: CancelCause): string =>
+	cause === "checks_unrecorded"
+		? "It was lined up to land before mfw kept the checks a landing covers, so it is not on the branch. The agent does not run again: look at the changes, and approve them to land this work."
+		: `${cancelSentence(cause)} It waits for you to look before it lands.`;
 
 export const isCancelCause = (value: unknown): value is CancelCause =>
 	(CANCEL_CAUSES as readonly unknown[]).includes(value);
@@ -224,6 +244,9 @@ interface ApprovalEvidence {
 	} | null;
 	/** A task run with a branch, started after this job was queued. */
 	newerRunId: string | null;
+	/** Another attempt of the run's group is picked, or has landed
+	 *  (`pickRefusal`). */
+	otherAttempt?: boolean;
 	/** The task's card is there and cannot be read, so nothing is known of it. */
 	cardUnreadable?: boolean;
 	/** The digest of the project checks the owner last accepted, if any. */
@@ -261,6 +284,7 @@ export function approvalStillHolds(
 ): ApprovalVerdict {
 	const { approval, run, newerRunId, policies } = evidence;
 	if (!run) return no("run_gone");
+	if (evidence.otherAttempt) return no("other_attempt");
 	if (approval) {
 		if (approval.runId !== job.runId) return no("run_gone");
 		if (approval.commit !== job.verifiedSha) return no("commit_changed");
@@ -301,7 +325,9 @@ export function approvalStillHolds(
 		(task.claimedByGroupId === null || claimedByRun);
 	// Every other approval travels with the run's claim on the task.
 	const underClaim = claimedByRun && CLAIMED_STATUSES.has(task.status);
-	const holds = approval.by === "owner:review" ? inReview : underClaim;
+	const travelsInReview =
+		approval.by === "owner:review" || approval.waitsInReview === true;
+	const holds = travelsInReview ? inReview : underClaim;
 	// The status reads right, but was the card left alone? An edit made and
 	// undone while nobody looked leaves only the seal to say so.
 	// The seal speaks for the card; the substance also for the spec beside it.
@@ -311,6 +337,6 @@ export function approvalStillHolds(
 			? unattended()
 			: no("card_changed");
 	if (task.status === "archived") return no("archived");
-	if (approval.by !== "owner:review" && !claimedByRun) return no("claim_lost");
+	if (!travelsInReview && !claimedByRun) return no("claim_lost");
 	return no("moved");
 }

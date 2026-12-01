@@ -1,3 +1,4 @@
+import { showName, showRaw } from "@mfw/daemon/lead/quote-data";
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { GitMerge, Search } from "lucide-react";
 import { useMemo, useState } from "react";
@@ -8,9 +9,9 @@ import { Empty } from "../../components/Empty";
 import { ErrorState } from "../../components/ErrorState";
 import { LoadingRows } from "../../components/Loading";
 import { Chip, Panel } from "../../components/Page";
+import { FileName, Said } from "../../components/Raw";
 import { RelativeTime } from "../../components/RelativeTime";
 import { useGo } from "../../lib/nav";
-import { shown } from "../../lib/shownData";
 import type { RouterOutputs } from "../../lib/trpc";
 import { useTRPC } from "../../lib/trpc";
 import { href } from "../../routes";
@@ -169,10 +170,10 @@ export function CommitList({
 							<AppLink
 								to={href.repoCommit(project, c.sha)}
 								className="min-w-0 max-w-full truncate"
-								title={c.subject}
+								title={showRaw(c.subject)}
 								clipped
 							>
-								{c.subject || "(no message)"}
+								<Said text={c.subject || "(no message)"} />
 							</AppLink>
 							<RefChips
 								project={project}
@@ -188,7 +189,7 @@ export function CommitList({
 								fontSize: "var(--mfw-text-xs)",
 							}}
 						>
-							{c.author}
+							<Said text={c.author} />
 						</span>
 						<span
 							className="hidden shrink-0 md:inline"
@@ -291,7 +292,7 @@ export function CommitsPage({
 				</form>
 				{path ? (
 					<Chip title="History limited to this path">
-						{shown(path)}{" "}
+						<FileName shown={showName(path)} />{" "}
 						<AppLink to={to({ path: undefined })} aria-label="Clear path">
 							clear
 						</AppLink>
@@ -308,17 +309,18 @@ export function CommitsPage({
 				</Button>
 			</div>
 			<Panel pad={false} title={`History of ${effective ?? "..."}`}>
-				{log.isLoading ? (
-					<div className="p-3">
-						<LoadingRows rows={10} />
-					</div>
-				) : log.error ? (
+				{log.error || (refs.error && !effective) ? (
 					<div className="p-3">
 						<ErrorState
 							title="Could not read the history"
-							error={log.error}
-							onRetry={() => void log.refetch()}
+							error={log.error ?? refs.error}
+							onRetry={() => void (log.error ? log : refs).refetch()}
 						/>
+					</div>
+				) : !log.data ? (
+					// Not asked yet is not "none": the query waits for a ref.
+					<div className="p-3">
+						<LoadingRows rows={10} />
 					</div>
 				) : commits.length === 0 ? (
 					<Empty
@@ -417,7 +419,9 @@ export function CommitPage({
 								merge
 							</Chip>
 						) : null}
-						<h2 className="min-w-0 break-words font-semibold">{head}</h2>
+						<h2 className="min-w-0 break-words font-semibold">
+							<Said text={head ?? ""} />
+						</h2>
 					</div>
 					{body.join("\n").trim() ? (
 						<pre
@@ -428,7 +432,7 @@ export function CommitPage({
 								fontSize: "var(--mfw-text-xs)",
 							}}
 						>
-							{body.join("\n").trim()}
+							<Said text={body.join("\n").trim()} />
 						</pre>
 					) : null}
 					<div
@@ -438,7 +442,9 @@ export function CommitPage({
 							fontSize: "var(--mfw-text-xs)",
 						}}
 					>
-						<span>{c.author}</span>
+						<span>
+							<Said text={c.author} />
+						</span>
 						<RelativeTime value={c.time * 1000} />
 						<span className="mfw-num">{c.sha}</span>
 						{c.parents.length > 0 ? (

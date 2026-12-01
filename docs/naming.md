@@ -37,7 +37,7 @@ Every variable mfw reads is `MFW_*`, apart from the server's `HOST` and `PORT`.
 | --- | --- |
 | `MFW_HOME` | the per-user state directory (default `~/.local/share/mfw`) |
 | `MFW_BOARD` | the `board.yaml` the board CLI uses, instead of searching for one |
-| `MFW_BOARD_ROOT_<NAME>` | where a board root named `<name>` is on this machine |
+| `MFW_BOARD_ROOT_<NAME>` | for one run, where the board root `<name>` is: only for a folder that board already uses, or with `MFW_BOARD` naming the board, and never for a folder recorded for another board |
 | `MFW_URL`, `MFW_TOKEN` | the server and API token `mfw mcp` uses |
 | `MFW_LISTEN_SOCKET`, `MFW_ALLOWED_HOSTS` | exposure through a proxy (see [exposure](exposure.md)) |
 | `MFW_BASE_PATH` | the path the web UI is mounted at |

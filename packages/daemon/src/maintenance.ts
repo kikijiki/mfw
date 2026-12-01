@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { rm } from "node:fs/promises";
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
+import { stateFiles } from "@mfw/board-core";
 import type { ProjectDbHandle } from "@mfw/db/client";
 import { appendEvent, type EventBus } from "@mfw/db/eventlog";
 import { engineKv, events as eventRows } from "@mfw/db/schema";
@@ -44,9 +44,11 @@ import { eachIsolated } from "./isolated.ts";
 import type { ProjectChecks } from "./landing-checks.ts";
 import { branchPhrase, PLAIN } from "./lead/plain-errors.ts";
 import type { Logger } from "./log.ts";
+import { redHold } from "./merge-holds.ts";
 import { fileRepairTask } from "./new-check-task.ts";
 import { assertPlainStateDir } from "./ownership.ts";
 import { isDefinition } from "./recurring-checks.ts";
+import { holdsUnappliedResult } from "./remote-workspace.ts";
 import { loadReopenPolicies, reopenDefinitionHash } from "./reopen-policy.ts";
 import { type CheckLine, checkLines } from "./run-checks.ts";
 import { CLAIM_HOLDING_RUN_STATES, type RunRegistry } from "./run-registry.ts";
@@ -179,6 +181,9 @@ type TrackedRegression = HeldCheck & {
 	detail: string;
 	/** The check prefix it was last found failing with. */
 	prefix?: string | null;
+	/** The branch it went red on: it is run there, and only there is it seen
+	 *  to pass. */
+	branch?: string;
 };
 
 type Regressions = Record<string, TrackedRegression>;
@@ -265,6 +270,28 @@ export interface ReopenResult {
  */
 export const REOPEN_CHECK_INTERVAL_MS = 10 * 60_000;
 
+/**
+ * Whether a clone this run worked in holds work the project does not, or
+ * nobody can tell: its own, or the earlier run's clone it carried on in.
+ */
+async function holdsUntakenWork(
+	clones: ReturnType<typeof createRunWorkspace>,
+	run: { id: string; workspacePath: string | null },
+): Promise<boolean> {
+	const own = clones.paths(run.id).workPath;
+	// A brain turn's scratch folder is not a clone, and has no record to ask.
+	const used =
+		run.workspacePath &&
+		dirname(dirname(run.workspacePath)) === dirname(dirname(own))
+			? [own, run.workspacePath]
+			: [own];
+	for (const path of used) {
+		const untaken = await clones.untakenWork({ path }).catch(() => "unknown");
+		if (untaken !== null) return true;
+	}
+	return false;
+}
+
 export interface GcResult {
 	runDirsPruned: number;
 	workspacesRemoved: number;
@@ -319,9 +346,11 @@ export class Maintenance {
 	 *   SEES its check pass at the tip, or by the owner's own action to stop
 	 *   requiring it (`stopRequiring`). Every tracked check is run at every sweep,
 	 *   whoever holds it or nobody. No verdict that is not a pass drops one, and
-	 *   no change of tasks, cards, definitions or settings does: who holds a
-	 *   check decides what is shown, never whether main is red. The classifying
-	 *   below only decides whether to START tracking.
+	 *   no change of tasks, cards, definitions, settings or checkout does: who
+	 *   holds a check decides what is shown, never whether main is red. A
+	 *   tracked check is run on the branch it went red on, whatever branch work
+	 *   lands on by then. The classifying below only decides whether to START
+	 *   tracking.
 	 * - It is run with the check prefix the owner accepted, so no other change of
 	 *   the settings file makes a check pass.
 	 * - `diff_against_base` is not run: on the shared tip it is structurally
@@ -362,11 +391,15 @@ export class Maintenance {
 		const accepted = await this.acceptedBaseline();
 		const prefix = accepted ? accepted.checks.checkPrefix : saved.checkPrefix;
 
+		const here = this.deps.integrationBranch;
+		// The branch a red recorded before this sweep is about.
+		const redOn = (await redHold(this.deps.handle.db))?.branch ?? here;
 		const earlier = await readEarlierRecords(this.deps.handle.db);
 		const left = await this.trackEarlier(earlier, regressions, {
 			project,
 			prefix,
 			heldBy,
+			branch: redOn,
 		});
 		const tracked = new Set(Object.keys(regressions));
 
@@ -439,7 +472,7 @@ export class Maintenance {
 				await storeRegressions(this.deps.handle, {}, left);
 				await this.deps.tasks.observeChecks(this.now());
 				await this.fileRepair();
-				await this.setMainRed(left.size > 0);
+				await this.setMainRed(left.size > 0, undefined, false, redOn);
 			});
 			await this.setInfraState([]);
 			return {
@@ -454,16 +487,19 @@ export class Maintenance {
 
 		// Merged code is still candidate-written, so it never runs on the host.
 		const clones = createCheckClones(this.deps.projectRoot);
-		const tip = await git(
-			[
-				"rev-parse",
-				"--verify",
-				"-q",
-				`${this.deps.integrationBranch}^{commit}`,
-			],
-			this.deps.projectRoot,
-		);
-		if (!clones?.checkRunner || tip.exitCode !== 0) {
+		const tips = new Map<string, string | null>();
+		const tipOf = async (branch: string): Promise<string | null> => {
+			if (!tips.has(branch)) {
+				const found = await git(
+					["rev-parse", "--verify", "-q", `${branch}^{commit}`],
+					this.deps.projectRoot,
+				);
+				tips.set(branch, found.exitCode === 0 ? found.stdout.trim() : null);
+			}
+			return tips.get(branch) ?? null;
+		};
+		const tipSha = await tipOf(here);
+		if (!clones?.checkRunner || tipSha === null) {
 			this.deps.log.warn(
 				"regression sweep skipped: no verifier sandbox or tip",
 			);
@@ -477,11 +513,11 @@ export class Maintenance {
 
 		const infra = new Set<string>();
 		const unmet: HeldCheck[] = [];
-		const passed: Check[] = [];
+		/** What passed this pass, and the commit it passed at. */
+		const passed: { check: Check; sha: string }[] = [];
 		// Failing result of each regression this pass, so an escalation can quote the check's tail.
 		const failures = new Map<string, VerificationResult>();
 		const proofs = await readProofs(this.deps.handle.db);
-		const tipSha = tip.stdout.trim();
 		const optsWith = (checkPrefix: string | null): VerifyOptions => ({
 			...(checkPrefix ? { checkPrefix } : {}),
 			// A sweep must not be held up by one pathological check.
@@ -516,22 +552,24 @@ export class Maintenance {
 				verifier: "deterministic",
 				checks: [entry.check],
 			};
-			const result = await this.checkInClone(
-				clones,
-				tipSha,
-				plan,
-				tipSha,
-				opts,
-			);
-			if (result.passed) {
-				passed.push(entry.check);
-				delete regressions[key];
-				continue;
-			}
 			const infrastructure = (why: string) => {
 				for (const id of entry.holders) infra.add(id);
 				this.deps.log.warn({ tasks: entry.holders }, why);
 			};
+			const branch = known ? (known.branch ?? redOn) : here;
+			const sha = await tipOf(branch);
+			if (sha === null) {
+				infrastructure(
+					"the branch the check went red on cannot be read; it stays red",
+				);
+				continue;
+			}
+			const result = await this.checkInClone(clones, sha, plan, sha, opts);
+			if (result.passed) {
+				passed.push({ check: entry.check, sha });
+				delete regressions[key];
+				continue;
+			}
 			/** Track it from now, or on from where it was. */
 			const stays = async () => {
 				const carriers = new Set(known?.carriers ?? []);
@@ -552,6 +590,7 @@ export class Maintenance {
 						.map((c) => c.check)
 						.join(", "),
 					prefix: checkPrefix,
+					branch,
 				};
 			};
 			// A signal death (SIGILL, SIGSEGV, OOM kill...) means the verifier
@@ -627,8 +666,16 @@ export class Maintenance {
 			const asked = (check: Check) =>
 				!stopped(check) &&
 				stillAsked(checkKey(check), held.get(checkKey(check))?.holders ?? []);
-			const proven = passed.filter(asked);
-			await provenAt(this.deps.handle, tipSha, proven, projectNow);
+			const proven = passed.filter((p) => asked(p.check));
+			// Seen passing where it ran, which for a red of another branch is not
+			// this one's tip.
+			for (const sha of new Set(proven.map((p) => p.sha)))
+				await provenAt(
+					this.deps.handle,
+					sha,
+					proven.flatMap((p) => (p.sha === sha ? [p.check] : [])),
+					projectNow,
+				);
 			for (const [key, entry] of Object.entries(regressions))
 				if (stopped(entry.check) || (!tracked.has(key) && !asked(entry.check)))
 					delete regressions[key];
@@ -638,7 +685,7 @@ export class Maintenance {
 			await this.setInfraState([...infra]);
 			await this.deps.tasks.observeChecks(this.now(), {
 				failed: kept,
-				passed: proven,
+				passed: proven.flatMap((p) => (p.sha === tipSha ? [p.check] : [])),
 			});
 			await this.fileRepair();
 
@@ -648,9 +695,13 @@ export class Maintenance {
 			);
 			const [first] = entries;
 			const greenSha = first ? proofs[first[0]]?.sha : undefined;
-			const causeTaskId = greenSha
-				? await this.unambiguousCauseTask(greenSha, tipSha)
-				: undefined;
+			const firstOn = first ? (first[1].branch ?? redOn) : redOn;
+			// A red of a branch work no longer lands on traces to nothing: no
+			// merge or repair from here would reach it.
+			const causeTaskId =
+				greenSha && firstOn === here
+					? await this.unambiguousCauseTask(greenSha, tipSha)
+					: undefined;
 			const escalated = (first?.[1].attempts ?? 0) >= ESCALATE_AFTER_SWEEPS;
 			if (escalated && first) {
 				await this.raiseMainRedSession(
@@ -661,7 +712,7 @@ export class Maintenance {
 				);
 			}
 			const red = entries.length > 0 || left.size > 0;
-			await this.setMainRed(red, causeTaskId, escalated);
+			await this.setMainRed(red, causeTaskId, escalated, firstOn);
 			return { kept, entries, first, causeTaskId, escalated, red };
 		});
 
@@ -744,6 +795,8 @@ export class Maintenance {
 			project: readonly Check[];
 			prefix: string | null;
 			heldBy: (id: string, plan: VerificationPlan | null) => Promise<Check[]>;
+			/** The branch the earlier version's rows are about. */
+			branch: string;
 		},
 	): Promise<Map<string, EarlierRow>> {
 		const left = new Map<string, EarlierRow>();
@@ -769,6 +822,7 @@ export class Maintenance {
 					lastCheckedAt: before?.lastCheckedAt ?? this.now(),
 					detail: before?.detail ?? row.detail,
 					prefix: before ? before.prefix : now.prefix,
+					branch: before?.branch ?? now.branch,
 				};
 			}
 		}
@@ -889,8 +943,12 @@ export class Maintenance {
 				await this.setMainRed(false);
 			// Still red: what it was traced to may have gone with what was
 			// stopped, so nothing is let through until the next sweep says.
-			else if (state.red)
-				await this.setMainRed(true, undefined, state.escalated);
+			else if (state.red) {
+				const [oldest] = Object.values(tracked).sort(
+					(a, b) => a.since - b.since,
+				);
+				await this.setMainRed(true, undefined, state.escalated, oldest?.branch);
+			}
 			return view;
 		});
 	}
@@ -1026,8 +1084,8 @@ export class Maintenance {
 				sourceKey: causeTaskId ?? `regression-${tracked.since}`,
 				...(causeTaskId ? { taskId: causeTaskId } : {}),
 				title: causeTaskId
-					? `${branchPhrase(this.deps.integrationBranch)} is red: ${causeTaskId} has not cleared after repeated attempts`
-					: `${branchPhrase(this.deps.integrationBranch)} is red: the introducing merge is ambiguous`,
+					? `${branchPhrase(tracked.branch ?? this.deps.integrationBranch)} is red: ${causeTaskId} has not cleared after repeated attempts`
+					: `${branchPhrase(tracked.branch ?? this.deps.integrationBranch)} is red: the introducing merge is ambiguous`,
 				summary:
 					`The regression sweep has re-checked ${causeTaskId ?? "the failing check"} ${tracked.attempts} ` +
 					`times since ${new Date(tracked.since).toISOString()} and its DoD still ` +
@@ -1092,6 +1150,11 @@ export class Maintenance {
 				["merge-base", "--is-ancestor", sha, tipSha],
 				this.deps.projectRoot,
 			);
+			// 0 is yes and 1 is no. A merge git cannot place could be the cause,
+			// so dropping it would blame whichever one is left.
+			const answered = (r: { exitCode: number }) =>
+				r.exitCode === 0 || r.exitCode === 1;
+			if (!answered(afterGreen) || !answered(beforeTip)) return undefined;
 			if (afterGreen.exitCode === 0 && beforeTip.exitCode === 0) {
 				taskIds.add(event.taskId);
 			}
@@ -1156,28 +1219,17 @@ export class Maintenance {
 		escalated: boolean;
 		repairRunId?: string;
 		incidentId?: string;
+		branch?: string;
 	}> {
-		const [row] = await this.deps.handle.db
-			.select()
-			.from(engineKv)
-			.where(eq(engineKv.key, "main_red"));
-		const v = row?.value as
-			| {
-					red?: boolean;
-					since?: number;
-					causeTaskId?: string;
-					escalated?: boolean;
-					repairRunId?: string;
-					incidentId?: string;
-			  }
-			| undefined;
+		const v = await redHold(this.deps.handle.db);
 		return {
-			red: v?.red === true,
+			red: v !== null,
 			since: v?.since ?? this.now(),
 			causeTaskId: v?.causeTaskId,
 			escalated: v?.escalated === true,
 			repairRunId: v?.repairRunId,
 			incidentId: v?.incidentId,
+			branch: v?.branch,
 		};
 	}
 
@@ -1191,6 +1243,8 @@ export class Maintenance {
 		red: boolean,
 		causeTaskId?: string,
 		escalated = false,
+		/** What it is red about; the one recorded, else where work lands. */
+		branch?: string,
 	): Promise<void> {
 		const prev = await this.mainRedState();
 		const changed = prev.red !== red;
@@ -1206,6 +1260,7 @@ export class Maintenance {
 				: {}),
 			...(red
 				? {
+						branch: branch ?? prev.branch ?? this.deps.integrationBranch,
 						incidentId:
 							sameIncident && prev.incidentId
 								? prev.incidentId
@@ -1566,6 +1621,7 @@ export class Maintenance {
 				(a.finishedAt ?? a.startedAt).getTime(),
 		);
 		let runDirsPruned = 0;
+		const clones = createRunWorkspace(this.deps.projectRoot);
 		// Run folders are deleted next: never through a link put there since.
 		await assertPlainStateDir(this.deps.projectRoot);
 		for (const run of terminal.slice(keepRuns)) {
@@ -1582,6 +1638,11 @@ export class Maintenance {
 			// Younger than the retention window: kept regardless of count.
 			if ((run.finishedAt ?? run.startedAt).getTime() > cutoff) continue;
 			const dir = this.deps.registry.runDir(run.id);
+			// Importing a clone's work needs what its run left here. While the
+			// clone holds work the project does not, or nobody can tell, it stays.
+			if (await holdsUntakenWork(clones, run)) continue;
+			// A downloaded remote result that never reached its clone is here only.
+			if (await holdsUnappliedResult(dir)) continue;
 			// The summary is written first; a run whose summary cannot be
 			// recorded keeps its transcript for the next pass.
 			if (run.transcriptSummary === null) {
@@ -1602,7 +1663,11 @@ export class Maintenance {
 					continue;
 				}
 			}
-			await rm(dir, { recursive: true, force: true });
+			// Never through a link: the tree is removed folder by folder.
+			await stateFiles(dirname(dir)).removeWithin(dir, {
+				recursive: true,
+				force: true,
+			});
 			runDirsPruned++;
 		}
 

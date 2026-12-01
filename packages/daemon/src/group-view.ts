@@ -3,6 +3,7 @@ import { brainActions, decisions } from "@mfw/db/schema";
 import { and, desc, eq, inArray } from "drizzle-orm";
 import type { BrainActionService, Rejection } from "./brain-runtime/actions.ts";
 import type { BrainActionExecutor } from "./brain-runtime/executor.ts";
+import type { RunFacts } from "./brain-runtime/facts.ts";
 import type { RunRegistry, RunRow } from "./run-registry.ts";
 
 /**
@@ -34,7 +35,7 @@ export interface GroupAttemptView {
 		verified: boolean;
 		verifyRan: boolean;
 		scopeOutside: number;
-		review: { status: "ok" | "failed"; verdict: string | null } | null;
+		review: RunFacts["review"];
 	};
 	/** The deterministic checks of its verify step (empty until verify ran). */
 	checks: { name: string; ok: boolean; detail?: string }[];
@@ -171,10 +172,12 @@ async function attemptOf(
 		ok: c.ok === true,
 		...(c.detail ? { detail: c.detail } : {}),
 	}));
-	const verdict = await deps.actions.check("select_winner", {
-		runId: run.id,
-		rationale: "can this attempt be selected",
-	});
+	// The view's button is the owner's pick.
+	const verdict = await deps.actions.check(
+		"select_winner",
+		{ runId: run.id, rationale: "can this attempt be selected" },
+		{ owner: true },
+	);
 	return {
 		runId: run.id,
 		label: run.label,

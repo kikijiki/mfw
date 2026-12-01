@@ -12,7 +12,13 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { deskError } from "../../desk/lead/deskError";
 import { historyLine } from "../../desk/screens/task/taskView";
 import { humanizeError } from "../../lib/toast";
-import { DecisionBar, decisionFor, type ReviewMergeJob } from "./DecisionBar";
+import { LandingKeepsFailing } from "./ChangeState";
+import {
+	DecisionBar,
+	decisionFor,
+	type ReviewMergeJob,
+	WAITS_FOR,
+} from "./DecisionBar";
 import { ReviewTitle } from "./ReviewTitle";
 
 /**
@@ -85,21 +91,47 @@ describe("the decision bar", () => {
 			for (const status of ["review", "done", text]) {
 				const job: ReviewMergeJob = {
 					state,
-					paused: false,
+					paused: null,
 					cancelCause: null,
 					target: text,
+					blocked: null,
+					waits: null,
 				};
-				const html = renderToStaticMarkup(
-					<DecisionBar
-						decision={decisionFor(status, job)}
-						unresolved={0}
-						total={0}
-						approving={false}
-						disabled={false}
-						onApprove={() => {}}
-						onReject={() => {}}
-					/>,
-				);
+				const bar = (shown: ReviewMergeJob) =>
+					renderToStaticMarkup(
+						<DecisionBar
+							decision={decisionFor(status, shown)}
+							unresolved={0}
+							total={0}
+							approving={false}
+							disabled={false}
+							onApprove={() => {}}
+							onReject={() => {}}
+						/>,
+					);
+				// A paused queue names the red's branch, which is data too.
+				for (const paused of [
+					{ by: "red", branch: text },
+					{ by: "red", branch: null },
+					{ by: "checkout" },
+				] as const)
+					clean(bar({ ...job, paused }));
+				// What it waits on is said in the host's words alone.
+				for (const waits of Object.keys(
+					WAITS_FOR,
+				) as (keyof typeof WAITS_FOR)[])
+					clean(bar({ ...job, waits }));
+				// While it keeps failing, the bar repeats nothing of git's answer.
+				for (const [by, said] of [
+					["git", text],
+					["check", text],
+					["error", null],
+				] as const) {
+					const stuck = bar({ ...job, blocked: { by, said, failures: 2 } });
+					clean(stuck);
+					if (state !== "merged") expect(stuck).not.toContain("onerror");
+				}
+				const html = bar(job);
 				clean(html);
 				// The status is never repeated unless it is one of the board's, so
 				// only a landed job, which names its branch, can carry the text.
@@ -113,6 +145,23 @@ describe("the decision bar", () => {
 					expect((html.match(/”/g) ?? []).length).toBeLessThanOrEqual(1);
 				}
 			}
+		}
+	});
+});
+
+describe("what was said while landing keeps failing", () => {
+	test.each(HOSTILE)("is quoted, with nothing unseen %#", (said) => {
+		for (const by of ["git", "check"] as const) {
+			const html = renderToStaticMarkup(
+				<LandingKeepsFailing blocked={{ by, said, failures: 2 }} />,
+			);
+			clean(html);
+			const quoted = /<blockquote[\s\S]*?<\/blockquote>/.exec(html)?.[0] ?? "";
+			expect(quoted).not.toBe("");
+			const words = html.replace(quoted, "");
+			for (const spoken of ["onerror", "deployed", "gnp.exe", "algo"])
+				expect(words).not.toContain(spoken);
+			expect(words.includes("What git said")).toBe(by === "git");
 		}
 	});
 });

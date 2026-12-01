@@ -7,11 +7,67 @@ validation) and has no binary. No server is needed, and it is safe to run while
 mfw-server works on the same board: both go through the same per-document locks.
 
 ```sh
-bun /path/to/mfw/packages/board/src/cli.ts <command> ...   # or `mfw-board` / `mfw board` where it is on PATH
+/path/to/mfw/packages/board/src/cli.ts <command> ...   # or `mfw-board` / `mfw board` where it is on PATH
 ```
+
+From a checkout, run the file itself (or the `mfw-board` launcher that
+`shim install` writes), never `bun <file>`: bun reads `.env` and `bunfig.toml`
+from the folder you are in before the script starts, so the repository you are
+working on could run code as you or choose which board and folders the command
+acts on. The file's first line and the launcher pass
+`--config=/dev/null --no-env-file`; pass both yourself if you call `bun`. A
+start without them warns, and is refused in a folder that holds such a file. A
+compiled `mfw-board` reads neither.
+
+Ran mfw or `mfw-board` from a checkout before this? Do the
+[one-time steps](#if-you-ran-mfw-from-a-checkout-before-once).
 
 The agent skill (`skill/SKILL.md`) is the compact version of this file for coding
 agents; install it with `mfw board skill install`.
+
+## If you ran mfw from a checkout before: once
+
+Anything old that starts bun on mfw's files still lets bun read the current
+folder's `.env` and `bunfig.toml`. In a folder that holds one, mfw refuses it
+(exit 78), but a `bunfig.toml` preload there has already run by then, so do
+these before you next use it in such a folder. If you only ever used a
+compiled install, only steps 4 and 6 are for you.
+
+1. **The `mfw-board` launcher:** run
+   `/path/to/mfw/packages/board/src/cli.ts shim install`, with the same
+   `--dir <dir>` if you used one. `shim status` calls the old one `outdated`.
+2. **Aliases and scripts** that start `bun` or `bun run` on
+   `packages/cli/src/main.ts` or `packages/board/src/cli.ts` (the main README's
+   `mfw` alias did): run the file itself, as in
+   `alias mfw="/path/to/mfw/packages/cli/src/main.ts"`, or put
+   `--config=/dev/null --no-env-file` right after `bun`.
+3. **MCP configs** with `"command": "bun"`: make the two flags the first
+   arguments and give the script's full path:
+   `["--config=/dev/null", "--no-env-file", "/path/to/mfw/packages/cli/src/main.ts", "mcp"]`.
+   (The main README had `["run", "packages/cli/src/main.ts", "mcp"]`, a path
+   looked up in whatever folder the agent started in.)
+4. **The agent skill**, wherever you installed it: the old copy tells agents to
+   start the CLI file with `bun` and no flags. Run
+   `mfw-board skill install` again in each project that has it, and
+   `mfw-board skill install --global` if you installed it for your user.
+   `skill status` (with `--global` for that one) calls an old copy `stale`.
+   A copy from before the tool's rename sits in a folder named `mfwb` beside
+   those (`.claude/skills/mfwb/`, say), which `skill status` no longer looks
+   for: delete it.
+5. **The server as a service:** if you copied `packaging/mfw-server.service`,
+   copy it again, or add the two flags right after `bun` in its `ExecStart`;
+   then `systemctl --user daemon-reload` and
+   `systemctl --user restart mfw-server`. If Home Manager imports
+   `packaging/mfw.home-manager.nix` by path, run `home-manager switch` again.
+   `bun run start` gets the flags with the new checkout. (Not tried with a real
+   systemd.)
+6. **Check roots outside the board's repository:** `check` reads one only where
+   you recorded it. For each board with such a root, run the
+   `mfw board roots set <name> <folder>` command its failing `check` prints.
+   Record it again if the root's value in `board.yaml` changes, the board
+   moves, or you use another clone or worktree of the board. A script that sets
+   only `MFW_BOARD_ROOT_<NAME>` for such a root, unrecorded, now exits 3:
+   record the root, pass `--root <name>=<folder>`, or set `MFW_BOARD` too.
 
 ## Concepts
 
@@ -40,6 +96,35 @@ Override with `--config <path-to-board.yaml>` (before or after the command) or t
 Commands that act on an existing document (`show`, `update`, `reparent`, the field
 operations, transition verbs) find its type from the id. `list` and `create` default
 `--type` to `task` when the board has one, else to its only type.
+
+### Links and paths stay inside the board
+
+A board's files come with a repository, so they cannot lead `mfw board` (or mfw-server)
+anywhere else on your computer:
+
+- Paths in `board.yaml` (`dir`, `primary`, `siblings`, `ownership.exemptions`,
+  coverage tables) are relative to the board, without `..`, and never in `.git`
+  or `.mfw`. `id.sequence` and each document's `id:` are plain file names.
+- A symlink that ends inside the board folder works, for reading and writing. One
+  that leaves it is refused with the fix: put the real files in the board, or
+  choose a board folder that holds both. The board folder itself may be your own
+  link.
+- Nothing mfw keeps for itself (`.board/`, `locks/`, `state/`, lock files) may
+  be a link.
+- `mfw board skill install` (project scope) does not write through a link that leaves
+  the project.
+- A board you name with `--config` or `MFW_BOARD` is reached by your path. A link
+  on the way that a git repository carries may not take the board outside that
+  repository; a link of your own, which no repository carries, may.
+- **A board found by searching upward is not judged that way.** If you `cd` into
+  a folder through a link that a repository carries, the search finds the board
+  on the other side of the link, and every command, `delete` included, acts on
+  it. So in a repository you do not trust, look at where you are (`pwd -P`)
+  before you run the board tool in a folder you reached through one of its
+  links. A link in a folder with no `.git` is not judged either way. mfw-server
+  uses only the folder you configured, and judges it.
+- These checks open files through `/proc`, so the board CLI and mfw-server need
+  Linux with `/proc` mounted.
 
 ## `board.yaml` in one screen
 
@@ -118,7 +203,7 @@ a `refs` rule scans files in one for a pattern that must name a board document:
 
 ```yaml
 roots:
-  code: ../../app                 # also: --root code=<path>, or MFW_BOARD_ROOT_CODE
+  code: ../../app                 # outside the board's repository: see `roots set` below
 refs:
   - id: held-markers
     root: code
@@ -130,6 +215,33 @@ refs:
     severity: error              # or advisory
     max_bytes: 1048576           # larger files are skipped and reported
 ```
+
+`board.yaml` is repository content, so a root it names is read only inside the
+git work tree the board is in (or, outside git, inside the board folder). A board
+kept apart from the code it checks (a repository of boards, or a board on its own
+branch) needs you to say once where that code is:
+
+```sh
+mfw board roots set code /path/to/app    # the failing check prints this command
+mfw board roots                          # what this board has, and what you recorded
+mfw board roots unset code
+```
+
+The record is yours: `board-roots.json` in your mfw home (`$MFW_HOME`, by default
+`~/.local/share/mfw`), kept by the board file's real path and the root's name. It
+is never read from inside a git repository (a home folder kept in git is fine) or
+from the board folder. It counts only while `board.yaml` says for that root what
+it said when you recorded it.
+
+For one run, `--root code=<path>` or `MFW_BOARD_ROOT_CODE=<path>` points a root
+elsewhere, for example at another worktree of the same code. Both are accepted
+for a folder this board already uses (its recorded one, or the one `board.yaml`
+names inside its own repository), in any worktree of that repository. Beyond
+that, neither is ever accepted for a folder you recorded for another board, and
+what is accepted is named on stderr. A variable names no board, so beyond the
+board's own folders it is also refused unless `MFW_BOARD` names this same board
+in the same environment (as a CI job can) and you have recorded nothing for this
+board's root. A root that is refused is exit 3.
 
 An id that is unknown, not an id of `to`, or in another status is an issue at
 `file:line`. A capture cut short of a longer token (`TSK-641` inside `TSK-6410`)
@@ -171,6 +283,11 @@ Global flags: `--config <board.yaml>`, `--json` (machine-readable output where n
 `--override <rule[,rule]>` (writes: allow new violations of those error rules).
 Exit codes: 0 ok; 1 the command failed (for `check`: an error issue); 2 usage error;
 3 board/config/environment error (no board, invalid `board.yaml`, a file a check needs is unreadable).
+
+### Check roots
+
+`mfw board roots [set <name> <folder> \| unset <name>]` records where a check
+root outside the board's repository is on this computer (see Refs above).
 
 ### Read
 
@@ -238,7 +355,16 @@ mfw board done ABC-12 "..." --commit         # then commit ONLY that document's 
 ```
 
 `--commit` commits just that file (other changes stay out); `--push` implies it and
-then pushes. Dates are never read out of the text. A wrong current status exits 1
+then pushes. Where git has no change to the file, nothing is committed and the
+call says so. Neither goes into a repository inside the board's, so `--push`
+pushes no submodule: where your git settings ask for submodules it only checks
+that their commits are pushed, and with `push.recurseSubmodules=only` it pushes
+nothing. Both refuse a repository the folder is not shown to own: a `.git` file
+that no worktree record or `core.worktree` ties back to that folder, a
+`commondir` in a `.git` folder, a link in it that leads out of it, or borrowed
+objects (alternates). A git directory made with `--separate-git-dir` must name
+its folder: `git --git-dir=<git directory> config core.worktree <folder>`.
+Dates are never read out of the text. A wrong current status exits 1
 with the file untouched. A parent cannot finish while a child is open.
 
 ### Claiming work (optional)
@@ -253,7 +379,7 @@ with the file untouched. A parent cannot finish while a child is open.
 | Command | What it does |
 | --- | --- |
 | `mfw board skill install [--global] [--here] [--target list] [--dry-run]` | Copy the mfw board skill into detected agent tools (claude, codex, opencode, pi), at the git root (`--here`: the current directory) or per user (`--global`). Skips a tool that already reads another install. |
-| `mfw board shim install [--dir dir] [--dry-run]` | Write an `mfw-board` launcher (a two-line `sh` script that runs this checkout's CLI under bun) into `dir`, default `~/.local/bin`, so `mfw-board` is on PATH for scripts. Run it once as `bun packages/board/src/cli.ts shim install`. Never overwrites a file it did not write; re-running is a no-op. |
+| `mfw board shim install [--dir dir] [--dry-run]` | Write an `mfw-board` launcher (a two-line `sh` script that runs this checkout's CLI under bun) into `dir`, default `~/.local/bin`, so `mfw-board` is on PATH for scripts. Run it once as `packages/board/src/cli.ts shim install` (the file itself). The launcher passes bun's `--config=/dev/null --no-env-file`. Never overwrites a file it did not write; re-running is a no-op, and a launcher an older mfw wrote (`outdated`) is rewritten. |
 | `mfw board shim status [--dir dir]` | Whether the launcher is installed, outdated (the checkout moved) or missing. |
 | `mfw board skill status [--global] [--target list]` | Where it is installed and whether it is current. |
 

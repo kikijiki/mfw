@@ -27,6 +27,7 @@ import { shown } from "../../lib/shownData";
 import type { RouterOutputs } from "../../lib/trpc";
 import { useTRPC } from "../../lib/trpc";
 import { href } from "../../routes";
+import { isMissingRef } from "../repo/parts";
 import { RefPicker } from "../repo/RefPicker";
 import type { CodeViewProps } from "./CodeView";
 import type { Changes, ChangeTone, GitFile, GitStatus } from "./changes";
@@ -208,7 +209,11 @@ export function FilesPage({
 						snapshot, read only
 					</Chip>
 				) : (
-					<StatusSummary status={status.data} counts={changes.counts} />
+					<StatusSummary
+						status={status.data}
+						error={status.error}
+						counts={changes.counts}
+					/>
 				)}
 				<Button
 					size="icon-sm"
@@ -229,7 +234,22 @@ export function FilesPage({
 				</Button>
 			</div>
 
-			<div className="flex min-h-0 flex-1 flex-col gap-3 p-3 lg:flex-row">
+			{/* What git would not say about the project is said here, with its fix:
+			    a listing with no marks alone would read as nothing changed. A run's
+			    clone is never read this way, so its view says nothing of it. */}
+			{!byRef && !at.run && status.error ? (
+				<div className="shrink-0 px-3 pt-3">
+					<ErrorState
+						title="Could not read what changed"
+						error={status.error}
+						onRetry={() => void status.refetch()}
+					/>
+				</div>
+			) : null}
+
+			{/* Stacked, the two scroll together once they no longer both fit: a tall
+			    message above must not squeeze one over the other. */}
+			<div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-3 lg:flex-row lg:overflow-y-visible">
 				{/* Stacked on a phone the listing is capped so the file keeps some height. */}
 				<Panel
 					pad={false}
@@ -238,7 +258,7 @@ export function FilesPage({
 							? `${entries.length} entr${entries.length === 1 ? "y" : "ies"}`
 							: "Directory"
 					}
-					className="max-h-[45vh] lg:max-h-none lg:w-96 lg:shrink-0"
+					className="max-h-[45vh] shrink-0 lg:max-h-none lg:w-96"
 				>
 					{listing.isLoading ? (
 						<div className="p-3">
@@ -304,7 +324,7 @@ export function FilesPage({
 					)}
 				</Panel>
 
-				<div className="flex min-h-0 min-w-0 flex-1 flex-col justify-center">
+				<div className="flex min-h-48 min-w-0 flex-1 shrink-0 flex-col justify-center lg:min-h-0 lg:shrink">
 					{!at.file ? (
 						<Empty
 							icon={FileText}
@@ -426,13 +446,20 @@ function BaseControl({
 }
 
 /** What differs from HEAD, in the listing's row tones. */
-function StatusSummary({
+export function StatusSummary({
 	status,
+	error,
 	counts,
 }: {
 	status: GitStatus | undefined;
+	error: unknown;
 	counts: Changes["counts"];
 }) {
+	// NOT_FOUND is a base that is not compared (a run's files); anything else
+	// means the changes are unknown, which no marks at all would not say.
+	if (error && !isMissingRef(error)) {
+		return <Chip tone="critical">changes could not be read</Chip>;
+	}
 	if (!status) return null;
 	if (status.clean) {
 		return (

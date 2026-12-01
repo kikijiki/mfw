@@ -16,6 +16,7 @@ import SuperJSON from "superjson";
 import { makeQueryClient, TRPCProvider } from "../../lib/trpc";
 import { turnWords } from "../lead/aboutLabel";
 import { addTurn, clearTurns, seeTurns } from "../lead/turnStore";
+import type { Notice } from "./DeskNotices";
 import { DeskShell } from "./DeskShell";
 import { PeekScreen } from "./PeekScreen";
 import { setScaffoldFromServer } from "./scaffold-flag";
@@ -28,6 +29,8 @@ interface Seed {
 	needs?: string[];
 	runs?: string[];
 	brains?: Record<string, string>;
+	/** What mfw is leaving out (`system.notices`). */
+	notices?: Notice[];
 	/** The first paint: none of the strip's reads has been answered. */
 	unread?: boolean;
 }
@@ -73,6 +76,7 @@ function render(place: Place, seed: Seed = {}, index = 0): string {
 			state: "running",
 		})),
 	);
+	if (seed.notices) set(trpc.system.notices.queryKey(), seed.notices);
 	const needs = seed.needs ?? [];
 	set(trpc.inbox.list.queryKey(), {
 		items: needs.map((project) => ({ project })),
@@ -107,6 +111,84 @@ function render(place: Place, seed: Seed = {}, index = 0): string {
 
 const at = (path: string, search?: Record<string, unknown>) =>
 	placeOf(path, search);
+
+describe("what mfw is leaving out", () => {
+	const left = (id: string, project: string): Notice => ({
+		id,
+		kind: "left-out",
+		project,
+		message: `mfw leaves out something of ${project}.`,
+		consequence: "Until then it is not used.",
+		quotes: [{ label: "path", text: `${project}/linked` }],
+	});
+
+	test("is across the top of every screen of the shell, as the host sent it", () => {
+		for (const path of ["/", "/p/harbor", "/p/harbor/board", "/settings"]) {
+			const html = render(at(path), {
+				notices: [left("notice-1", "orders")],
+			});
+			expect([path, html.includes('class="dk-notices"')]).toEqual([path, true]);
+			expect(html).toContain("mfw leaves out something of orders.");
+			expect(html).toContain("orders/linked");
+		}
+		expect(render(at("/p/harbor"))).not.toContain("dk-notices");
+	});
+
+	test("lists the desk you are on first", () => {
+		const html = render(at("/p/orders"), {
+			notices: [left("notice-1", "harbor"), left("notice-2", "orders")],
+		});
+		const order = ["orders", "harbor"].map((name) =>
+			html.indexOf(`mfw leaves out something of ${name}.`),
+		);
+		expect(order[0]).toBeGreaterThan(0);
+		expect(order[0]).toBeLessThan(order[1] as number);
+	});
+
+	// The strip scrolls: the desk on screen's own notices come first, so a desk
+	// that did not open is named above them all.
+	test("names every desk that did not open at the top of the strip", () => {
+		const shut = (id: string, project: string): Notice => ({
+			...left(id, project),
+			kind: "unopened",
+		});
+		const html = render(at("/p/orders"), {
+			notices: [
+				shut("notice-1", "ledger"),
+				left("notice-2", "orders"),
+				left("notice-3", "orders"),
+				shut("notice-4", "depot"),
+			],
+		});
+		const top = /<p class="dk-notices__shut">(.*?)<\/p>/s.exec(html)?.[1] ?? "";
+		expect(top.replace(/<[^>]+>|<!-- -->/g, "")).toBe(
+			"2 desks did not open: ledger, depot. Why is below.",
+		);
+		expect(html.indexOf("dk-notices__shut")).toBeLessThan(
+			html.indexOf("mfw leaves out something of orders."),
+		);
+	});
+
+	test("names three and counts the rest, and says nothing for one alone", () => {
+		const shut = (n: number): Notice => ({
+			...left(`notice-${n}`, `desk-${n}`),
+			kind: "unopened",
+		});
+		const top = (notices: Notice[]) =>
+			/<p class="dk-notices__shut">(.*?)<\/p>/s
+				.exec(render(at("/"), { notices }))?.[1]
+				?.replace(/<[^>]+>|<!-- -->/g, "");
+		expect(top([1, 2, 3, 4, 5].map(shut))).toBe(
+			"5 desks did not open: desk-1, desk-2, desk-3 and 2 more. Why is below.",
+		);
+		expect(top([shut(1), left("notice-9", "orders")])).toBe(
+			"A desk did not open: desk-1. Why is below.",
+		);
+		// The one notice there is says it itself.
+		expect(top([shut(1)])).toBeUndefined();
+		expect(top([left("notice-9", "orders")])).toBeUndefined();
+	});
+});
 
 describe("the phone's strip announcing a turn", () => {
 	afterEach(() => clearTurns());

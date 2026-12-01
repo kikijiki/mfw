@@ -1,3 +1,4 @@
+import { showName, showRaw } from "@mfw/daemon/lead/quote-data";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
 	ArrowLeft,
@@ -6,7 +7,7 @@ import {
 	FileDiff,
 	ScrollText,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 
 import { Button } from "~/components/ui/button";
 import {
@@ -26,18 +27,45 @@ import { Empty } from "../../components/Empty";
 import { ErrorState } from "../../components/ErrorState";
 import { LoadingRows } from "../../components/Loading";
 import { Chip, Field, Page, PageHeader, Panel } from "../../components/Page";
+import { FileName, Quoted, Said, Stored } from "../../components/Raw";
 import { useKeyBindings } from "../../lib/keyboard";
 import { useGo, useWideViewport } from "../../lib/nav";
-import { shown } from "../../lib/shownData";
 import { useToast } from "../../lib/toast";
 import type { RouterOutputs } from "../../lib/trpc";
 import { useTRPC } from "../../lib/trpc";
 import { href } from "../../routes";
-import { ChangedChecks, LandingChecksPanel } from "./CheckPlanPanel";
-import { CANCELS_HINT, DecisionBar, decisionFor } from "./DecisionBar";
+import {
+	AcknowledgeUnshown,
+	acknowledgementOf,
+	FilePath,
+	fileMarks,
+	PagedDiff,
+	statusWords,
+	UnshownFile,
+} from "./ChangeFiles";
+import {
+	ChangeAlert,
+	LandingKeepsFailing,
+	MOVED_SENTENCE,
+	UnreadableChange,
+} from "./ChangeState";
+import {
+	ChangedChecks,
+	LandingChecksPanel,
+	readKeyOf,
+	useReadTick,
+} from "./CheckPlanPanel";
+import {
+	CANCELS_HINT,
+	DecisionBar,
+	decisionFor,
+	PickNote,
+} from "./DecisionBar";
 import { DiffView } from "./DiffView";
 import { nextAfterDecision, reviewQueue, stepReview } from "./navigation";
+import { ReviewCauseChip } from "./ReviewCauseChip";
 import { ReviewTitle } from "./ReviewTitle";
+import { approvalOf, approveKey } from "./reviewApproval";
 import { VerdictChip, VerdictHistory } from "./VerdictHistory";
 
 /**
@@ -48,17 +76,11 @@ import { VerdictChip, VerdictHistory } from "./VerdictHistory";
 
 const MIN_REASON = 10;
 
-const REVIEW_CAUSE_LABEL = {
-	checks_changed: "The checks changed: your approval is needed",
-	critic_flagged: "Assisted review flagged concerns",
-	critic_unavailable: "Assisted review could not decide",
-	human_required: "Human review required by policy",
-	scope_outside: "Changed files outside the task's owns",
-	review_rounds_exhausted: "Review asked for fixes too many times",
-	reviewer_not_independent: "No reviewer independent of the worker",
-	reviewer_modified_checkout:
-		"Reviewer edited the work; its verdict was discarded",
-	spending_limit: "Review not run: spending limit",
+/** What the scrolling area carries so that it takes the keys that scroll. */
+const SCROLLS = {
+	tabIndex: 0,
+	role: "region",
+	"aria-label": "The change under review",
 } as const;
 
 /**
@@ -103,19 +125,52 @@ export function ReviewPage({
 	const task = useQuery(trpc.tasks.get.queryOptions({ project, id: taskId }));
 	const inbox = useQuery(trpc.inbox.list.queryOptions());
 	const [rejectOpen, setRejectOpen] = useState(false);
-	/** The hash of the checks whose end has been on this screen. */
-	const [seenChecks, setSeenChecks] = useState<string | null>(null);
 
 	// What can still be decided: nothing once the work is landing or has
-	// landed; while an approval waits, only taking it back.
+	// landed; while an approval waits, only taking it back. A change that could
+	// not be read is never approved.
+	const change = bundle.data?.change;
+	/** The commit on screen, which an approval names. */
+	const shown = change?.state === "read" ? change.commit : null;
+
+	const files = useMemo(() => bundle.data?.files ?? [], [bundle.data]);
+	// An approval of what cannot be shown names it, for this commit alone.
+	const unshown = useMemo(() => files.filter((f) => f.unshown), [files]);
+	const owed = shown ? acknowledgementOf(shown, unshown) : "";
+	const [acknowledged, setAcknowledged] = useState<string | null>(null);
+	const unacknowledged = unshown.length > 0 && acknowledged !== owed;
+	/** An approval names these checks. Null: they cannot be read. */
+	const plan = bundle.data?.checkPlan ?? null;
+	/** The attempt picked for the task, while the pick stands. */
+	const pick = bundle.data?.pick ?? null;
+	const picked = pick !== null && pick.runId === bundle.data?.run?.runId;
 	const decision = decisionFor(
 		task.data?.status,
 		bundle.data?.mergeJob ?? null,
+		change,
+		unacknowledged,
+		shown !== null && plan === null,
+		pick !== null && !picked,
 	);
-
-	const files = useMemo(() => bundle.data?.files ?? [], [bundle.data]);
+	/** An approval is still to be given, so what it must name is asked. */
+	const asks =
+		decision.approve !== "none" && !decision.approved && shown !== null;
+	// Shown only while there is still something to decide about it.
+	const changedPlan = asks && plan?.changed ? plan : null;
+	const readKey = changedPlan ? readKeyOf(taskId, changedPlan) : null;
+	/** The owner's tick under the new checks: Approve waits for it. */
+	const { unread, setRead } = useReadTick(readKey);
+	const owedRef = useRef<HTMLDivElement | null>(null);
+	const showOwed = () => {
+		owedRef.current?.scrollIntoView({ block: "start" });
+		owedRef.current?.querySelector("input")?.focus({ preventScroll: true });
+	};
+	// A link may carry the key, or an older one the path.
 	const activeFile =
-		files.find((f) => f.path === selectedFile) ?? files[0] ?? null;
+		files.find((f) => f.key === selectedFile) ??
+		files.find((f) => f.path === selectedFile) ??
+		files[0] ??
+		null;
 	const fileComments = (comments.data ?? []).filter(
 		(c) => c.file === activeFile?.path,
 	);
@@ -188,11 +243,29 @@ export function ReviewPage({
 				void queryClient.invalidateQueries(
 					trpc.tasks.list.queryFilter({ project }),
 				);
-				// What can still be decided, without waiting for the live channel.
+				// What can still be decided, without waiting for the live channel;
+				// and a refusal says the change or its checks moved: show them as
+				// they are.
 				void refreshDecision();
 			},
 		}),
 	);
+	/**
+	 * Approving names what is on screen: the commit, the files that cannot be
+	 * shown, and the checks. Any of them moved since, and it is refused.
+	 */
+	const approveShown = () => {
+		const named = approvalOf({
+			project,
+			taskId,
+			shown,
+			plan,
+			unshown,
+			unacknowledged,
+			unread,
+		});
+		if (named) approve.mutate(named);
+	};
 
 	const reject = useMutation(
 		trpc.tasks.reject.mutationOptions({
@@ -349,25 +422,16 @@ export function ReviewPage({
 		}),
 	);
 
-	// Shown only while there is still something to decide about it.
-	const plan = bundle.data?.checkPlan;
-	const changedPlan = decision.approve === "on" && plan?.changed ? plan : null;
-	const unread = changedPlan !== null && seenChecks !== changedPlan.hash;
-
-	const fileIndex = files.findIndex((f) => f.path === activeFile?.path);
+	const fileIndex = files.findIndex((f) => f.key === activeFile?.key);
 
 	useKeyBindings([
-		{
-			key: "a",
-			label: "Approve & merge",
-			group: "Review",
-			enabled:
-				decision.approve === "on" &&
-				!approve.isPending &&
-				!rejectOpen &&
-				!unread,
-			run: () => approveShown(),
-		},
+		approveKey({
+			approvable: decision.approve === "on",
+			pending: approve.isPending,
+			rejectOpen,
+			unread,
+			run: approveShown,
+		}),
 		{
 			key: "r",
 			label: "Reject…",
@@ -393,14 +457,14 @@ export function ReviewPage({
 			group: "Review",
 			enabled: files.length > 1,
 			run: () =>
-				onSelectFile(files[Math.min(fileIndex + 1, files.length - 1)]?.path),
+				onSelectFile(files[Math.min(fileIndex + 1, files.length - 1)]?.key),
 		},
 		{
 			key: "k",
 			label: "Previous file",
 			group: "Review",
 			enabled: files.length > 1,
-			run: () => onSelectFile(files[Math.max(fileIndex - 1, 0)]?.path),
+			run: () => onSelectFile(files[Math.max(fileIndex - 1, 0)]?.key),
 		},
 		{
 			key: "t",
@@ -414,16 +478,6 @@ export function ReviewPage({
 		},
 	]);
 
-	/** Approving names the checks on screen: moved since, and it is refused. */
-	const approveShown = () => {
-		const checksHash = bundle.data?.checkPlan?.hash;
-		approve.mutate({
-			project,
-			id: taskId,
-			...(checksHash ? { checksHash } : {}),
-		});
-	};
-
 	const run = bundle.data?.run ?? null;
 	const usage = run?.usage ?? null;
 
@@ -431,188 +485,272 @@ export function ReviewPage({
 	// the task: while there are checks to read before approving, they get it.
 	const checksFirst = embedded && !wideViewport && changedPlan !== null;
 
+	const list =
+		bundle.data?.change.state === "read" && files.length > 0 ? (
+			<FileList
+				files={files}
+				active={activeFile?.key}
+				onSelect={onSelectFile}
+				comments={comments.data ?? []}
+				wide={wide}
+			/>
+		) : null;
+
 	return (
-		<Page className="h-full">
-			{checksFirst ? null : (
-				<PageHeader
-					back={
-						embedded ? undefined : (
-							<Button size="xs" variant="ghost" asChild>
-								<AppLink to={href.board(project)}>
-									<ArrowLeft aria-hidden />
-									Board
-									{position >= 0 ? ` (${position + 1} of ${queue.length})` : ""}
-								</AppLink>
-							</Button>
-						)
-					}
-					title={
-						<span className="flex flex-wrap items-baseline gap-2">
-							<Mono value={taskId} />
-							<ReviewTitle title={task.data?.title ?? ""} />
-							{bundle.data?.reviewCause ? (
-								<Chip tone="warn">
-									{REVIEW_CAUSE_LABEL[bundle.data.reviewCause]}
-								</Chip>
-							) : null}
-						</span>
-					}
-					meta={
-						run ? (
-							<>
-								<span>attempt {run.attempt}</span>
-								<span>{run.model}</span>
-								<Duration ms={run.durationMs} />
-								<Cost usd={usage?.costUsd ?? null} />
-								{usage?.inputTokens != null || usage?.outputTokens != null ? (
-									<Tokens
-										count={(usage.inputTokens ?? 0) + (usage.outputTokens ?? 0)}
-									/>
-								) : null}
-								{bundle.data?.branch ? (
-									<AppLink
-										to={href.repoBranch(project, bundle.data.branch)}
-										className="mfw-num"
-										title="Open this branch in the repo view"
-									>
-										{shown(bundle.data.branch)}
-										{bundle.data.target
-											? ` → ${shown(bundle.data.target)}`
+		// A container: the columns below follow this screen's width, which
+		// inside the desk's panel is far less than the window's.
+		<Page className="@container h-full">
+			{/* Narrow, the heading scrolls away with the change: a phone has no
+			room for it to stand still. The decision bar stands below what
+			scrolls, over none of it. What scrolls takes the focus, so that a
+			click in it gives it the keys that scroll, wherever it is mounted:
+			the desk's panel around it takes them otherwise. On a short screen
+			the desk lets all of this flow in its own panel instead
+			(`shell.css`, "the review on a short screen"). The same at any height
+			for a review with checks to read before it is approved: its bar is
+			never pinned over them, however large the type or small the window. */}
+			<div
+				data-testid="review-scroll"
+				className={
+					wide
+						? "contents"
+						: `mfw-review-scroll mfw-focus flex min-h-0 flex-1 flex-col overflow-auto${
+								changedPlan !== null ? " mfw-review-checks" : ""
+							}`
+				}
+				{...(wide ? {} : SCROLLS)}
+			>
+				{checksFirst ? null : (
+					<PageHeader
+						back={
+							embedded ? undefined : (
+								<Button size="xs" variant="ghost" asChild>
+									<AppLink to={href.board(project)}>
+										<ArrowLeft aria-hidden />
+										Board
+										{position >= 0
+											? ` (${position + 1} of ${queue.length})`
 											: ""}
 									</AppLink>
+								</Button>
+							)
+						}
+						title={
+							<span className="flex flex-wrap items-baseline gap-2">
+								<Mono value={taskId} />
+								<ReviewTitle title={task.data?.title ?? ""} />
+								{bundle.data?.reviewCause ? (
+									<ReviewCauseChip cause={bundle.data.reviewCause} />
 								) : null}
+							</span>
+						}
+						meta={
+							run ? (
+								<>
+									<span>attempt {run.attempt}</span>
+									<span>
+										<Said text={run.model} />
+									</span>
+									<Duration ms={run.durationMs} />
+									<Cost usd={usage?.costUsd ?? null} />
+									{usage?.inputTokens != null || usage?.outputTokens != null ? (
+										<Tokens
+											count={
+												(usage.inputTokens ?? 0) + (usage.outputTokens ?? 0)
+											}
+										/>
+									) : null}
+									{shown ? (
+										<AppLink
+											to={href.repoCommit(project, shown)}
+											className="mfw-num"
+											title="Open the commit under review in the repo view"
+										>
+											{shown.slice(0, 8)} →{" "}
+											{bundle.data?.target ? (
+												<Said text={bundle.data.target} />
+											) : (
+												"integration"
+											)}
+										</AppLink>
+									) : null}
+								</>
+							) : null
+						}
+						actions={
+							<>
+								{embedded ? null : (
+									<Button size="sm" variant="ghost" asChild>
+										<AppLink to={href.task(project, taskId)}>Task</AppLink>
+									</Button>
+								)}
+								{run ? (
+									<Button size="sm" variant="ghost" asChild>
+										<AppLink to={href.run(project, run.runId)}>
+											<ScrollText aria-hidden /> Transcript
+										</AppLink>
+									</Button>
+								) : null}
+								<Button
+									size="sm"
+									variant="outline"
+									title="Previous task in the review queue ([)"
+									aria-label="Previous task in the review queue"
+									onClick={() => goToQueue(-1)}
+								>
+									[
+								</Button>
+								<Button
+									size="sm"
+									variant="outline"
+									title="Next task in the review queue (])"
+									aria-label="Next task in the review queue"
+									onClick={() => goToQueue(1)}
+								>
+									]
+								</Button>
 							</>
-						) : null
-					}
-					actions={
-						<>
-							{embedded ? null : (
-								<Button size="sm" variant="ghost" asChild>
-									<AppLink to={href.task(project, taskId)}>Task</AppLink>
-								</Button>
-							)}
-							{run ? (
-								<Button size="sm" variant="ghost" asChild>
-									<AppLink to={href.run(project, run.runId)}>
-										<ScrollText aria-hidden /> Transcript
-									</AppLink>
-								</Button>
-							) : null}
-							<Button
-								size="sm"
-								variant="outline"
-								title="Previous task in the review queue ([)"
-								aria-label="Previous task in the review queue"
-								onClick={() => goToQueue(-1)}
-							>
-								[
-							</Button>
-							<Button
-								size="sm"
-								variant="outline"
-								title="Next task in the review queue (])"
-								aria-label="Next task in the review queue"
-								onClick={() => goToQueue(1)}
-							>
-								]
-							</Button>
-						</>
-					}
-				/>
-			)}
-
-			{bundle.isLoading ? (
-				<div className="p-3">
-					<LoadingRows rows={10} />
-				</div>
-			) : bundle.error ? (
-				<div className="p-3">
-					<ErrorState
-						title="Could not load the review bundle"
-						error={bundle.error}
-						onRetry={() => void bundle.refetch()}
+						}
 					/>
-				</div>
-			) : !bundle.data?.branch ? (
-				<Empty
-					icon={FileDiff}
-					title="Nothing to review here."
-					description="No changes are available for this task."
-				/>
-			) : (
-				<div className="flex min-h-0 flex-1 flex-col gap-3 overflow-auto p-3">
-					{/* Above the diff: on a phone the side panels are below it. */}
-					{changedPlan ? (
-						<ChangedChecks
-							plan={changedPlan}
-							onSeen={() => setSeenChecks(changedPlan.hash)}
-						/>
-					) : null}
-					<div className="flex flex-1 shrink-0 flex-col gap-3 lg:flex-row">
-						<FileList
-							files={files}
-							active={activeFile?.path}
-							onSelect={onSelectFile}
-							comments={comments.data ?? []}
-							wide={wide}
-						/>
+				)}
 
-						<div className="min-w-0 flex-1">
-							{activeFile ? (
-								<DiffView
-									key={activeFile.path}
-									file={activeFile}
-									comments={fileComments}
-									unified={!wide}
-									adding={addComment.isPending}
-									onAdd={({ line, side, body }) =>
-										addComment.mutate({
-											project,
-											taskId,
-											file: activeFile.path,
-											line,
-											side,
-											body,
-										})
-									}
-									onResolve={(id, resolved) =>
-										resolveComment.mutate({ project, id, resolved })
-									}
-									onRemove={(id) => removeComment.mutate({ project, id })}
-								/>
-							) : (
-								<Empty title="No files changed." reason="none" />
-							)}
-							{bundle.data.truncated ? (
-								<p className="mt-2" style={{ color: "var(--mfw-warn)" }}>
-									This diff was truncated: the branch touches more files than
-									the review bundle carries. Inspect the branch directly before
-									approving.
-								</p>
-							) : null}
-						</div>
-
-						<Verdict
-							project={project}
-							taskId={taskId}
-							acceptanceCriteria={bundle.data.acceptanceCriteria}
-							checks={bundle.data.checks}
-							checkPlan={bundle.data.checkPlan ?? null}
-							acceptance={bundle.data.acceptance}
-							scope={bundle.data.scope}
-							review={bundle.data.review}
-							runId={run?.runId ?? null}
+				{bundle.isLoading ? (
+					<div className="p-3">
+						<LoadingRows rows={10} />
+					</div>
+				) : bundle.error ? (
+					<div className="p-3">
+						<ErrorState
+							title="Could not load the review bundle"
+							error={bundle.error}
+							onRetry={() => void bundle.refetch()}
 						/>
 					</div>
-				</div>
-			)}
+				) : !bundle.data || bundle.data.change.state === "none" ? (
+					<Empty
+						icon={FileDiff}
+						title="Nothing to review here."
+						description="No run of this task has work to review."
+					/>
+				) : (
+					<div
+						className={cn(
+							"flex flex-col gap-3 p-3",
+							wide ? "mfw-focus min-h-0 flex-1 overflow-auto" : "shrink-0 grow",
+						)}
+						{...(wide ? SCROLLS : {})}
+					>
+						{picked ? <PickNote offers={decision.approve === "on"} /> : null}
+						{bundle.data.mergeJob?.blocked &&
+						bundle.data.mergeJob.state !== "cancelled" ? (
+							<LandingKeepsFailing blocked={bundle.data.mergeJob.blocked} />
+						) : null}
+						{/* Above the diff: on a phone the side panels are below it. */}
+						{changedPlan ? (
+							<ChangedChecks
+								key={readKey}
+								plan={changedPlan}
+								read={!unread}
+								onRead={setRead}
+							/>
+						) : null}
+						<div
+							data-testid="review-columns"
+							className="flex flex-1 shrink-0 flex-col gap-3 @5xl:flex-row"
+						>
+							{wide ? list : null}
+
+							<div
+								data-testid="review-main"
+								className="flex min-w-0 flex-1 flex-col gap-2"
+							>
+								{wide ? null : list}
+								{bundle.data.change.state === "read" &&
+								bundle.data.change.moved ? (
+									<ChangeAlert title="This work moved after it was checked">
+										<span style={{ color: "var(--mfw-fg-muted)" }}>
+											{MOVED_SENTENCE}
+										</span>
+									</ChangeAlert>
+								) : null}
+								{asks && unshown.length > 0 ? (
+									<div ref={owedRef}>
+										<AcknowledgeUnshown
+											files={unshown}
+											checked={!unacknowledged}
+											onChange={(on) => setAcknowledged(on ? owed : null)}
+											onOpen={onSelectFile}
+										/>
+									</div>
+								) : null}
+								{bundle.data.change.state === "unreadable" ? (
+									<UnreadableChange
+										why={bundle.data.change.why}
+										onRetry={() => void bundle.refetch()}
+									/>
+								) : activeFile?.unshown ? (
+									<UnshownFile key={activeFile.key} file={activeFile} />
+								) : activeFile?.paged && shown ? (
+									<PagedDiff
+										key={`${shown}:${activeFile.key}`}
+										project={project}
+										taskId={taskId}
+										commit={shown}
+										file={activeFile}
+									/>
+								) : activeFile ? (
+									<DiffView
+										key={activeFile.key}
+										file={activeFile}
+										comments={fileComments}
+										unified={!wide}
+										adding={addComment.isPending}
+										onAdd={({ line, side, body }) =>
+											addComment.mutate({
+												project,
+												taskId,
+												file: activeFile.path,
+												line,
+												side,
+												body,
+											})
+										}
+										onResolve={(id, resolved) =>
+											resolveComment.mutate({ project, id, resolved })
+										}
+										onRemove={(id) => removeComment.mutate({ project, id })}
+									/>
+								) : (
+									<Empty
+										title="This run changed nothing."
+										description="Its commit has the same files as the one it started from."
+										reason="none"
+									/>
+								)}
+							</div>
+
+							<Verdict
+								project={project}
+								taskId={taskId}
+								acceptanceCriteria={bundle.data.acceptanceCriteria}
+								checks={bundle.data.checks}
+								checkPlan={plan}
+								acceptance={bundle.data.acceptance}
+								scope={bundle.data.scope}
+								review={bundle.data.review}
+								runId={run?.runId ?? null}
+							/>
+						</div>
+					</div>
+				)}
+			</div>
 
 			<DecisionBar
 				decision={decision}
 				unresolved={unresolved.length}
 				total={(comments.data ?? []).length}
 				approving={approve.isPending}
-				disabled={!bundle.data?.branch}
+				disabled={!bundle.data || bundle.data.change.state === "none"}
 				checks={
 					changedPlan === null
 						? null
@@ -623,6 +761,7 @@ export function ReviewPage({
 				unread={unread}
 				onApprove={approveShown}
 				onReject={() => setRejectOpen(true)}
+				{...(asks && unacknowledged ? { onShowOwed: showOwed } : {})}
 			/>
 
 			<RejectDialog
@@ -638,7 +777,21 @@ export function ReviewPage({
 	);
 }
 
-function FileList({
+/** One line of the file picker: an option holds only text. */
+function pickerLabel(f: RouterOutputs["review"]["bundle"]["files"][number]) {
+	const name =
+		f.status === "renamed"
+			? `“${showRaw(f.oldPath)}” → “${showRaw(f.path)}”`
+			: `“${showRaw(f.path)}”`;
+	const said = [
+		statusWords(f),
+		...(f.unshown ? ["cannot be shown"] : []),
+		...(f.paged ? ["long, in parts"] : []),
+	];
+	return `${name} (${said.join(", ")})`;
+}
+
+export function FileList({
 	files,
 	active,
 	onSelect,
@@ -647,32 +800,35 @@ function FileList({
 }: {
 	files: RouterOutputs["review"]["bundle"]["files"];
 	active?: string;
-	onSelect: (path: string | undefined) => void;
+	/** By key: two paths can be shown alike, and no two keys are. */
+	onSelect: (key: string | undefined) => void;
 	comments: RouterOutputs["review"]["comments"]["list"];
 	wide: boolean;
 }) {
 	const countFor = (path: string) =>
 		comments.filter((c) => c.file === path && !c.resolved).length;
 
-	// Phone: collapse long file lists.
+	// Narrow: a picker. Its width is the column's: a select is otherwise as
+	// wide as its longest option.
 	if (!wide) {
 		return (
-			<label className="flex items-center gap-2">
+			<label className="flex w-full min-w-0 items-center gap-2">
 				<span style={{ color: "var(--mfw-fg-muted)" }}>File</span>
 				<select
-					className="mfw-focus min-h-9 min-w-0 flex-1 border px-2"
+					dir="ltr"
+					className="mfw-focus min-h-9 w-0 min-w-0 flex-1 border px-2"
 					style={{
 						background: "var(--mfw-bg-raised)",
 						borderColor: "var(--mfw-border)",
 						borderRadius: "var(--mfw-radius-sm)",
 						color: "var(--mfw-fg)",
 					}}
-					value={encodeURIComponent(active ?? "")}
-					onChange={(e) => onSelect(decodeURIComponent(e.target.value))}
+					value={active ?? ""}
+					onChange={(e) => onSelect(e.target.value)}
 				>
 					{files.map((f) => (
-						<option key={f.path} value={encodeURIComponent(f.path)}>
-							{shown(f.path)} ({f.status})
+						<option key={f.key} value={f.key}>
+							{pickerLabel(f)}
 						</option>
 					))}
 				</select>
@@ -690,18 +846,19 @@ function FileList({
 				{files.map((f) => {
 					const open = countFor(f.path);
 					return (
-						<li key={f.path}>
+						<li key={f.key}>
 							<button
 								type="button"
-								onClick={() => onSelect(f.path)}
+								data-file={f.key}
+								onClick={() => onSelect(f.key)}
 								className={cn(
 									"mfw-focus flex w-full min-w-0 items-center gap-2 px-2 py-1 text-left",
 								)}
 								style={{
 									background:
-										f.path === active ? "var(--mfw-bg-hover)" : undefined,
+										f.key === active ? "var(--mfw-bg-hover)" : undefined,
 									color:
-										f.path === active ? "var(--mfw-fg)" : "var(--mfw-fg-muted)",
+										f.key === active ? "var(--mfw-fg)" : "var(--mfw-fg-muted)",
 								}}
 							>
 								<span
@@ -716,14 +873,21 @@ function FileList({
 													: "var(--mfw-warn)",
 									}}
 								/>
-								<TipSpan
-									className="mfw-num min-w-0 flex-1 truncate"
-									tip={shown(`${f.path} (${f.status})`)}
-									clipped
-									dir="rtl"
-								>
-									{shown(f.path)}
-								</TipSpan>
+								{/* Left to right: a right-to-left box moves punctuation. */}
+								<span className="flex min-w-0 flex-1 flex-col">
+									<TipSpan
+										className="mfw-num min-w-0 break-all whitespace-pre-wrap"
+										tip={<FilePath file={f} />}
+									>
+										<FilePath file={f} />
+									</TipSpan>
+									{fileMarks(f).map((mark) => (
+										<span key={mark} style={{ color: "var(--mfw-fg-faint)" }}>
+											{mark}
+										</span>
+									))}
+								</span>
+								{f.unshown ? <Chip tone="warn">not shown</Chip> : null}
 								{open > 0 ? <Chip tone="accent">{open}</Chip> : null}
 							</button>
 						</li>
@@ -770,7 +934,10 @@ function Verdict({
 	}, [steps.data]);
 
 	return (
-		<div className="flex w-full shrink-0 flex-col gap-3 lg:w-80">
+		<div
+			data-testid="review-verdict"
+			className="flex w-full shrink-0 flex-col gap-3 @5xl:w-80"
+		>
 			<Panel title="Acceptance">
 				<ul className="flex flex-col gap-2">
 					{(acceptanceCriteria.length > 0
@@ -802,7 +969,9 @@ function Verdict({
 											style={{ color: "var(--mfw-warn)" }}
 										/>
 									)}
-									<span className="min-w-0 flex-1">{criterion}</span>
+									<span className="min-w-0 flex-1">
+										<Said text={criterion} />
+									</span>
 									{assessment?.evidenceClass ? (
 										<Chip
 											tone={EVIDENCE_TONE[assessment.evidenceClass]}
@@ -814,12 +983,12 @@ function Verdict({
 									) : null}
 								</span>
 								{assessment?.evidence ? (
-									<span
+									<div
 										className="pl-5"
 										style={{ color: "var(--mfw-fg-muted)" }}
 									>
-										{assessment.evidence}
-									</span>
+										<Quoted text={assessment.evidence} />
+									</div>
 								) : null}
 							</li>
 						);
@@ -842,18 +1011,25 @@ function Verdict({
 				<Panel title="Changed outside declared scope">
 					<p style={{ color: "var(--mfw-fg-muted)" }}>
 						Declared:{" "}
-						<span className="mfw-num">{shown(scope.owns.join(", "))}</span>
+						<span className="mfw-num">
+							{scope.owns.map((pattern, i) => (
+								<Fragment key={pattern}>
+									{i > 0 ? ", " : ""}
+									<FileName shown={showName(pattern)} />
+								</Fragment>
+							))}
+						</span>
 					</p>
 					<ul className="mt-1 flex flex-col gap-0.5">
 						{scope.outside.map((path) => (
 							<TipLi
 								key={path}
 								className="mfw-num min-w-0 truncate"
-								tip={shown(path)}
+								tip={<FileName shown={path} />}
 								clipped
 								style={{ color: "var(--mfw-warn)" }}
 							>
-								{shown(path)}
+								<FileName shown={path} />
 							</TipLi>
 						))}
 					</ul>
@@ -886,7 +1062,7 @@ function Verdict({
 										/>
 									)}
 									<span className="mfw-num min-w-0 truncate">
-										{shown(c.name)}
+										<Said text={c.name} />
 									</span>
 								</span>
 								{c.detail ? (
@@ -899,7 +1075,7 @@ function Verdict({
 											fontSize: "var(--mfw-text-2xs)",
 										}}
 									>
-										{c.detail}
+										<Stored text={c.detail} />
 									</pre>
 								) : null}
 							</li>
@@ -923,23 +1099,23 @@ function Verdict({
 						</Field>
 						{review ? (
 							<Field label="reviewer">
-								<span className="mfw-num">{review.reviewerModel}</span>
+								<span className="mfw-num">
+									<Said text={review.reviewerModel ?? ""} />
+								</span>
 								<span style={{ color: "var(--mfw-fg-muted)" }}>
 									{review.sameModel
 										? " (same model as the implementer)"
 										: review.implementerModel
-											? ` (implementer: ${review.implementerModel})`
+											? ` (implementer: ${showRaw(review.implementerModel)})`
 											: ""}
 								</span>
 							</Field>
 						) : null}
 						{acceptance.detail ? (
-							<p
-								className="whitespace-pre-wrap"
+							<Quoted
+								text={acceptance.detail}
 								style={{ color: "var(--mfw-fg-muted)" }}
-							>
-								{acceptance.detail}
-							</p>
+							/>
 						) : null}
 					</div>
 				) : (
@@ -999,15 +1175,13 @@ function ReportBody({ report }: { report: Record<string, unknown> }) {
 	return (
 		<div className="flex flex-col gap-1">
 			{summary ? (
-				<p style={{ lineHeight: "var(--mfw-leading-prose)" }}>{summary}</p>
+				<Quoted
+					text={summary}
+					style={{ lineHeight: "var(--mfw-leading-prose)" }}
+				/>
 			) : null}
 			{notes ? (
-				<p
-					className="whitespace-pre-wrap"
-					style={{ color: "var(--mfw-fg-muted)" }}
-				>
-					{notes}
-				</p>
+				<Quoted text={notes} style={{ color: "var(--mfw-fg-muted)" }} />
 			) : null}
 			{rest.length > 0 ? (
 				<pre
@@ -1019,7 +1193,7 @@ function ReportBody({ report }: { report: Record<string, unknown> }) {
 						fontSize: "var(--mfw-text-2xs)",
 					}}
 				>
-					{JSON.stringify(Object.fromEntries(rest), null, 2)}
+					<Stored text={JSON.stringify(Object.fromEntries(rest), null, 2)} />
 				</pre>
 			) : null}
 		</div>
@@ -1124,9 +1298,13 @@ function RejectDialog({
 								fontSize: "var(--mfw-text-xs)",
 							}}
 						>
-							{valid
-								? (brief.data ?? "Building…")
-								: "Write a reason to see the brief."}
+							<Said
+								text={
+									valid
+										? (brief.data ?? "Building…")
+										: "Write a reason to see the brief."
+								}
+							/>
 						</pre>
 					)}
 				</div>

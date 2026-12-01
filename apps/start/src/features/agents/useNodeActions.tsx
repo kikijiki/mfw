@@ -137,7 +137,12 @@ export interface RunControls extends RunControlState {
 
 export interface GroupActions {
 	selectWinner: {
-		send: (runId: string, reason?: string) => void;
+		/** A pick is of what was shown: its commit, and the files it could not show. */
+		send: (
+			runId: string,
+			shown: { commit: string; unshown: string[] },
+			reason?: string,
+		) => void;
 		pending: boolean;
 		/** The run being selected while the request is in flight. */
 		runId: string | null;
@@ -563,12 +568,14 @@ export function useNodeActions(target: NodeActionTarget): NodeActions {
 
 	const group: GroupActions = {
 		selectWinner: {
-			send: (pickId, reason) => {
+			send: (pickId, shown, reason) => {
 				if (target.kind !== "group") return;
 				selectWinner.mutate({
 					project,
 					groupId: target.groupId,
 					runId: pickId,
+					commit: shown.commit,
+					unshown: shown.unshown,
 					...(reason ? { reason } : {}),
 				});
 			},

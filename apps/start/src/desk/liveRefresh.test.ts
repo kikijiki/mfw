@@ -84,9 +84,50 @@ describe("every run event is placed", () => {
 
 	test("the ones that change a phase are the ones the screens are told of", () => {
 		expect([...RUN_PHASE_EVENTS].sort() as string[]).toEqual(
-			Object.keys(RUN_EVENTS)
-				.filter((t) => RUN_EVENTS[t] === "phase")
-				.sort(),
+			[
+				...Object.keys(RUN_EVENTS).filter((t) => RUN_EVENTS[t] === "phase"),
+				// Not a run event, and it moves one: a refused landing may now be
+				// stuck.
+				"merge.deferred",
+			].sort(),
+		);
+	});
+});
+
+describe("a landing refused again", () => {
+	const deferred = () =>
+		({
+			type: "merge.deferred",
+			taskId: "T-1",
+			payload: { reason: "refused" },
+			seq: 1,
+			ts: 1,
+		}) as never;
+
+	test("is read again wherever a run's phase is said", () => {
+		expect(new BeatMapper().react(deferred()).refetch).toBe(true);
+		expect(taskScreenReads(deferred(), "T-1")).toEqual({
+			card: true,
+			near: true,
+		});
+		for (const key of [
+			(t: ReturnType<typeof trpcWith>) => t.runs.active.queryKey(),
+			(t: ReturnType<typeof trpcWith>) => t.inbox.list.queryKey(),
+		]) {
+			const queryClient = new QueryClient();
+			const trpc = trpcWith(queryClient);
+			queryClient.setQueryData(key(trpc), [] as never);
+			let reads = 0;
+			applyEvent(
+				queryClient,
+				trpc,
+				{ project: "demo", event: deferred() },
+				{ invalidate: () => reads++ },
+			);
+			expect(reads).toBeGreaterThan(0);
+		}
+		expect(readAgain("merge.deferred", (t) => t.runs.active.queryKey())).toBe(
+			true,
 		);
 	});
 });

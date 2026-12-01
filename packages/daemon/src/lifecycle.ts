@@ -2,7 +2,9 @@ import type { ProjectDbHandle } from "@mfw/db/client";
 import { appendEvent, type EventBus } from "@mfw/db/eventlog";
 import type { PersonStatusActor } from "./auth/actor.ts";
 import { git } from "./git.ts";
+import { PLAIN } from "./lead/plain-errors.ts";
 import type { Logger } from "./log.ts";
+import { endedByOwner } from "./owner-decision.ts";
 import type { RefusalFix } from "./refusal-fix.ts";
 import type { RunRegistry, RunRow } from "./run-registry.ts";
 import { createRunWorkspace } from "./run-workspace/factory.ts";
@@ -39,6 +41,12 @@ export interface UnmergedBranch {
 	/** Commits on the branch that are not on the integration branch. */
 	ahead: number;
 	integrationBranch: string;
+	/**
+	 * Set when the run's work could not be read, so nobody can say whether it
+	 * landed: the importer's failure class, or `not_imported`. `tip` and
+	 * `ahead` then say nothing, and a discard keeps the clone.
+	 */
+	unreadable?: string;
 }
 
 export type { RefusalFix };
@@ -54,13 +62,15 @@ export class TaskUnmergedError extends Error {
 		readonly taskId: string,
 		readonly unmerged: UnmergedBranch,
 	) {
-		super(
-			`${taskId} has ${unmerged.ahead} commit(s) on ${unmerged.branch} that are not on ${unmerged.integrationBranch}`,
-		);
+		// Screens and tokens are sent these words: no run id and no path of this
+		// host. The facts are in `unmerged`.
+		super(unmerged.unreadable ? PLAIN.closeUnreadable : PLAIN.closeUnmerged);
 		this.name = "TaskUnmergedError";
 		this.fix = {
 			kind: "ui",
-			text: `Merge the work first (send the task to Review and approve it), or close it again with "discard", which saves ${unmerged.branch} to wip/${taskId}-${unmerged.runId} and then deletes it.`,
+			text: unmerged.unreadable
+				? `Closing it again with “discard” closes the card and keeps the run’s clone: nothing is saved to a wip/ branch and nothing is deleted.`
+				: `Approve it from Review to land it, or close it again with “discard”, which first saves the work to a wip/ branch.`,
 		};
 	}
 }
@@ -87,6 +97,8 @@ export interface DiscardResult {
 	runId: string;
 	archive: WipArchive | null;
 	removed: boolean;
+	/** The clone is kept: it holds work that could not be saved. */
+	unsaved?: true;
 }
 
 export class LifecycleService {
@@ -116,16 +128,34 @@ export class LifecycleService {
 			.sort((a, b) => b.startedAt.getTime() - a.startedAt.getTime())[0];
 		if (!newest?.branch || !newest.baseSha) return null;
 		const root = this.deps.projectRoot;
+		const integration = newest.integrationBranch ?? this.deps.integrationBranch;
 		// The run's work is what the host imported from its clone.
-		const sha = (
-			await createRunWorkspace(root).fetchResult({
-				path: this.workspacePathOf(newest),
+		const workspace = createRunWorkspace(root);
+		const path = this.workspacePathOf(newest);
+		const fetched = await workspace.fetchResult({
+			path,
+			branch: newest.branch,
+			baseSha: newest.baseSha,
+		});
+		const sha = fetched.sha;
+		// With no clone, or one whose record says no work is missing from the
+		// project, there is nothing to strand. Otherwise "the host holds
+		// nothing" (or an older result of it) is not "there is nothing".
+		const untaken = await workspace.untakenWork({ path });
+		if (untaken !== null) {
+			return {
+				runId: newest.id,
 				branch: newest.branch,
 				baseSha: newest.baseSha,
-			})
-		).sha;
-		if (!sha || sha === newest.baseSha) return null; // nothing to strand
-		const integration = newest.integrationBranch ?? this.deps.integrationBranch;
+				tip: "",
+				workspacePath: path,
+				ahead: 0,
+				integrationBranch: integration,
+				unreadable: fetched.failure ?? untaken,
+			};
+		}
+		if (!sha) return null;
+		if (sha === newest.baseSha) return null; // nothing to strand
 		const merged = await git(
 			["merge-base", "--is-ancestor", sha, `refs/heads/${integration}`],
 			root,
@@ -164,6 +194,22 @@ export class LifecycleService {
 	): Promise<DiscardResult> {
 		const run = await this.deps.registry.get(runId);
 		if (!run) throw new Error(`unknown run ${runId}`);
+		// The owner discarding the work they decided on ends the decision
+		// (`owner-decision.ts`); another run's work is not what it is about.
+		return endedByOwner(
+			this.deps.handle,
+			actor === "human" && run.taskId ? [run.taskId] : [],
+			() => this.discardRunHeld(run, actor, reason),
+			{ keeps: (decision) => decision.runId !== runId },
+		);
+	}
+
+	private async discardRunHeld(
+		run: RunRow,
+		actor: StatusActor,
+		reason: string,
+	): Promise<DiscardResult> {
+		const runId = run.id;
 		if (LIVE_RUN_STATES.has(run.state))
 			throw new RunLiveError(runId, run.state);
 		if (await this.deps.registry.hasPendingCleanup(runId)) {
@@ -184,7 +230,7 @@ export class LifecycleService {
 		if (!run.branch || !run.baseSha) {
 			return { runId, archive: null, removed: false };
 		}
-		const { archive, removed } = await createRunWorkspace(
+		const { archive, removed, unsaved } = await createRunWorkspace(
 			this.deps.projectRoot,
 		).discard(
 			{
@@ -194,6 +240,15 @@ export class LifecycleService {
 			},
 			{ runId, taskId: run.taskId },
 		);
+		if (unsaved) {
+			// Nothing was saved and nothing removed: the pointer to the clone
+			// stays, and no event claims an archive.
+			this.deps.log.warn(
+				{ runId, taskId: run.taskId, actor },
+				"run workspace kept: its work could not be saved",
+			);
+			return { runId, archive: null, removed: false, unsaved: true };
+		}
 		if (run.taskId) {
 			const task = await this.deps.tasks.get(run.taskId);
 			if (task?.preservedBranch === run.branch) {

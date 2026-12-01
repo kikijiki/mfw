@@ -84,6 +84,8 @@ export interface TaskRunInput {
 	question: string | null;
 	/** Who has the Codex login its review waits for; absent when it waits for none. */
 	waits?: CodexLoginHolder | null;
+	/** Its landing keeps failing. */
+	stuck?: boolean;
 }
 
 export interface TaskVerifyInput {
@@ -216,6 +218,8 @@ function unfinishedLine(open: OpenRunSaid | null): string {
 		return `Its run is waiting to be reviewed: ${lastTried(open.holder)}.`;
 	if (open?.phase === "starting") return "A run on it is starting.";
 	if (open?.phase === "merging") return "Its run is in the merge queue.";
+	if (open?.phase === "stuck")
+		return "Landing its work keeps failing: see the note on the desk.";
 	return "mfw is wrapping up its run.";
 }
 

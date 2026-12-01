@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { appendFile, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openProjectDb } from "@mfw/db/client";
@@ -33,6 +33,7 @@ import {
 	TaskNotClaimableError,
 } from "../src/run-engine.ts";
 import { RunRegistry } from "../src/run-registry.ts";
+import { recordRemoteStarting } from "../src/run-workspace/clone-record.ts";
 import { TaskOwnershipHeldError } from "../src/tasks/index.ts";
 import { makeTasks } from "./fixtures/board.ts";
 import { useCheckClones } from "./support/check-clones.ts";
@@ -90,6 +91,7 @@ async function fixture(
 		modelTiers?: Partial<Record<"light" | "standard" | "strong", string>>;
 		routing?: RoutingSettings["routing"];
 		providerHolds?: RunEngineDeps["providerHolds"];
+		now?: () => number;
 		adapters?: AdapterRegistry;
 		workloadSecretGrantIds?: string[];
 		resolveWorkloadSecrets?: (selection: {
@@ -148,6 +150,7 @@ async function fixture(
 		executionTargets: opts.executionTarget
 			? new ExecutionTargetRegistry([opts.executionTarget])
 			: undefined,
+		...(opts.now ? { now: opts.now } : {}),
 		resolveTaskExecutionTarget: opts.resolveTaskExecutionTarget,
 		projectId: opts.projectId,
 		workloadSecretGrantIds: opts.workloadSecretGrantIds,
@@ -803,6 +806,181 @@ describe("RunEngine v2", () => {
 		).toContainEqual(["dispose", "completed"]);
 		f.handle.close();
 		await rm(f.root, { recursive: true, force: true });
+	});
+
+	/**
+	 * A remote target as the SSH and RunPod ones behave: it records in the
+	 * clone, before its agent starts, that the work may be elsewhere.
+	 */
+	async function awaitedRemote(over: {
+		collect: (ref: { runDir: string }) => Promise<void>;
+		state?: () => "running" | "exited" | "absent";
+		/** The provider refuses the delete: it holds a result it knows of. */
+		refuses?: boolean;
+	}) {
+		const clone = await mkdtemp(join(tmpdir(), "mfw-eng-remote-clone-"));
+		const tree = join(clone, "tree");
+		await mkdir(tree);
+		await writeFile(
+			join(clone, "mfw-workspace.json"),
+			JSON.stringify({ work: "none" }),
+		);
+		const calls = { collect: 0, dispose: 0 };
+		/** What the target was told of a result left with it. */
+		const kept: boolean[] = [];
+		let launched = false;
+		const target: ExecutionTarget = {
+			kind: "remote-test",
+			async prepare() {
+				return {
+					targetKind: "remote-test",
+					workspace: {
+						canonicalPath: tree,
+						executionPath: "/remote/workspace",
+						branch: "main",
+						baseSha: "abc123",
+					},
+					globalLeaseRef: "held-lease",
+					observedShape: null,
+				};
+			},
+			async launch() {
+				recordRemoteStarting(tree);
+				launched = true;
+			},
+			async observe() {
+				return { state: launched ? (over.state?.() ?? "running") : "starting" };
+			},
+			async control() {},
+			async collect(ref) {
+				calls.collect++;
+				await over.collect(ref);
+				return { observedShape: null };
+			},
+			async dispose() {
+				calls.dispose++;
+				if (over.refuses)
+					throw Object.assign(new Error("mfw will not delete this Pod"), {
+						code: "result_held",
+					});
+				return { absenceConfirmed: true, observedShape: null };
+			},
+			async keepingResult(_ref, gaveUp) {
+				kept.push(gaveUp);
+			},
+			async inventory() {
+				return [];
+			},
+			async reconcile() {
+				return { observations: [], errors: [] };
+			},
+		};
+		const clock = { at: Date.now() };
+		const f = await fixture({
+			executionTarget: target,
+			resolveTaskExecutionTarget: () => ({ kind: "remote-test" }),
+			now: () => clock.at,
+		});
+		const task = await f.tasks.create({ title: "remote work" });
+		await f.tasks.move(task.id, "ready", "human");
+		const { runId } = await f.engine.startTask(task.id);
+		return {
+			f,
+			runId,
+			calls,
+			kept,
+			clock,
+			done: async () => {
+				f.handle.close();
+				await rm(f.root, { recursive: true, force: true });
+				await rm(clone, { recursive: true, force: true });
+			},
+		};
+	}
+
+	test("a remote copy whose result is nowhere here is never disposed of", async () => {
+		const r = await awaitedRemote({
+			collect: async () => {
+				throw new Error("network_lost");
+			},
+		});
+		const first = await r.f.engine.finalizeExecutionTarget(r.runId);
+		expect(first.held).toEqual({ giveUp: false });
+		expect(r.calls).toEqual({ collect: 1, dispose: 0 });
+		// Asked again at once, the host is left alone.
+		expect((await r.f.engine.finalizeExecutionTarget(r.runId)).held).toEqual({
+			giveUp: false,
+		});
+		expect(r.calls.collect).toBe(1);
+		// Tried again with ever longer waits, and given up after a bounded number.
+		let giveUp = false;
+		for (let i = 0; i < 20 && !giveUp; i++) {
+			r.clock.at += 60 * 60_000;
+			const again = await r.f.engine.finalizeExecutionTarget(r.runId);
+			giveUp = again.held?.giveUp === true;
+		}
+		expect(giveUp).toBe(true);
+		expect(r.calls).toEqual({ collect: 7, dispose: 0 });
+		// Told each time, and once that no more will be asked.
+		expect(r.kept).toEqual([false, false, false, false, false, false, true]);
+		expect(
+			(await r.f.registry.get(r.runId))?.targetAbsenceConfirmedAt,
+		).toBeNull();
+		await r.done();
+	});
+
+	test("a delete the provider refuses leaves the run waiting for its result, not failed over it", async () => {
+		const r = await awaitedRemote({ collect: async () => {}, refuses: true });
+		const first = await r.f.engine.finalizeExecutionTarget(r.runId);
+		expect(first.held).toEqual({ giveUp: false });
+		expect(r.calls).toEqual({ collect: 1, dispose: 1 });
+		expect(r.kept).toEqual([false]);
+		expect(
+			(await r.f.registry.targetJournal(r.runId)).map(
+				(entry) => (entry.detail as { code?: string } | null)?.code,
+			),
+		).toContain("result_held");
+		expect(
+			(await r.f.registry.get(r.runId))?.targetAbsenceConfirmedAt,
+		).toBeNull();
+		await r.done();
+	});
+
+	test("a result that was downloaded, though not applied, lets the copy go", async () => {
+		const r = await awaitedRemote({
+			collect: async (ref) => {
+				const dir = join(ref.runDir, "remote-workspace", "collections");
+				await mkdir(dir, { recursive: true });
+				await writeFile(join(dir, "aaaa.json"), "{}");
+				throw new Error("the apply conflicted");
+			},
+		});
+		const result = await r.f.engine.finalizeExecutionTarget(r.runId);
+		expect(result.collectionError).toBeInstanceOf(Error);
+		expect(result.held).toBeUndefined();
+		expect(r.calls.dispose).toBe(1);
+		// The run's copy is without the work: it must not be judged on that, and
+		// asking again, after the remote copy is gone, still says so.
+		expect(result.unapplied).toBe(true);
+		expect((await r.f.engine.finalizeExecutionTarget(r.runId)).unapplied).toBe(
+			true,
+		);
+		await r.done();
+	});
+
+	test("a provider that says there is nothing left has nothing to keep", async () => {
+		let gone = false;
+		const r = await awaitedRemote({
+			collect: async () => {
+				throw new Error("no pod");
+			},
+			state: () => (gone ? "absent" : "running"),
+		});
+		gone = true;
+		const result = await r.f.engine.finalizeExecutionTarget(r.runId);
+		expect(result.held).toBeUndefined();
+		expect(r.calls.dispose).toBe(1);
+		await r.done();
 	});
 
 	test("restart adopts an uncertain detached launch without a duplicate driver or premature cleanup", async () => {

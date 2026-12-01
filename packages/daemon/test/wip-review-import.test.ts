@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
+	cpSync,
 	mkdirSync,
 	mkdtempSync,
 	realpathSync,
@@ -8,7 +9,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { workspaceState } from "../src/agent-review.ts";
+import { runWorkspaceState } from "../src/agent-review.ts";
 import { gitComplete, gitOk } from "../src/git.ts";
 import {
 	fetchRunResult,
@@ -113,6 +114,21 @@ async function bare() {
 	return { root, repo, host, blob, commit, base, one, ctx };
 }
 
+/**
+ * A repository with a work tree that holds the crafted objects there are when it
+ * is made. The listings below are read in the project in the product, and git
+ * takes no bare repository from the folder it is run in.
+ */
+async function primaryOver(b: { root: string; repo: string }) {
+	const primary = join(b.root, "primary");
+	await gitOk(["init", "-q", primary], b.root);
+	// A copy: mfw takes no repository that borrows another's objects.
+	cpSync(join(b.repo, "objects"), join(primary, ".git/objects"), {
+		recursive: true,
+	});
+	return primary;
+}
+
 const fillers = (n: number, sha: string): [string, string, string][] =>
 	Array.from({ length: n }, (_, i) => [
 		EMPTY_MODE,
@@ -187,19 +203,15 @@ describe("B1: a large diff cannot hide an entry from the validator", () => {
 
 	test("the merge firewall's read refuses a listing past the output cap", async () => {
 		const b = await bare();
-		await b.commit(fillers(19_000, b.one), "refs/heads/big", b.base);
+		const big = await b.commit(
+			fillers(19_000, b.one),
+			"refs/heads/big",
+			b.base,
+		);
 		await expect(
 			gitComplete(
-				[
-					"--git-dir",
-					b.repo,
-					"ls-tree",
-					"-r",
-					"-z",
-					"--name-only",
-					"refs/heads/big",
-				],
-				b.root,
+				["ls-tree", "-r", "-z", "--name-only", big],
+				await primaryOver(b),
 			),
 		).rejects.toThrow("more output than the cap");
 	}, 60_000);
@@ -224,7 +236,7 @@ describe("H1: long paths cannot hide an out-of-scope edit", () => {
 			"refs/heads/run",
 			b.base,
 		);
-		const listed = await changedFilesInRef(b.repo, b.base, head);
+		const listed = await changedFilesInRef(await primaryOver(b), b.base, head);
 		expect(listed.truncated).toBe(false);
 		expect(listed.files).toContain("a-outside.txt");
 		expect(finishScope(["src/"], listed).outsideFiles).toContain(
@@ -239,7 +251,7 @@ describe("H1: long paths cannot hide an out-of-scope edit", () => {
 			"refs/heads/run",
 			b.base,
 		);
-		const listed = await changedFilesInRef(b.repo, b.base, head);
+		const listed = await changedFilesInRef(await primaryOver(b), b.base, head);
 		expect(listed.truncated).toBe(true);
 	}, 60_000);
 
@@ -504,24 +516,32 @@ describe("B1 audit: other capped reads behind a decision", () => {
 			"refs/heads/run",
 			b.base,
 		);
-		expect(await branchChangedFiles(b.repo, b.base, head)).toContain(
-			"a-first.txt",
-		);
 		const over = await b.commit(
 			[[EMPTY_MODE, "a.txt", b.one], ...fillers(MAX_SCOPE_PATHS + 5, b.one)],
 			"refs/heads/over",
 			b.base,
 		);
-		expect(await branchChangedFiles(b.repo, b.base, over)).toBeNull();
+		const primary = await primaryOver(b);
+		expect(await branchChangedFiles(primary, b.base, head)).toContain(
+			"a-first.txt",
+		);
+		// There, so that "unknown" below is the cap's doing and not a missing one.
+		await gitOk(["cat-file", "-e", `${over}^{tree}`], primary);
+		expect(await branchChangedFiles(primary, b.base, over)).toBeNull();
 	}, 60_000);
 
-	test("the agent-review tamper check never matches on a cut status", async () => {
-		const repo = await longStatus();
-		const before = await workspaceState(repo);
-		const after = await workspaceState(repo);
-		expect(before).not.toBeNull();
-		expect(after).not.toBe(before);
-	}, 60_000);
+	test("the agent-review tamper check refuses a tree it would only read in part", async () => {
+		const b = await bare();
+		const tree = join(b.root, "many");
+		mkdirSync(join(tree, "sub"), { recursive: true });
+		for (let i = 0; i < 20; i++) writeFileSync(join(tree, "sub", `${i}`), "");
+		await expect(runWorkspaceState(tree, 10)).rejects.toThrow(
+			"more than 10 files",
+		);
+		expect(await runWorkspaceState(tree, 21)).toBe(
+			(await runWorkspaceState(tree)) as string,
+		);
+	});
 
 	test("a remote stage refuses a listing past the output cap", async () => {
 		const repo = await longStatus();

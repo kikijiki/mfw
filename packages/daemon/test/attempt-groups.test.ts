@@ -3,7 +3,11 @@ import "./support/tmux-test-socket.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { mergeJobs, runGroups } from "@mfw/db/schema";
 import { eq } from "drizzle-orm";
-import { git } from "../src/git.ts";
+import { actorOf } from "../src/auth/actor.ts";
+import { git, gitOk } from "../src/git.ts";
+import { groupView } from "../src/group-view.ts";
+import { quarantineRef } from "../src/host-git/fetch.ts";
+import { PLAIN } from "../src/lead/plain-errors.ts";
 import { type GroupFixture, groupFixture } from "./support/group-fixture.ts";
 
 /**
@@ -171,6 +175,89 @@ describe("attempt groups", () => {
 		expect(kept.exitCode).toBe(0);
 		expect(loser?.workspacePath).toBeTruthy();
 		expect(existsSync(loser?.workspacePath as string)).toBe(false);
+	}, 180_000);
+
+	// Nobody but the owner can judge these, so the owner must be asked and able to.
+	test("attempts no reviewer can be given whole go to the owner, whose pick lands", async () => {
+		fx = await groupFixture({
+			assistance: { changeReview: "assisted" },
+			review: { mode: "critic", requireIndependent: false },
+		});
+		const f = fx;
+		await f.control({
+			files: {
+				"bulk.txt": `${"x".repeat(80)}\n`.repeat(5_000),
+				"blob.bin": "\u0000\u0001",
+			},
+		});
+		const { taskId, runIds, groupId } = await twoAttempts(f);
+		await f.until(
+			async () => (await f.svc.tasks.get(taskId))?.status === "review",
+			{ what: "the task to reach the owner", timeoutMs: 60_000 },
+		);
+		expect(await f.svc.handle.db.select().from(mergeJobs)).toEqual([]);
+		const winner = runIds[0] as string;
+		// The brain judged nothing and may pick nothing.
+		const brain = await f.act("select_winner", { runId: winner });
+		expect(brain.status).toBe("rejected");
+		expect(brain.rejection?.code).toBe("review_not_passed");
+		expect(
+			await f.svc.brainRuntime.actions.check("select_winner", {
+				runId: winner,
+				rationale: "as the brain",
+			}),
+		).toMatchObject({ ok: false });
+		const view = await groupView(
+			{
+				registry: f.svc.registry,
+				actions: f.svc.brainRuntime.actions,
+				executor: f.svc.brainRuntime.executor,
+				db: f.svc.handle.db,
+			},
+			groupId,
+		);
+		expect(view?.attempts.map((a) => a.select.ok)).toEqual([true, true]);
+		// The owner's pick is an approval: of the commit shown, naming what was not.
+		const bundle = await f.svc.review.bundle(taskId, winner);
+		const commit = bundle.change.state === "read" ? bundle.change.commit : "";
+		const unshown = bundle.files.filter((x) => x.unshown).map((x) => x.key);
+		expect(unshown).toEqual([Buffer.from("blob.bin").toString("hex")]);
+		const pick = (shown: { commit: string; unshown: string[] }) =>
+			f.svc.brainRuntime.actions.selectWinnerAsHuman({
+				by: actorOf({ kind: "owner", id: "o", sessionId: "s" }),
+				runId: winner,
+				groupId,
+				shown,
+			});
+		for (const [shown, sentence] of [
+			[{ commit, unshown: [] }, PLAIN.changeUnshown],
+			[{ commit: "0".repeat(40), unshown }, PLAIN.changeMoved],
+		] as const) {
+			expect(
+				await pick({ ...shown, unshown: [...shown.unshown] }),
+			).toMatchObject({ ok: false, rejection: { message: sentence } });
+		}
+		// With the imported work out of reach, nobody can list the winner, so
+		// nobody can pick it: not even naming the commit it was at.
+		const ref = quarantineRef(winner);
+		await gitOk(["update-ref", "-d", ref], f.root);
+		expect(await pick({ commit, unshown })).toMatchObject({
+			ok: false,
+			rejection: { message: PLAIN.changeUnreadable },
+		});
+		await gitOk(["update-ref", ref, commit], f.root);
+		expect(await f.svc.handle.db.select().from(mergeJobs)).toEqual([]);
+		expect(await pick({ commit, unshown })).toMatchObject({
+			ok: true,
+			result: { enqueued: true },
+		});
+		await f.until(
+			async () => {
+				await f.svc.mergeQueue.tick();
+				return (await f.svc.tasks.get(taskId))?.status === "done";
+			},
+			{ what: "the owner's pick to land", timeoutMs: 60_000 },
+		);
 	}, 180_000);
 
 	test("first_verified: the first verified attempt is selected and merged without the brain", async () => {

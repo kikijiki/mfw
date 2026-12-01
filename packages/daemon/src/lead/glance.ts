@@ -7,6 +7,7 @@ import { summarizeBrain } from "../brain-view.ts";
 import { guardText } from "../claims.ts";
 import { loadHostEvidence } from "../claims-evidence.ts";
 import type { InboxItem } from "../inbox.ts";
+import { blockedLandings } from "../landing-block.ts";
 import { startOfLocalDay } from "../project-summary.ts";
 import type { RunListFilter } from "../run-registry.ts";
 import { guardHostText } from "./host-text.ts";
@@ -293,9 +294,16 @@ export async function collectGlance(
 		db,
 		open.filter((r) => r.state === "finalizing").map((r) => r.id),
 	);
+	// Work whose landing keeps failing is said as that, never as queued.
+	const stuck = await blockedLandings(db);
+	const stuckRuns = new Set(stuck.map((b) => b.runId));
 	const phased = open.map((r) => ({
 		run: r,
-		phase: runPhase({ state: r.state, waits: waits.get(r.id) }),
+		phase: runPhase({
+			state: r.state,
+			waits: waits.get(r.id),
+			stuck: stuckRuns.has(r.id),
+		}),
 	}));
 	const inPhase = (phase: ReturnType<typeof runPhase>) =>
 		phased.filter((p) => p.phase === phase).map((p) => p.run);
@@ -316,7 +324,10 @@ export async function collectGlance(
 		merging: inPhase("merging").length,
 	};
 	const unfinishedCount =
-		unfinished.starting + unfinished.wrapping + unfinished.merging;
+		unfinished.starting +
+		unfinished.wrapping +
+		unfinished.merging +
+		inPhase("stuck").length;
 	const taskIds = [
 		...new Set(runs.flatMap((r) => (r.taskId ? [r.taskId] : []))),
 	];
@@ -380,9 +391,11 @@ export async function collectGlance(
 	const serverHour = new Date(now).getHours();
 	const hourShift =
 		input.localHour === undefined ? 0 : input.localHour - serverHour;
+	// While red, the branch named is the one the red is about.
+	const redNote = items.find((i) => i.kind === "main_red");
 	const facts: NarrationFacts = {
-		branch: src.integrationBranch,
-		mainRed: has("main_red"),
+		branch: redNote?.onBranch ?? src.integrationBranch,
+		mainRed: redNote !== undefined,
 		authHold: authHold ? authHold.id.replace(/^auth_hold:/, "") : null,
 		egressBudget: has("egress_budget"),
 		healthCritical:
@@ -407,6 +420,7 @@ export async function collectGlance(
 		areas,
 		sole: soleId ? { title: soleTitle ?? "a task", taskId: soleId } : null,
 		waiting: waitingIds.size,
+		stuck: stuck.length,
 		landed: {
 			overnight: wasOvernight(landed.firstTs, landed.lastTs, now, hourShift),
 			anchored: cursor > 0,
@@ -431,6 +445,7 @@ export async function collectGlance(
 							: null,
 					critical: note.severity === "critical",
 					pause: note.kind === "budget",
+					stuck: note.id.startsWith("host_grant:landing_blocked:"),
 				}
 			: null,
 		folded,

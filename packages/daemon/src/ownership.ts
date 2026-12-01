@@ -11,7 +11,14 @@
  */
 import { createHash } from "node:crypto";
 import { readFileSync, realpathSync, type Stats } from "node:fs";
-import { lstat, readdir, realpath, stat, writeFile } from "node:fs/promises";
+import {
+	lstat,
+	readdir,
+	readlink,
+	realpath,
+	stat,
+	writeFile,
+} from "node:fs/promises";
 import {
 	basename,
 	dirname,
@@ -20,7 +27,7 @@ import {
 	relative,
 	resolve,
 } from "node:path";
-import { shown } from "./terminal-text.ts";
+import { RefusedPathError } from "@mfw/board-core";
 
 /** The record in a run clone's folder of which repository it was made for. */
 export const WORKSPACE_MARKER = "mfw-workspace.json";
@@ -241,20 +248,38 @@ export async function claimedByAnother(
 	return owner === null || ours.has(owner) ? null : { root: owner || null };
 }
 
-/** A repository ships a link, or something else, where mfw keeps files. */
-export class StateFolderRefused extends Error {
-	constructor(path: string, what: "is a link" | "is not a plain folder") {
-		// A name out of the repository: nothing in it moves a terminal's cursor.
-		const at = shown(path).slice(1, -1);
-		const is =
-			what === "is a link"
-				? "is a link, not a plain folder or file of its own"
-				: what;
-		super(
-			`${at} ${is}. mfw writes, moves and deletes files there, so it will not go through it: nothing was changed. Fix: remove ${at} from the repository (git rm it if it is committed), then attach again.`,
-		);
-		this.name = "StateFolderRefused";
+/**
+ * A repository ships a link, or something else, where mfw writes, moves and
+ * deletes files, so it will not go through it, and changes nothing. A path
+ * refusal like the guard's own: the names are the repository's, so the message
+ * is mfw's fixed sentence and the paths are shown only in quotes. It keeps that
+ * class's name, which is what the API and the desk know a path refusal by.
+ */
+export class StateFolderRefused extends RefusedPathError {
+	constructor(
+		reason: "link-forbidden" | "link-leaves" | "not-a-folder",
+		area: "state" | "board",
+		/** The folder the path had to stay in. */
+		root: string,
+		path: string,
+		/** For a link: which part of the path it is, and where it leads. */
+		about: { link?: string; target?: string } = {},
+	) {
+		super(reason, area, { root, path, ...about });
 	}
+}
+
+const linkIn = (root: string, path: string) => ({ link: relative(root, path) });
+
+/** The same, with where the link leads: read to be quoted, never followed. */
+async function leadsOut(root: string, path: string) {
+	const target =
+		(await realpath(path).catch(() => null)) ??
+		(await readlink(path).then(
+			(to) => resolve(dirname(path), to),
+			() => undefined,
+		));
+	return { ...linkIn(root, path), target };
 }
 
 /** What of `.mfw` a repository may commit, and so may link to within itself. */
@@ -285,11 +310,25 @@ async function staysInside(path: string, within: string): Promise<boolean> {
 	return end !== null && below(real(within), end) !== null;
 }
 
-async function noLinks(dir: string, depth: number): Promise<void> {
+async function noLinks(
+	dir: string,
+	depth: number,
+	root: string,
+): Promise<void> {
 	for (const entry of await readdir(dir, { withFileTypes: true })) {
 		const path = join(dir, entry.name);
-		if (entry.isSymbolicLink()) throw new StateFolderRefused(path, "is a link");
-		if (entry.isDirectory() && depth > 1) await noLinks(path, depth - 1);
+		if (entry.isSymbolicLink()) {
+			throw new StateFolderRefused(
+				"link-forbidden",
+				"state",
+				root,
+				path,
+				linkIn(root, path),
+			);
+		}
+		if (entry.isDirectory() && depth > 1) {
+			await noLinks(path, depth - 1, root);
+		}
 	}
 }
 
@@ -297,11 +336,18 @@ async function noLinks(dir: string, depth: number): Promise<void> {
 async function linksStayInside(
 	paths: readonly string[],
 	within: string,
+	area: "state" | "board",
 ): Promise<void> {
 	for (const path of paths) {
 		const entry = await found(path);
 		if (entry?.isSymbolicLink() && !(await staysInside(path, within)))
-			throw new StateFolderRefused(path, "is a link");
+			throw new StateFolderRefused(
+				"link-leaves",
+				area,
+				within,
+				path,
+				await leadsOut(within, path),
+			);
 	}
 }
 
@@ -322,8 +368,11 @@ export async function assertPlainStateDir(root: string): Promise<void> {
 	if (!top) return;
 	if (!top.isDirectory())
 		throw new StateFolderRefused(
+			top.isSymbolicLink() ? "link-forbidden" : "not-a-folder",
+			"state",
+			root,
 			mfwDir,
-			top.isSymbolicLink() ? "is a link" : "is not a plain folder",
+			top.isSymbolicLink() ? linkIn(root, mfwDir) : {},
 		);
 	for (const name of await readdir(mfwDir)) {
 		if (DATABASE_FILE.test(name)) continue;
@@ -332,15 +381,21 @@ export async function assertPlainStateDir(root: string): Promise<void> {
 		if (!entry) continue;
 		if (entry.isSymbolicLink()) {
 			if (COMMITTED.has(name) && (await staysInside(path, root))) continue;
-			throw new StateFolderRefused(path, "is a link");
+			throw new StateFolderRefused(
+				COMMITTED.has(name) ? "link-leaves" : "link-forbidden",
+				"state",
+				root,
+				path,
+				COMMITTED.has(name) ? await leadsOut(root, path) : linkIn(root, path),
+			);
 		}
 		const depth = HOST_FOLDERS[name];
 		if (depth !== undefined) {
 			if (!entry.isDirectory())
-				throw new StateFolderRefused(path, "is not a plain folder");
-			await noLinks(path, depth);
+				throw new StateFolderRefused("not-a-folder", "state", root, path);
+			await noLinks(path, depth, root);
 		} else if (COMMITTED.has(name) && entry.isDirectory())
-			await linksStayInside(await entriesOf(path), root);
+			await linksStayInside(await entriesOf(path), root, "state");
 	}
 }
 
@@ -350,6 +405,10 @@ export async function assertPlainStateDir(root: string): Promise<void> {
  */
 export async function assertBoardStaysInside(boardDir: string): Promise<void> {
 	const places = ["board.yaml", "tasks", "adrs"].map((n) => join(boardDir, n));
-	await linksStayInside(places, boardDir);
-	await linksStayInside(await entriesOf(join(boardDir, "tasks")), boardDir);
+	await linksStayInside(places, boardDir, "board");
+	await linksStayInside(
+		await entriesOf(join(boardDir, "tasks")),
+		boardDir,
+		"board",
+	);
 }

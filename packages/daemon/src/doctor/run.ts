@@ -114,6 +114,36 @@ async function guarded(
 	};
 }
 
+// ---------------------------------------------------------------- storage
+
+const SIZE_UNITS = ["B", "KiB", "MiB", "GiB", "TiB"] as const;
+function sizeOf(bytes: number): string {
+	let value = bytes;
+	let unit = 0;
+	while (value >= 1024 && unit < SIZE_UNITS.length - 1) {
+		value /= 1024;
+		unit++;
+	}
+	return `${unit === 0 ? value : value.toFixed(1)} ${SIZE_UNITS[unit]}`;
+}
+
+/**
+ * mfw never deletes the only copy of a run's work, so these grow until the
+ * owner looks: they have to be told.
+ */
+async function keptClonesCheck(p: DoctorProbes): Promise<Outcome> {
+	const { count, bytes, partial } = await p.keptClones();
+	if (count === 0) return ok("no run clone is being kept");
+	const one = count === 1;
+	return problem(
+		"warn",
+		`${count} run clone${one ? " is" : "s are"} kept, ${partial ? "at least " : ""}${sizeOf(bytes)} on disk: ${
+			one ? "it holds" : "each holds"
+		} work that is not in its project, so mfw does not delete it`,
+		`each is a folder under ${p.home}/workspaces whose mfw-workspace.json has keptAt; take what you need from its tree folder, then delete the folder yourself`,
+	);
+}
+
 // ------------------------------------------------------------------- host
 
 async function bwrapCheck(p: DoctorProbes): Promise<Outcome> {
@@ -818,6 +848,7 @@ export async function runDoctor(
 			),
 		),
 		guarded("storage.home", "storage", () => homeCheck(p)),
+		guarded("storage.kept-clones", "storage", () => keptClonesCheck(p)),
 		guarded("storage.persistence", "storage", async () => {
 			const c = await persistence;
 			return c.value.ephemeral

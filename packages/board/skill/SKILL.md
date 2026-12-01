@@ -41,12 +41,14 @@ search. With no board found it lists what it searched and exits 3.
 Not on `PATH` by default. Invoke it as:
 
 ```sh
-bun <mfw-checkout>/packages/board/src/cli.ts <command> ...
-# or, from the mfw repo:
-bun run --cwd packages/board src/cli.ts <command> ...
+<mfw-checkout>/packages/board/src/cli.ts <command> ...
 # or, if linked (packages/daemon/node_modules/.bin/mfw-board exists in this repo):
 ./packages/daemon/node_modules/.bin/mfw-board <command> ...
 ```
+
+Run the file itself, never `bun <file>`: bun would read `.env` and `bunfig.toml`
+from the folder you are in before the script starts. If you must call `bun`, use
+`bun --config=/dev/null --no-env-file <mfw-checkout>/packages/board/src/cli.ts`.
 
 ## Commands
 
@@ -129,6 +131,7 @@ mfw board check
 mfw board check TK-12                 # only issues about (or involving) one document
 mfw board check --rule unreachable    # only some rules (see `mfw board check --list`)
 mfw board check --json   # {ok, issues: [{rule, severity, type, id, path, message, related?}]}
+mfw board roots          # where check roots outside the board's repository are on this computer
 ```
 
 ### Exit codes
@@ -254,11 +257,18 @@ A verb's `date: <field>` stamps today's date (UTC); dates are never read out of 
 (`expected status X or Y, got Z`, file untouched); two concurrent calls on one
 document: exactly one wins. Unknown verb / bad or missing text: exit 2.
 
-`--commit` runs `git add -- <file>` then `git commit -m ... -- <file>` in the
-document's directory, so unrelated staged/unstaged changes stay out. A held `.git/*.lock` is retried briefly before it counts as a failure. Message:
+`--commit` runs `git add -- <file>` then `git commit --allow-empty -m ... -- <file>`
+in the document's directory, so unrelated staged/unstaged changes stay out. Where
+git has no change to the file, no commit is run and the call exits 1 saying so. A held `.git/*.lock` is retried briefly before it counts as a failure. Message:
 `<prefix>: <id>: <text or verb, first 60 chars>`; the prefix defaults to the type
 name, override per type with `commit: { prefix: tasks }`. A git failure (or no git
 work tree) exits 1 with git's stderr and says the transition was already written.
+`--push` pushes no submodule: where `push.recurseSubmodules` or
+`submodule.recurse` ask for submodules, git only checks that their commits are
+pushed (`only` pushes nothing). Push a submodule yourself in its folder.
+Both refuse a repository the folder is not shown to own (a copied `.git` file, a
+`commondir`, a link leading out of `.git`, alternates); the error names the way
+out.
 
 ### `claim` / `release` - optional worktree binding
 
@@ -419,8 +429,10 @@ Everything project-specific lives in the board's `board.yaml` (`mfw: 1` plus
 - **roots / refs (top level):** `roots: {code: ../../repo}` names directories outside the board;
   `refs: [{id, root, paths: [globs], pattern: 'held for (?<id>TK-\d+)', to: task, status?: [values],
   severity?, flags?, max_bytes?}]` makes every match in those files name an existing `to` document
-  in an allowed status (issue at `file:line`). `check --board-only` skips them; `--root code=<path>`
-  or `MFW_BOARD_ROOT_CODE` repoints a root (worktrees); a missing root exits 3.
+  in an allowed status (issue at `file:line`). `check --board-only` skips them. A root outside the
+  board's own repository is read only after the owner records it once (`mfw board roots set code <path>`;
+  the failing check prints the command: show it to the owner, do not run it for them). `--root code=<path>`
+  repoints a root for one run, such as to your worktree of the same code. A missing or refused root exits 3.
 - **coverage (top level):** `coverage: [{id, source: table.tsv, id_column, open_when?: {column, equals},
   alias_column?, alias_none?, waivers?: {file, id_column}, closed_by: {type, field, status?, exactly?},
   referenced_by?: {type, field, status?}, root?, severity?}]`: every open row of the TSV must be named by

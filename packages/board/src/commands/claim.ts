@@ -1,13 +1,14 @@
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { printDocument } from "@mfw/board-core";
+import { printDocument, QUIET_GIT, quietGitEnv } from "@mfw/board-core";
 import { claimTask, releaseClaim, TaskOwnershipHeldError } from "../claim.ts";
 import { CliError, type Command, UsageError } from "./types.ts";
 
 /** The cwd's git toplevel if any, else the cwd. */
 function defaultWorktree(cwd: string): string {
-	const r = spawnSync("git", ["rev-parse", "--show-toplevel"], {
+	const r = spawnSync("git", [...QUIET_GIT, "rev-parse", "--show-toplevel"], {
 		cwd,
+		env: quietGitEnv(),
 		encoding: "utf8",
 	});
 	const top = r.status === 0 ? r.stdout.trim() : "";

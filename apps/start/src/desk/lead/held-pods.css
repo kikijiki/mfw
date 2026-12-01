@@ -1,0 +1,71 @@
+/*
+ * The Pods kept for a result. It stands on Home's side and on the RunPod page,
+ * so it takes its colours from the text around it.
+ */
+.held-pods {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	min-width: 0;
+}
+
+.held-pods h2 {
+	font-size: 1rem;
+	font-weight: 600;
+}
+
+.held-pods ul {
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+	margin: 0;
+	padding: 0;
+	list-style: none;
+}
+
+.held-pods li {
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+	padding: 8px 10px;
+	border: 1px solid color-mix(in srgb, currentColor 25%, transparent);
+	border-left-width: 4px;
+	border-radius: 6px;
+	overflow-wrap: anywhere;
+}
+
+.held-pods li[data-state="act"] {
+	border-left-color: var(--mfw-critical);
+}
+
+.held-pods__state {
+	font-weight: 600;
+}
+
+.held-pods dl {
+	display: grid;
+	grid-template-columns: minmax(0, max-content) minmax(0, 1fr);
+	gap: 2px 10px;
+	margin: 0;
+	font-size: 0.875rem;
+}
+
+.held-pods dt {
+	opacity: 0.7;
+}
+
+.held-pods dd {
+	margin: 0;
+	min-width: 0;
+}
+
+/* A narrow screen puts each value under its name. */
+@media (max-width: 600px) {
+	.held-pods dl {
+		grid-template-columns: minmax(0, 1fr);
+	}
+
+	.held-pods dd {
+		margin-bottom: 4px;
+	}
+}

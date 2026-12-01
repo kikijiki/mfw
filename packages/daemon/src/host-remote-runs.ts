@@ -36,7 +36,7 @@ interface Sources {
 	codexRunId?: () => string | null;
 }
 
-type Where = Pick<RemoteRunNote, "where" | "command" | "claimed">;
+type Where = Pick<RemoteRunNote, "where" | "command" | "claimed" | "deletes">;
 
 /**
  * Where a run's remote machine is and how its owner stops it. The run row is
@@ -69,6 +69,7 @@ async function runpodWhere(run: RunRow, sources: Sources): Promise<Where> {
 		return {
 			where: `RunPod Pod ${lease.podId}`,
 			command: podRemoveCommand(lease.podId),
+			deletes: true,
 		};
 	return {
 		where:

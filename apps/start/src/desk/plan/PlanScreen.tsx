@@ -497,6 +497,7 @@ export function PlanScreen({
 					runId: r.runId,
 					state: r.state,
 					reviewWaitsOn: r.reviewWaitsOn,
+					landingStuck: r.landingStuck,
 					taskId: r.taskId,
 					taskTitle: r.taskTitle,
 					label: r.label ?? "",

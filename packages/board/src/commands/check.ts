@@ -3,9 +3,12 @@ import {
 	type CheckRuleInfo,
 	type CheckStat,
 	collectIssues,
+	errorText,
 	listAllDocuments,
+	quoted,
 	ruleCatalog,
 } from "@mfw/board-core";
+import { ownerRootsFile, readRootBook, rootSettings } from "../owner-roots.ts";
 import { CliError, type Command, type CommandContext } from "./types.ts";
 import { checkUnder, descendantsOf } from "./workflow-shared.ts";
 
@@ -59,6 +62,20 @@ export const check: Command = {
 			}
 		}
 		const { config, store, root } = ctx.project;
+		const unknown = Object.keys(args.roots ?? {}).find(
+			(name) => !(name in (config.roots ?? {})),
+		);
+		if (unknown !== undefined) {
+			throw new CliError(
+				`--root: board.yaml declares no such root (it declares: ${Object.keys(config.roots ?? {}).join(", ") || "none"})`,
+				2,
+			);
+		}
+		const elsewhere =
+			!args.boardOnly &&
+			((config.refs ?? []).length > 0 ||
+				(config.coverage ?? []).some((c) => c.root !== undefined));
+		const told = new Set<string>();
 		let issues: CheckIssue[];
 		let within: Set<string> | undefined;
 		const stats: CheckStat[] = [];
@@ -83,8 +100,23 @@ export const check: Command = {
 					);
 				}
 			}
+			// Your record is read only when a rule looks outside the board.
+			const owner = elsewhere
+				? rootSettings(
+						ctx.project,
+						await readRootBook(ownerRootsFile(ctx.env, root)),
+						ctx,
+					)
+				: undefined;
 			issues = await collectIssues(store, config, root, {
 				docs,
+				...(owner ? { owner } : {}),
+				// A root read from somewhere the board does not mean is said aloud.
+				onRoot: (name, dir, from) => {
+					const note = `note: root '${name}' is read from ${quoted(dir)}, as ${from} says`;
+					if (!told.has(note)) ctx.err(note);
+					told.add(note);
+				},
 				// A subtree report keeps document-keyed issues only; `refs` issues
 				// name a file and line, so --under always dropped them.
 				documentsOnly: args.under !== undefined,
@@ -99,7 +131,7 @@ export const check: Command = {
 			});
 		} catch (e) {
 			if (e instanceof CliError) throw e;
-			throw new CliError(e instanceof Error ? e.message : String(e), 3);
+			throw new CliError(errorText(e), 3);
 		}
 		const only = args.rule && args.rule.length > 0 ? new Set(args.rule) : null;
 		issues = issues.filter(

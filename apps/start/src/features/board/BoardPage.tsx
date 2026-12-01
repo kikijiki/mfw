@@ -83,6 +83,12 @@ import { href } from "../../routes";
 import { ScopeMeter } from "../agents/ActivityChip";
 import { quantise, ScrubBanner, scrubbedAt } from "../flow/TimeCursor";
 import { useLatestVerdicts, VerdictChip } from "../review/VerdictHistory";
+import {
+	CloseUnmergedDialog,
+	KEPT_CLONE_TOAST,
+	type UnmergedClose,
+	unmergedFacts,
+} from "../tasks/CloseUnmerged";
 import { BrainIntentLine } from "./BrainIntentLine";
 import {
 	BoardAgentsContext,
@@ -316,12 +322,9 @@ export function BoardPage({
 		runId: string;
 	} | null>(null);
 	/** Set when closing a task whose branch never merged: offer "save to wip/ and close". */
-	const [unmergedClose, setUnmergedClose] = useState<{
-		id: string;
-		to: TaskStatus;
-		reason?: string;
-		message: string;
-	} | null>(null);
+	const [unmergedClose, setUnmergedClose] = useState<
+		(UnmergedClose & { to: TaskStatus; reason?: string }) | null
+	>(null);
 	const [bulkMove, setBulkMove] = useState<{
 		from: BoardColumn;
 		to: BoardColumn;
@@ -379,12 +382,13 @@ export function BoardPage({
 				const data = (
 					error as { data?: { code?: string; domainError?: string | null } }
 				).data;
-				if (data?.domainError === "TaskUnmergedError" && !vars.discard) {
+				const unmerged = unmergedFacts(error);
+				if (unmerged && !vars.discard) {
 					setUnmergedClose({
 						id: vars.id,
 						to: vars.to,
 						reason: vars.reason,
-						message: error.message,
+						facts: unmerged,
 					});
 					return;
 				}
@@ -412,6 +416,9 @@ export function BoardPage({
 					description: humanizeError(error),
 					duration: 0,
 				});
+			},
+			onSuccess: (moved) => {
+				if (moved.keptClone) toast(KEPT_CLONE_TOAST);
 			},
 			onSettled: () => {
 				void queryClient.invalidateQueries(
@@ -936,24 +943,10 @@ export function BoardPage({
 							setClaimConflict(null);
 						}}
 					/>
-					<ConfirmDialog
-						open={unmergedClose !== null}
-						onOpenChange={(open) => {
-							if (!open) setUnmergedClose(null);
-						}}
-						title={unmergedClose ? `${unmergedClose.id} has unmerged work` : ""}
-						description={
-							unmergedClose ? (
-								<>
-									{unmergedClose.message}. Approve it from Review to merge it,
-									or discard: the work is saved to a <Mono value="wip/" />{" "}
-									branch, the run branch is deleted and the task moves to{" "}
-									{unmergedClose.to.replace("_", " ")}.
-								</>
-							) : null
-						}
-						confirmLabel="Save to wip/ and close"
+					<CloseUnmergedDialog
+						close={unmergedClose}
 						pending={move.isPending}
+						onCancel={() => setUnmergedClose(null)}
 						onConfirm={() => {
 							if (!unmergedClose) return;
 							move.mutate({

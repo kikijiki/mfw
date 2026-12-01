@@ -16,6 +16,7 @@ import {
 } from "@mfw/db/schema";
 import { eq } from "drizzle-orm";
 import { InboxService } from "../src/inbox.ts";
+import type { LandingNow } from "../src/lead/red-hold.ts";
 import { silentLogger } from "../src/log.ts";
 import { RunRegistry } from "../src/run-registry.ts";
 import { SessionService } from "../src/session.ts";
@@ -648,7 +649,6 @@ describe("inbox: main_red session dismissal is scoped to its own incident", () =
 			handle: f.handle,
 			bus,
 			log: silentLogger(),
-			projectKey: "demo",
 			tasks: f.tasks,
 			registry,
 		});
@@ -983,6 +983,45 @@ describe("inbox: the brain needs a person", () => {
 		expect(stuck?.detail).toContain(
 			"3 failed turns in a row: “no conversation found”.",
 		);
+		await f.cleanup();
+	});
+
+	test("the stuck lead's note says finished work keeps landing only while the queue holds nothing", async () => {
+		const f = await fixture();
+		await failedBrain(f);
+		const clear = { elsewhere: false, red: false, asks: null, stuck: false };
+		const said = async (now: LandingNow) => {
+			const inbox = new InboxService({
+				handle: f.handle,
+				project: "demo",
+				tasks: f.tasks,
+				mergeQueue: {
+					activeByTask: async () => [],
+					landingNow: async () => now,
+				},
+			});
+			const note = (await inbox.list()).find((i) => i.kind === "brain_stuck");
+			const text = [
+				note?.detail,
+				note?.card?.why,
+				...(note?.card?.facts.map((fact) => fact.value) ?? []),
+			].join(" ");
+			return {
+				merging: /keeps merging/.test(text),
+				landing: /keeps landing/.test(text),
+			};
+		};
+		expect(await said(clear)).toEqual({ merging: true, landing: true });
+		for (const held of [
+			{ ...clear, red: true },
+			{ ...clear, elsewhere: true },
+			{ ...clear, stuck: true },
+			{ ...clear, asks: "never_accepted" as const },
+		])
+			expect([held, await said(held)]).toEqual([
+				held,
+				{ merging: false, landing: false },
+			]);
 		await f.cleanup();
 	});
 

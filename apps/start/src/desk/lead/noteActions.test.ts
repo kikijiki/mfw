@@ -1,8 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import type { InboxItem, InboxKind } from "@mfw/daemon/inbox";
 import { ATTENTION_BY_KIND } from "@mfw/daemon/inbox";
-import { describeCard } from "@mfw/daemon/lead/cards";
+import { type CardFacts, describeCard } from "@mfw/daemon/lead/cards";
 import { PLAIN, PLAIN_SENTENCES } from "@mfw/daemon/lead/plain-errors";
+import { REFUSAL_SENTENCES } from "../../../../../packages/board-core/src/refusal-text.ts";
 import { hrefOf } from "../shell/screen";
 import {
 	answerable,
@@ -134,15 +135,49 @@ describe("screenOfNote: where Open goes", () => {
 			"Look at it",
 			"Puts what has happened here on the lead's screen. Nothing changes.",
 		]);
-		// No kind promises the plan, which Open never goes to. The Codex login's
-		// notes are left out: theirs already did on the branch this merges into.
-		for (const kind of Object.keys(ATTENTION_BY_KIND) as InboxKind[]) {
-			if (kind === "login_wait") continue;
-			const words = describeCard(item(kind))
-				.options.filter((o) => o.id === "open")
+		// No card promises the plan, which Open never goes to, the Codex login's
+		// four included.
+		const logins: CardFacts[] = [
+			{ kind: "login_record", cause: "record", fix: "x", since: 1 },
+			{
+				kind: "login_ended",
+				one: true,
+				survived: false,
+				report: "x",
+				at: 1,
+				times: 1,
+			},
+			{
+				kind: "login_stuck",
+				unrecorded: false,
+				fix: "x",
+				pids: [1],
+				from: "x",
+				since: 1,
+			},
+			{
+				kind: "login_wait",
+				waiter: "lead",
+				holder: "record",
+				since: 1,
+				taskTitle: null,
+			},
+		];
+		const cards: [string, ReturnType<typeof describeCard>][] = [
+			...(Object.keys(ATTENTION_BY_KIND) as InboxKind[]).map(
+				(kind) => [kind, describeCard(item(kind))] as const,
+			),
+			...logins.map(
+				(facts) =>
+					[facts.kind, describeCard(item("login_wait"), facts)] as const,
+			),
+		].map(([name, card]) => [name, card]);
+		for (const [name, card] of cards) {
+			const words = card.options
+				.filter((o) => o.id === "open")
 				.map((o) => `${o.label} ${o.consequence}`)
 				.join(" ");
-			expect([kind, /\bthe plan\b/i.test(words)]).toEqual([kind, false]);
+			expect([name, /\bthe plan\b/i.test(words)]).toEqual([name, false]);
 		}
 	});
 
@@ -466,6 +501,26 @@ describe("noteError: one plain sentence, never an id, a code or a stack", () => 
 			expect(sentence.length).toBeLessThan(140);
 			for (const code of ["BAD_REQUEST", "CONFLICT", "NOT_FOUND"])
 				expect(noteError(fail(code, sentence))).toBe(sentence);
+		}
+	});
+
+	// A path refusal is not one of the short sentences: it begins with mfw's name
+	// and carries its fix. It is still fixed words, chosen by two codes.
+	test("every path refusal is fixed words with no placeholder or number, and is shown only when it is exactly that", () => {
+		expect(REFUSAL_SENTENCES.size).toBeGreaterThan(100);
+		for (const sentence of REFUSAL_SENTENCES) {
+			expect(sentence).toMatch(/^mfw will not use [^{}[\]\d]*[.]$/);
+			expect(sentence.length).toBeLessThan(400);
+			for (const code of [
+				"BAD_REQUEST",
+				"CONFLICT",
+				"NOT_FOUND",
+				"PRECONDITION_FAILED",
+			])
+				expect(noteError(fail(code, sentence))).toBe(sentence);
+			expect(
+				noteError(fail("PRECONDITION_FAILED", `${sentence} Press Add again.`)),
+			).toBe(REFRESHED);
 		}
 	});
 });

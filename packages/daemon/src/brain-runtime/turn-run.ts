@@ -1,6 +1,5 @@
-import { mkdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { writeFileAtomic } from "@mfw/core/fsatomic";
+import { stateFiles } from "@mfw/board-core";
 
 /**
  * What marks a `kind: brain` run as a project-brain TURN rather than one of
@@ -49,10 +48,10 @@ export async function writeBrainTurnLaunch(
 	runDir: string,
 	launch: BrainTurnLaunch,
 ): Promise<void> {
-	await mkdir(runDir, { recursive: true });
-	await writeFileAtomic(
+	await stateFiles(runDir).writeAtomic(
 		join(runDir, FILE),
 		`${JSON.stringify(launch, null, "\t")}\n`,
+		{ parents: true },
 	);
 }
 
@@ -60,6 +59,6 @@ export async function readBrainTurnLaunch(
 	runDir: string,
 ): Promise<BrainTurnLaunch> {
 	return JSON.parse(
-		await readFile(join(runDir, FILE), "utf8"),
+		await stateFiles(runDir).readText(join(runDir, FILE)),
 	) as BrainTurnLaunch;
 }

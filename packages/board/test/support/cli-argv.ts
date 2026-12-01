@@ -1,4 +1,5 @@
 import { join } from "node:path";
+import { BUN_NO_AUTOLOAD } from "../../../core/src/bun-start.ts";
 
 const PRELOAD = join(import.meta.dir, "../../../../tools/test-preload.ts");
 
@@ -11,5 +12,13 @@ const PRELOAD = join(import.meta.dir, "../../../../tools/test-preload.ts");
  * spawn deliberately and broke them.
  */
 export function boardCliArgv(cli: string, args: readonly string[]): string[] {
-	return [process.execPath, "run", "--preload", PRELOAD, cli, ...args];
+	return [
+		process.execPath,
+		...BUN_NO_AUTOLOAD,
+		"run",
+		"--preload",
+		PRELOAD,
+		cli,
+		...args,
+	];
 }

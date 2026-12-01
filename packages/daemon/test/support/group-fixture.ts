@@ -2,7 +2,7 @@ import "./tmux-test-socket.ts";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { boot, type ProjectConfig } from "../../src/boot.ts";
+import { type BootOptions, boot, type ProjectConfig } from "../../src/boot.ts";
 import type { ActResult } from "../../src/brain-runtime/actions.ts";
 import { git } from "../../src/git.ts";
 import { silentLogger } from "../../src/log.ts";
@@ -43,10 +43,15 @@ if ((control.dirty ?? []).some((id) => cfg.cwd.includes(id))) {
   await Bun.write(cfg.cwd + "/scratch.txt", "half done by " + runId + "\\n");
 } else if (!(control.fail ?? []).some((id) => cfg.cwd.includes(id))) {
   await Bun.write(cfg.cwd + "/feature.txt", "implemented by " + runId + "\\n");
+  for (const [path, body] of Object.entries(control.files ?? {})) {
+    await Bun.write(cfg.cwd + "/" + path, body);
+  }
   const run = (args) => Bun.spawnSync(["git", ...args], { cwd: cfg.cwd });
   run(["add", "-A"]);
   run(["-c", "user.email=a@a", "-c", "user.name=agent", "commit", "-q", "-m", "feat: " + runId]);
 }
+const linger = Number(control.lingerMs ?? 0);
+if (linger > 0) await Bun.sleep(linger);
 emit({ type: "message", role: "assistant", text: "done" });
 emit({ type: "done", reason: "complete" });
 process.exit(0);
@@ -65,6 +70,10 @@ export interface GroupFixture {
 		/** Runs that leave uncommitted work and fail the DoD. */
 		dirty?: string[];
 		slowMs?: number;
+		/** More files the runs commit, by path. */
+		files?: Record<string, string>;
+		/** How long a run stays alive after its work is committed. */
+		lingerMs?: number;
 	}): Promise<void>;
 	/** A ready task whose DoD needs feature.txt. */
 	task(title: string, over?: Record<string, unknown>): Promise<string>;
@@ -82,6 +91,8 @@ export interface GroupFixture {
 
 export async function groupFixture(
 	over: Partial<ProjectConfig> = {},
+	/** The reviewer's launcher steps, for tests that review a finished run. */
+	bootOver: Pick<BootOptions, "reviewerSteps"> = {},
 ): Promise<GroupFixture> {
 	const base = await mkdtemp(join(tmpdir(), "mfw-test-group-"));
 	const root = join(base, "project");
@@ -129,6 +140,7 @@ export async function groupFixture(
 			sandboxPreflight: async () => null,
 			autostart: false,
 			log: silentLogger(),
+			...bootOver,
 		});
 		svc = orchestrator.get(config.name);
 		// Scripted agents run unsandboxed: the end-of-run snapshot runs on the host.

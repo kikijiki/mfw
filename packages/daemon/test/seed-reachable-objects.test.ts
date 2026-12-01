@@ -125,4 +125,47 @@ describe("what a seeded clone holds", () => {
 		expect(await has(gitDir, deletedBlob)).toBe(false);
 		expect(await has(gitDir, otherBranchBlob)).toBe(false);
 	});
+
+	test("a reviewer's clone can diff its base, and holds nothing between or behind them", async () => {
+		// The work: one commit adds a file, the next removes it again.
+		await git(["checkout", "-q", "-b", "run"], primary);
+		writeFileSync(join(primary, "mid.txt"), "only-between-base-and-tip\n");
+		await git(["add", "-A"], primary);
+		await git(["commit", "-q", "-m", "mid"], primary);
+		await git(["rm", "-q", "mid.txt"], primary);
+		writeFileSync(join(primary, "a.txt"), "after-the-work\n");
+		await git(["add", "-A"], primary);
+		await git(["commit", "-q", "-m", "done"], primary);
+		const work = (await git(["rev-parse", "HEAD"], primary)).stdout.trim();
+		const midBlob = await blobOf("only-between-base-and-tip\n");
+		expect(await has(join(primary, ".git"), midBlob)).toBe(true);
+
+		const clone = await createRoleClone(primary, "role-diff", work, {
+			alsoCommits: [tip],
+		});
+		const gitDir = join(clone.root, "git");
+		const run = (args: string[]) =>
+			runProc(["git", `--git-dir=${gitDir}`, ...args], {
+				timeoutMs: 5000,
+				hostGitChecked: true,
+			});
+		const diff = await run(["diff", `${tip}..HEAD`]);
+		expect(diff.exitCode).toBe(0);
+		expect(diff.stdout).toContain("-at-the-tip\n+after-the-work\n");
+		expect((await run(["log", "--format=%H", "HEAD"])).stdout.trim()).toBe(
+			work,
+		);
+		expect((await run(["fsck", "--connectivity-only"])).exitCode).toBe(0);
+		expect(await has(gitDir, midBlob)).toBe(false);
+		expect(await has(gitDir, deletedBlob)).toBe(false);
+		expect(await has(gitDir, otherBranchBlob)).toBe(false);
+	});
+
+	test("a base that is not a full commit id, or not in the project, makes no clone", async () => {
+		for (const also of ["HEAD", "--all", "f".repeat(40)]) {
+			await expect(
+				createRoleClone(primary, "role-bad", tip, { alsoCommits: [also] }),
+			).rejects.toThrow(/alsoCommits|is not in the primary repository/);
+		}
+	});
 });

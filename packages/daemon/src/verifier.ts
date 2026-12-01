@@ -1,5 +1,6 @@
-import { access, lstat } from "node:fs/promises";
+import { lstat } from "node:fs/promises";
 import { join, posix } from "node:path";
+import { treeFiles } from "@mfw/board-core";
 import { type CheckGate, checkGateRefusal } from "./containment/check-gate.ts";
 import {
 	type CheckRunner,
@@ -355,11 +356,11 @@ export async function verify(
 					if (rel.split("/").includes("node_modules")) uninstalled.push(f);
 					else missing.push(f);
 				} else {
-					try {
-						await access(join(cwd, rel));
-					} catch {
-						missing.push(f);
-					}
+					// A candidate's link out of the tree does not satisfy the check.
+					const there = await treeFiles(cwd)
+						.exists(join(cwd, rel))
+						.catch(() => false);
+					if (!there) missing.push(f);
 				}
 			}
 			const ok = missing.length === 0 && uninstalled.length === 0;
@@ -385,6 +386,17 @@ export async function verify(
 				checks.push({ check: label, ok: true });
 				continue;
 			}
+			const fail = (detail: string): CheckOutcome => ({
+				check: label,
+				ok: false,
+				classification: "no-change",
+				detail,
+			});
+			if (!baseSha) {
+				// Anything differs from "no base": that is not evidence of a change.
+				checks.push(fail("no base commit is recorded to compare against"));
+				continue;
+			}
 			let changed: boolean;
 			if (opts.candidateSha !== undefined) {
 				// A clone holds exactly the candidate commit: nothing is uncommitted.
@@ -392,19 +404,21 @@ export async function verify(
 			} else {
 				const head = await git(["rev-parse", "HEAD"], cwd);
 				const dirty = await git(["status", "--porcelain"], cwd);
-				changed =
-					(head.exitCode === 0 && head.stdout !== baseSha) ||
-					dirty.stdout.length > 0;
+				const unread = [head, dirty].find((r) => r.exitCode !== 0);
+				if (unread) {
+					checks.push(
+						fail(
+							`the tree could not be read: ${unread.stderr.slice(-300) || "git failed"}`,
+						),
+					);
+					continue;
+				}
+				changed = head.stdout !== baseSha || dirty.stdout.length > 0;
 			}
 			checks.push(
 				changed
 					? { check: label, ok: true }
-					: {
-							check: label,
-							ok: false,
-							classification: "no-change",
-							detail: "the branch is identical to its base",
-						},
+					: fail("the branch is identical to its base"),
 			);
 		}
 	}

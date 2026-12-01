@@ -14,6 +14,7 @@ import { join } from "node:path";
 import { openProjectDb } from "@mfw/db/client";
 import { dispatchAdmissions, engineKv, runs } from "@mfw/db/schema";
 import { eq } from "drizzle-orm";
+import { BUN_NO_AUTOLOAD } from "../../core/src/bun-start.ts";
 import { runAdoptCommand } from "../src/adopt-cli.ts";
 import { boot } from "../src/boot.ts";
 import {
@@ -378,6 +379,47 @@ describe("which database is a binding's own", () => {
 			(await lstat(join(out.setAside as string, "mfw.db"))).isSymbolicLink(),
 		).toBe(true);
 	});
+
+	// Asked before the identity is read, which opens the database: SQLite
+	// itself would then refuse the link, and the attach with it.
+	// The database is made and marked by another process. `close()` leaves a
+	// SQLite connection open until it is collected, and the last one to close
+	// deletes the journals by name: in this process, that could take away the
+	// link a test had just planted.
+	const madeElsewhere = async (home: string, root: string) => {
+		const child = Bun.spawn(
+			[
+				process.execPath,
+				...BUN_NO_AUTOLOAD,
+				join(import.meta.dir, "support/bound-database.ts"),
+				home,
+				root,
+				"11111111-1111-4111-8111-111111111111",
+				"mine",
+			],
+			{ stdout: "ignore", stderr: "pipe" },
+		);
+		const [code, said] = await Promise.all([
+			child.exited,
+			new Response(child.stderr).text(),
+		]);
+		expect([code, said]).toEqual([0, ""]);
+	};
+
+	for (const journal of ["mfw.db-wal", "mfw.db-shm", "mfw.db-journal"]) {
+		test(`its own database with a linked ${journal} is set aside unopened`, async () => {
+			const [home, root] = [await temp("mfw-h-"), await repo()];
+			await madeElsewhere(home, root);
+			const target = join(await temp("mfw-elsewhere-"), "notes");
+			await writeFile(target, "keep\n");
+			await rm(join(root, ".mfw", journal), { force: true });
+			await symlink(target, join(root, ".mfw", journal));
+			const out = await open(home, root);
+			expect(out.setAside).not.toBeNull();
+			expect(out.keys).toEqual(["database_identity"]);
+			expect(await readFile(target, "utf8")).toBe("keep\n");
+		});
+	}
 
 	test("a link where the set-aside folder goes refuses rather than moving through it", async () => {
 		const [home, root] = [await temp("mfw-h-"), await repo()];

@@ -22,6 +22,7 @@ import {
 	UnknownTransitionError,
 	workflowIssues,
 } from "../src/workflow.ts";
+import { configSaid } from "./support/said.ts";
 
 const STATUSES = ["planned", "doing", "done", "retired", "deferred", "dropped"];
 
@@ -519,33 +520,43 @@ describe("workflow config validation", () => {
 
 	test("statusField must be an enum field", () => {
 		expect(
-			mutate((t) => {
-				t.statusField = "agent";
-			}),
-		).toThrow(/statusField/);
+			configSaid(
+				mutate((t) => {
+					t.statusField = "agent";
+				}),
+			),
+		).toMatch(/statusField/);
 		expect(
-			mutate((t) => {
-				t.statusField = "nope";
-			}),
-		).toThrow(/statusField/);
+			configSaid(
+				mutate((t) => {
+					t.statusField = "nope";
+				}),
+			),
+		).toMatch(/statusField/);
 	});
 
 	test("classes must name enum values, queued within live, groups disjoint", () => {
 		expect(
-			mutate((t) => {
-				t.statusClasses = { terminal: ["bogus"] };
-			}),
-		).toThrow(/bogus/);
+			configSaid(
+				mutate((t) => {
+					t.statusClasses = { terminal: ["bogus"] };
+				}),
+			),
+		).toMatch(/bogus/);
 		expect(
-			mutate((t) => {
-				t.statusClasses = { live: ["planned"], queued: ["doing"] };
-			}),
-		).toThrow(/queued/);
+			configSaid(
+				mutate((t) => {
+					t.statusClasses = { live: ["planned"], queued: ["doing"] };
+				}),
+			),
+		).toMatch(/queued/);
 		expect(
-			mutate((t) => {
-				t.statusClasses = { terminal: ["done"], parked: ["done"] };
-			}),
-		).toThrow(/disjoint/);
+			configSaid(
+				mutate((t) => {
+					t.statusClasses = { terminal: ["done"], parked: ["done"] };
+				}),
+			),
+		).toMatch(/disjoint/);
 	});
 
 	test("transition from/to/arg/date/clear are checked", () => {
@@ -553,11 +564,11 @@ describe("workflow config validation", () => {
 			mutate((t) => {
 				t.transitions = { go: { from: ["planned"], to: "doing", ...x } };
 			});
-		expect(tr({ from: ["bogus"] })).toThrow(/from/);
-		expect(tr({ to: "bogus" })).toThrow(/\.to/);
-		expect(tr({ arg: "ghost" })).toThrow(/arg/);
-		expect(tr({ date: "ghost" })).toThrow(/date/);
-		expect(tr({ clear: ["ghost"] })).toThrow(/clear/);
+		expect(configSaid(tr({ from: ["bogus"] }))).toMatch(/from/);
+		expect(configSaid(tr({ to: "bogus" }))).toMatch(/\.to/);
+		expect(configSaid(tr({ arg: "ghost" }))).toMatch(/arg/);
+		expect(configSaid(tr({ date: "ghost" }))).toMatch(/date/);
+		expect(configSaid(tr({ clear: ["ghost"] }))).toMatch(/clear/);
 		expect(tr({})).not.toThrow();
 	});
 
@@ -566,22 +577,26 @@ describe("workflow config validation", () => {
 			mutate((t) => {
 				t.transitions = { [name]: { from: ["planned"], to: "doing" } };
 			});
-		expect(verb("list")).toThrow(/reserved/);
+		expect(configSaid(verb("list"))).toMatch(/reserved/);
 		expect(verb("Bad")).toThrow();
 		expect(verb("kick-off_2")).not.toThrow();
 	});
 
 	test("ready.columns and ready.dependsOn must name fields", () => {
 		expect(
-			mutate((t) => {
-				t.ready = { columns: ["ghost"] };
-			}),
-		).toThrow(/columns/);
+			configSaid(
+				mutate((t) => {
+					t.ready = { columns: ["ghost"] };
+				}),
+			),
+		).toMatch(/columns/);
 		expect(
-			mutate((t) => {
-				t.ready = { dependsOn: "agent" };
-			}),
-		).toThrow(/dependsOn/);
+			configSaid(
+				mutate((t) => {
+					t.ready = { dependsOn: "agent" };
+				}),
+			),
+		).toMatch(/dependsOn/);
 	});
 });
 
@@ -604,38 +619,51 @@ describe("transition field validation", () => {
 
 	test("arg/date/clear may not name hierarchy-managed fields", () => {
 		for (const key of ["arg", "date"]) {
-			expect(withTransition({ [key]: "parent" }, withParent, true)).toThrow(
-				/transitions\.x\.\w+: 'parent' is managed by the hierarchy/,
-			);
+			expect(
+				configSaid(withTransition({ [key]: "parent" }, withParent, true)),
+			).toMatch(/transitions\.x\.\w+: 'parent' is managed by the hierarchy/);
 		}
-		expect(withTransition({ clear: ["children"] }, withParent, true)).toThrow(
-			/transitions\.x\.clear: 'children' is managed by the hierarchy/,
-		);
+		expect(
+			configSaid(withTransition({ clear: ["children"] }, withParent, true)),
+		).toMatch(/transitions\.x\.clear: 'children' is managed by the hierarchy/);
 	});
 
 	test("arg must be a single string or enum field", () => {
-		expect(withTransition({ arg: "closed" })).toThrow(/transitions\.x\.arg/);
+		expect(configSaid(withTransition({ arg: "closed" }))).toMatch(
+			/transitions\.x\.arg/,
+		);
 		expect(
-			withTransition({ arg: "n" }, { n: { type: "number", optional: true } }),
-		).toThrow(/transitions\.x\.arg/);
+			configSaid(
+				withTransition({ arg: "n" }, { n: { type: "number", optional: true } }),
+			),
+		).toMatch(/transitions\.x\.arg/);
 		expect(
-			withTransition({ arg: "l" }, { l: { list: true, optional: true } }),
-		).toThrow(/transitions\.x\.arg/);
+			configSaid(
+				withTransition({ arg: "l" }, { l: { list: true, optional: true } }),
+			),
+		).toMatch(/transitions\.x\.arg/);
 		withTransition({ arg: "outcome" })();
 	});
 
 	test("date must be a date or string field", () => {
 		expect(
-			withTransition({ date: "n" }, { n: { type: "number", optional: true } }),
-		).toThrow(/transitions\.x\.date/);
+			configSaid(
+				withTransition(
+					{ date: "n" },
+					{ n: { type: "number", optional: true } },
+				),
+			),
+		).toMatch(/transitions\.x\.date/);
 		withTransition({ date: "closed" })();
 		withTransition({ date: "outcome" })();
 	});
 
 	test("clear may not name a required field", () => {
 		expect(
-			withTransition({ clear: ["req"] }, { req: { type: "string" } }),
-		).toThrow(/transitions\.x\.clear: 'req' is required/);
+			configSaid(
+				withTransition({ clear: ["req"] }, { req: { type: "string" } }),
+			),
+		).toMatch(/transitions\.x\.clear: 'req' is required/);
 		withTransition({ clear: ["d"] }, { d: { type: "string", default: "z" } })();
 		withTransition({ clear: ["reopen_gate"] })();
 	});

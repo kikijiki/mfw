@@ -1,8 +1,23 @@
 import type { BrokenHostFile } from "./broken-host-files.ts";
 import type { WorkloadSecretGrantStore } from "./credentials.ts";
 import { grantProblemSentence } from "./grant-file.ts";
+import {
+	type BlockedBy,
+	blockedBy,
+	type LandingBlock,
+} from "./landing-block.ts";
 import { quoteData } from "./lead/quote-data.ts";
+import type { CheckoutHold } from "./merge-holds.ts";
+import type { OwnerDecision } from "./owner-decision.ts";
 import type { ProjectBinding } from "./project-binding.ts";
+import type { RunPodHeldPod } from "./runpod-account-service.ts";
+import {
+	DESTROYS,
+	describeCap,
+	describeHeldCost,
+	type HeldVerdict,
+	LOOK_BEFORE_REMOVING,
+} from "./runpod-held.ts";
 import { jsonLiteral, strandedToTell } from "./stranded-grants.ts";
 
 /**
@@ -23,8 +38,13 @@ export type HostNoteKind =
 	| "tokens"
 	| "set_aside_database"
 	| "pod_deleted"
+	| "pod_held"
+	| "pod_lost"
 	| "remote_run"
-	| "held_merge";
+	| "held_merge"
+	| "checkout_elsewhere"
+	| "landing_blocked"
+	| "decision_ended";
 
 /** The screen that has what the note is about, where there is one. */
 export type HostTarget =
@@ -37,8 +57,11 @@ export type HostTarget =
 interface HostDatum {
 	label: string;
 	text: string;
-	/** `repo`: from a project's files. `record`: copied from a record this machine keeps. */
-	by: "repo" | "record";
+	/**
+	 * `repo`: from a project's files. `record`: copied from a record this
+	 * machine keeps. `host`: worded or worked out by mfw from its records.
+	 */
+	by: "repo" | "record" | "host";
 	/** What says which thing is meant, such as an id or a path: never cut. */
 	whole?: true;
 	/**
@@ -63,6 +86,20 @@ export interface HostNote {
 	local?: true;
 	/** `held_merge` only: the job its action ends. */
 	mergeJobId?: number;
+	/** The way out of a hold on merges (`InboxItem.holds`). */
+	holds?: true;
+	/** `checkout_elsewhere` only: the branches its card names (data). */
+	checkout?: CheckoutHold;
+	/** `landing_blocked` only: the branch (data), and who refused it. */
+	blocked?: { branch: string; by: BlockedBy };
+	/** `decision_ended` only: what of the owner's ended. */
+	decision?: OwnerDecision["kind"];
+	/** `pod_held` and `pod_lost`: whether the owner is needed (`HeldVerdict`). */
+	held?: HeldVerdict["state"];
+	/** `pod_lost` only: nothing is still working on it, so it may be put away. */
+	dismissable?: true;
+	/** It asks nothing of the owner: not urgent, whatever its kind. */
+	informs?: true;
 }
 
 interface UnboundLeaseNote {
@@ -85,29 +122,62 @@ export interface RemoteRunNote {
 	claimed?: string;
 	/** This desk's own run has the Codex login, by the host's record of who has it. */
 	codexLogin?: true;
+	/** The command deletes the machine with what is on it: a RunPod Pod's. */
+	deletes?: true;
 }
 
 interface UnownedPod {
 	podId: string;
 }
 
-/** A Pod of mfw's own that a RunPod account cap made it delete. */
-export interface CapDeletedPod {
+/**
+ * A Pod of mfw's own that it deleted other than at a run's own end or at the
+ * owner's click. `why` is the reason or reasons on record, comma-separated.
+ */
+export interface DeletedPod {
 	podId: string;
-	why: "account_hard_cap" | "unknown_live_burn";
+	why: string;
 	at: number;
 }
 
-const CAP_DELETION: Record<CapDeletedPod["why"], string> = {
+const DELETION: Record<string, string> = {
 	account_hard_cap:
 		"the account had more Pods, or a higher hourly price, than its hard caps allow",
 	unknown_live_burn: "its hourly price could not be trusted",
+	owned_non_live_pod: "RunPod reported it stopped",
+	owned_orphan: "mfw's record of its lease said it had no Pod",
+	cleanup_retry: "mfw finished a delete it had asked for before",
+	untracked: "mfw had no lease recorded for it",
+	project_missing: "its project was detached",
+	run_missing: "its project records no such run",
+	identity_mismatch: "its run's record names another lease",
+	terminal: "its run was over",
+	runtime_limit_reached: "it was past its runtime limit",
+	spend_limit_reached: "it was past its spend limit",
+	current_policy_rejects_lease: "the current RunPod policy no longer allows it",
+	ssh_bootstrap_mismatch: "it did not carry the SSH key mfw made for it",
 };
+
+const deletionWhy = (why: string): string =>
+	[
+		...new Set(
+			why
+				.split(",")
+				.map((one) => DELETION[one] ?? "it was not the Pod that was asked for"),
+		),
+	].join(", and ");
 
 const record = (label: string, text: string): HostDatum => ({
 	label,
 	text,
 	by: "record",
+});
+
+/** A row mfw words or works out itself, so it is not said to be copied. */
+const composed = (label: string, text: string): HostDatum => ({
+	label,
+	text,
+	by: "host",
 });
 
 const sorted = (values: readonly string[]) => [...values].sort();
@@ -123,9 +193,18 @@ export interface HostNoteSources {
 	unownedPods: () => Promise<readonly UnownedPod[]>;
 	/** Why the account's hard caps are not being enforced, on the desk that says it. */
 	capProblem?: () => string | null;
+	/** Pods in the latest listing that mfw has no record of renting. */
+	unrentedPods?: () => Promise<number>;
 	/** API tokens that no longer reach anything, told on this desk. */
 	lostTokens?: () => Promise<readonly { id: string; name: string }[]>;
 	remoteRuns?: () => Promise<readonly RemoteRunNote[]>;
+	/** The hold on every merge while the checkout is not where mfw lands
+	 *  (`merge-holds.ts`). */
+	checkoutHold?: () => Promise<CheckoutHold | null>;
+	/** The landings that keep failing, oldest first (`landing-block.ts`). */
+	blockedLandings?: () => Promise<readonly LandingBlock[]>;
+	/** The owner's picks and approvals (`owner-decision.ts`). */
+	ownerDecisions?: () => Promise<readonly OwnerDecision[]>;
 	/** Finished work whose merge is held (`MergeQueue.heldJobs`). */
 	heldMerges?: () => Promise<
 		readonly {
@@ -137,8 +216,10 @@ export interface HostNoteSources {
 	>;
 	/** Where the database this repository came with is now, when it was not its own. */
 	setAside?: () => Promise<string | null>;
-	/** This desk's share of the Pods mfw deleted lately to keep the account's caps. */
-	capDeleted?: () => Promise<readonly CapDeletedPod[]>;
+	/** This desk's share of the Pods mfw deleted lately (`DeletedPod`). */
+	deletedPods?: () => Promise<readonly DeletedPod[]>;
+	/** This desk's share of the Pods kept for a result, or lost with one. */
+	heldPods?: () => Promise<readonly RunPodHeldPod[]>;
 	/** Other hand-edited host files that cannot be used (`broken-host-files.ts`). */
 	brokenFiles?: () => Promise<readonly BrokenHostFile[]>;
 }
@@ -154,8 +235,38 @@ const localRunSentence: Record<RemoteRunNote["state"], string> = {
 const HAS_CODEX_LOGIN =
 	" It has the Codex login, and nothing here gives that back: other Codex agents that need the login wait until no process of this run is left on this machine.";
 
+/** The way out of the checkout's hold; then how the owner moves where mfw
+ *  lands instead, which no screen does. */
+const CHECKOUT_ELSEWHERE =
+	"Check out the branch mfw lands on in this folder: mfw carries on by itself. Restarting mfw does not move where work lands. To have it land on another branch instead, set integrationBranch for this project in mfw's config.json and restart mfw.";
+
 const HELD_MERGE =
 	"mfw does not merge or push this finished work from here: this machine's records give the run to another repository, as with a copy an older version ran. Stop merging it here ends this desk's job. The commit stays in this repository.";
+
+/** The way out of a landing git keeps refusing. */
+const LANDING_REFUSED =
+	"git refuses each time mfw tries to put this work on the branch. What it said is below. To let it through, clear what git names in the project folder: move, commit or remove your own files, or delete a leftover lock file once no git command is running. mfw tries again when the folder changes, and every 15 minutes, and this note goes once the work lands. To drop a piece of work instead, move its task on the board.";
+
+/** And of one mfw will not run git for: its check's words say what to do. */
+const LANDING_NOT_RUN =
+	"mfw will not run git where putting this work on the branch would take it, so the work waits. What its check says is below, with what to do about it. mfw tries again when the folder changes, and every 15 minutes, and this note goes once the work lands. To drop a piece of work instead, move its task on the board.";
+
+/** And of one that fails in any other way. */
+const LANDING_FAILED =
+	"Each try to put this work on the branch has failed, and the server log says why. mfw tries again on its own, and this note goes once the work lands. To drop a piece of work instead, move its task on the board.";
+
+const DECISION_ENDED =
+	"Review each later result of this task: none of it lands by itself. The lead cannot split it, merge it with others or add tasks under it meanwhile. Why it ended is below. This note goes once work of the task lands, or when you close the task.";
+
+/** The note's sentence, and the label over the quoted answer. */
+const LANDING_SAYS: Record<BlockedBy, { sentence: string; label: string }> = {
+	git: { sentence: LANDING_REFUSED, label: "What git said" },
+	check: { sentence: LANDING_NOT_RUN, label: "What mfw’s check says" },
+	error: { sentence: LANDING_FAILED, label: "" },
+};
+
+/** How much of the waiting work a note names; the rest is counted. */
+const STUCK_NAMED = 5;
 
 /** A value that says which thing is meant, shown whole however long it is. */
 const inFull = (label: string, text: string): HostDatum => ({
@@ -241,9 +352,15 @@ export async function collectHostNotes(
 			...(run.local ? { local: true as const } : {}),
 			sentence: run.local
 				? `${localRunSentence[run.state]}${run.codexLogin ? HAS_CODEX_LOGIN : ""}`
-				: run.state === "unreachable"
-					? "mfw cannot reach this run's remote machine from here, so it can neither watch it nor stop it. It may be running and costing money. What it holds stays counted."
-					: "This run ended, unconfirmed: mfw did not stop its remote machine, which may still be running and costing money. What it holds stays counted until you say the machine is gone.",
+				: `${
+						run.state === "unreachable"
+							? "mfw cannot reach this run's remote machine from here, so it can neither watch it nor stop it. It may be running and costing money. What it holds stays counted."
+							: "This run ended, unconfirmed: mfw did not stop its remote machine, which may still be running and costing money. What it holds stays counted until you say the machine is gone."
+					}${
+						run.command !== null && run.deletes
+							? ` The command below deletes the run's Pod. ${DESTROYS}`
+							: ""
+					}`,
 			data: [
 				record("Run", run.runId),
 				record("Where", run.where),
@@ -261,7 +378,9 @@ export async function collectHostNotes(
 					: [
 							{
 								...record(
-									"Command that stops it, to run yourself",
+									run.deletes
+										? "Command that deletes its Pod and what is on it, to run yourself"
+										: "Command that stops it, to run yourself",
 									run.command,
 								),
 								command: true as const,
@@ -270,6 +389,79 @@ export async function collectHostNotes(
 			],
 		});
 
+	const elsewhere = await source.checkoutHold?.();
+	if (elsewhere)
+		notes.push({
+			what: "checkout_elsewhere",
+			subjects: [elsewhere.branch],
+			target: null,
+			holds: true,
+			checkout: elsewhere,
+			sentence: CHECKOUT_ELSEWHERE,
+			data: [
+				record("mfw lands on", elsewhere.branch),
+				record(
+					"Checked out when mfw started",
+					elsewhere.found ?? "no branch (a detached HEAD)",
+				),
+			],
+		});
+
+	const stuck = (await source.blockedLandings?.()) ?? [];
+	const [first] = stuck;
+	if (first) {
+		// The last refusal's words, of whichever work it was.
+		const refused = stuck
+			.filter((b) => b.said !== null)
+			.sort((a, b) => b.lastAt - a.lastAt)[0];
+		const shownOf = refused ?? first;
+		const by = blockedBy(shownOf);
+		notes.push({
+			what: "landing_blocked",
+			subjects: stuck.map((b) => b.runId).sort(),
+			target: "run",
+			runId: first.runId,
+			holds: true,
+			blocked: { branch: shownOf.target, by },
+			sentence: LANDING_SAYS[by].sentence,
+			data: [
+				record("Branch", shownOf.target),
+				...(refused?.said
+					? [inFull(LANDING_SAYS[by].label, refused.said)]
+					: []),
+				...stuck
+					.slice(0, STUCK_NAMED)
+					.map((b) => record("Waiting work", b.taskId ?? b.runId)),
+				...(stuck.length > STUCK_NAMED
+					? [
+							composed(
+								"And more waiting work",
+								String(stuck.length - STUCK_NAMED),
+							),
+						]
+					: []),
+			],
+		});
+	}
+
+	for (const {
+		taskId,
+		kind,
+		runId,
+		ended,
+	} of (await source.ownerDecisions?.()) ?? [])
+		if (ended)
+			notes.push({
+				what: "decision_ended",
+				subjects: [taskId, String(ended.at)],
+				target: "run",
+				runId,
+				holds: true,
+				decision: kind,
+				sentence: DECISION_ENDED,
+				data: [record("Task", taskId), inFull("Why it ended", ended.why)],
+			});
+
 	for (const held of (await source.heldMerges?.()) ?? [])
 		notes.push({
 			what: "held_merge",
@@ -277,6 +469,7 @@ export async function collectHostNotes(
 			target: "run",
 			runId: held.runId,
 			mergeJobId: held.jobId,
+			holds: true,
 			sentence: HELD_MERGE,
 			data: [
 				record("Run", held.runId),
@@ -302,7 +495,40 @@ export async function collectHostNotes(
 			],
 		});
 
-	const deleted = [...((await source.capDeleted?.()) ?? [])].sort(
+	for (const pod of (await source.heldPods?.()) ?? []) {
+		const { verdict } = pod;
+		const lost = verdict.state === "lost";
+		notes.push({
+			what: lost ? "pod_lost" : "pod_held",
+			// A change of what is true, not of the running cost, is a new note.
+			subjects: [
+				pod.podId,
+				verdict.state,
+				...pod.facts.limits,
+				...(pod.overSpend ? ["over-spend"] : []),
+				...(pod.overRuntime ? ["over-runtime"] : []),
+			],
+			target: "runpod",
+			held: verdict.state,
+			...(verdict.dismissable ? { dismissable: true as const } : {}),
+			// What is true now and what is asked, from the one place both are
+			// decided (`runpod-held.ts`).
+			sentence: `${verdict.now} ${verdict.todo}`,
+			data: [
+				record("Pod", pod.podId),
+				record("Run", pod.runId),
+				...(verdict.why.length > 0
+					? [composed("Past what it was allowed", verdict.why.join("; "))]
+					: []),
+				composed(
+					lost ? "What it cost" : "What it costs",
+					describeHeldCost(pod),
+				),
+			],
+		});
+	}
+
+	const deleted = [...((await source.deletedPods?.()) ?? [])].sort(
 		(a, b) => a.at - b.at || a.podId.localeCompare(b.podId),
 	);
 	if (deleted.length > 0)
@@ -311,13 +537,13 @@ export async function collectHostNotes(
 			subjects: sorted(deleted.map((p) => p.podId)),
 			target: "runpod",
 			sentence:
-				"To keep the RunPod account within its caps, mfw deleted a Pod of its own, which may have been working normally. It deletes only Pods it may delete: when another owner's Pods put the account over a cap, one of mfw's healthy Pods can be the one that goes.",
+				"mfw deleted a RunPod Pod of its own, other than at the end of its run. It may have been working normally: when another owner's Pods put the account over a cap, one of mfw's healthy Pods can be the one that goes. mfw does not delete a Pod while it knows that a run's result may be only on it.",
 			data: deleted
 				.slice(-6)
 				.map((p) =>
-					record(
+					composed(
 						"Deleted Pod and why",
-						`${p.podId}, ${new Date(p.at).toISOString().slice(0, 16).replace("T", " ")} UTC: ${CAP_DELETION[p.why]}`,
+						`${p.podId}, ${new Date(p.at).toISOString().slice(0, 16).replace("T", " ")} UTC: ${deletionWhy(p.why)}`,
 					),
 				),
 		});
@@ -331,17 +557,21 @@ export async function collectHostNotes(
 			what: "pods",
 			subjects: [...pods.map((p) => p.podId), ...(cap ? ["cap"] : [])],
 			target: "runpod",
-			sentence: `No attached project and repository owns ${pods.length} RunPod Pod(s), so mfw will not stop, delete or take them over, and offers no command that would. They may be running and costing money. Remote dispatch to RunPod stays closed while they exist. Look at each in the RunPod console and remove what you do not need.${cap ? ` Also, ${cap}.` : ""}`,
+			sentence: `No attached project and repository owns ${pods.length} RunPod Pod(s), so mfw will not stop, delete or take them over, and offers no command that would. They may be running and costing money. Remote dispatch to RunPod stays closed while they exist. Look at each in the RunPod console. ${LOOK_BEFORE_REMOVING}${cap ? ` Also, ${cap}.` : ""}`,
 			data: [record("Pods", pods.map((p) => p.podId).join(", "))],
 		});
-	else if (cap)
+	else if (cap) {
+		const said = describeCap(cap, (await source.unrentedPods?.()) ?? 0);
 		notes.push({
 			what: "runpod_cap",
 			subjects: [cap],
 			target: "runpod",
-			sentence: `The RunPod account's hard caps need you: ${cap}. Look at the account's Pods and remove what you do not need.`,
+			sentence: said.sentence,
+			// What is asked about a Pod kept for a result is that Pod's own note.
+			...(said.asks ? {} : { informs: true as const }),
 			data: [],
 		});
+	}
 
 	const problem = await source.grants?.problem();
 	if (problem)

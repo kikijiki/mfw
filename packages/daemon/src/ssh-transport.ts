@@ -48,6 +48,24 @@ export type RemoteTransportFailure =
 	| "deadline_exceeded"
 	| "remote_exit";
 
+/** Waits `ms`, or until `signal` is aborted. */
+export async function sleepUnless(
+	ms: number,
+	signal?: AbortSignal,
+): Promise<void> {
+	if (!signal) return Bun.sleep(ms);
+	if (signal.aborted) return;
+	let done = () => {};
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	await new Promise<void>((resolve) => {
+		done = resolve;
+		timer = setTimeout(resolve, ms);
+		signal.addEventListener("abort", done, { once: true });
+	});
+	clearTimeout(timer);
+	signal.removeEventListener("abort", done);
+}
+
 export class RemoteTransportError extends Error {
 	constructor(
 		readonly failure: RemoteTransportFailure,
@@ -333,7 +351,12 @@ export class SshTransport {
 
 	async waitUntilReady(
 		deadlineMs: number,
-		opts: { pollMs?: number; signal?: AbortSignal } = {},
+		opts: {
+			pollMs?: number;
+			/** The pause after the nth try that failed, instead of `pollMs`. */
+			delayMs?: (attempt: number) => number;
+			signal?: AbortSignal;
+		} = {},
 	): Promise<void> {
 		if (!Number.isFinite(deadlineMs) || deadlineMs <= Date.now()) {
 			throw new RemoteTransportError(
@@ -342,7 +365,7 @@ export class SshTransport {
 			);
 		}
 		const pollMs = Math.max(25, Math.min(opts.pollMs ?? 1_000, 5_000));
-		for (;;) {
+		for (let attempt = 1; ; attempt++) {
 			if (opts.signal?.aborted) {
 				throw new RemoteTransportError(
 					"deadline_exceeded",
@@ -370,7 +393,13 @@ export class SshTransport {
 					throw error;
 				}
 			}
-			await Bun.sleep(Math.min(pollMs, Math.max(1, deadlineMs - Date.now())));
+			await sleepUnless(
+				Math.min(
+					opts.delayMs?.(attempt) ?? pollMs,
+					Math.max(1, deadlineMs - Date.now()),
+				),
+				opts.signal,
+			);
 		}
 	}
 

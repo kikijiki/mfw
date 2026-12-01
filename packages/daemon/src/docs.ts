@@ -1,11 +1,16 @@
-import { lstat, open, readdir, realpath } from "node:fs/promises";
+import { constants } from "node:fs";
+import { realpath } from "node:fs/promises";
 import { basename, dirname, extname, join, resolve, sep } from "node:path";
 import {
 	type BoardConfig,
 	type BoardDocument,
 	BoardStore,
+	boardFiles,
+	type ConfinedDir,
+	isRefusedPath,
 	loadBoardConfig,
 	ownsPath,
+	repoFiles,
 	validateOwnsPattern,
 } from "@mfw/board-core";
 import { parse as parseYaml } from "yaml";
@@ -292,6 +297,33 @@ async function realOrNull(path: string): Promise<string | null> {
 	}
 }
 
+/** A refusal inside a documentation folder is the Docs page's "that path leaves". */
+function escaped(e: unknown, path: string): never {
+	if (isRefusedPath(e)) throw new PathEscapeError(path);
+	throw e;
+}
+
+/** The first `length` bytes of a file inside a documentation folder. */
+async function readHead(
+	files: ConfinedDir,
+	path: string,
+	length: number,
+): Promise<Uint8Array> {
+	const buf = new Uint8Array(length);
+	const handle = await files
+		.openFile(path, constants.O_RDONLY)
+		.catch((e) => escaped(e, path));
+	try {
+		if (!(await handle.stat()).isFile()) {
+			throw new NotFoundError(`${path} is not a file`);
+		}
+		if (length > 0) await handle.read(buf, 0, length, 0);
+	} finally {
+		await handle.close();
+	}
+	return buf;
+}
+
 /** The deepest existing ancestor of `target`, resolved. Used to vet a path that does not exist yet. */
 async function realAncestor(target: string): Promise<string | null> {
 	let cur = target;
@@ -307,6 +339,7 @@ async function realAncestor(target: string): Promise<string | null> {
 const WALK_SKIP = new Set([".git", "node_modules", ".mfw", "target"]);
 
 async function walk(
+	files: ConfinedDir,
 	root: string,
 	dir = "",
 	out: string[] = [],
@@ -314,14 +347,14 @@ async function walk(
 	if (out.length > MAX_ENTRIES * 4) return out;
 	let entries: import("node:fs").Dirent[];
 	try {
-		entries = await readdir(join(root, dir), { withFileTypes: true });
+		entries = await files.readdir(join(root, dir));
 	} catch {
 		return out;
 	}
 	for (const e of entries) {
 		const rel = dir ? `${dir}/${e.name}` : e.name;
 		if (e.isDirectory()) {
-			if (!WALK_SKIP.has(e.name)) await walk(root, rel, out);
+			if (!WALK_SKIP.has(e.name)) await walk(files, root, rel, out);
 		} else if (e.isFile()) {
 			out.push(rel);
 		}
@@ -330,15 +363,21 @@ async function walk(
 }
 
 /** Tracked and untracked-but-not-ignored files under `dir`, relative to it. Falls back to a walk outside a work tree. */
-async function listFilesUnder(dir: string): Promise<string[]> {
+async function listFilesUnder(
+	files: ConfinedDir,
+	folder: string,
+): Promise<string[]> {
+	// The folder as checked now: git and the walk below open it by this name.
+	const dir = await files.realPath(folder);
 	const r = await gitRaw(["ls-files", "-co", "--exclude-standard", "-z"], dir, {
 		timeoutMs: 15_000,
 		maxOutputBytes: 16 * 1024 * 1024,
+		partial: true,
 	});
 	if (r.exitCode === 0) {
 		return [...new Set(r.stdout.split("\0").filter((p) => p.length > 0))];
 	}
-	return walk(dir);
+	return walk(files, folder);
 }
 
 interface FileStat {
@@ -358,10 +397,12 @@ interface CachedText {
 
 interface Resolved {
 	source: DocSourceConfig;
-	/** Physical base (repo root or board folder). */
+	/** The repository root or the board folder. */
 	base: string;
-	/** Physical source directory, or null when it does not exist. */
+	/** The source's directory, or null when it does not exist. */
 	dir: string | null;
+	/** Reads inside the source go through this: nothing leads out of `dir`. */
+	files: ConfinedDir | null;
 }
 
 export interface DocsDeps {
@@ -488,7 +529,7 @@ export class DocsService {
 			let mtime = 0;
 			let size = 0;
 			try {
-				const st = await lstat(doc.path);
+				const st = await boardFiles(this.deps.boardDir).lstat(doc.path);
 				mtime = st.mtimeMs;
 				size = st.size;
 			} catch {
@@ -545,30 +586,36 @@ export class DocsService {
 
 	// ---- directory sources -----------------------------------------------
 
+	/** The guard for a source's base: the board folder, or the repository. */
+	private baseFiles(base: "repo" | "board"): ConfinedDir {
+		return base === "board"
+			? boardFiles(this.deps.boardDir)
+			: repoFiles(this.deps.repoRoot);
+	}
+
 	private async resolve(source: DocSourceConfig): Promise<Resolved> {
-		const baseRaw =
-			source.base === "board" ? this.deps.boardDir : this.deps.repoRoot;
-		const base = (await realOrNull(baseRaw)) ?? baseRaw;
-		const path = normalizeDocPath(source.path);
-		const abs = resolve(base, path);
-		const real = await realOrNull(abs);
-		if (real && !within(base, real)) throw new PathEscapeError(source.path);
-		let dir: string | null = null;
-		if (real) {
-			const st = await lstat(real).catch(() => null);
-			dir = st?.isDirectory() ? real : null;
+		const which = source.base === "board" ? "board" : "repo";
+		const baseFiles = this.baseFiles(which);
+		const base = baseFiles.root;
+		const abs = resolve(base, normalizeDocPath(source.path));
+		const found = await baseFiles
+			.statIfPresent(abs)
+			.catch((e) => escaped(e, source.path));
+		if (!found?.isDirectory()) {
+			return { source, base, dir: null, files: null };
 		}
-		return { source, base, dir };
+		const files = await baseFiles.narrow(abs, "docs");
+		return { source, base, dir: abs, files };
 	}
 
 	private async listSource(
 		r: Resolved,
 	): Promise<{ files: FileStat[]; truncated: boolean }> {
-		if (!r.dir) return { files: [], truncated: false };
+		if (!r.dir || !r.files) return { files: [], truncated: false };
 		const cacheKey = `${r.source.id}\0${JSON.stringify(r.source)}`;
 		const hit = this.listings.get(cacheKey);
 		if (hit && this.now() - hit.at < LISTING_TTL_MS) return hit;
-		const listed = (await listFilesUnder(r.dir))
+		const listed = (await listFilesUnder(r.files, r.dir))
 			.filter((rel) => fileTypeOf(rel) !== null && docIncluded(r.source, rel))
 			.sort();
 		const files: FileStat[] = [];
@@ -578,7 +625,7 @@ export class DocsService {
 				truncated = true;
 				break;
 			}
-			const st = await lstat(join(r.dir, rel)).catch(() => null);
+			const st = await r.files.lstat(join(r.dir, rel)).catch(() => null);
 			// A symlink is never followed: it could point out of the tree.
 			if (!st?.isFile()) continue;
 			files.push({ rel, size: st.size, mtimeMs: st.mtimeMs });
@@ -589,20 +636,14 @@ export class DocsService {
 	}
 
 	private async cachedText(
+		files: ConfinedDir,
 		abs: string,
 		st: { size: number; mtimeMs: number },
 		rel: string,
 	): Promise<CachedText> {
 		const hit = this.texts.get(abs);
 		if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return hit;
-		const want = Math.min(st.size, MAX_INDEX_BYTES);
-		const buf = new Uint8Array(want);
-		const fh = await open(abs, "r");
-		try {
-			if (want > 0) await fh.read(buf, 0, want, 0);
-		} finally {
-			await fh.close();
-		}
+		const buf = await readHead(files, abs, Math.min(st.size, MAX_INDEX_BYTES));
 		const text = buf.subarray(0, SNIFF).includes(0)
 			? ""
 			: new TextDecoder().decode(buf);
@@ -636,7 +677,8 @@ export class DocsService {
 			let title = basename(f.rel).replace(/\.[^.]+$/, "");
 			if (fileType === "markdown" || fileType === "text") {
 				try {
-					title = (await this.cachedText(abs, f, f.rel)).title;
+					title = (await this.cachedText(r.files as ConfinedDir, abs, f, f.rel))
+						.title;
 				} catch {
 					// unreadable: keep the file name
 				}
@@ -778,13 +820,7 @@ export class DocsService {
 			};
 		}
 		const want = Math.min(st.size, MAX_TEXT_BYTES);
-		const buf = new Uint8Array(want);
-		const fh = await open(abs, "r");
-		try {
-			if (want > 0) await fh.read(buf, 0, want, 0);
-		} finally {
-			await fh.close();
-		}
+		const buf = await readHead(r.files as ConfinedDir, abs, want);
 		if (buf.subarray(0, SNIFF).includes(0)) {
 			return {
 				entry,
@@ -813,34 +849,28 @@ export class DocsService {
 		sourceId: string,
 		key: string,
 	): Promise<{ data: Buffer; mime: string }> {
-		const { abs, rel, st } = await this.locate(sourceId, key);
+		const { r, abs, rel, st } = await this.locate(sourceId, key);
 		const mime = imageMime(rel);
 		if (!mime) throw new NotFoundError(`${rel} is not an image`);
 		if (st.size > MAX_IMAGE_BYTES)
 			throw new NotFoundError(`${rel} is too large to serve`);
-		const fh = await open(abs, "r");
-		try {
-			const data = Buffer.alloc(st.size);
-			if (st.size > 0) await fh.read(data, 0, st.size, 0);
-			return { data, mime };
-		} finally {
-			await fh.close();
-		}
+		const data = await readHead(r.files as ConfinedDir, abs, st.size);
+		return { data: Buffer.from(data), mime };
 	}
 
 	private async locate(sourceId: string, key: string) {
 		const source = (await this.configuredDirs()).find((s) => s.id === sourceId);
 		if (!source) throw new NotFoundError(`no doc source '${sourceId}'`);
 		const r = await this.resolve(source);
-		if (!r.dir) throw new NotFoundError(`${source.path} does not exist`);
+		if (!r.dir || !r.files) {
+			throw new NotFoundError(`${source.path} does not exist`);
+		}
 		const rel = normalizeDocPathInside(key);
 		const abs = resolve(r.dir, rel);
-		const real = await realOrNull(abs);
-		if (!real) throw new NotFoundError(`no such document: ${key}`);
-		if (!within(r.dir, real)) throw new PathEscapeError(key);
-		const st = await lstat(real);
+		const st = await r.files.statIfPresent(abs).catch((e) => escaped(e, key));
+		if (!st) throw new NotFoundError(`no such document: ${key}`);
 		if (!st.isFile()) throw new NotFoundError(`${key} is not a file`);
-		return { r, abs: real, rel, st };
+		return { r, abs, rel, st };
 	}
 
 	async search(
@@ -923,6 +953,7 @@ export class DocsService {
 						const abs = join(r.dir, entry.key);
 						body = (
 							await this.cachedText(
+								r.files as ConfinedDir,
 								abs,
 								{ size: entry.size, mtimeMs: entry.modifiedAt },
 								entry.key,
@@ -986,12 +1017,10 @@ export class DocsService {
 			return id;
 		};
 		for (const base of bases) {
-			const baseDir = base === "repo" ? this.deps.repoRoot : this.deps.boardDir;
-			const realBase = await realOrNull(baseDir);
-			if (!realBase) continue;
+			const baseFiles = this.baseFiles(base);
 			let names: string[] = [];
 			try {
-				names = await readdir(realBase);
+				names = (await baseFiles.readdir(baseFiles.root)).map((e) => e.name);
 			} catch {
 				continue;
 			}
@@ -1006,12 +1035,10 @@ export class DocsService {
 				)
 					continue;
 				if (base === "board" && boardDirs.has(name)) continue;
-				const abs = join(realBase, name);
-				const st = await lstat(abs).catch(() => null);
+				const abs = join(baseFiles.root, name);
+				const st = await baseFiles.lstat(abs).catch(() => null);
 				if (!st?.isDirectory()) continue;
-				const real = await realOrNull(abs);
-				if (!real || !within(realBase, real)) continue;
-				const files = (await listFilesUnder(real)).filter(
+				const files = (await listFilesUnder(baseFiles, abs)).filter(
 					(rel) => fileTypeOf(rel) !== null && docIncluded({}, rel),
 				);
 				if (files.length === 0) continue;

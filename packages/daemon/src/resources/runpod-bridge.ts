@@ -62,7 +62,11 @@ export class RunPodCoreBridge implements RunPodCorePort {
 				credentialReady: () => client.credentialReady(),
 				getAccountBalance: () => client.getAccountBalance(),
 				createPod: (input) => client.createPod(input),
-				deletePod: (podId) => client.deletePod(podId),
+				// The account service is the one that deletes: it alone knows
+				// whether a Pod holds a run's only result.
+				deletePod: async () => {
+					throw new Error("only the RunPod account service deletes Pods");
+				},
 				listPods: () => this.podsOutsideLeases(),
 			},
 		});

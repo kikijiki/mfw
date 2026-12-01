@@ -95,8 +95,14 @@ async function holdSocket(path: string): Promise<KernelLock> {
 			`${lockPath} exists and is not a file owned by this user. Fix: move it away, or choose another MFW_LISTEN_SOCKET`,
 		);
 	try {
-		// A moment, for the lock of a server that has only just ended.
-		return await acquireKernelLock(lockPath, { wait: true, timeoutMs: 2_000 });
+		// A moment, for the lock of a server that has only just ended. Only
+		// flock's own word that it stayed held means another server has it; the
+		// longer limit is on starting the helper at all.
+		return await acquireKernelLock(lockPath, {
+			wait: true,
+			waitMs: 2_000,
+			timeoutMs: 30_000,
+		});
 	} catch (e) {
 		if (e instanceof KernelLockError && e.busy)
 			throw new Error(`another server is already listening on ${path}`);

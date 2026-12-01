@@ -271,6 +271,7 @@ export async function brainUnit(
 			integrationBranch: "main",
 			engine: groupEngine,
 			mergeQueue: {
+				cancelOtherAttempts: async () => 0,
 				async enqueue(job) {
 					effects.push({ tool: "enqueue", args: [job] });
 					await handle.db.insert(mergeJobs).values({
@@ -304,6 +305,8 @@ export async function brainUnit(
 		...(opts.chat ? { chat: opts.chat } : {}),
 		world: {
 			maxConcurrent: () => opts.maxConcurrent ?? 2,
+			// The review's rule has its own suite; here every shown change passes.
+			assertApprovable: async () => {},
 			changedFiles: async (run) =>
 				opts.changedFiles ? opts.changedFiles(run.id) : [],
 			hostExecutedChange: async () =>

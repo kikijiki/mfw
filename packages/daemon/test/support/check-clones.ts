@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import type { CheckRunner } from "../../src/containment/check-runner.ts";
 import { runProc } from "../../src/proc.ts";
 import type { CloneRunWorkspace } from "../../src/run-workspace/clone-impl.ts";
+import { recordCloneUntaken } from "../../src/run-workspace/clone-record.ts";
 import {
 	clearRunWorkspace,
 	configureRunWorkspace,
@@ -104,6 +105,8 @@ export async function agentWork(
 	files: Record<string, string>,
 	opts: { commit?: boolean; message?: string } = {},
 ): Promise<void> {
+	// As the launcher does before an agent can write here.
+	recordCloneUntaken(tree);
 	for (const [path, body] of Object.entries(files)) {
 		await writeFile(join(tree, path), body);
 	}

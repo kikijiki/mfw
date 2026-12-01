@@ -16,6 +16,7 @@ import { engineKv, events, mergeJobs, runs } from "@mfw/db/schema";
 import { fetchRequestHandler } from "@trpc/server/adapters/fetch";
 import { asc, eq } from "drizzle-orm";
 import superjson from "superjson";
+import { BUN_NO_AUTOLOAD } from "../../core/src/bun-start.ts";
 import { mutateConfig } from "../../daemon/src/config.ts";
 import { createCheckSandbox } from "../../daemon/src/containment/check-sandbox.ts";
 import { STUB_BRAIN } from "../../daemon/test/support/brain-spawn.ts";
@@ -209,7 +210,14 @@ export async function lifecycleFixture(options: DaemonOptions = {}) {
 	const mfwb = (...args: string[]) => {
 		const cli = join(import.meta.dir, "../../board/src/cli.ts");
 		const r = Bun.spawnSync(
-			[process.execPath, cli, "--config", join(root, "board.yaml"), ...args],
+			[
+				process.execPath,
+				...BUN_NO_AUTOLOAD,
+				cli,
+				"--config",
+				join(root, "board.yaml"),
+				...args,
+			],
 			{ cwd: root },
 		);
 		if (r.exitCode !== 0)
@@ -239,12 +247,39 @@ export async function lifecycleFixture(options: DaemonOptions = {}) {
 			}),
 	});
 
+	/**
+	 * What the review screen sends with an approval: the commit it shows and the
+	 * checks. A change it cannot show has no commit, so one that is nowhere goes
+	 * instead. What the caller writes is sent as written: a commit of its own
+	 * (with the files it names), or `checksHash: undefined`, an approval that
+	 * names no checks.
+	 */
+	const asShown = async (path: string, input: object): Promise<object> => {
+		if (path !== "tasks.approve") return input;
+		const { id } = input as { id: string };
+		const shown = await svc.review.bundle(id).catch(() => null);
+		const change = shown?.change;
+		return {
+			...(shown?.checkPlan ? { checksHash: shown.checkPlan.hash } : {}),
+			...("commit" in input
+				? {}
+				: {
+						commit: change?.state === "read" ? change.commit : "0".repeat(40),
+						// The files the screen cannot show, each acknowledged.
+						unshown:
+							shown?.files.filter((x) => x.unshown).map((x) => x.key) ?? [],
+					}),
+			...input,
+		};
+	};
+
 	/** One mutation over HTTP, as the web client sends it. */
 	const api = async (path: string, input: object): Promise<ApiReply> => {
+		const sent = await asShown(path, input);
 		const res = await fetch(`http://127.0.0.1:${server.port}/trpc/${path}`, {
 			method: "POST",
 			headers: { "content-type": "application/json" },
-			body: JSON.stringify(superjson.serialize({ project: "demo", ...input })),
+			body: JSON.stringify(superjson.serialize({ project: "demo", ...sent })),
 		});
 		const body = (await res.json()) as {
 			result?: { data: { json: unknown } };
@@ -282,14 +317,9 @@ export async function lifecycleFixture(options: DaemonOptions = {}) {
 		return reply.data;
 	};
 
-	/** Approve as the review screen does: naming the checks it showed. */
-	const approveReply = async (id: string): Promise<ApiReply> => {
-		const shown = await svc.review.bundle(id).catch(() => null);
-		return api("tasks.approve", {
-			id,
-			...(shown?.checkPlan ? { checksHash: shown.checkPlan.hash } : {}),
-		});
-	};
+	/** Approve as the review screen does (`asShown`). */
+	const approveReply = (id: string): Promise<ApiReply> =>
+		api("tasks.approve", { id });
 
 	const approve = async (id: string): Promise<unknown> => {
 		const reply = await approveReply(id);
@@ -302,7 +332,13 @@ export async function lifecycleFixture(options: DaemonOptions = {}) {
 	/** A finished, imported task run on `taskId`: its commit adds one file. */
 	const seedRun = async (
 		taskId: string,
-		over: { file?: string; content?: string; state?: "completed" } = {},
+		over: {
+			file?: string;
+			content?: string;
+			state?: "completed";
+			/** What else the agent does in its tree before committing. */
+			prepare?: (tree: string) => Promise<void>;
+		} = {},
 	): Promise<SeededRun> => {
 		const n = ++seeded;
 		const file = over.file ?? `work-${n}.txt`;
@@ -316,6 +352,7 @@ export async function lifecycleFixture(options: DaemonOptions = {}) {
 		const workspace = createRunWorkspace(root);
 		const handle = await workspace.seed(run.id);
 		await writeFile(join(handle.path, file), over.content ?? `work ${n}\n`);
+		await over.prepare?.(handle.path);
 		// The agent's own git, outside the host runner (which refuses a run tree).
 		const agentGit = (...args: string[]) => {
 			const r = Bun.spawnSync(
@@ -366,7 +403,11 @@ export async function lifecycleFixture(options: DaemonOptions = {}) {
 	/** A task waiting in review with one finished run. */
 	const seedReview = async (
 		title = "do the work",
-		over: { file?: string; content?: string } = {},
+		over: {
+			file?: string;
+			content?: string;
+			prepare?: (tree: string) => Promise<void>;
+		} = {},
 	): Promise<SeededRun> => {
 		// The owner's own task.
 		const task = await svc.tasks.create(
@@ -377,8 +418,8 @@ export async function lifecycleFixture(options: DaemonOptions = {}) {
 	};
 
 	/**
-	 * A task in review whose run is a branch in the project itself, with no run
-	 * workspace behind it: a discard finds nothing to remove.
+	 * A task in review whose run's work the host holds, with no run workspace
+	 * behind it: a discard finds nothing to remove.
 	 */
 	const seedBranchRun = async (): Promise<SeededRun> => {
 		const n = ++seeded;
@@ -402,6 +443,7 @@ export async function lifecycleFixture(options: DaemonOptions = {}) {
 			model: "sonnet",
 			cwd: root,
 		});
+		await gitOk(["update-ref", `refs/mfw/quarantine/${run.id}`, tip], root);
 		await svc.handle.db
 			.update(runs)
 			.set({

@@ -483,9 +483,25 @@ describe("nothing accepted is left out, whoever tries", () => {
 		// The lead takes off a check the project runs anyway: nothing is left out.
 		await edit(task.id, { verification: null }, "w1");
 		await f.svc.tasks.move(task.id, "review", "scheduler");
-		await f.seedRun(task.id);
-		await f.ok("tasks.approve", { id: task.id });
+		const run = await f.seedRun(task.id);
+		// Over the API it is no approval at all.
+		const reply = await f.api("tasks.approve", {
+			id: task.id,
+			checksHash: undefined,
+		});
+		expect(reply.status).toBe(409);
+		expect(await f.job(run.runId)).toBeNull();
+		// And the queue, asked without them, takes the approval of unchanged
+		// checks and accepts nothing by it.
+		await f.svc.mergeQueue.enqueue({
+			runId: run.runId,
+			taskId: task.id,
+			branch: (await f.svc.registry.get(run.runId))?.branch as string,
+			targetBranch: "main",
+			ownerApproved: "review",
+		});
 		await drainAll();
+		expect(await f.onMain(run.tip)).toBe(true);
 		expect(
 			(await f.svc.mergeQueue.taskBaseline(task.id)).required,
 		).toHaveLength(1);

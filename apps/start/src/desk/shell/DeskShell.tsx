@@ -18,6 +18,7 @@ import { seeTurns } from "../lead/turnStore";
 import { Button } from "../ui/Button";
 import { ChromeView, useDeskStrip } from "./Chrome";
 import { backBinding, crumbFor, overlayOpen, type Trail } from "./crumb";
+import { DeskNotices } from "./DeskNotices";
 import { type DeskStripView, tabTitle } from "./deskStrip";
 import { sheetOpensOnMove, sheetStartsOpen } from "./layout";
 import { NoDeskScreen } from "./NoDeskScreen";
@@ -204,6 +205,10 @@ function Frame({
 						onAddDesk={() => setAddDesk(true)}
 					/>
 					<LiveBanner />
+					<DeskNotices
+						names={view.tabs.map((t) => t.project)}
+						current={place.project}
+					/>
 					<main
 						className="dk-desk__main"
 						// On the grid, not the root: a drag writes it every frame (`splitPress.ts`), and a variable on the root would restyle the whole desk each time.

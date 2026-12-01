@@ -1,5 +1,5 @@
-import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createClient } from "@libsql/client";
@@ -19,6 +19,7 @@ import {
 const homes: string[] = [];
 
 afterEach(async () => {
+	setSystemTime();
 	for (const home of homes.splice(0)) {
 		await rm(home, { recursive: true, force: true });
 	}
@@ -225,6 +226,94 @@ describe("process-global RunPod reconciliation", () => {
 		await restarted.shutdown();
 	});
 
+	// Detaching deletes the project's Pods. The refusal tells the owner to
+	// delete the Pod at RunPod and detach again, so that has to work.
+	test("a project is not detached while a result is only on its Pod, and is once the Pod is gone", async () => {
+		const provider = new FakeRunPodProvider();
+		const home = await mkdtemp(join(tmpdir(), "mfw-runpod-held-home-"));
+		const root = await mkdtemp(join(tmpdir(), "mfw-runpod-held-project-"));
+		homes.push(home, root);
+		const space = join(home, "workspaces", "held-detach");
+		await git(["init", "-q", "-b", "main", "."], root);
+		await git(["config", "user.email", "runpod@test"], root);
+		await git(["config", "user.name", "runpod-test"], root);
+		await writeFile(join(root, "app.ts"), "export const live = true;\n");
+		await git(["add", "-A"], root);
+		await git(["commit", "-qm", "init"], root);
+		// A clone whose record says a remote agent was let start.
+		const tree = join(space, "tree");
+		await mkdir(tree, { recursive: true });
+		await writeFile(
+			join(space, "mfw-workspace.json"),
+			JSON.stringify({
+				primaryRoot: root,
+				work: "untaken",
+				remoteBefore: null,
+			}),
+		);
+
+		const orchestrator = await boot({
+			projects: [{ name: "held-owner", root }],
+			mfwHome: home,
+			log: silentLogger(),
+			autostart: false,
+			runpod: reconcilePolicy,
+			runpodClient: provider,
+		});
+		const svc = orchestrator.get("held-owner");
+		await admitInCore(orchestrator, "held-detach", svc.projectRef);
+		const lease = await orchestrator.runpod.putLeaseIntent(
+			testIntent("held-detach", svc.projectRef),
+		);
+		await orchestrator.runpod.command(lease.ref, "held-detach/provision", {
+			type: "provision",
+		});
+		await svc.registry.create({
+			id: "held-detach",
+			kind: "task",
+			taskId: "MFW-99",
+			label: "held",
+			model: "sonnet",
+			cwd: tree,
+			workspacePath: tree,
+			attempt: 1,
+			executionTarget: "runpod",
+			targetProjectId: svc.projectRef,
+			targetLeaseRef: lease.ref,
+		});
+		await svc.registry.transition("held-detach", "failed");
+
+		await expect(orchestrator.detach("held-owner")).rejects.toThrow(
+			/still only on its RunPod Pod/,
+		);
+		expect(orchestrator.projects.size).toBe(1);
+		expect(provider.deletes).toEqual([]);
+		expect(provider.pods).toHaveLength(1);
+
+		// One listing without it is not a Pod that is gone, also for a result
+		// only the project knew of: it came back, and nothing was lost.
+		const pods = provider.pods.splice(0);
+		await expect(orchestrator.detach("held-owner")).rejects.toThrow(
+			/not listed it for 10 minutes/,
+		);
+		provider.pods.push(...pods);
+		await orchestrator.runpod.reconcile("listed again");
+		await expect(orchestrator.detach("held-owner")).rejects.toThrow(
+			/still only on its RunPod Pod/,
+		);
+		expect(provider.deletes).toEqual([]);
+
+		// The owner deletes it at RunPod. Listings then go on missing it.
+		provider.pods.splice(0);
+		await orchestrator.runpod.reconcile("deleted at RunPod");
+		setSystemTime(new Date(Date.now() + 5 * 60_000));
+		await orchestrator.runpod.reconcile("still not listed");
+		setSystemTime(new Date(Date.now() + 5 * 60_000));
+		await orchestrator.detach("held-owner");
+		expect(orchestrator.projects.size).toBe(0);
+		await orchestrator.shutdown();
+	});
+
 	test("Orchestrator starts one zero-project account reconciler even when project autostart is off", async () => {
 		const provider = new FakeRunPodProvider();
 		const fixture = await accountFixture(provider);
@@ -281,6 +370,52 @@ describe("process-global RunPod reconciliation", () => {
 		const calls = provider.deletes.length;
 		await restarted.account.reconcile("idempotent-restart");
 		expect(provider.deletes).toHaveLength(calls);
+		await restarted.account.stop();
+	});
+
+	// Its run has settled, which alone would have the pod deleted: but the
+	// result is still only on it.
+	test("a Pod holding a result nobody has is kept, and dispatch stays open", async () => {
+		const provider = new FakeRunPodProvider();
+		const first = await accountFixture(provider);
+		homes.push(first.home);
+		const lease = await first.account.putLeaseIntent(testIntent("held-run"));
+		await first.account.command(lease.ref, "held/provision", {
+			type: "provision",
+		});
+		await first.account.stop();
+		let recorded = false;
+		const restarted = await accountFixture(provider, {
+			mfwHome: first.home,
+			resolveOwner: async () =>
+				recorded
+					? {
+							state: "unrecoverable",
+							projectName: "project-a",
+							reason: "terminal",
+						}
+					: {
+							state: "holding",
+							projectName: "project-a",
+							reason: "result_not_recorded",
+						},
+		});
+		await restarted.account.reconcile("startup");
+		await restarted.account.reconcile("again");
+		expect(provider.deletes).toEqual([]);
+		expect(provider.pods).toHaveLength(1);
+		expect(restarted.account.gate.status().open).toBe(true);
+		// The project saying so is not enough: what recorded the result says so.
+		recorded = true;
+		await restarted.account.reconcile("settled");
+		expect(provider.deletes).toEqual([]);
+		const [held] = await restarted.account.heldLeases(
+			new Set(["project-a"]),
+			"project-a",
+		);
+		await restarted.account.releaseResult(held ?? "", "downloaded");
+		await restarted.account.reconcile("later");
+		expect(provider.pods).toEqual([]);
 		await restarted.account.stop();
 	});
 

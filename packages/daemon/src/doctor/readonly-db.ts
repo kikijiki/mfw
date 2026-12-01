@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { existsSync, readFileSync, statSync } from "node:fs";
+import { refuseLinkedProjectState } from "@mfw/db/client";
 
 /**
  * Read a SQLite database without touching it.
@@ -147,6 +148,7 @@ function readStable(path: string): Uint8Array {
 
 /** Run `fn` on a read-only, in-memory copy of the database at `path`. */
 export function withReadOnlyDb<T>(path: string, fn: (db: Database) => T): T {
+	refuseLinkedProjectState(path);
 	const db = Database.deserialize(readStable(path), true);
 	try {
 		return fn(db);

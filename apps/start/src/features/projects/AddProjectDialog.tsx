@@ -179,6 +179,8 @@ export function AddProjectDialog({
 							templates={templates}
 							summary={summarize(state, effective, templateList)}
 							error={add.error ? add.error.message : null}
+							errorQuotes={add.error?.data?.refusal?.quotes}
+							viewQuotes={effective?.refusal?.quotes}
 						/>
 					)}
 				</div>

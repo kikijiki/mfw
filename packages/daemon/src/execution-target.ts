@@ -401,6 +401,10 @@ export interface ExecutionReconcileReport {
  * make every method safe to retry with the same owner/operation identity.
  */
 export interface ExecutionTarget {
+	/** Told when finalization left a run's result on the remote host alone. */
+	keepingResult?(ref: ExecutionTargetRef, gaveUp: boolean): Promise<void>;
+	/** Why the provider wants a run stopped so its result can come back, or null. */
+	stopRequested?(ref: ExecutionTargetRef): Promise<string | null>;
 	readonly kind: string;
 	prepare(request: PrepareExecutionRequest): Promise<PreparedExecution>;
 	/** Compensate a prepared allocation which could not be durably linked. */

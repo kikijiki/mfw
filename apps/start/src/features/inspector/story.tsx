@@ -34,7 +34,6 @@ import { StopRunDialog, useRunControls } from "../agents/useRunControls";
 import { outcomeChip } from "../brain/brain";
 import { canOverride, outcomeSummary } from "../brain/steering";
 import { AnswerBox } from "../clarify/AnswerBox";
-import { runBranchName } from "../repo/repoModel";
 import { SHADOW_TITLE } from "./DecisionRow";
 import { OverrideDialog } from "./OverrideDialog";
 
@@ -619,7 +618,7 @@ export function BrainDecisionRow({
 
 const GROUP_STATUS_LABEL: Record<string, string> = {
 	open: "open",
-	selecting: "winner chosen, merging",
+	selecting: "winner chosen",
 	merged: "merged",
 	abandoned: "abandoned",
 };
@@ -819,14 +818,6 @@ export function StoryEntryView({
 						{runId ? (
 							<AppLink to={href.run(project, runId)} className="ml-2">
 								run
-							</AppLink>
-						) : null}
-						{runId ? (
-							<AppLink
-								to={href.repoBranch(project, runBranchName(runId))}
-								className="ml-2"
-							>
-								branch
 							</AppLink>
 						) : null}
 					</span>

@@ -9,6 +9,7 @@ import {
 	existsSync,
 	readdirSync,
 	readFileSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
@@ -108,6 +109,31 @@ describe("the agent host refuses before it makes anything", () => {
 		expect(log).toContain(
 			"mfw sandbox: claude: something had changed the permissions of .credentials.json; mfw put them back",
 		);
+	});
+
+	test("that note is not written through a link left as the run's log", async () => {
+		const l = await launch("claude-cli");
+		seedFleetLogin(l.home, "claude");
+		const dir = fleetLoginDir(l.home, "claude");
+		writeFileSync(join(dir, ".credentials.json.tmp.051e6861"), "made up", {
+			mode: 0o600,
+		});
+		const canary = join(base, "outside.txt");
+		writeFileSync(canary, "canary\n");
+		symlinkSync(canary, join(l.runDir, "raw.log"));
+		const real = Date.now();
+		const clock = spyOn(Date, "now").mockImplementation(
+			() => real + 10 * 60_000,
+		);
+		let error: Error | null = null;
+		try {
+			error = await l.outcome();
+		} finally {
+			clock.mockRestore();
+		}
+		expect(readFileSync(canary, "utf8")).toBe("canary\n");
+		expect((error as { code?: string } | null)?.code).toBe("MFW_REFUSED_PATH");
+		expect(l.made()).toEqual({ tmux: [], egress: false, runDirEgress: [] });
 	});
 
 	test("no sign-in: the reason and the fix, and no proxy or session", async () => {

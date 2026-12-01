@@ -83,18 +83,22 @@ async function card(u: BrainUnit) {
 
 /** A run of the card with the same text in its label, report, log and diff. */
 async function ran(u: BrainUnit, taskId: string) {
-	const repo = join(u.root, "ws");
-	await mkdir(repo, { recursive: true });
+	const repo = u.root;
 	const run = async (...args: string[]) =>
 		git(["-c", "user.name=t", "-c", "user.email=t@example.com", ...args], repo);
 	await run("init", "-q", "-b", "main");
 	await writeFile(join(repo, "a.sh"), "x\n");
-	await run("add", ".");
+	await run("add", "a.sh");
 	await run("commit", "-q", "-m", "base");
 	const base = (await run("rev-parse", "HEAD")).stdout.trim();
 	await writeFile(join(repo, "a.sh"), `${SHELL}\n${BIN}\n`);
-	await run("commit", "-qam", "change");
+	await run("commit", "-q", "-m", "change", "--", "a.sh");
 	const id = "01RUNPRESERVED";
+	// As the host holds a finished run's work: under its quarantine ref.
+	await run("update-ref", `refs/mfw/quarantine/${id}`, "HEAD");
+	await run("reset", "-q", "--hard", base);
+	const workspace = join(u.root, "gone", id, "tree");
+	await mkdir(workspace, { recursive: true });
 	await u.registry.create({
 		id,
 		kind: "task",
@@ -102,8 +106,8 @@ async function ran(u: BrainUnit, taskId: string) {
 		label: `${BIN} ${PATH}`,
 		model: "sonnet",
 		providerId: "claude-cli",
-		cwd: repo,
-		workspacePath: repo,
+		cwd: workspace,
+		workspacePath: workspace,
 		baseSha: base,
 		branch: "main",
 	});

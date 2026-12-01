@@ -93,7 +93,13 @@ export interface SupervisorDeps {
 		killRun(runId: string, reason: string): Promise<void>;
 		finalizeExecutionTarget(runId: string): Promise<{
 			collectionError: unknown | null;
+			/** A downloaded result is not, or not wholly, in the run's copy. */
+			unapplied?: boolean;
+			/** The result is only on the remote host, which was left as it is. */
+			held?: { giveUp: boolean };
 		}>;
+		/** Why a remote run should be stopped so its result can come back. */
+		stopRequested?(run: RunRow): Promise<string | null>;
 		/** A run that is not this repository's to act on (`RunEngine.outOfReach`). */
 		outOfReach?(run: RunRow): Promise<boolean>;
 	};
@@ -200,6 +206,9 @@ export function activityMessage(detail: ActivityResult["detail"]): OutwardText {
 		: hostLine`no output for a while`;
 }
 
+/** How long after one stop over a Pod's limit the next may be issued. */
+const LIMIT_STOP_EVERY_MS = 60_000;
+
 /** States the loop still has work to do for. */
 const EGRESS_INGEST_EVERY_MS = 10_000;
 
@@ -265,6 +274,11 @@ export class Supervisor {
 	};
 
 	private readonly egressIngestedAt = new Map<string, number>();
+	/** By run: the latest stop asked for over a Pod's limit. */
+	private readonly limitStops = new Map<
+		string,
+		{ going: boolean; at: number }
+	>();
 
 	constructor(private readonly deps: SupervisorDeps) {
 		this.log = deps.log.child({ svc: "supervisor" });
@@ -368,12 +382,19 @@ export class Supervisor {
 		this.wake();
 	}
 
+	/** Settles when no review is running beside the passes. */
+	async reviewSettled(): Promise<void> {
+		await this.deps.stepRunner.reviewSettled?.();
+	}
+
 	async stop(): Promise<void> {
 		this.stopping = true;
 		this.wake();
 		await this.loopDone?.catch(() => {
 			// the loop logs its own failures; stop() must always settle
 		});
+		// A review may still run beside the loop, on the same DB and board.
+		await this.reviewSettled();
 		// Maintenance owns the same DB and board services as the observe loop.
 		// Drain it before boot closes those resources underneath it.
 		await this.maintenanceInFlight?.catch(() => {});
@@ -406,6 +427,9 @@ export class Supervisor {
 				if (run.state === "starting" || run.state === "running") {
 					const remote =
 						Boolean(this.deps.execution) && run.executionTarget !== "local";
+					// Before anything is observed: the run whose Pod cannot be seen
+					// is one that has to be stopped all the same.
+					if (remote) await this.stopOverLimit(run, stats);
 					const targetObservation = this.deps.execution
 						? await this.deps.execution.observeRun(run.id)
 						: (await this.deps.host.isAlive(run.id))
@@ -447,10 +471,21 @@ export class Supervisor {
 					if (targetResult?.collectionError) {
 						this.log.error(
 							{ err: targetResult.collectionError, runId: run.id },
-							"target collection failed; provider absence was still proven",
+							targetResult.held
+								? "target collection failed; the remote copy was left in place"
+								: "target collection failed; provider absence was still proven",
 						);
 					}
-					if (await this.deps.stepRunner.finalize(run.id)) {
+					if (targetResult?.held && !targetResult.held.giveUp) {
+						// Not finalized: it would be judged without its work.
+						await this.renewUncertain(run);
+						continue;
+					}
+					if (targetResult?.held) {
+						await this.deps.stepRunner.parkHeldResult(run.id);
+					} else if (targetResult?.unapplied) {
+						await this.deps.stepRunner.parkUnappliedResult(run.id);
+					} else if (await this.deps.stepRunner.finalize(run.id)) {
 						// A step waits: the run keeps its task claim and slots.
 						await this.renewUncertain(run);
 						continue;
@@ -642,6 +677,9 @@ export class Supervisor {
 			isBrainTurnRun(run) && this.deps.brainRuntime
 				? this.deps.brainRuntime.turnTimeoutMs()
 				: limits.wallMs;
+		// Its provider will not delete a Pod with a result on it, so a run past
+		// a limit there is stopped, collected and only then disposed of. This
+		// comes before any wait: the Pod is billing either way.
 		// A run waiting at a turn boundary for the owner's answer to a spending
 		// pause is neither hung nor spending its wall time, and its tree is not
 		// changing.
@@ -826,6 +864,7 @@ export class Supervisor {
 	}
 
 	private forgetRun(runId: string): void {
+		this.limitStops.delete(runId);
 		this.tail.forget(runId);
 		this.activitySeen.delete(runId);
 		this.scopeSeen.delete(runId);
@@ -870,6 +909,43 @@ export class Supervisor {
 			...hello.capabilities,
 			verified: true,
 		});
+	}
+
+	/**
+	 * Stop a remote run whose Pod is past what it was allowed, so that its result
+	 * can be brought back and the Pod disposed of: its provider deletes no Pod
+	 * with a result on it. Asked for whatever the run is seen to be doing, or not
+	 * seen, since the Pod bills either way, and before any wait. The stop goes
+	 * beside the pass, as reaching a Pod can take many minutes; one is under way
+	 * per run, and another is issued later if the run is still over.
+	 */
+	private async stopOverLimit(run: RunRow, stats: PassStats): Promise<void> {
+		// A provider that cannot be asked takes no other watchdog away.
+		const why = await this.deps.execution
+			?.stopRequested?.(run)
+			?.catch((err) => {
+				this.log.warn(
+					{ err, runId: run.id },
+					"could not ask whether the run's Pod passed a limit",
+				);
+				return null;
+			});
+		if (!why) return;
+		const before = this.limitStops.get(run.id);
+		if (before?.going) return;
+		if (before && this.now() - before.at < LIMIT_STOP_EVERY_MS) return;
+		const stop = { going: true, at: this.now() };
+		this.limitStops.set(run.id, stop);
+		void this.kill(run, "watchdog-pod-limit", stats)
+			.catch((err) =>
+				this.log.warn(
+					{ err, runId: run.id },
+					"stopping a run whose Pod passed a limit failed",
+				),
+			)
+			.finally(() => {
+				stop.going = false;
+			});
 	}
 
 	private async kill(

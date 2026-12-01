@@ -38,6 +38,11 @@ export interface HostExecutedChange {
 	paths: string[];
 	/** Identifies their exact new content. */
 	fingerprint: string;
+	/**
+	 * The changed files could not be listed, so `paths` names none of them.
+	 * Nothing like this is put to a person to approve.
+	 */
+	unlisted?: true;
 }
 
 /** What a queue-raised card records in `effects.hostMerge`. */
@@ -103,28 +108,103 @@ async function manifestExecutionChanged(
 	}
 }
 
-/** Where the tree's protected symlinks point, as repository paths. */
-async function protectedLinkTargets(
-	root: string,
-	commit: string,
-): Promise<string[]> {
+interface TreeEntry {
+	mode: string;
+	oid: string;
+	path: string;
+}
+
+/** Every file, link and submodule of `commit`'s tree. */
+async function treeOf(root: string, commit: string): Promise<TreeEntry[]> {
 	const listing = await gitComplete(
 		["ls-tree", "-r", "-z", "--full-tree", commit],
 		root,
 	);
-	const targets: string[] = [];
-	for (const record of listing.split("\0")) {
+	return listing.split("\0").flatMap((record) => {
 		const tab = record.indexOf("\t");
-		if (tab < 0) continue;
 		const [mode, , oid] = record.slice(0, tab).split(" ");
-		const path = record.slice(tab + 1);
-		if (mode !== SYMLINK_MODE || !oid || !isHostExecutedPath(path)) continue;
+		return tab < 0 || !mode || !oid
+			? []
+			: [{ mode, oid, path: record.slice(tab + 1) }];
+	});
+}
+
+/** Where the tree's protected symlinks point, as repository paths. */
+async function protectedLinkTargets(
+	root: string,
+	tree: readonly TreeEntry[],
+): Promise<string[]> {
+	const targets: string[] = [];
+	for (const { mode, oid, path } of tree) {
+		if (mode !== SYMLINK_MODE || !isHostExecutedPath(path)) continue;
 		const link = await gitComplete(["cat-file", "blob", oid], root);
 		const target = posix.normalize(posix.join(posix.dirname(path), link));
 		if (!target.startsWith("..")) targets.push(target);
 	}
 	return targets;
 }
+
+/** What git reads of a folder it takes for a repository. */
+const REPOSITORY_PARTS = [
+	"HEAD",
+	"commondir",
+	"config",
+	"config.worktree",
+	"objects",
+	"refs",
+	"info",
+	"hooks",
+	"modules",
+	"worktrees",
+];
+
+/**
+ * The paths that make a folder of the tree a repository to git, or that git
+ * reads once it is one: a `HEAD` beside a `commondir`, or beside `objects` and
+ * `refs`. Anyone's git run in such a folder may take it, and run what its
+ * config names; mfw's own does not (`NO_IMPLICIT_BARE`). Judged by name alone.
+ */
+async function repositoryPaths(
+	root: string,
+	tree: readonly TreeEntry[],
+): Promise<string[]> {
+	const files = new Map(tree.map((e) => [e.path, e]));
+	const folders = new Set<string>();
+	for (const { path } of tree) {
+		for (let at = posix.dirname(path); at !== "."; at = posix.dirname(at)) {
+			folders.add(at);
+		}
+	}
+	const found: string[] = [];
+	for (const { path } of tree) {
+		if (posix.basename(path) !== "HEAD") continue;
+		const at = posix.dirname(path);
+		const under = (name: string) => posix.join(at, name);
+		const there = (name: string) =>
+			files.has(under(name)) || folders.has(under(name));
+		const common = files.get(under("commondir"));
+		if (!common && !(there("objects") && there("refs"))) continue;
+		found.push(...REPOSITORY_PARTS.map(under));
+		if (!common) continue;
+		const named = (
+			await gitComplete(["cat-file", "blob", common.oid], root)
+		).trim();
+		const target = posix.normalize(posix.join(at, named));
+		// A folder of its own that it names is the repository's, all of it.
+		if (
+			!posix.isAbsolute(named) &&
+			!target.startsWith("..") &&
+			target !== posix.normalize(at)
+		) {
+			found.push(target === "." ? "" : target);
+		}
+	}
+	return found;
+}
+
+/** Whether `path` is `at` or lies under it; the tree's root holds everything. */
+const isAtOrUnder = (path: string, at: string): boolean =>
+	at === "" || path === at || path.startsWith(`${at}/`);
 
 /**
  * The protected part of `from..to`, or null when there is none. A symlink
@@ -147,6 +227,7 @@ export async function hostExecutedChange(
 			: (p: string) => extraProtected.includes(p);
 	let entries: RawEntry[];
 	let targets: string[];
+	let repositories: string[];
 	try {
 		entries = parseRawDiff(
 			await gitComplete(
@@ -163,13 +244,16 @@ export async function hostExecutedChange(
 				root,
 			),
 		);
-		targets = await protectedLinkTargets(root, to);
+		const landing = await treeOf(root, to);
+		targets = await protectedLinkTargets(root, landing);
+		repositories = await repositoryPaths(root, landing);
 	} catch (e) {
 		const tree = await git(["rev-parse", "--verify", `${to}^{tree}`], root);
 		if (tree.exitCode !== 0) throw e;
 		return {
 			paths: ["(the changed files could not be listed)"],
 			fingerprint: `tree:${tree.stdout.trim()}`,
+			unlisted: true,
 		};
 	}
 	const hit: RawEntry[] = [];
@@ -180,6 +264,7 @@ export async function hostExecutedChange(
 			e.oldMode === SYMLINK_MODE ||
 			e.newMode === SYMLINK_MODE ||
 			targets.some((t) => e.path === t || e.path.startsWith(`${t}/`)) ||
+			repositories.some((p) => isAtOrUnder(e.path, p)) ||
 			(isPackageManifest(e.path) && (await manifestExecutionChanged(root, e)))
 		) {
 			hit.push(e);

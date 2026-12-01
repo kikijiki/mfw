@@ -5,21 +5,31 @@ import { Button } from "~/components/ui/button";
 import { Textarea } from "~/components/ui/textarea";
 import { TipButton, TipSpan } from "~/components/ui/tooltip";
 import { cn } from "~/lib/utils";
+import { FileName, Said, Stored } from "../../components/Raw";
 import { RelativeTime } from "../../components/RelativeTime";
 import { ShortcutKbd } from "../../components/ShortcutKbd";
 import { useKeyBindings } from "../../lib/keyboard";
-import { shown } from "../../lib/shownData";
 import type { RouterOutputs } from "../../lib/trpc";
+import { FilePath, statusWords } from "./ChangeFiles";
 import type { DiffRow } from "./diff";
-import { collapse, countChanges, diffLines } from "./diff";
+import { collapse, countChanges, diffLines, readEndings } from "./diff";
 
 /** The diff, side by side, with comments anchored to a file and line so they render next to the code and the repair prompt gets addresses. */
 
 export type ReviewFile = RouterOutputs["review"]["bundle"]["files"][number];
 export type ReviewComment = RouterOutputs["review"]["comments"]["list"][number];
 
+/** The two sides of one file, from a review or the repo view. */
+export type DiffFile = Pick<
+	ReviewFile,
+	"path" | "status" | "oldText" | "newText" | "binary"
+> &
+	Partial<Pick<ReviewFile, "oldPath" | "contentsUnchanged">> & {
+		mode?: ReviewFile["mode"];
+	};
+
 export interface DiffViewProps {
-	file: ReviewFile;
+	file: DiffFile;
 	comments: ReviewComment[];
 	unified: boolean;
 	onAdd: (input: { line: number; side: "old" | "new"; body: string }) => void;
@@ -36,7 +46,7 @@ export interface DiffViewProps {
 	 * compare) turn this off so the keys are not bound once per column.
 	 */
 	keys?: boolean;
-	/** Replaces the review-flavoured binary/oversize sentence (the repo view has no checks or agent report to judge it from). */
+	/** Replaces the sentence for a file with no text to show. */
 	binaryNote?: ReactNode;
 }
 
@@ -52,10 +62,11 @@ export function DiffView({
 	keys = true,
 	binaryNote,
 }: DiffViewProps) {
-	const rows = useMemo(
-		() => diffLines(file.oldText, file.newText),
+	const read = useMemo(
+		() => readEndings(file.oldText, file.newText),
 		[file.oldText, file.newText],
 	);
+	const rows = useMemo(() => diffLines(read.oldText, read.newText), [read]);
 	const [expanded, setExpanded] = useState<Set<number>>(() => new Set());
 	const blocks = useMemo(() => collapse(rows, 3), [rows]);
 	const stats = useMemo(() => countChanges(rows), [rows]);
@@ -105,26 +116,51 @@ export function DiffView({
 		},
 	]);
 
+	const modeNote = file.mode ? (
+		<Note>
+			The file's mode changed, from {file.mode.from} to {file.mode.to}.
+		</Note>
+	) : null;
+	// With no header to carry it, a move is said on its own.
+	const moveNote =
+		file.status === "renamed" ? (
+			<Note>
+				<span className="mfw-num break-all whitespace-pre-wrap">
+					<FilePath file={file} />
+				</span>{" "}
+				({statusWords(file)})
+			</Note>
+		) : null;
+
 	if (file.binary) {
 		return (
-			<Note>
-				{binaryNote ?? (
-					<>
-						Binary or oversized file ({file.status}). There is nothing to read
-						here; judge it from the checks and the agent's report.
-					</>
-				)}
-			</Note>
+			<>
+				{moveNote}
+				{modeNote}
+				<Note>
+					{binaryNote ?? (
+						<>mfw cannot show this file’s contents ({file.status}).</>
+					)}
+				</Note>
+			</>
 		);
 	}
-	if (rows.length === 0) {
-		return <Note>No textual change in this file ({file.status}).</Note>;
+	if (rows.length === 0 || (modeNote && stats.added + stats.removed === 0)) {
+		return (
+			<>
+				{moveNote}
+				{modeNote}
+				<Note>No textual change in this file ({statusWords(file)}).</Note>
+			</>
+		);
 	}
 
 	let hunkIndex = -1;
 
 	return (
 		<div className="flex min-w-0 flex-col">
+			{modeNote}
+			{read.note ? <Note>{read.note}</Note> : null}
 			<div
 				className="flex items-center gap-3 px-2 py-1"
 				style={{
@@ -132,9 +168,20 @@ export function DiffView({
 					fontSize: "var(--mfw-text-xs)",
 				}}
 			>
-				<TipSpan className="mfw-num truncate" tip={shown(file.path)} clipped>
-					{shown(file.path)}
-				</TipSpan>
+				{file.status === "renamed" ? (
+					// Never cut short: both names are what is being approved.
+					<span className="mfw-num min-w-0 break-all whitespace-pre-wrap">
+						<FilePath file={file} /> ({statusWords(file)})
+					</span>
+				) : (
+					<TipSpan
+						className="mfw-num truncate"
+						tip={<FileName shown={file.path} />}
+						clipped
+					>
+						<FileName shown={file.path} />
+					</TipSpan>
+				)}
 				<span className="mfw-num" style={{ color: "var(--mfw-ok)" }}>
 					+{stats.added}
 				</span>
@@ -288,6 +335,7 @@ function SplitRow({
 			<Side
 				line={row.oldLine}
 				text={row.oldText}
+				open={row.oldOpen}
 				background={bg.left}
 				onComment={
 					readOnly || row.oldLine === null
@@ -299,6 +347,7 @@ function SplitRow({
 			<Side
 				line={row.newLine}
 				text={row.newText}
+				open={row.newOpen}
 				background={bg.right}
 				onComment={
 					readOnly || row.newLine === null
@@ -321,6 +370,7 @@ function UnifiedRow({
 				<Side
 					line={row.oldLine}
 					text={row.oldText}
+					open={row.oldOpen}
 					background="var(--mfw-diff-del-bg)"
 					marker="−"
 					onComment={
@@ -332,6 +382,7 @@ function UnifiedRow({
 				<Side
 					line={row.newLine}
 					text={row.newText}
+					open={row.newOpen}
 					background="var(--mfw-diff-add-bg)"
 					marker="+"
 					onComment={
@@ -349,6 +400,7 @@ function UnifiedRow({
 		<Side
 			line={isDel ? row.oldLine : row.newLine}
 			text={isDel ? row.oldText : row.newText}
+			open={isDel ? row.oldOpen : row.newOpen}
 			background={
 				isAdd
 					? "var(--mfw-diff-add-bg)"
@@ -373,6 +425,7 @@ function UnifiedRow({
 function Side({
 	line,
 	text,
+	open = false,
 	background,
 	onComment,
 	borderRight = false,
@@ -380,6 +433,8 @@ function Side({
 }: {
 	line: number | null;
 	text: string | null;
+	/** The file's last line, with no line break after it. */
+	open?: boolean;
 	background?: string;
 	onComment?: () => void;
 	borderRight?: boolean;
@@ -421,8 +476,16 @@ function Side({
 			 * paint their add/delete background across the column.
 			 */}
 			<pre className="min-w-0 flex-1 px-2 whitespace-pre-wrap break-all">
-				{text ?? ""}
+				<Stored text={text ?? ""} />
 			</pre>
+			{open ? (
+				<span
+					className="shrink-0 self-end px-2"
+					style={{ color: "var(--mfw-fg-faint)" }}
+				>
+					no line break at the end
+				</span>
+			) : null}
 		</div>
 	);
 }
@@ -475,7 +538,7 @@ function Threads({
 									textDecoration: c.resolved ? "line-through" : undefined,
 								}}
 							>
-								{c.body}
+								<Said text={c.body} />
 							</div>
 							<div style={{ color: "var(--mfw-fg-faint)" }}>
 								<RelativeTime value={c.createdAt} />

@@ -1,6 +1,6 @@
-import { mkdir, readFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { writeFileAtomic } from "@mfw/core/fsatomic";
+import { stateFiles } from "@mfw/board-core";
 import type { ProjectIdentity } from "./host-types.ts";
 
 export async function readKernelBootId(): Promise<string | null> {
@@ -24,9 +24,10 @@ export async function readProjectIdentity(
 	mfwDir: string,
 ): Promise<ProjectIdentity | null> {
 	const path = join(mfwDir, "state", "project.json");
+	const state = stateFiles(mfwDir);
 	let raw: string | null = null;
 	try {
-		raw = await readFile(path, "utf8");
+		raw = await state.readText(path);
 	} catch (error) {
 		if ((error as { code?: string }).code !== "ENOENT") throw error;
 	}
@@ -73,7 +74,10 @@ export async function renewProjectIdentity(
 ): Promise<ProjectIdentity> {
 	const path = join(mfwDir, "state", "project.json");
 	const identity = { id: crypto.randomUUID(), createdAt: now };
-	await mkdir(join(mfwDir, "state"), { recursive: true });
-	await writeFileAtomic(path, `${JSON.stringify(identity, null, 2)}\n`);
+	await stateFiles(mfwDir).writeAtomic(
+		path,
+		`${JSON.stringify(identity, null, 2)}\n`,
+		{ parents: true },
+	);
 	return identity;
 }

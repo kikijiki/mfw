@@ -28,7 +28,7 @@ types:
   task:
     layout: flat
     dir: tasks
-    id: { strategy: own-sequence, key: POOT }
+    id: { strategy: own-sequence, key: DEMO }
     slugFrom: title
     fields:
       title: {}
@@ -65,17 +65,17 @@ async function writeDoc(
 async function writeRootBoard(dir: string): Promise<void> {
 	await writeFile(join(dir, "board.yaml"), ROOT_BOARD_YAML);
 	for (const [id, status] of [
-		["POOT-1", "planned"],
-		["POOT-2", "doing"],
-		["POOT-3", "doing"],
-		["POOT-4", "done"],
+		["DEMO-1", "planned"],
+		["DEMO-2", "doing"],
+		["DEMO-3", "doing"],
+		["DEMO-4", "done"],
 	] as const) {
 		await writeDoc(join(dir, "tasks", `${id}.md`), id, {
 			title: id,
 			status,
 		});
 	}
-	await writeDoc(join(dir, "notes", "POOT-9.md"), "POOT-9", {
+	await writeDoc(join(dir, "notes", "DEMO-9.md"), "DEMO-9", {
 		title: "a note",
 	});
 }
@@ -155,7 +155,7 @@ describe("inspectBoardFolder: a board at the folder root", () => {
 		expect(result.boardYaml).toBe(join(dir, "board.yaml"));
 		expect(result.valid).toBe(true);
 		expect(result.error).toBeNull();
-		expect(result.key).toBe("POOT");
+		expect(result.key).toBe("DEMO");
 		expect(result.types.map((type) => type.name)).toEqual(["task", "note"]);
 		expect(result.types[0]).toEqual({
 			name: "task",

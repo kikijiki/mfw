@@ -65,6 +65,15 @@ const treeOf = async (f: GroupFixture) =>
 		ended: "all",
 	});
 
+/** What the owner's screen sends with a pick: the commit it shows, and the files it could not. */
+async function shownOf(f: GroupFixture, taskId: string, runId: string) {
+	const b = await f.svc.review.bundle(taskId, runId);
+	return {
+		commit: b.change.state === "read" ? b.change.commit : "0".repeat(40),
+		unshown: b.files.filter((x) => x.unshown).map((x) => x.key),
+	};
+}
+
 describe("attempt groups as nodes", () => {
 	test("flow.tree and the Story carry the real run_groups row: a group node, its attempts, the winner", async () => {
 		fx = await groupFixture();
@@ -115,6 +124,7 @@ describe("attempt groups as nodes", () => {
 			by: OWNER,
 			runId: runIds[0] as string,
 			groupId,
+			shown: await shownOf(f, taskId, runIds[0] as string),
 		});
 		expect(out.ok).toBe(true);
 		const after = await treeOf(f);
@@ -155,7 +165,7 @@ describe("groups.get and a person's select_winner", () => {
 	test("each attempt carries the server's own select verdict; a person's selection is a human decision", async () => {
 		fx = await groupFixture();
 		const f = fx;
-		const { runIds, groupId } = await twoAttempts(f, [1]);
+		const { taskId, runIds, groupId } = await twoAttempts(f, [1]);
 		const deps = {
 			registry: f.svc.registry,
 			actions: f.svc.brainRuntime.actions,
@@ -179,6 +189,7 @@ describe("groups.get and a person's select_winner", () => {
 			by: OWNER,
 			runId: runIds[1] as string,
 			groupId,
+			shown: await shownOf(f, taskId, runIds[1] as string),
 		});
 		expect(refused).toMatchObject({
 			ok: false,
@@ -198,6 +209,7 @@ describe("groups.get and a person's select_winner", () => {
 			by: OWNER,
 			runId: runIds[0] as string,
 			groupId,
+			shown: await shownOf(f, taskId, runIds[0] as string),
 			reason: "cleaner diff",
 		});
 		expect(picked.ok).toBe(true);
@@ -225,6 +237,7 @@ describe("groups.get and a person's select_winner", () => {
 			by: OWNER,
 			runId: runIds[0] as string,
 			groupId,
+			shown: await shownOf(f, taskId, runIds[0] as string),
 		});
 		expect(again).toMatchObject({
 			ok: false,

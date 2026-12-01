@@ -8,6 +8,7 @@ import { EventBus } from "@mfw/db/eventlog";
 import { events as eventsTable } from "@mfw/db/schema";
 import { eq } from "drizzle-orm";
 import { git } from "../src/git.ts";
+import { PLAIN } from "../src/lead/plain-errors.ts";
 import {
 	LifecycleService,
 	RunLiveError,
@@ -196,9 +197,10 @@ describe("a human close refuses while the task branch is unmerged", () => {
 			branch: "mfw/run-u",
 			ahead: 1,
 		});
-		expect((refused as TaskUnmergedError).fix.text).toContain(
-			`wip/${t.id}-run-u`,
-		);
+		const { message, fix } = refused as TaskUnmergedError;
+		expect(message).toBe(PLAIN.closeUnmerged);
+		expect(fix.text).toContain("wip/ branch");
+		expect(`${message} ${fix.text}`).not.toContain("run-u");
 		expect((await f.tasks.get(t.id))?.status).not.toBe("done");
 		await expect(
 			f.tasks.move(t.id, "archived", "human"),

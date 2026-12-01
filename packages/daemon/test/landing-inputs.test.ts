@@ -31,6 +31,8 @@ const DEPS = {
 	bus: "output",
 	projectRoot: "live",
 	log: "output",
+	// The clock a refused landing's next try is timed by: when, never what.
+	now: "live",
 	ledger: "output",
 	envProtectedPaths: "live",
 	approvalTask: "cancels",
@@ -81,6 +83,9 @@ const APPROVAL_FIELDS = {
 	policies: "cancels",
 	// Set only by an owner's approval that named the checks.
 	ownerReviewed: "snapshot",
+	// Set only by a person's pick on a task waiting in review: where the task
+	// may wait. It lifts no rule of an unattended landing.
+	waitsInReview: "snapshot",
 } as const satisfies Record<keyof MergeApproval, Treatment>;
 
 /** What a run keeps of the checks it was judged by: shown, never judged. */
@@ -119,12 +124,24 @@ const QUEUE_IMPORTS = [
 	"./automatic-landing.ts",
 	"./board-layout.ts",
 	"./card-ledger.ts",
+	// An error class and nothing else: how the queue refuses a job for a commit
+	// the person was not shown.
+	"./change-not-approvable.ts",
 	"./check-policy.ts",
 	"./git.ts",
+	// Which attempt of a group may land, from the host's own records of picks,
+	// jobs, runs and moves (held to its own list below).
+	"./group-pick.ts",
 	"./host-git/fetch.ts",
 	"./host-git/landing.ts",
+	// A test of a path alone: whether a job's workspace is a run's clone, where
+	// the host runs no git. It can only keep a rebase from happening.
+	"./host-git/legacy-guard.ts",
 	"./host-git/push.ts",
 	"./host-git/repo-config.ts",
+	// The host's record of landings that keep failing: it decides when one is
+	// tried again, and nothing about what lands (held to its own list below).
+	"./landing-block.ts",
 	"./landing-checks.ts",
 	"./landing-gate.ts",
 	"./lead/plain-errors.ts",
@@ -136,6 +153,11 @@ const QUEUE_IMPORTS = [
 	"./maintenance.ts",
 	"./merge-approval.ts",
 	"./merge-gate.ts",
+	// What holds merges, as the host records it (held to its own list below).
+	"./merge-holds.ts",
+	// The owner's pick or approval the task waits on, from the host's own record:
+	// it can only make a landing wait for them (held to its own list below).
+	"./owner-decision.ts",
 	// Pure: the owner's baseline, and a run's record against it.
 	"./checks-baseline.ts",
 	"./checks-on-main.ts",
@@ -161,7 +183,6 @@ const QUEUE_TABLES = [
 	"runs",
 ];
 const QUEUE_KEYS = [
-	'"main_red"',
 	"PUSH_REFUSED_KEY",
 	"hostMergeApprovalKey(job.runId)",
 	"PROJECT_BASELINE_KEY",
@@ -172,8 +193,10 @@ const QUEUE_KEYS = [
 	"mergeApprovalKey(runId)",
 	"runChecksKey(runId)",
 	"taskBaselineKey(taskId)",
-	// Why a queued job waits for the owner, and what it was judged on.
+	// Why a queued job waits for the owner, and what it was judged on; the same
+	// row, read to say so on a screen.
 	"waitKeyOf(job.runId)",
+	"waitKeyOf(runId)",
 ];
 
 /**
@@ -214,11 +237,18 @@ const GIT_CONTENT_READERS: Record<string, string> = {
 		"landing: compares a check's entry point with the base it must match",
 	"containment/dev-env-sources.ts": "the approved dev environment's files",
 	"host-git/inspect.ts": "reading a run's untrusted result at import",
+	// These three name subcommands by what may be done with them; none reads
+	// content of its own accord.
+	"git.ts": "which subcommands go into a repository inside the work tree",
+	"host-git/runner.ts": "which subcommands and options the strict runner takes",
+	"host-git/seal-listing.ts": "which answers of git must fail loudly",
 	"host-git/submodules.ts": "submodule pins of an imported result",
 	"merge-gate.ts":
 		"landing: the host-executed files a merge commit changes, for the owner's card",
 	"repo-view.ts": "the repository screens",
-	"review.ts": "the review screen's diff",
+	// Asked before a job is made (the approved commit and what was shown of it),
+	// never by the landing itself.
+	"run-change.ts": "a run's change, as the review and the reviewer read it",
 	"run-workspace/clone-impl.ts": "preparing and importing a run's clone",
 	"run-workspace/rebase-clone.ts": "landing: the scratch rebase",
 	"run-workspace/seed.ts": "preparing a run's clone",
@@ -380,6 +410,147 @@ describe("what the landing decision reads", () => {
 					: null,
 			),
 		).toEqual([...QUEUE_KEYS].sort());
+	});
+
+	test("what holds merges is read from the host's rows and the checkout's branch, and nothing else", () => {
+		const holds = "packages/daemon/src/merge-holds.ts";
+		expect(importsOf(holds)).toEqual([
+			"./git.ts",
+			"@mfw/db/client",
+			"@mfw/db/schema",
+			"drizzle-orm",
+		]);
+		expect(
+			collect(holds, (node) =>
+				ts.isCallExpression(node) &&
+				ts.isPropertyAccessExpression(node.expression) &&
+				node.expression.name.text === "from"
+					? (node.arguments[0]?.getText() ?? null)
+					: null,
+			),
+		).toEqual(["engineKv", "mergeJobs", "runs"]);
+		expect(
+			collect(holds, (node) =>
+				ts.isCallExpression(node) && node.expression.getText() === "valueAt"
+					? (node.arguments[1]?.getText() ?? null)
+					: null,
+			),
+		).toEqual(["BRANCH_KEY", "RED_KEY"]);
+		expect(gitCommandsOf(holds)).toEqual(["symbolic-ref"]);
+		expect(readsGitContent(holds)).toBe(false);
+	});
+
+	// Read from the host's own database alone: no card, repository or setting
+	// can make another attempt the picked one.
+	test("which attempt of a group may land is read from the host's records, and nothing else", () => {
+		const pick = "packages/daemon/src/group-pick.ts";
+		expect(importsOf(pick)).toEqual([
+			"./lead/plain-errors.ts",
+			"./merge-approval.ts",
+			"@mfw/core/types",
+			"@mfw/db/client",
+			"@mfw/db/eventlog",
+			"@mfw/db/schema",
+			"drizzle-orm",
+		]);
+		expect(
+			collect(pick, (node) =>
+				ts.isCallExpression(node) &&
+				ts.isPropertyAccessExpression(node.expression) &&
+				node.expression.name.text === "from"
+					? (node.arguments[0]?.getText() ?? null)
+					: null,
+			),
+		).toEqual(["events", "mergeJobs", "runGroups", "runs"]);
+		expect(gitCommandsOf(pick)).toEqual([]);
+		expect(readsGitContent(pick)).toBe(false);
+	});
+
+	test("which decision of the owner's a landing waits on is read from the host's records, and nothing else", () => {
+		const decision = "packages/daemon/src/owner-decision.ts";
+		// `owner-authority.ts` says which cards a yes sends to land; at boot the
+		// module reads the owner's answered cards to adopt what an earlier version
+		// left unrecorded. Neither is read by a landing: what a landing waits on is
+		// the one record each task keeps.
+		expect(importsOf(decision)).toEqual([
+			"./group-pick.ts",
+			"./merge-approval.ts",
+			"./owner-authority.ts",
+			"@mfw/db/client",
+			"@mfw/db/eventlog",
+			"@mfw/db/schema",
+			"drizzle-orm",
+		]);
+		expect(
+			collect(decision, (node) =>
+				ts.isCallExpression(node) &&
+				ts.isPropertyAccessExpression(node.expression) &&
+				node.expression.name.text === "from"
+					? (node.arguments[0]?.getText() ?? null)
+					: null,
+			),
+		).toEqual([
+			"brainActions",
+			"decisions",
+			"engineKv",
+			"events",
+			"mergeJobs",
+			"runGroups",
+			"runs",
+		]);
+		// One row for a task by its own key; the list of them by their prefix.
+		expect(
+			[...new Set(otherKeyUses(decision))].map((use) => use.trim()).sort(),
+		).toEqual([
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: the source text matched
+			"like(engineKv.key, `${PREFIX}%`)",
+			"target: engineKv.key",
+		]);
+		expect(
+			collect(decision, (node) =>
+				ts.isCallExpression(node) &&
+				node.expression.getText() === "eq" &&
+				node.arguments[0]?.getText() === "engineKv.key"
+					? (node.arguments[1]?.getText() ?? null)
+					: null,
+			),
+		).toEqual(["keyOf(taskId)", "mergeApprovalKey(job.runId)"]);
+		expect(gitCommandsOf(decision)).toEqual([]);
+		expect(readsGitContent(decision)).toBe(false);
+	});
+
+	// Its `status` reads the files of the folder, to tell whether anything
+	// changed since git refused; none of it reaches what lands.
+	test("when a refused landing is tried again is read from its record and the folder's state, and nothing else", () => {
+		const block = "packages/daemon/src/landing-block.ts";
+		expect(importsOf(block)).toEqual([
+			"./git.ts",
+			"@mfw/db/client",
+			"@mfw/db/schema",
+			"drizzle-orm",
+			"node:crypto",
+			"node:fs",
+			"node:path",
+		]);
+		expect(
+			collect(block, (node) =>
+				ts.isCallExpression(node) &&
+				ts.isPropertyAccessExpression(node.expression) &&
+				node.expression.name.text === "from"
+					? (node.arguments[0]?.getText() ?? null)
+					: null,
+			),
+		).toEqual(["engineKv", "mergeJobs"]);
+		expect(
+			collect(block, (node) =>
+				ts.isCallExpression(node) && node.expression.getText() === "answer"
+					? ((
+							node.arguments[0] as ts.ArrayLiteralExpression
+						).elements[0]?.getText() ?? null)
+					: null,
+			),
+		).toEqual(['"rev-parse"', '"status"']);
+		expect(readsGitContent(block)).toBe(false);
 	});
 
 	test("every field of the task, the approval and the run's record is classified", () => {

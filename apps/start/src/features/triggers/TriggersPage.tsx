@@ -1,3 +1,4 @@
+import { showRaw } from "@mfw/daemon/lead/quote-data";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
 	Bug,
@@ -34,17 +35,17 @@ import { ErrorState } from "../../components/ErrorState";
 import { HelpTip } from "../../components/HelpTip";
 import { LoadingRows } from "../../components/Loading";
 import { Chip, Page, PageHeader, Scroller } from "../../components/Page";
+import { Stored } from "../../components/Raw";
 import { RelativeTime } from "../../components/RelativeTime";
 import { humanizeToken, summarizePayload } from "../../lib/format";
-import { shown } from "../../lib/shownData";
 import { useToast } from "../../lib/toast";
 import type { RouterOutputs } from "../../lib/trpc";
 import { useTRPC } from "../../lib/trpc";
-import { diffLines } from "../review/diff";
 import {
 	QuickDraftCaptureDialog,
 	type QuickDraftCaptureDialogProps,
 } from "../tasks/QuickDraftCaptureDialog";
+import { DefinitionReview, PinReview } from "./ArmReview";
 
 /**
  * Triggers: the human surface over `TriggerService`.
@@ -433,14 +434,14 @@ export function TriggerArmReview({
 	const pinBlocked = pin !== undefined && !pin?.ok;
 	const current = view.definition ?? "";
 	const approved = view.approvedDefinition;
-	const rows = approved === undefined ? [] : diffLines(approved, current);
-	const hasChanges = rows.some((row) => row.kind !== "context");
 
 	return (
 		<Dialog open={open} onOpenChange={(next) => !pending && onOpenChange(next)}>
 			<DialogContent className="mfw-v2 max-h-[90vh] overflow-hidden sm:max-w-4xl">
 				<DialogHeader>
-					<DialogTitle>Review {view.id}</DialogTitle>
+					<DialogTitle>
+						Review <Stored text={view.id} />
+					</DialogTitle>
 					<DialogDescription>
 						Approving pins this exact definition. Any later change disarms it.
 					</DialogDescription>
@@ -448,84 +449,23 @@ export function TriggerArmReview({
 
 				<div className="flex min-h-0 flex-col gap-3 overflow-y-auto">
 					<div className="flex flex-wrap gap-2">
-						{view.on ? <Chip>{view.on}</Chip> : null}
-						{view.action ? <Chip>{view.action}</Chip> : null}
+						{view.on ? (
+							<Chip>
+								<Stored text={view.on} />
+							</Chip>
+						) : null}
+						{view.action ? (
+							<Chip>
+								<Stored text={view.action} />
+							</Chip>
+						) : null}
 						{view.hash ? <Mono value={view.hash} truncate={18} /> : null}
 					</div>
 
-					{approved === undefined ? (
-						<div className="flex flex-col gap-1">
-							<span style={{ color: "var(--mfw-fg-muted)" }}>
-								First approval: review the complete definition.
-							</span>
-							<pre className="overflow-auto border p-3 text-xs">{current}</pre>
-						</div>
-					) : !hasChanges ? (
-						<p>No definition changes. Review any secret grants below.</p>
-					) : (
-						<div className="overflow-auto border font-mono text-xs">
-							{rows.flatMap((row) => {
-								const key = `${row.kind}:${row.oldLine ?? 0}:${row.newLine ?? 0}`;
-								if (row.kind === "change") {
-									return [
-										<DiffLine
-											key={`${key}:old`}
-											kind="del"
-											text={row.oldText ?? ""}
-										/>,
-										<DiffLine
-											key={`${key}:new`}
-											kind="add"
-											text={row.newText ?? ""}
-										/>,
-									];
-								}
-								return [
-									<DiffLine
-										key={key}
-										kind={row.kind}
-										text={row.newText ?? row.oldText ?? ""}
-									/>,
-								];
-							})}
-						</div>
-					)}
+					<DefinitionReview approved={approved} current={current} />
 
 					{pin === null ? <p>Reading the files this trigger runs…</p> : null}
-					{pin && !pin.ok ? (
-						<p style={{ color: "var(--mfw-critical)" }}>
-							This trigger cannot be armed: {pin.reason}. {pin.fix}
-						</p>
-					) : null}
-					{pin?.ok ? (
-						<div className="flex flex-col gap-2 border p-3">
-							<span>
-								Approving runs this exact commit. Any change outside the list
-								below disarms it.
-							</span>
-							<Mono value={pin.digest} truncate={24} />
-							{pin.commit ? <Mono value={pin.commit} truncate={12} /> : null}
-							<ul className="font-mono text-xs">
-								{pin.files.map((file) => (
-									<li key={file.path}>
-										{file.role} {shown(file.path)} {file.sha256.slice(0, 12)}
-									</li>
-								))}
-								{pin.external.map((file) => (
-									<li key={file.path}>interpreter {file.real}</li>
-								))}
-								{pin.tools.map((tool) => (
-									<li key={tool}>tool {tool}</li>
-								))}
-							</ul>
-							<span>
-								May change without re-arming:{" "}
-								{pin.mayChange.length > 0
-									? pin.mayChange.join(", ")
-									: "nothing"}
-							</span>
-						</div>
-					) : null}
+					{pin ? <PinReview pin={pin} /> : null}
 
 					{view.requestedSecrets.length > 0 ? (
 						<div className="flex flex-col gap-2 border p-3">
@@ -553,7 +493,7 @@ export function TriggerArmReview({
 												onGrantChange(next);
 											}}
 										/>
-										<Mono value={name} />
+										<Mono value={showRaw(name)} />
 									</label>
 								);
 							})}
@@ -578,31 +518,6 @@ export function TriggerArmReview({
 				</DialogFooter>
 			</DialogContent>
 		</Dialog>
-	);
-}
-
-function DiffLine({
-	kind,
-	text,
-}: {
-	kind: "context" | "add" | "del";
-	text: string;
-}) {
-	const prefix = kind === "add" ? "+" : kind === "del" ? "−" : " ";
-	return (
-		<div
-			className="whitespace-pre px-2 py-0.5"
-			style={{
-				background:
-					kind === "add"
-						? "var(--mfw-diff-add-bg)"
-						: kind === "del"
-							? "var(--mfw-diff-del-bg)"
-							: undefined,
-			}}
-		>
-			{prefix} {text}
-		</div>
 	);
 }
 

@@ -9,13 +9,37 @@ import {
 	runs,
 } from "@mfw/db/schema";
 import { and, desc, eq } from "drizzle-orm";
-import { git } from "./git.ts";
-import { affectedPaths, parseDiffPaths } from "./git-diff-paths.ts";
+import { ChangeNotApprovableError } from "./change-not-approvable.ts";
+import { type StandingPick, standingPick } from "./group-pick.ts";
+import {
+	type BlockedBy,
+	blockedBy,
+	type LandingBlock,
+} from "./landing-block.ts";
+import { PLAIN } from "./lead/plain-errors.ts";
+import type { QueuePause } from "./lead/red-hold.ts";
+import type { Logger } from "./log.ts";
 import { type CancelCause, causeOfSentence } from "./merge-approval.ts";
+import type { JobWait } from "./merge-queue.ts";
+import {
+	changeFacts,
+	type FileFacts,
+	type ReviewFile,
+	type ReviewPage,
+	reviewFilePage,
+	reviewFiles,
+} from "./review-files.ts";
+import {
+	ChangeUnreadableError,
+	type GitName,
+	runResultCommit,
+	type UnreadableWhy,
+} from "./run-change.ts";
 import type { CheckPlanView } from "./run-checks.ts";
-import type { RunRegistry } from "./run-registry.ts";
+import type { RunRegistry, RunRow } from "./run-registry.ts";
 import type { TaskService } from "./task-service.ts";
 import { TaskGoneError } from "./tasks/index.ts";
+import { orUnreadable } from "./unreadable-card.ts";
 
 /**
  * Review v2: everything a human needs to judge agent work, in ONE
@@ -32,19 +56,32 @@ import { TaskGoneError } from "./tasks/index.ts";
  *  handed the task back for a new decision, so it is not one. */
 type ReviewMergeState = Exclude<MergeJobState, "abandoned">;
 
-export interface ReviewFile {
-	path: string;
-	status: "added" | "modified" | "deleted" | "renamed";
-	oldText: string;
-	newText: string;
-	binary: boolean;
-}
+export type { ReviewFile, ReviewPage };
+export { ChangeNotApprovableError };
+
+/**
+ * Whether the change under review could be read. `files` describes it only when
+ * it was `read`: an empty list then means the run changed nothing. `unreadable`
+ * is never an empty change, and cannot be approved.
+ */
+export type ReviewChange =
+	/** No run of this task has work to review. */
+	| { state: "none" }
+	| {
+			state: "read";
+			/** The commit every file here was read from, and the one approval names. */
+			commit: string;
+			/** The checks passed on another commit, so this one cannot be queued. */
+			moved: boolean;
+	  }
+	| { state: "unreadable"; why: UnreadableWhy };
 
 export interface ReviewBundle {
 	taskId: string;
 	acceptanceCriteria: string[];
-	branch: string | null;
+	change: ReviewChange;
 	baseSha: string | null;
+	/** Every changed file; see `review-files.ts` for how each is shown. */
 	files: ReviewFile[];
 	checks: { name: string; ok: boolean; detail?: string }[];
 	acceptance: {
@@ -83,7 +120,6 @@ export interface ReviewBundle {
 		durationMs: number | null;
 		usage: Record<string, number> | null;
 	} | null;
-	truncated: boolean;
 	/**
 	 * The checks that will run if this is approved now, and what changed since
 	 * the run was verified. Approving names `hash`. Null when there is no run or
@@ -95,16 +131,30 @@ export interface ReviewBundle {
 	target: string | null;
 	/** This run's merge job. It decides what the screen offers (MFW-50): while
 	 *  one waits, approval is made and a rejection cancels it; once the work is
-	 *  landing or has landed, neither. `paused` is true only for `queued`: an
-	 *  in-flight state is already past the point where the red-main breaker
+	 *  landing or has landed, neither. `paused` is set only for `queued`: an
+	 *  in-flight state is already past the point where a hold on the queue
 	 *  matters. `cancelCause` says why a `cancelled` one was, as a code. */
 	mergeJob: {
 		state: ReviewMergeState;
-		paused: boolean;
+		paused: QueuePause | null;
 		cancelCause: CancelCause | null;
 		/** The branch it lands on, as recorded: data, to be quoted. */
 		target: string;
+		/** While landing it keeps failing: who refused, the refusal's words
+		 *  (data, to be quoted; null for any other failure) and how often in a
+		 *  row. */
+		blocked: {
+			by: BlockedBy;
+			said: string | null;
+			failures: number;
+		} | null;
+		/** What the job waits on besides its turn and a hold on the queue
+		 *  (`MergeQueue.waitingOn`). */
+		waits: JobWait | null;
 	} | null;
+	/** The task's standing pick of an attempt group: nothing but `runId` may
+	 *  be approved or land for it. */
+	pick: { runId: string } | null;
 }
 
 export type ReviewCause =
@@ -117,7 +167,9 @@ export type ReviewCause =
 	| "checks_changed"
 	| "review_rounds_exhausted"
 	| "reviewer_not_independent"
-	| "reviewer_modified_checkout";
+	| "reviewer_modified_checkout"
+	/** No reviewer could be given all of the change. */
+	| "change_not_whole";
 
 /** One reviewer verdict as the review and task pages show it. */
 export interface ReviewVerdictView {
@@ -145,9 +197,16 @@ const EVIDENCE_CLASSES: readonly unknown[] = [
 	"claimed",
 ];
 
-/** Diffs beyond this are summarized rather than shipped whole. */
-const MAX_FILE_BYTES = 512 * 1024;
-const MAX_FILES = 200;
+/** The touched paths outside `owns`: matched by what they are, shown safely. */
+function outsideShown(owns: string[], touched: readonly GitName[]): string[] {
+	const outside = new Set(
+		filesOutsideOwns(
+			owns,
+			touched.map((name) => name.text),
+		),
+	);
+	return touched.filter((n) => outside.has(n.text)).map((n) => n.shown);
+}
 
 export class ReviewService {
 	constructor(
@@ -156,6 +215,7 @@ export class ReviewService {
 			registry: RunRegistry;
 			tasks: TaskService;
 			projectRoot: string;
+			log?: Logger;
 			/** Review `fix` rounds auto-repaired before a human decides. */
 			maxReviewRounds?: number;
 			mergeQueue?: {
@@ -164,59 +224,168 @@ export class ReviewService {
 					error: string | null;
 					targetBranch: string;
 				} | null>;
-				paused(): Promise<boolean>;
+				paused(): Promise<QueuePause | null>;
 				checkPlan?(
 					runId: string,
 					taskId: string,
 				): Promise<CheckPlanView | null>;
 				/** Landed and recorded, with its task still being closed. */
 				closing?(runId: string): Promise<boolean>;
+				blockedLanding?(runId: string): Promise<LandingBlock | null>;
+				waitingOn?(runId: string): Promise<JobWait | null>;
 			};
+			/** Closes the task's attempt groups whose pick is over. */
+			closePicks?: (taskId: string) => Promise<void>;
 		},
 	) {}
+
+	/** The task's standing pick (`group-pick.ts`). */
+	private async pickOf(taskId: string): Promise<StandingPick | null> {
+		return standingPick(
+			this.deps.handle.db,
+			taskId,
+			await orUnreadable(this.deps.tasks.approvalTask(taskId)),
+		);
+	}
+
+	/**
+	 * The run a review of the task is about: the one named, else the picked
+	 * attempt while a pick stands, else the newest with work of its own. A newer
+	 * run is never skipped for an older readable one.
+	 */
+	async reviewedRun(taskId: string, runId?: string): Promise<RunRow | null> {
+		const wanted = runId ?? (await this.pickOf(taskId))?.runId;
+		const rows = await this.deps.registry.list({ taskId });
+		return (
+			rows
+				.filter(
+					(r) => r.kind !== "brain" && r.branch && (!wanted || r.id === wanted),
+				)
+				.sort((a, b) => b.startedAt.getTime() - a.startedAt.getTime())[0] ??
+			null
+		);
+	}
+
+	/** Whether `commit` is what an attempt of the pick's group, not the picked
+	 *  one, would land. */
+	private async anotherAttemptsCommit(
+		pick: StandingPick,
+		commit: string,
+	): Promise<boolean> {
+		for (const run of await this.deps.registry.groupRuns(pick.groupId)) {
+			if (run.id === pick.runId) continue;
+			const own = await runResultCommit(this.deps.projectRoot, run.id).catch(
+				() => null,
+			);
+			if (own === commit) return true;
+		}
+		return false;
+	}
+
+	/**
+	 * The run an approval of `commit` may queue: its change is read again now,
+	 * in full, and is the change the owner was shown. `unshown` names the files
+	 * the owner acknowledged they were not shown; it must be exactly those.
+	 */
+	async assertApprovable(
+		taskId: string,
+		commit: string,
+		unshown: readonly string[],
+		runId?: string,
+	): Promise<RunRow> {
+		const pick = await this.pickOf(taskId);
+		if (pick && runId && runId !== pick.runId)
+			throw new ChangeNotApprovableError(PLAIN.otherAttemptPicked);
+		const run = await this.reviewedRun(taskId, runId);
+		if (!run) throw new ChangeNotApprovableError(PLAIN.changeUnreadable);
+		const read = await this.readFacts(run);
+		if (read.change.state !== "read") {
+			throw new ChangeNotApprovableError(PLAIN.changeUnreadable);
+		}
+		if (read.change.commit !== commit || read.change.moved) {
+			// A page or a call still on another attempt is told that, not that
+			// the work moved.
+			throw new ChangeNotApprovableError(
+				pick && (await this.anotherAttemptsCommit(pick, commit))
+					? PLAIN.otherAttemptPicked
+					: PLAIN.changeMoved,
+			);
+		}
+		const hidden = read.facts
+			.filter((f) => f.unshown !== null)
+			.map((f) => f.entry.newPath.key);
+		const named = new Set(unshown);
+		if (named.size !== hidden.length || !hidden.every((k) => named.has(k))) {
+			throw new ChangeNotApprovableError(PLAIN.changeUnshown);
+		}
+		return run;
+	}
+
+	/** One page of a file too large for one screen, at the commit on screen. */
+	async page(
+		taskId: string,
+		commit: string,
+		key: string,
+		page: number,
+		runId?: string,
+	): Promise<ReviewPage> {
+		const run = await this.reviewedRun(taskId, runId);
+		const read = run ? await this.readFacts(run) : null;
+		if (read?.change.state !== "read") {
+			throw new ChangeNotApprovableError(PLAIN.changeUnreadable);
+		}
+		if (read.change.commit !== commit) {
+			throw new ChangeNotApprovableError(PLAIN.changeMoved);
+		}
+		const file = read.facts.find((f) => f.entry.newPath.key === key);
+		if (!file || file.unshown !== null) {
+			throw new ChangeNotApprovableError(PLAIN.changeUnreadable);
+		}
+		try {
+			return await reviewFilePage(this.deps.projectRoot, file, page);
+		} catch (e) {
+			this.warnUnreadable(run as RunRow, e);
+			throw new ChangeNotApprovableError(PLAIN.changeUnreadable);
+		}
+	}
 
 	/** The whole judgement payload for a task awaiting review. */
 	async bundle(taskId: string, runId?: string): Promise<ReviewBundle> {
 		const task = await this.deps.tasks.get(taskId);
 		const acceptanceCriteria =
 			task?.criteria.map((criterion) => criterion.text) ?? [];
-		const runRows = await this.deps.registry.list({ taskId });
-		// `runId` pins one attempt (the group compare view); else the newest run with a branch.
-		const run =
-			runRows
-				.filter((r) => r.branch && (!runId || r.id === runId))
-				.sort((a, b) => b.startedAt.getTime() - a.startedAt.getTime())[0] ??
-			null;
+		const run = await this.reviewedRun(taskId, runId);
 
-		const empty: ReviewBundle = {
-			taskId,
-			acceptanceCriteria,
-			branch: null,
-			baseSha: null,
-			files: [],
-			checks: [],
-			acceptance: null,
-			scope: null,
-			review: null,
-			reviewCause: null,
-			run: null,
-			truncated: false,
-			checkPlan: null,
-			target: null,
-			mergeJob: null,
-		};
-		if (!run?.branch || !run.baseSha) return empty;
+		if (!run) {
+			return {
+				taskId,
+				acceptanceCriteria,
+				change: { state: "none" },
+				baseSha: null,
+				files: [],
+				checks: [],
+				acceptance: null,
+				scope: null,
+				review: null,
+				reviewCause: null,
+				run: null,
+				checkPlan: null,
+				target: null,
+				mergeJob: null,
+				pick: null,
+			};
+		}
+		const pick = await this.pickOf(taskId);
 
-		const files = await this.diffFiles(run.baseSha, run.branch);
+		const read = await this.readChange(run);
 		const checks = await this.checksFor(run.id);
 		const { acceptance, review } = await this.acceptanceFor(run.id);
 		const owns = task?.owns ?? [];
+		// No scope fact about a change nobody could read: "nothing outside" would
+		// be a claim.
 		const scope =
-			owns.length > 0
-				? {
-						owns,
-						outside: filesOutsideOwns(owns, files.affectedPaths),
-					}
+			owns.length > 0 && read.change.state === "read"
+				? { owns, outside: outsideShown(owns, read.touched) }
 				: null;
 		const reviewCause = await this.reviewCauseFor(taskId, acceptance);
 		const mergeJob = await this.mergeJobFor(run.id);
@@ -224,9 +393,9 @@ export class ReviewService {
 		return {
 			taskId,
 			acceptanceCriteria,
-			branch: run.branch,
+			change: read.change,
 			baseSha: run.baseSha,
-			files: files.files,
+			files: read.files,
 			checks,
 			acceptance,
 			scope,
@@ -241,11 +410,11 @@ export class ReviewService {
 					: null,
 				usage: run.usage,
 			},
-			truncated: files.truncated,
 			checkPlan:
 				(await this.deps.mergeQueue?.checkPlan?.(run.id, taskId)) ?? null,
 			target: mergeJob?.target ?? run.integrationBranch ?? null,
 			mergeJob,
+			pick: pick ? { runId: pick.runId } : null,
 		};
 	}
 
@@ -270,6 +439,7 @@ export class ReviewService {
 				"review_rounds_exhausted",
 				"reviewer_not_independent",
 				"reviewer_modified_checkout",
+				"change_not_whole",
 			] as const) {
 				if (reason.includes(cause)) return cause;
 			}
@@ -295,76 +465,97 @@ export class ReviewService {
 		const closing =
 			job.state === "merged" &&
 			((await this.deps.mergeQueue?.closing?.(runId)) ?? false);
+		const blocked =
+			(await this.deps.mergeQueue?.blockedLanding?.(runId)) ?? null;
+		const waits = (await this.deps.mergeQueue?.waitingOn?.(runId)) ?? null;
 		return {
 			state: closing ? "merging" : job.state,
+			waits,
 			paused:
 				job.state === "queued"
-					? ((await this.deps.mergeQueue?.paused()) ?? false)
-					: false,
+					? ((await this.deps.mergeQueue?.paused()) ?? null)
+					: null,
 			cancelCause:
 				job.state === "cancelled" ? causeOfSentence(job.error) : null,
 			target: job.targetBranch,
+			blocked: blocked
+				? {
+						by: blockedBy(blocked),
+						said: blocked.said,
+						failures: blocked.failures,
+					}
+				: null,
 		};
 	}
 
-	/** Both sides of every changed file, read straight from git objects so the
-	 *  workspace's current state can't skew what the human is judging. */
-	private async diffFiles(
-		baseSha: string,
-		branch: string,
-	): Promise<{
-		files: ReviewFile[];
-		affectedPaths: string[];
-		truncated: boolean;
+	/**
+	 * What a run's change is, from its imported commit in the project
+	 * repository, so nothing the run's workspace does now can skew what the
+	 * owner is judging. All of it is listed or the change is unreadable.
+	 */
+	private async readFacts(run: RunRow): Promise<{
+		change: ReviewChange;
+		facts: FileFacts[];
 	}> {
+		const unreadable = (why: UnreadableWhy) => ({
+			change: { state: "unreadable" as const, why },
+			facts: [],
+		});
+		if (!run.baseSha) return unreadable("no_base");
 		const root = this.deps.projectRoot;
-		const listed = await git(
-			["diff", "--name-status", "-z", "-M", `${baseSha}..${branch}`],
-			root,
-		);
-		if (listed.exitCode !== 0)
-			return { files: [], affectedPaths: [], truncated: false };
-
-		const changes = parseDiffPaths(listed.stdout);
-		const files: ReviewFile[] = [];
-		let truncated = false;
-
-		for (const { code, oldPath, newPath } of changes) {
-			if (files.length >= MAX_FILES) {
-				truncated = true;
-				break;
-			}
-			const status: ReviewFile["status"] = code.startsWith("A")
-				? "added"
-				: code.startsWith("D")
-					? "deleted"
-					: code.startsWith("R")
-						? "renamed"
-						: "modified";
-
-			const oldText =
-				status === "added" ? "" : await this.show(`${baseSha}:${oldPath}`);
-			const newText =
-				status === "deleted" ? "" : await this.show(`${branch}:${newPath}`);
-			const binary = oldText === BINARY_SENTINEL || newText === BINARY_SENTINEL;
-
-			files.push({
-				path: newPath,
-				status,
-				oldText: binary ? "" : oldText,
-				newText: binary ? "" : newText,
-				binary,
-			});
+		try {
+			const commit = await runResultCommit(root, run.id);
+			return {
+				change: {
+					state: "read",
+					commit,
+					moved: run.verifiedSha !== null && run.verifiedSha !== commit,
+				},
+				facts: await changeFacts(root, run.baseSha, commit),
+			};
+		} catch (e) {
+			// Whatever failed, the answer is "unreadable", never "no files".
+			this.warnUnreadable(run, e);
+			return unreadable(
+				e instanceof ChangeUnreadableError ? e.why : "unreadable",
+			);
 		}
-		return { files, affectedPaths: affectedPaths(changes), truncated };
 	}
 
-	private async show(ref: string): Promise<string> {
-		const r = await git(["show", ref], this.deps.projectRoot);
-		if (r.exitCode !== 0) return "";
-		if (r.stdout.length > MAX_FILE_BYTES) return BINARY_SENTINEL;
-		// A NUL byte is git's own heuristic for "not text".
-		return r.stdout.includes("\0") ? BINARY_SENTINEL : r.stdout;
+	private warnUnreadable(run: RunRow, e: unknown): void {
+		this.deps.log?.warn(
+			{ runId: run.id, err: String(e) },
+			"a run's change cannot be read for review",
+		);
+	}
+
+	private async readChange(run: RunRow): Promise<{
+		change: ReviewChange;
+		files: ReviewFile[];
+		touched: GitName[];
+	}> {
+		const { change, facts } = await this.readFacts(run);
+		const none = { files: [], touched: [] };
+		if (change.state !== "read") return { change, ...none };
+		try {
+			return {
+				change,
+				files: await reviewFiles(this.deps.projectRoot, facts),
+				touched: [
+					...new Map(
+						facts
+							.flatMap((f) => [f.entry.oldPath, f.entry.newPath])
+							.map((name) => [name.key, name]),
+					).values(),
+				],
+			};
+		} catch (e) {
+			this.warnUnreadable(run, e);
+			return {
+				change: { state: "unreadable", why: "unreadable" },
+				...none,
+			};
+		}
 	}
 
 	/** DoD results from the run's finalize journal: the evidence, not a claim. */
@@ -541,9 +732,12 @@ export class ReviewService {
 	async reject(taskId: string, reason: string) {
 		// Refused while the work is landing; no landing starts until the task
 		// has moved and its job is cancelled.
-		return this.deps.tasks.withdrawing(taskId, () =>
+		const rejected = await this.deps.tasks.withdrawing(taskId, () =>
 			this.rejectHeld(taskId, reason),
 		);
+		// A rejected pick is over: its group says so now.
+		await this.deps.closePicks?.(taskId);
+		return rejected;
 	}
 
 	private async rejectHeld(taskId: string, reason: string) {
@@ -592,8 +786,6 @@ export class ReviewService {
 		return lines.join("\n");
 	}
 }
-
-const BINARY_SENTINEL = " __mfw_binary__";
 
 function toVerdictView(r: ReviewVerdictRow): ReviewVerdictView {
 	return {

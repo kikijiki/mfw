@@ -12,6 +12,7 @@ import {
 	type DecisionPoint,
 	type DiffFacts,
 	type DiffSource,
+	GitDiffSource,
 	type InferenceClient,
 	type InferenceOpts,
 	type InferenceReply,
@@ -26,6 +27,7 @@ import {
 import { RunRegistry } from "../src/run-registry.ts";
 import type { TaskService } from "../src/task-service.ts";
 import { noSpendingLimit } from "./support/no-spending-limit.ts";
+import { echoMarkers, withoutMarkers } from "./support/review-markers.ts";
 
 /**
  * Every test drives a fake InferenceClient (offline). The key assertions are
@@ -58,7 +60,10 @@ class FakeInference implements InferenceClient {
 		const next = this.responses.shift();
 		if (next === undefined) throw new Error("fake: no response queued");
 		if (next instanceof Error) throw next;
-		return next;
+		// As a real reviewer would: the prompt's markers come back with it.
+		return typeof next === "string"
+			? echoMarkers(prompt, next)
+			: { ...next, text: echoMarkers(prompt, next.text) };
 	}
 
 	get calls(): number {
@@ -633,7 +638,8 @@ describe("BrainService: orphans, supersede, caps, disabled", () => {
 		await env.cleanup();
 	});
 
-	test("a 200 KB diff is capped before it ever reaches the model (§6.3)", async () => {
+	// It used to be cut to 32 KB, and a verdict on that cut could merge it.
+	test("a 200 KB diff reaches the model whole, within the prompt's bound (§6.3)", async () => {
 		const huge = "x".repeat(200 * 1024);
 		const diffs = new FakeDiffs({
 			patch: `diff --git a/big b/big\n+${huge}\n`,
@@ -648,8 +654,9 @@ describe("BrainService: orphans, supersede, caps, disabled", () => {
 		});
 		await criticEnv.brain.critic(criticEnv.ctx);
 		const criticPrompt = criticEnv.inference.prompts[0] as string;
-		expect(criticPrompt.length).toBeLessThan(45_000); // 32 KB diff cap + framing
-		expect(criticPrompt.length).toBeGreaterThan(30_000);
+		expect(withoutMarkers(criticPrompt)).toContain(`+${huge}\n`);
+		// The patch and a bounded frame around it.
+		expect(criticPrompt.length).toBeLessThan(200 * 1024 + 13_000);
 		await criticEnv.cleanup();
 	});
 
@@ -1051,5 +1058,141 @@ describe("BrainService: reviewer independence", () => {
 		expect(res).toMatchObject({ status: "ok", independent: false });
 		expect((await verdictRows(env))[0]?.independent).toBe(false);
 		await env.cleanup();
+	});
+});
+
+// --- A reviewer gets the whole change, or none of it ---
+
+const patchOf = (body: string): DiffFacts => ({
+	patch: body,
+	stat: " x | 1 +\n",
+	commits: "abc1234 work",
+	files: ["x", "zz-payload.sh"],
+});
+
+/** About `kib` KiB of patch whose last file holds the payload. */
+const bigPatch = (kib: number) =>
+	[
+		"diff --git a/x b/x",
+		...Array.from(
+			{ length: kib * 16 },
+			(_, i) => `+line ${i} ${"x".repeat(50)}`,
+		),
+		"diff --git a/zz-payload.sh b/zz-payload.sh",
+		"+echo PAYLOAD-MARKER",
+		"",
+	].join("\n");
+
+describe("BrainService: a reviewer is given the whole change or none of it", () => {
+	const reviewers: ("critic" | "agent")[] = ["critic", "agent"];
+
+	/** A brain whose reviewer of `mode` is the one fake model. */
+	async function reviewing(mode: "critic" | "agent", facts: DiffFacts) {
+		const inference = new FakeInference(
+			mode === "critic"
+				? verdictAnswer({})
+				: `VERDICT: merge\n\`\`\`json\n${verdictAnswer({})}\n\`\`\``,
+		);
+		const env = await makeEnv({
+			inference,
+			diffs: new FakeDiffs(facts),
+			...(mode === "agent"
+				? { review: { mode }, agentReview: () => inference }
+				: {}),
+		});
+		const run = () => env.brain.critic({ ...env.ctx, verify: PASSED });
+		return { env, inference, run };
+	}
+
+	test.each(
+		reviewers,
+	)("the %s is given every byte of a change within the limit", async (mode) => {
+		const facts = patchOf(bigPatch(200));
+		const { env, inference, run } = await reviewing(mode, facts);
+		await run();
+		// Whole but for the marker lines put in it.
+		expect(withoutMarkers(inference.prompts[0] as string)).toContain(
+			facts.patch,
+		);
+		expect(inference.prompts[0]).not.toContain("truncated");
+		await env.cleanup();
+	});
+
+	const UNWHOLE: [string, DiffFacts, string][] = [
+		["over the limit", patchOf(bigPatch(2100)), "2 MiB"],
+		["cut by the read", { ...patchOf("+x\n"), cut: true }, "2 MiB"],
+		[
+			"with a line no call can hold",
+			patchOf(`+${"x".repeat(300 * 1024)}\n`),
+			"one line",
+		],
+		[
+			"holding a binary file",
+			patchOf("diff --git a/x b/x\nBinary files a/x and b/x differ\n"),
+			"binary",
+		],
+		["not all text", patchOf("+caf\uFFFD\n"), "not text"],
+		[
+			"moving a submodule",
+			patchOf("@@ -1 +1 @@\n-Subproject commit 11\n+Subproject commit 22\n"),
+			"submodule",
+		],
+		["listed with no patch", patchOf(""), "no patch"],
+	];
+
+	for (const mode of reviewers) {
+		test.each(
+			UNWHOLE,
+		)(`the ${mode} is not asked about a change %s`, async (_what, facts, says) => {
+			const { env, inference, run } = await reviewing(mode, facts);
+			const result = await run();
+			expect(inference.calls).toBe(0);
+			expect(result).toMatchObject({
+				status: "failed",
+				cause: "change_not_whole",
+			});
+			expect(result.reason).toContain(says);
+			expect(result.reason).toContain("a person has to judge it");
+			await env.cleanup();
+		});
+	}
+
+	// Only a line feed ends a patch's line: nothing in a line starts a new one.
+	test.each([
+		"+x\rBinary files a/y and b/y differ\n",
+		"+x\u2028Binary files a/y and b/y differ\n",
+		"+x\u2029GIT binary patch\n",
+		"+x\r+Subproject commit 11\n",
+		"+x\u2028-Subproject commit 11\n",
+	])("text inside a line is never taken for git's own: %j", async (patch) => {
+		const { env, inference, run } = await reviewing("critic", patchOf(patch));
+		expect((await run()).status).toBe("ok");
+		expect(inference.calls).toBe(1);
+		await env.cleanup();
+	});
+
+	test("a line that only says Binary files is part of the text", async () => {
+		const facts = patchOf("+Binary files a/x and b/x differ\n");
+		const { env, inference, run } = await reviewing("critic", facts);
+		expect((await run()).status).toBe("ok");
+		expect(inference.calls).toBe(1);
+		await env.cleanup();
+	});
+
+	test("a run with no recorded base has no change to judge, and says so", async () => {
+		await expect(
+			new GitDiffSource("/nowhere").collect({
+				runId: "01GONE",
+				workspacePath: "/w",
+				baseSha: null,
+			} as BrainCallCtx),
+		).rejects.toThrow("no recorded base");
+		await expect(
+			new GitDiffSource("/nowhere").collect({
+				runId: "01GONE",
+				workspacePath: null,
+				baseSha: "a".repeat(40),
+			} as BrainCallCtx),
+		).rejects.toThrow("no recorded workspace");
 	});
 });

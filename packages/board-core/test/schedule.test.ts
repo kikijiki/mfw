@@ -9,6 +9,7 @@ import {
 	renderDot,
 	renderMermaid,
 } from "../src/index.ts";
+import { configSaid } from "./support/said.ts";
 
 const CONFIG = parseBoardConfig({
 	mfw: 1,
@@ -238,7 +239,7 @@ describe("ownership exemptions and config", () => {
 		expect(
 			base({ owns: { type: "string", list: true, optional: true } }),
 		).not.toThrow();
-		expect(base({})).toThrow(/ownership\.field 'owns'/);
-		expect(base({ owns: {} })).toThrow(/ownership\.field 'owns'/);
+		expect(configSaid(base({}))).toMatch(/ownership\.field 'owns'/);
+		expect(configSaid(base({ owns: {} }))).toMatch(/ownership\.field 'owns'/);
 	});
 });

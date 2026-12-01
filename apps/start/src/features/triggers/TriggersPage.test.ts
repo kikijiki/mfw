@@ -82,9 +82,13 @@ describe("Triggers task-creation entry point", () => {
 	});
 
 	test("arming requires reviewing the exact definition or its approved diff", () => {
+		const review = readFileSync(join(import.meta.dir, "ArmReview.tsx"), "utf8");
 		expect(source).toContain("Review changes");
-		expect(source).toContain("First approval: review the complete definition.");
-		expect(source).toContain("diffLines(approved, current)");
+		expect(review).toContain("First approval: review the complete definition.");
+		expect(review).toContain("diffLines(approved, current)");
+		expect(source).toContain(
+			"<DefinitionReview approved={approved} current={current} />",
+		);
 		expect(source).toContain("onClick={() => setArmReview(view)}");
 		expect(source).toContain("expectedHash: armReview.hash");
 		expect(source).toContain("Approve and arm");

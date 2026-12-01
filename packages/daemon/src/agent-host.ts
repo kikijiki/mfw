@@ -14,6 +14,7 @@ import {
 	writeFile,
 } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
+import { stateFiles } from "@mfw/board-core";
 import { writeFileAtomic } from "@mfw/core/fsatomic";
 import { withoutLaunchFlags } from "@mfw/plugin-api/harness-launch";
 import { builtinHarnessRegistry } from "@mfw/plugin-api/harness-registry";
@@ -93,6 +94,7 @@ import type { Logger } from "./log.ts";
 import { RUN_OWNER_ENV, runOwnerToken } from "./ownership.ts";
 import { runProc } from "./proc.ts";
 import type { ExitEvidence, ExitSource } from "./run-exit-evidence.ts";
+import { recordCloneUntaken } from "./run-workspace/clone-record.ts";
 import { removeTree } from "./run-workspace/remove-tree.ts";
 import { createRoleClone } from "./run-workspace/role-clone.ts";
 import { writeWipLaunchRequest } from "./run-workspace/wip-snapshot.ts";
@@ -317,6 +319,15 @@ const FLEET_CLI: ReadonlyMap<string, FleetCli> = new Map(
 export const fleetCliOf = (id: string): FleetCli | undefined =>
 	FLEET_CLI.get(id);
 
+/**
+ * A run's files are written by name, long after its folder was first named,
+ * and a pull can put a link where `.mfw/` or `.mfw/runs` was: asked before
+ * each such use. (A check and then a use: see `ConfinedDir.checkSync`.)
+ */
+function checkRunPath(path: string): void {
+	stateFiles(path).checkSync(path);
+}
+
 const exists = (path: string) =>
 	lstat(path).then(
 		() => true,
@@ -519,6 +530,8 @@ export class AgentHost {
 			);
 		}
 		const dir = spec.runDir;
+		// Asked again here: what follows writes below it and binds it into the sandbox.
+		checkRunPath(dir);
 		const hostFiles = ensureRunDirLayout(dir).control;
 		const control = await this.controlRoot();
 		const scriptPath = join(control, `run-${spec.runId}.sh`);
@@ -961,7 +974,9 @@ export class AgentHost {
 				throw new SandboxUnavailableError(`${err.message}. Fix: ${err.fix}`);
 			} finally {
 				if (tidied.length > 0) {
-					await appendFile(
+					// The run folder is under the repository's `.mfw/`, and a clone
+					// and more came since it was last asked about.
+					await stateFiles(runDir).appendWithin(
 						join(runDir, "raw.log"),
 						tidied.map((line) => `mfw sandbox: ${line}\n`).join(""),
 					);
@@ -1055,7 +1070,11 @@ export class AgentHost {
 				brainTranscript.turnState,
 			);
 		}
-		if (!readOnly) writeWipLaunchRequest(request);
+		if (!readOnly) {
+			// From here the agent can leave work in the clone that is nowhere else.
+			recordCloneUntaken(tree);
+			writeWipLaunchRequest(request);
+		}
 		const requestPath = join(control, `agent-launch-${spec.runId}.json`);
 		await rm(requestPath, { force: true });
 		await writeFile(requestPath, JSON.stringify(request), {
@@ -1251,15 +1270,16 @@ export class AgentHost {
 		await create(
 			join(control, own ? `exit-${runId}` : folderExitRecord(runDir, runId)),
 		);
-		await create(join(runHostFilesDir(runDir), "exit"));
+		const copy = join(runHostFilesDir(runDir), "exit");
+		checkRunPath(copy);
+		await create(copy);
 	}
 
 	/** Append one steering message (O_APPEND, no read-modify-write races). */
 	async appendSteer(runDir: string, message: string): Promise<void> {
-		await appendFile(
-			driverRunPaths(runDir).steer,
-			`${JSON.stringify(message)}\n`,
-		);
+		const path = driverRunPaths(runDir).steer;
+		checkRunPath(path);
+		await appendFile(path, `${JSON.stringify(message)}\n`);
 	}
 
 	/** Append one typed control for the shared app-server driver. */
@@ -1276,10 +1296,9 @@ export class AgentHost {
 					decision: "accept" | "acceptForSession" | "decline" | "cancel";
 			  },
 	): Promise<void> {
-		await appendFile(
-			driverRunPaths(runDir).controls,
-			`${JSON.stringify(control)}\n`,
-		);
+		const path = driverRunPaths(runDir).controls;
+		checkRunPath(path);
+		await appendFile(path, `${JSON.stringify(control)}\n`);
 	}
 
 	/**

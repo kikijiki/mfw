@@ -158,6 +158,12 @@ Install the new version as a fresh start:
    is plain files and stays).
 3. Install the new version (a new Nix generation, or a new prefix such as
    `/opt/mfw-0.2.0`), and point the service or a symlink at it.
+
+If you run from a checkout, or did before moving to a compiled install, also do
+the board tool's
+[one-time steps](../packages/board/README.md#if-you-ran-mfw-from-a-checkout-before-once):
+old launchers, aliases, agent configs, the installed agent skill, the service
+file, and the records for check roots outside a board's repository.
 4. `mfw version` must print `install: ... verified`; then start the service and
    repeat first-run setup.
 
@@ -206,7 +212,9 @@ names the new id and the path:
 
 Resources and RunPod Pods that the old path still holds stay as they are: mfw
 does not release, stop or delete them for the new project. Remove what you no
-longer need from the Resources and RunPod pages.
+longer need from the Resources and RunPod pages, remembering that removing a Pod
+destroys whatever is on it (mfw refuses to delete one that may hold a run's only
+result).
 
 **A database belongs to one project.** The machine records, outside the
 repository, every database it created or took, and for which identity and path.
@@ -283,11 +291,10 @@ the board folder at `board.yaml`, `tasks/`, `adrs/` or directly inside
 `tasks/`, and says which to remove. Committed `config.yaml`, `AGENTS.md`,
 `lifetime/` and `triggers/` may be links that stay inside the repository. It
 looks at `.mfw` again before it moves or adopts a database or prunes run folders
-or backups. **These checks do not keep mfw inside a repository:** paths named in
-`board.yaml`, links deeper in the board, links that a `git pull` brings in
-later, and a copy's linked git worktrees are not covered (risk R31 in
-[threat-model.md](threat-model.md)). Attach and pull only repositories you trust
-that far.
+or backups. After attach, every path of the repository's is checked again where
+it is used, so a link that a `git pull` brings in later is refused there too;
+what those checks cannot do is risk R31 in
+[threat-model.md](threat-model.md).
 
 **Upgrading** from a version that filed these under the bare identity:
 

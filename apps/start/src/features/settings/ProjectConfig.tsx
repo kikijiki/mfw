@@ -1188,7 +1188,7 @@ export function ProjectConfig({ project }: { project: string }) {
 					<Setting
 						label="scope watchdog"
 						restart={restart("watchdog")}
-						hint="While a run works, compare the files it changed with its task's owns. Stop: a run that touches files another running task owns, or more files than the limit, is stopped; its work is saved to a wip/ branch and the task is blocked."
+						hint="While a run works, compare the files it changed with its task's owns. Stop: a run that touches files another running task owns, or more files than the limit, is stopped. Its work is saved to a wip/ branch and the task is blocked; if the work cannot be read, nothing is saved and its clone is kept."
 					>
 						<Select
 							value={draft.scopeMode}

@@ -1,3 +1,7 @@
+import {
+	BOARD_CONFIG_SENTENCES,
+	REFUSAL_SENTENCES,
+} from "@mfw/board-core/refusal-text";
 import { quoteData } from "./quote-data.ts";
 
 /**
@@ -15,7 +19,18 @@ export const PLAIN = {
 	cardIncomplete:
 		"This note carries an incomplete commit, so it cannot be approved as shown. Ask the lead to raise it again.",
 	commitMissing: "That commit doesn’t exist here.",
+	changeUnreadable:
+		"I can’t read this change, so it can’t be approved. That does not mean it is empty.",
+	changeUnshown:
+		"Some files in this change cannot be shown. To approve it, name each of those files, and no others.",
+	changeMoved:
+		"The work changed after you opened it or after it was checked, so I did not approve it. Read it again.",
 	historyUnreadable: "I can’t read this project’s history right now.",
+	closeUnmerged: "This card has work that never landed, so I did not close it.",
+	closeUnreadable:
+		"I couldn’t read this card’s last work, so I did not close it. That does not mean there is none.",
+	repoUnreadable:
+		"I couldn’t read that from the repository. That does not mean there is nothing there.",
 	cardUnknown:
 		"I don’t know how to carry out what this note asks, so I left it as it is.",
 	envProjectGone:
@@ -40,6 +55,30 @@ export const PLAIN = {
 	notInReview:
 		"This task is not waiting for review, so there is nothing to approve.",
 	nothingToApprove: "This task has no work to approve.",
+	otherAttemptPicked:
+		"Another attempt was picked for this task: mfw lands that one or none until it is sent back. The review shows the picked one.",
+	otherAttemptLanded:
+		"Another attempt of this group has already landed, so mfw lands no other.",
+	attemptNotPicked: "This attempt has not been picked, so it cannot land.",
+	/** To the lead: a call that would end, cancel or go around it. */
+	ownersDecision:
+		"The owner’s pick or approval of this task waits, and only they end it. Say what you would change with notify_human.",
+	/** To the lead, after something else ended it: new tasks made out of it
+	 *  would land without the owner's look. */
+	heldForOwner:
+		"Later results of this task wait for the owner, so you cannot make tasks out of it. Say what you would change with notify_human.",
+	/** To the owner, whose yes on an older card of the lead's would end their own decision. */
+	cardOverYourDecision:
+		"Not run: you picked or approved work of this task, and it still waits. End that first, or decline this card.",
+	/** To the owner, after something else ended it: the card would make tasks out of it. */
+	cardMakesTasksOverYou:
+		"Not run: your choice for this task ended without you, so its later results wait. Decline this card, or close the task.",
+	/** The same, to an API token. */
+	ownersDecisionToken:
+		"The owner’s pick or approval of this task waits, and only they can change or end it.",
+	/** A result nobody asked the owner about, held for them. */
+	waitsOnYourDecision:
+		"You picked or approved work of this task before, so nothing else of it lands until you look at it.",
 	approvalOutdated:
 		"The task changed after you approved it, so that approval is withdrawn. Check the task, then approve again.",
 	awaitingLandingClaimed:
@@ -84,6 +123,16 @@ export function branchPhrase(branch: unknown): string {
 	return name ? `“${name}”` : "the target branch";
 }
 
+/**
+ * Fixed words chosen by codes, with nothing from the call in them: a path
+ * refusal, or an error about board.yaml. Longer than the short sentences above,
+ * because each carries its fix.
+ */
+const WITH_A_FIX: ReadonlySet<string> = new Set([
+	...REFUSAL_SENTENCES,
+	...Object.values(BOARD_CONFIG_SENTENCES),
+]);
+
 /** The one sentence that names something: the target branch, quoted as data. */
 export function alreadyLandedSentence(targetBranch: unknown): string {
 	return `This has already landed on ${branchPhrase(targetBranch)}. To undo it, revert it.`;
@@ -94,12 +143,12 @@ const LANDED_ON =
 	/^This has already landed on (?:“([^“”]+)”|the target branch)\. To undo it, revert it\.$/u;
 
 /**
- * Whether `message` is, character for character, a sentence the host wrote. The
- * landed one counts only when what it quotes is already as the sanitiser leaves
- * it.
+ * Whether `message` is, character for character, a sentence the host wrote: one
+ * of the short ones, one that carries its fix, or the landed one. The landed one
+ * counts only when what it quotes is already as the sanitiser leaves it.
  */
 export function isPlainSentence(message: string): boolean {
-	if (PLAIN_SENTENCES.has(message)) return true;
+	if (PLAIN_SENTENCES.has(message) || WITH_A_FIX.has(message)) return true;
 	const landed = LANDED_ON.exec(message);
 	return landed !== null && alreadyLandedSentence(landed[1]) === message;
 }

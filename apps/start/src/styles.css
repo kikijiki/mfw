@@ -8,6 +8,7 @@
 @import "./desk/ui/catalogSpecimens.css";
 @import "./desk/shell/shell.css";
 @import "./desk/lead/lead.css";
+@import "./desk/lead/held-pods.css";
 @import "./desk/plan/plan.css";
 @import "./desk/since/since.css";
 @import "./desk/screens/task/task.css";

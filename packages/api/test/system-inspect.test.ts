@@ -20,7 +20,7 @@ types:
   task:
     layout: flat
     dir: tasks
-    id: { strategy: own-sequence, key: POOT }
+    id: { strategy: own-sequence, key: DEMO }
     slugFrom: title
     fields:
       title: {}
@@ -31,12 +31,12 @@ types:
 
 const TASK = `---
 mfw: 1
-id: POOT-1
+id: DEMO-1
 rev: 1
 title: One
 status: planned
 ---
-body of POOT-1
+body of DEMO-1
 `;
 
 function caller() {
@@ -52,7 +52,7 @@ describe("system.inspectBoardFolder", () => {
 		scratch.push(dir);
 		await writeFile(join(dir, "board.yaml"), BOARD_YAML);
 		await mkdir(join(dir, "tasks"));
-		await writeFile(join(dir, "tasks", "POOT-1.md"), TASK);
+		await writeFile(join(dir, "tasks", "DEMO-1.md"), TASK);
 		const real = await realpath(dir);
 
 		const viaApi = await caller().system.inspectBoardFolder({ path: dir });
@@ -66,7 +66,7 @@ describe("system.inspectBoardFolder", () => {
 			boardYaml: join(real, "board.yaml"),
 			valid: true,
 			error: null,
-			key: "POOT",
+			key: "DEMO",
 		});
 		expect(viaApi.types).toEqual([
 			{

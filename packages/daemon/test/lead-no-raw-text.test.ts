@@ -33,6 +33,17 @@ import { join, relative } from "node:path";
  */
 
 const ROOT = join(import.meta.dir, "..", "..", "..");
+/**
+ * Every component that prints data of a change. They are in the template scan
+ * here and, from the same list, in the JSX scan of
+ * `apps/start/src/features/review/change-views.test.ts`.
+ */
+const CHANGE_VIEWS: string[] = JSON.parse(
+	readFileSync(
+		join(ROOT, "apps/start/src/features/review/change-views.json"),
+		"utf8",
+	),
+);
 const DIRS = ["packages/daemon/src/lead", "apps/start/src/desk"];
 const FILES = [
 	"packages/daemon/src/inbox.ts",
@@ -44,12 +55,17 @@ const FILES = [
 	// the stream's lifecycle: one of them writes sentences into the page by hand
 	"apps/start/src/lib/restore-guard.ts",
 	"apps/start/src/lib/live-lifecycle.ts",
-	// the merge lifecycle: what is said about an approval and its landing
-	"apps/start/src/features/review/DecisionBar.tsx",
-	"apps/start/src/features/review/ReviewTitle.tsx",
+	// the merge lifecycle: what is said about an approval and its landing,
+	// and every view of the change it is given for
+	...CHANGE_VIEWS,
 	"packages/daemon/src/merge-approval.ts",
 	"packages/daemon/src/landing-gate.ts",
 	"packages/daemon/src/landing-checks.ts",
+	"packages/daemon/src/landing-block.ts",
+	"packages/daemon/src/group-pick.ts",
+	// the owner's pick or approval, and why something else ended it
+	"packages/daemon/src/owner-decision.ts",
+	"packages/api/src/owner-decision.ts",
 	"packages/daemon/src/landing-verify.ts",
 	"packages/daemon/src/check-policy.ts",
 	"packages/daemon/src/task-substance.ts",
@@ -74,6 +90,10 @@ const FILES = [
 	"apps/start/src/features/settings/ChecksProtection.tsx",
 	"apps/start/src/features/settings/HeldChecksCard.tsx",
 	"apps/start/src/features/tasks/HeldChecksPanel.tsx",
+	// a path refusal: the quotes the API sends, and the list that draws them
+	"packages/daemon/src/refusal-view.ts",
+	"apps/start/src/lib/RefusalQuotes.tsx",
+	"packages/daemon/src/desk-notices.ts",
 	// a desk's name as the older screens draw it and quote it
 	"apps/start/src/lib/shown-name.ts",
 	// what the host's own records say on a desk's inbox
@@ -107,7 +127,7 @@ const ROOTS = /^(item|args|call|facts|row|note|quote|issue|input|raw)\b/;
 const NOT_TEXT =
 	/===|!==|\?\s|\.length|\bNumber\(|\bMath\.|\bnum\(|\bstrings\(|\bArray\./;
 const SAFE =
-	/^(h\.)?(quoteData|sanitizeData|quoteBlock|providerName|budgetName|quoteName|deskName|plural|numberWord|amount|dollars|when|cap)\(/;
+	/^(h\.)?(quoteData|sanitizeData|quoteBlock|showName|providerName|budgetName|quoteName|deskName|plural|numberWord|amount|dollars|when|cap)\(/;
 /** A bare value or a field of one, the way a raw string is handed on. */
 const RAW_VALUE = /^[A-Za-z_][\w]*(\??\.[A-Za-z_]\w*)*$/;
 
@@ -201,6 +221,11 @@ export function scan(): Hit[] {
 /** [file, expression, why it is safe]. The file is matched as a prefix, the expression exactly or by pattern. */
 const REVIEWED: [string, string | RegExp, string][] = [
 	[
+		"packages/daemon/src/landing-block.ts",
+		"target",
+		"a ref name given to git as one argument and a path of git's lock file to look for; neither is ever shown",
+	],
+	[
 		"packages/daemon/src/landing-checks.ts",
 		"p.text",
 		"a command's own characters for the owner to read: plain ASCII, or a glyph with its code after it; callers quote and sanitise it in sentences",
@@ -259,6 +284,11 @@ const REVIEWED: [string, string | RegExp, string][] = [
 		"packages/daemon/src/merge-approval.ts",
 		"runId",
 		"a run id inside the engine_kv key of an approval record, never drawn",
+	],
+	[
+		"packages/daemon/src/owner-decision.ts",
+		"taskId",
+		"a task id inside the engine_kv key of the owner's decision, never drawn",
 	],
 	[
 		"packages/daemon/src/landing-verify.ts",
@@ -398,9 +428,14 @@ const REVIEWED: [string, string | RegExp, string][] = [
 		"branchPhrase(): the branch sanitised, claim-guarded as repository data and set in quotation marks, or the host's own words",
 	],
 	[
+		"packages/daemon/src/lead/cards.ts",
+		"branch",
+		"the stuck-landing card's `branch`: branchPhrase() of the note's branch, or the words “the branch”",
+	],
+	[
 		"apps/start/src/features/review/DecisionBar.tsx",
-		"branchPhrase(job.target)",
-		"the same quoted branch phrase, from the merge job's own target",
+		"branchPhrase(pause.branch ?? target)",
+		"the same quoted branch phrase, from the red's recorded branch or the merge job's own target",
 	],
 	[
 		"packages/daemon/src/brain-runtime/chat-fallback.ts",
@@ -780,6 +815,58 @@ const REVIEWED: [string, string | RegExp, string][] = [
 		/^(a\.key|t\.taskId|r\.runId)$/,
 		"React `key` attributes (a row's identity in its list): never drawn, never in a sentence; the label of each row goes through dataLabel/dataTitle into a quote frame",
 	],
+
+	// ---- the change views: none of these is drawn as text ----
+	[
+		"apps/start/src/components/Raw.tsx",
+		'className ?? ""',
+		"a CSS class list the caller wrote",
+	],
+	[
+		"apps/start/src/features/review/ChangeFiles.tsx",
+		'files.map((f) => f.key).join(",")',
+		"the identity of an acknowledgement (hex keys), compared and never drawn",
+	],
+	[
+		"apps/start/src/features/review/DiffView.tsx",
+		/^(row\.(oldLine|newLine) \?\? "-"|row\.kind|line)$/,
+		"React keys and a line number in a button's label: numbers and host words",
+	],
+	[
+		"apps/start/src/features/files/FileDiffView.tsx",
+		/^(row\.(oldLine|newLine) \?\? "-"|row\.kind)$/,
+		"React keys made of line numbers and a host word",
+	],
+	[
+		"apps/start/src/features/review/ReviewPage.tsx",
+		"activeFile.key",
+		"a React key: the hex of a path's bytes",
+	],
+	[
+		"apps/start/src/features/review/ReviewPage.tsx",
+		/^(showRaw\(f\.(oldPath|path)\)|name)$/,
+		"the file picker's line, an option that holds only text: the host's written-out names through showRaw again (the same text a second time), each between quotation marks",
+	],
+	[
+		"apps/start/src/features/tasks/CloseUnmerged.tsx",
+		/^(target|facts\.commits|facts\.commits === 1 \? " that is" : "s that are")$/,
+		"the branch name after quoteData, a count, and a choice of the host's own words",
+	],
+	[
+		"apps/start/src/features/triggers/ArmReview.tsx",
+		/^(row\.kind|row\.(oldLine|newLine) \?\? 0|key)$/,
+		"React keys made of line numbers and a host word",
+	],
+	[
+		"apps/start/src/features/review/VerdictHistory.tsx",
+		/^q\.data\.(round|maxRounds)$/,
+		"two counts in the panel's title",
+	],
+	[
+		"apps/start/src/features/inspector/GroupCompare.tsx",
+		/^(group\.taskId|a\.runId|attempt\.runId)$/,
+		"host ids inside node refs and test ids, never in a sentence",
+	],
 ];
 
 describe("no unreviewed text interpolation in the lead's code", () => {
@@ -943,5 +1030,54 @@ describe("the scan covers the conversation", () => {
 			relative(ROOT, f),
 		);
 		for (const f of files) expect(scanned).toContain(f);
+	});
+});
+
+describe("what a path refusal is about reaches a screen only through a quote frame", () => {
+	/** The only code that may read a refusal's raw values, and how it frames them. */
+	const READERS = new Map([
+		["packages/board-core/src/confined.ts", "builds them"],
+		["packages/board-core/src/refusal-text.ts", "`quoted` frames each"],
+		["packages/daemon/src/refusal-view.ts", "`quoteData` on each"],
+		[
+			"packages/daemon/src/desk-notices.ts",
+			"groups notices and finds their project by them; shows them only as `refusalView` gives them",
+		],
+	]);
+	const READS =
+		/\.facts(\?)?\.(root|path|link|target|branch|said)\b|\.facts\b(?!\s*[:=(])/;
+
+	test("no other source file reads them", () => {
+		const trees = [
+			"packages/board-core/src",
+			"packages/board/src",
+			"packages/daemon/src",
+			"packages/api/src",
+			"apps/start/src",
+		];
+		const open: string[] = [];
+		const seen = new Set<string>();
+		for (const file of trees.flatMap((d) => walk(join(ROOT, d)))) {
+			const name = relative(ROOT, file);
+			const text = readFileSync(file, "utf8");
+			const framed =
+				/MFW_REFUSED_PATH|RefusedPathError|isRefusedPath|MFW_BOARD_CONFIG|BoardConfigError|StatusMapError|FRAMED_ERRORS/;
+			if (!framed.test(text)) {
+				continue;
+			}
+			if (!READS.test(text)) continue;
+			seen.add(name);
+			if (!READERS.has(name)) open.push(name);
+		}
+		expect(open).toEqual([]);
+		expect(seen.has("packages/daemon/src/refusal-view.ts")).toBe(true);
+	});
+
+	test("it sees a raw value put into a sentence", () => {
+		const D = "$";
+		expect(READS.test(`\`no: ${D}{e.facts.target}\``)).toBe(true);
+		expect(READS.test("say(error.facts?.path)")).toBe(true);
+		expect(READS.test("return e.facts;")).toBe(true);
+		expect(READS.test("facts: { path: name },")).toBe(false);
 	});
 });

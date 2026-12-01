@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
 	existsSync,
 	lstatSync,
+	mkdirSync,
 	mkdtempSync,
 	readdirSync,
 	readFileSync,
@@ -34,6 +35,8 @@ async function attached(
 	const refs: Record<string, string> = {};
 	for (const name of names) {
 		const root = join(home, name);
+		// An attached repository is there: mfw makes `.mfw/` in it, never it.
+		mkdirSync(root, { recursive: true });
 		const { id } = await stableProjectIdentity(join(root, ".mfw"));
 		refs[name] = projectRef({ projectId: id, root });
 	}

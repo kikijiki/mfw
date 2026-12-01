@@ -29,6 +29,7 @@ export const RESERVED_VERBS: ReadonlySet<string> = new Set([
 	"repair",
 	"delete",
 	"shim",
+	"roots",
 	"graph",
 	"plan",
 	"conflicts",

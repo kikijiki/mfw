@@ -1,5 +1,7 @@
-import { mkdir, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import type { FileHandle } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
+import { isRefusedPath, stateFiles } from "@mfw/board-core";
 import type { FileSink } from "bun";
 import { requireHostTool, safeHostPath } from "./sandbox.ts";
 
@@ -23,6 +25,9 @@ export interface KernelLock {
 export interface KernelLockOptions {
 	/** Wait for the current owner, or fail immediately. */
 	wait?: boolean;
+	/** With `wait`: how long flock itself waits for the owner. Only then does it
+	 *  say the lock is held, so a helper slow to start is never called that. */
+	waitMs?: number;
 	/** Bounds acquisition only. An omitted timeout permits an ordinary queue. */
 	timeoutMs?: number;
 	/** Diagnostic bytes only. The live kernel lock is the ownership proof. */
@@ -62,7 +67,35 @@ export async function acquireKernelLock(
 	options: KernelLockOptions = {},
 ): Promise<KernelLock> {
 	const lockPath = resolve(rawPath);
-	await mkdir(dirname(lockPath), { recursive: true });
+	// Opened here, through the guard: a project's lock lives under its `.mfw/`,
+	// and `flock` and the metadata write both create and write what a path
+	// names. The helper is handed this open file, never the path.
+	let file: FileHandle;
+	try {
+		file = await stateFiles(dirname(lockPath)).openFile(
+			lockPath,
+			constants.O_RDWR | constants.O_CREAT,
+			{ parents: true },
+		);
+	} catch (error) {
+		if (isRefusedPath(error)) throw error;
+		throw new KernelLockError(
+			lockPath,
+			`cannot open the lock file ${lockPath}: ${error instanceof Error ? error.message : String(error)}`,
+		);
+	}
+	try {
+		return await lockOpenFile(file, lockPath, options);
+	} finally {
+		await file.close().catch(() => {});
+	}
+}
+
+async function lockOpenFile(
+	file: FileHandle,
+	lockPath: string,
+	options: KernelLockOptions,
+): Promise<KernelLock> {
 	const marker = `MFW_LOCKED_${crypto.randomUUID()}`;
 	let proc: ReturnType<typeof Bun.spawn>;
 	try {
@@ -73,7 +106,10 @@ export async function acquireKernelLock(
 				"--conflict-exit-code",
 				String(CONFLICT_EXIT),
 				...(options.wait ? [] : ["--nonblock"]),
-				lockPath,
+				...(options.wait && options.waitMs !== undefined
+					? ["--timeout", String(options.waitMs / 1_000)]
+					: []),
+				`/proc/${process.pid}/fd/${file.fd}`,
 				requireHostTool("sh"),
 				"-c",
 				'printf "%s\\n" "$1"; cat >/dev/null',
@@ -106,8 +142,9 @@ export async function acquireKernelLock(
 						acquired,
 						new Promise<never>((_, reject) => {
 							timer = setTimeout(() => {
-								// Only a waiting helper is known to be queued behind a holder.
-								busy = options.wait === true;
+								// A helper waiting without limit is known to be queued
+								// behind a holder; with its own limit, it says so itself.
+								busy = options.wait === true && options.waitMs === undefined;
 								reject(new Error("lock acquisition timed out"));
 							}, options.timeoutMs);
 						}),
@@ -140,9 +177,8 @@ export async function acquireKernelLock(
 
 	if (options.metadata !== undefined) {
 		try {
-			await writeFile(lockPath, `${JSON.stringify(options.metadata)}\n`, {
-				mode: 0o600,
-			});
+			await file.truncate(0);
+			await file.write(`${JSON.stringify(options.metadata)}\n`, 0);
 		} catch (error) {
 			(proc.stdin as FileSink).end();
 			proc.kill();

@@ -94,6 +94,27 @@ echo ran >> ${canaryLog}
 	return { root, primary, workspaces, sha };
 }
 
+// Bun joins two children by copying from one to the other in this process, and
+// the copy can lose what it carries, even with every child ending well, or never
+// end: a seed then waited its ten minutes for `index-pack`, or could pack only
+// what had arrived. Shipped code hands such output on through a file.
+test("no shipped code gives a child another child's output as its input", async () => {
+	const repo = join(import.meta.dir, "../../..");
+	const joined: string[] = [];
+	let looked = 0;
+	for (const pattern of ["packages/*/src/**/*.ts", "apps/start/src/**/*.ts"]) {
+		for await (const path of new Bun.Glob(pattern).scan({ cwd: repo })) {
+			looked++;
+			const source = await readFile(join(repo, path), "utf8");
+			if (/\bstdin:\s*[\w.]+\.(?:stdout|stderr)\b/.test(source)) {
+				joined.push(path);
+			}
+		}
+	}
+	expect(looked).toBeGreaterThan(300);
+	expect(joined).toEqual([]);
+});
+
 async function codeOf(p: Promise<unknown>): Promise<string> {
 	try {
 		await p;
@@ -135,6 +156,10 @@ describe("seedWorkspace", () => {
 			expect(r.treeDir).toBe(join(r.dir, "tree"));
 			expect(logs.join("\n")).toContain(`strategy ${r.strategy}`);
 			expect(r.strategy).toBe("pack");
+			// What one git handed the next through is gone.
+			expect(
+				(await readdir(r.dir)).filter((n) => /\.(objects|packed)$/.test(n)),
+			).toEqual([]);
 			for (const d of [f.workspaces, r.dir, r.gitDir, r.treeDir]) {
 				expect(await modeOf(d)).toBe(0o700);
 			}

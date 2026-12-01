@@ -72,7 +72,7 @@ describe("groups router", () => {
 		const f = fx;
 		const api = createCaller({ orchestrator: f.orchestrator });
 		const project = f.svc.name;
-		const { runIds, groupId } = await settledPair(f, [1]);
+		const { taskId, runIds, groupId } = await settledPair(f, [1]);
 
 		const view = await api.groups.get({ project, groupId });
 		expect(view.attempts.map((a) => a.runId).sort()).toEqual(
@@ -93,6 +93,7 @@ describe("groups router", () => {
 				project,
 				groupId,
 				runId: runIds[1] as string,
+				commit: "0".repeat(40),
 			});
 		} catch (e) {
 			refusal = e;
@@ -105,10 +106,26 @@ describe("groups router", () => {
 			(refusal as { cause: { fix: { text: string } } }).cause.fix.text.length,
 		).toBeGreaterThan(0);
 
+		const shown = await api.review.bundle({
+			project,
+			taskId,
+			runId: runIds[0] as string,
+		});
+		const commit = shown.change.state === "read" ? shown.change.commit : "";
+		// A pick of something other than what is shown is no pick.
+		await expect(
+			api.groups.selectWinner({
+				project,
+				groupId,
+				runId: runIds[0] as string,
+				commit: "0".repeat(40),
+			}),
+		).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
 		const out = await api.groups.selectWinner({
 			project,
 			groupId,
 			runId: runIds[0] as string,
+			commit,
 			reason: "the clean one",
 		});
 		expect(out).toMatchObject({ ok: true, groupId, runId: runIds[0] });
@@ -135,6 +152,12 @@ describe("groups router", () => {
 		});
 		await loseAcceptedChecks(f, taskId);
 
+		const shown = await api.review.bundle({
+			project,
+			taskId,
+			runId: runIds[0] as string,
+		});
+		const commit = shown.change.state === "read" ? shown.change.commit : "";
 		const started = Date.now();
 		// The pick screen does not show the checks, so the pick accepts none. It
 		// must still answer, with nothing waiting on a locked database.
@@ -142,6 +165,7 @@ describe("groups router", () => {
 			project,
 			groupId,
 			runId: runIds[0] as string,
+			commit,
 		});
 		expect(Date.now() - started).toBeLessThan(4_000);
 		expect(out).toMatchObject({ ok: true });
@@ -198,6 +222,132 @@ describe("groups router", () => {
 			api.groups.get({ project: fx.svc.name, groupId: "nope" }),
 		).rejects.toMatchObject({ code: "NOT_FOUND" });
 	});
+});
+
+/**
+ * Two verified attempts no reviewer could be given whole: the group is parked,
+ * its task waiting in review with no claim, for the owner to pick among them.
+ */
+async function parkedGroup(
+	f: GroupFixture,
+	over: Record<string, unknown> = {},
+) {
+	const pair = await settledPair(f, [], over);
+	for (const runId of pair.runIds) {
+		await f.svc.registry.beginStep(runId, "critic");
+		await f.svc.registry.finishStep(runId, "critic", {
+			status: "failed",
+			cause: "change_not_whole",
+		});
+	}
+	await f.svc.brainRuntime.executor.settleGroups();
+	expect(await f.svc.tasks.get(pair.taskId)).toMatchObject({
+		status: "review",
+		claimedByGroupId: null,
+	});
+	return pair;
+}
+
+/** The owner's pick of the first attempt, as the compare screen sends it. */
+async function pickFirst(
+	f: GroupFixture,
+	pair: { taskId: string; runIds: string[]; groupId: string },
+) {
+	const api = createCaller({ orchestrator: f.orchestrator });
+	const runId = pair.runIds[0] as string;
+	const shown = await api.review.bundle({
+		project: f.svc.name,
+		taskId: pair.taskId,
+		runId,
+	});
+	const out = await api.groups.selectWinner({
+		project: f.svc.name,
+		groupId: pair.groupId,
+		runId,
+		commit: shown.change.state === "read" ? shown.change.commit : "",
+	});
+	expect(out).toMatchObject({ ok: true });
+	return { api, runId };
+}
+
+const stored = async (f: GroupFixture, key: string) =>
+	(
+		await f.svc.handle.db.select().from(engineKv).where(eq(engineKv.key, key))
+	)[0]?.value as Record<string, unknown> | undefined;
+
+const setRed = (f: GroupFixture, red: boolean) =>
+	f.svc.handle.withTx((tx) =>
+		tx
+			.insert(engineKv)
+			.values({
+				key: "main_red",
+				value: { red, since: 1, branch: "main" },
+				updatedAt: new Date(),
+			})
+			.onConflictDoUpdate({
+				target: engineKv.key,
+				set: { value: { red, since: 1, branch: "main" } },
+			}),
+	);
+
+describe("a pick among attempts no reviewer could be given whole", () => {
+	test("is queued for the task waiting in review, as a pick and no review, and a red branch holds it under its note", async () => {
+		fx = await groupFixture();
+		const f = fx;
+		const pair = await parkedGroup(f);
+		await setRed(f, true);
+		const { api, runId } = await pickFirst(f, pair);
+		const job = await f.svc.mergeQueue.byRun(runId);
+		expect(job?.state).toBe("queued");
+		// The pick showed no checks, so it is no review: the rule for a landing
+		// nobody clicked applies, and the job travels with the waiting task.
+		expect(await stored(f, `merge_approval:${runId}`)).toMatchObject({
+			by: "owner:select_winner",
+			ownerReviewed: false,
+			waitsInReview: true,
+		});
+
+		// Held by the red branch, not withdrawn, and said so with its way out.
+		for (let i = 0; i < 3; i++) await f.svc.mergeQueue.tick();
+		expect((await f.svc.mergeQueue.byRun(runId))?.state).toBe("queued");
+		const bundle = await api.review.bundle({
+			project: f.svc.name,
+			taskId: pair.taskId,
+			runId,
+		});
+		expect(bundle.mergeJob?.paused).toEqual({ by: "red", branch: "main" });
+		const red = (await api.inbox.list()).items.find(
+			(i) => i.kind === "main_red",
+		);
+		expect(red?.holds).toBe(true);
+
+		await setRed(f, false);
+		await f.until(
+			async () => {
+				await f.svc.mergeQueue.tick();
+				return (await f.svc.tasks.get(pair.taskId))?.status === "done";
+			},
+			{ what: "the picked work to land", timeoutMs: 60_000 },
+		);
+		expect((await f.svc.mergeQueue.byRun(runId))?.state).toBe("merged");
+	}, 180_000);
+
+	test("with checks the owner has not accepted, no job is made and the task keeps waiting for the review screen", async () => {
+		fx = await groupFixture();
+		const f = fx;
+		const pair = await parkedGroup(f, { createdBy: "brain:seed" });
+		await loseAcceptedChecks(f, pair.taskId);
+		const { api, runId } = await pickFirst(f, pair);
+		expect(await f.svc.mergeQueue.byRun(runId)).toBeNull();
+		expect((await f.svc.tasks.get(pair.taskId))?.status).toBe("review");
+		expect((await f.svc.registry.get(runId))?.state).toBe("completed");
+		const bundle = await api.review.bundle({
+			project: f.svc.name,
+			taskId: pair.taskId,
+		});
+		expect(bundle.checkPlan).not.toBeNull();
+		expect(bundle.mergeJob).toBeNull();
+	}, 180_000);
 });
 
 describe("runs.reroute", () => {

@@ -1,6 +1,14 @@
+import { isPlainSentence } from "@mfw/daemon/lead/plain-errors";
+import { showRaw } from "@mfw/daemon/lead/quote-data";
 import { useQuery } from "@tanstack/react-query";
 import { Plus, Square, Star } from "lucide-react";
-import { type ReactNode, useMemo, useState } from "react";
+import {
+	type ReactNode,
+	useCallback,
+	useEffect,
+	useMemo,
+	useState,
+} from "react";
 
 import { Button } from "~/components/ui/button";
 import { TipLi, TipSpan, TipSummary } from "~/components/ui/tooltip";
@@ -14,19 +22,29 @@ import { Glyph } from "../../components/icons";
 import { LoadingRows } from "../../components/Loading";
 import { OverBudgetConfirm } from "../../components/OverBudgetConfirm";
 import { Chip } from "../../components/Page";
+import { Said, Stored } from "../../components/Raw";
 import { formatCost, formatDuration } from "../../lib/format";
-import { shown } from "../../lib/shownData";
 import { useTRPC } from "../../lib/trpc";
 import { href } from "../../routes";
 import { AddAttemptDialog } from "../agents/RerouteDialog";
 import { StopAllDialog, useNodeActions } from "../agents/useNodeActions";
+import {
+	AcknowledgeUnshown,
+	acknowledgementOf,
+	FilePath,
+	FileTitle,
+	PagedDiff,
+	UnshownFile,
+} from "../review/ChangeFiles";
+import { UnreadableChange } from "../review/ChangeState";
 import { DiffView, type ReviewFile } from "../review/DiffView";
-import { countChanges, diffLines } from "../review/diff";
 import {
 	diffTotals,
 	type GroupAttempt,
 	type GroupData,
 	liveAttemptIds,
+	pickState,
+	type ShownDiff,
 	selectGate,
 } from "./groupGate";
 
@@ -46,7 +64,9 @@ const small = { fontSize: "var(--mfw-text-xs)" } as const;
 
 const STATUS_LABEL: Record<string, string> = {
 	open: "open",
-	selecting: "winner chosen, merging",
+	// Chosen, and not yet landed: it may wait for an answer, a red branch or
+	// a person's approval, and the task's review says which.
+	selecting: "winner chosen",
 	merged: "merged",
 	abandoned: "abandoned",
 };
@@ -99,6 +119,18 @@ export function GroupCompareView({
 	const open = group.status === "open";
 	const decided = group.selectedBy;
 	const open_ = (ref: string) => (onSelectNode ? onSelectNode(ref) : undefined);
+	// What the owner has been shown of each attempt, and acknowledged.
+	const [shown, setShown] = useState<Record<string, ShownDiff>>({});
+	const [acknowledged, setAcknowledged] = useState<Record<string, string>>({});
+	const onShown = useCallback((runId: string, diff: ShownDiff) => {
+		setShown((all) =>
+			all[runId] &&
+			acknowledgementOf(all[runId].commit, all[runId].unshown) ===
+				acknowledgementOf(diff.commit, diff.unshown)
+				? all
+				: { ...all, [runId]: diff },
+		);
+	}, []);
 
 	if (group.attempts.length === 0) {
 		return (
@@ -164,6 +196,19 @@ export function GroupCompareView({
 			</div>
 
 			<SelectionNote group={group} decided={decided} />
+			{group.status === "selecting" ? (
+				<p
+					className="m-0"
+					style={{ ...small, ...muted }}
+					data-testid="picked-note"
+				>
+					Only the chosen attempt can be approved or merged, until it is sent
+					back.{" "}
+					<AppLink to={href.review(project, group.taskId)}>
+						The task’s review says what it waits on.
+					</AppLink>
+				</p>
+			) : null}
 
 			{actions.selectWinner.error ? (
 				<p
@@ -171,7 +216,7 @@ export function GroupCompareView({
 					data-testid="select-error"
 					style={{ ...small, color: "var(--mfw-warn)" }}
 				>
-					{actions.selectWinner.error}
+					<Said text={actions.selectWinner.error} />
 				</p>
 			) : null}
 
@@ -213,9 +258,19 @@ export function GroupCompareView({
 							{(a) => (
 								<span className="flex flex-wrap items-center gap-1">
 									{a.harness ? <HarnessBadge harness={a.harness} /> : null}
-									<span className="mfw-num">{shortModel(a.model)}</span>
-									{a.effort ? <span style={muted}>{a.effort}</span> : null}
-									{a.host ? <span style={muted}>on {a.host}</span> : null}
+									<span className="mfw-num">
+										<Said text={shortModel(a.model)} />
+									</span>
+									{a.effort ? (
+										<span style={muted}>
+											<Said text={a.effort} />
+										</span>
+									) : null}
+									{a.host ? (
+										<span style={muted}>
+											on <Said text={a.host} />
+										</span>
+									) : null}
 								</span>
 							)}
 						</Row>
@@ -247,8 +302,8 @@ export function GroupCompareView({
 									<ul className="m-0 flex list-none flex-col p-0">
 										{a.checks.map((c) => (
 											<TipLi
-												key={shown(c.name)}
-												tip={c.detail}
+												key={c.name}
+												tip={c.detail ? <Stored text={c.detail} /> : undefined}
 												style={{
 													color: c.ok ? "var(--mfw-ok)" : "var(--mfw-critical)",
 												}}
@@ -258,7 +313,7 @@ export function GroupCompareView({
 													label={c.ok ? "passed" : "failed"}
 													className="mr-1 inline size-3 align-[-2px]"
 												/>
-												{shown(c.name)}
+												<Said text={c.name} />
 											</TipLi>
 										))}
 									</ul>
@@ -318,7 +373,12 @@ export function GroupCompareView({
 						</Row>
 						<Row attempts={group.attempts} label="Changes">
 							{(a) => (
-								<AttemptChanges project={project} group={group} attempt={a} />
+								<AttemptChanges
+									project={project}
+									group={group}
+									attempt={a}
+									onShown={onShown}
+								/>
 							)}
 						</Row>
 						<Row attempts={group.attempts} label="Last message">
@@ -326,9 +386,11 @@ export function GroupCompareView({
 								a.note ? (
 									<TipSpan
 										className="break-words"
-										tip={a.note.length > 240 ? a.note : undefined}
+										tip={
+											a.note.length > 240 ? <Said text={a.note} /> : undefined
+										}
 									>
-										{a.note.length > 240 ? `${a.note.slice(0, 240)}…` : a.note}
+										<Said text={clipped(a.note)} />
 									</TipSpan>
 								) : (
 									<span style={faint}>none</span>
@@ -339,6 +401,15 @@ export function GroupCompareView({
 							<th scope="row" />
 							{group.attempts.map((a) => {
 								const gate = selectGate(group, a);
+								const diff = shown[a.runId];
+								const pick = pickState(
+									gate,
+									diff,
+									diff
+										? acknowledged[a.runId] ===
+												acknowledgementOf(diff.commit, diff.unshown)
+										: false,
+								);
 								const picking =
 									actions.selectWinner.pending &&
 									actions.selectWinner.runId === a.runId;
@@ -354,30 +425,65 @@ export function GroupCompareView({
 											</span>
 										) : (
 											<div className="flex flex-col gap-1">
+												{gate.enabled && diff ? (
+													<AcknowledgeUnshown
+														files={diff.unshown}
+														checked={pick.acknowledged}
+														onChange={(on) =>
+															setAcknowledged((all) => ({
+																...all,
+																[a.runId]: on
+																	? acknowledgementOf(diff.commit, diff.unshown)
+																	: "",
+															}))
+														}
+													/>
+												) : null}
 												<Button
 													size="sm"
 													data-testid={`select-${a.runId}`}
 													disabled={
-														!gate.enabled || actions.selectWinner.pending
+														!pick.enabled || actions.selectWinner.pending
 													}
 													title={
 														gate.enabled
 															? "Choose this attempt; it goes through the gates to the merge queue"
-															: [gate.message, gate.fix]
-																	.filter(Boolean)
-																	.join(". ")
+															: showRaw(
+																	[gate.message, gate.fix]
+																		.filter(Boolean)
+																		.join(". "),
+																)
 													}
-													onClick={() => actions.selectWinner.send(a.runId)}
+													onClick={() => {
+														if (!pick.enabled || !diff) return;
+														actions.selectWinner.send(a.runId, {
+															commit: diff.commit,
+															unshown: diff.unshown.map((f) => f.key),
+														});
+													}}
 												>
 													{picking ? "Selecting…" : "Select winner"}
 												</Button>
+												{pick.hint ? (
+													<span
+														data-testid={`pick-hint-${a.runId}`}
+														style={{ ...faint, ...small }}
+													>
+														{pick.hint}
+													</span>
+												) : null}
 												{!gate.enabled ? (
 													<span
 														data-testid={`blocked-${a.runId}`}
 														style={{ ...faint, ...small }}
 													>
-														{gate.short ?? gate.message}
-														{gate.fix ? ` — ${gate.fix}` : ""}
+														<Said text={gate.short ?? gate.message ?? ""} />
+														{gate.fix ? (
+															<>
+																{" — "}
+																<Said text={gate.fix} />
+															</>
+														) : null}
 													</span>
 												) : null}
 											</div>
@@ -423,7 +529,11 @@ function SelectionNote({
 				{decided.runId ? (
 					<span className="mfw-num">{decided.runId.slice(0, 8)}</span>
 				) : null}
-				{decided.reason ? <span style={muted}>: {decided.reason}</span> : null}
+				{decided.reason ? (
+					<span style={muted}>
+						: <Said text={decided.reason} />
+					</span>
+				) : null}
 			</p>
 		);
 	}
@@ -468,7 +578,7 @@ function AttemptHeader({
 						onOpen();
 					}}
 				>
-					{attempt.label}
+					<Said text={attempt.label} />
 				</AppLink>
 			</span>
 			<span
@@ -476,7 +586,7 @@ function AttemptHeader({
 				style={{ ...faint, fontSize: "var(--mfw-text-2xs)" }}
 			>
 				{attempt.runId.slice(0, 8)}
-				{attempt.role ? ` · ${attempt.role}` : ""}
+				{attempt.role ? ` · ${showRaw(attempt.role)}` : ""}
 			</span>
 		</div>
 	);
@@ -509,6 +619,12 @@ function Row({
 	);
 }
 
+/** The first 240 characters of an agent's last word, never half a character. */
+const clipped = (note: string): string => {
+	const points = Array.from(note);
+	return points.length > 240 ? `${points.slice(0, 240).join("")}…` : note;
+};
+
 /**
  * The attempt's diff against base, read only: nothing is under review yet, so
  * there is no way to comment. Loaded when opened (the bundle is a git read).
@@ -517,10 +633,13 @@ function AttemptChanges({
 	project,
 	group,
 	attempt,
+	onShown,
 }: {
 	project: string;
 	group: GroupData;
 	attempt: GroupAttempt;
+	/** This attempt's diff is on screen, whole or listed file by file. */
+	onShown: (runId: string, diff: ShownDiff) => void;
 }) {
 	const [open, setOpen] = useState(false);
 	const trpc = useTRPC();
@@ -532,16 +651,20 @@ function AttemptChanges({
 		}),
 		enabled: open,
 	});
+	useEffect(() => {
+		const data = bundle.data;
+		if (open && data?.change.state === "read") {
+			onShown(attempt.runId, {
+				commit: data.change.commit,
+				unshown: data.files.filter((f) => f.unshown),
+			});
+		}
+	}, [open, bundle.data, attempt.runId, onShown]);
+	// No totals for a change that was not read: they would be a claim about it.
 	const stats = useMemo(
 		() =>
-			bundle.data
-				? diffTotals(
-						bundle.data.files.map((f) =>
-							f.binary
-								? { added: 0, removed: 0 }
-								: countChanges(diffLines(f.oldText, f.newText)),
-						),
-					)
+			bundle.data?.change.state === "read"
+				? diffTotals(bundle.data.files)
 				: null,
 		[bundle.data],
 	);
@@ -561,44 +684,67 @@ function AttemptChanges({
 						{"·"} {stats.files} file{stats.files === 1 ? "" : "s"} +
 						{stats.added} {"−"}
 						{stats.removed}
+						{stats.uncounted > 0
+							? `, ${stats.uncounted} with no lines to count`
+							: ""}
 					</span>
 				) : null}
 			</button>
 			{open && bundle.isPending ? <LoadingRows rows={2} /> : null}
 			{open && bundle.isError ? (
 				<span style={{ color: "var(--mfw-warn)" }}>
-					Could not read the diff: {bundle.error.message}
+					{
+						// Only the host's own sentence is repeated.
+						isPlainSentence(bundle.error.message)
+							? showRaw(bundle.error.message)
+							: "The server did not send this diff."
+					}
 				</span>
 			) : null}
 			{open && bundle.data ? (
-				bundle.data.files.length === 0 ? (
+				bundle.data.change.state === "unreadable" ? (
+					<UnreadableChange
+						why={bundle.data.change.why}
+						onRetry={() => void bundle.refetch()}
+					/>
+				) : bundle.data.change.state === "none" ? (
+					<span style={faint}>this attempt has no work to show</span>
+				) : bundle.data.files.length === 0 ? (
 					<span style={faint}>no changes against base</span>
 				) : (
 					<div className="flex min-w-0 flex-col gap-1">
 						{bundle.data.files.map((file: ReviewFile) => (
-							<details key={file.path}>
+							<details key={file.key}>
 								<TipSummary
-									className="mfw-num truncate"
-									tip={shown(file.path)}
-									clipped
+									className="mfw-num break-all whitespace-pre-wrap"
+									tip={<FilePath file={file} />}
 								>
-									{shown(file.path)}
+									<FileTitle file={file} />
 								</TipSummary>
-								<DiffView
-									file={file}
-									comments={[]}
-									unified
-									readOnly
-									keys={false}
-									onAdd={() => {}}
-									onResolve={() => {}}
-									onRemove={() => {}}
-								/>
+								{file.unshown ? (
+									<UnshownFile file={file} />
+								) : file.paged && bundle.data.change.state === "read" ? (
+									<PagedDiff
+										project={project}
+										taskId={group.taskId}
+										runId={attempt.runId}
+										commit={bundle.data.change.commit}
+										file={file}
+									/>
+								) : (
+									<DiffView
+										file={file}
+										comments={[]}
+										unified
+										readOnly
+										keys={false}
+										onAdd={() => {}}
+										onResolve={() => {}}
+										onRemove={() => {}}
+									/>
+								)}
 							</details>
 						))}
-						{bundle.data.truncated ? (
-							<span style={faint}>more files than shown</span>
-						) : null}
 					</div>
 				)
 			) : null}

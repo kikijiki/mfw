@@ -176,6 +176,7 @@ const REASON: Readonly<Record<string, string>> = Object.freeze({
 	duplicate_ids: "it no longer fits the board.",
 	hierarchy_cycle: "it no longer fits the board.",
 	owner_declined: "you declined it.",
+	owners_decision: "your own pick or approval of that task still waits.",
 	overridden: "it was overridden.",
 });
 export const REJECTION_CODES: readonly string[] = Object.keys(REASON);

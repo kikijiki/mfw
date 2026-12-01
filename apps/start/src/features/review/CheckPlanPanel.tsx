@@ -1,6 +1,6 @@
 import { CHECK_AUTHORS, shownPieces } from "@mfw/daemon/landing-checks";
 import { TriangleAlert } from "lucide-react";
-import { useEffect, useRef } from "react";
+import { useState } from "react";
 
 import { Panel } from "../../components/Page";
 import type { RouterOutputs } from "../../lib/trpc";
@@ -131,26 +131,58 @@ export function Lines({ lines }: { lines: CheckLine[] }) {
 	);
 }
 
+/** The owner's tick that they read the new checks, and the set it was for. */
+export interface ReadTick {
+	key: string | null;
+	on: boolean;
+}
+
+/** Everything the owner is asked to have read: any of it moved is another set. */
+export const readKeyOf = (taskId: string, plan: CheckPlan): string =>
+	JSON.stringify([taskId, plan.hash, plan.willRun, plan.was]);
+
+/** The tick as it stands for the checks on screen. It is for the set it was
+ *  given on alone: any other, an earlier one come back included, starts bare. */
+export const keptTick = (tick: ReadTick, key: string | null): ReadTick =>
+	tick.key === key ? tick : { key, on: false };
+
 /**
- * Calls `onSeen` once this point, the end of what will run, has been on the
- * screen. Clipping by any scrolling ancestor counts as not on it.
+ * The owner's tick under the checks on screen, and whether Approve must still
+ * wait for it. `readKey` is null where there is nothing to read. The tick is
+ * cleared in the very render in which the set changes and that is kept, so a
+ * set that comes back is read again, not ticked from before.
  */
-function SeenMark({ onSeen }: { onSeen: () => void }) {
-	const mark = useRef<HTMLSpanElement>(null);
-	const told = useRef(onSeen);
-	told.current = onSeen;
-	useEffect(() => {
-		const el = mark.current;
-		if (!el) return;
-		const watch = new IntersectionObserver((entries) => {
-			if (entries.some((e) => e.isIntersecting)) told.current();
-		});
-		watch.observe(el);
-		return () => watch.disconnect();
-	}, []);
-	return (
-		<span ref={mark} data-testid="checks-now-end" className="block h-px" />
-	);
+export function useReadTick(readKey: string | null): {
+	unread: boolean;
+	setRead: (on: boolean) => void;
+} {
+	const [tick, setTick] = useState<ReadTick>({ key: null, on: false });
+	const ticked = keptTick(tick, readKey);
+	// Kept as it goes, so that a set that comes back is not ticked from before.
+	if (ticked !== tick) setTick(ticked);
+	return {
+		unread: readKey !== null && !ticked.on,
+		setRead: (on) => setTick({ key: readKey, on }),
+	};
+}
+
+const sameLine = (a: CheckLine, b: CheckLine): boolean =>
+	a.kind === b.kind && a.value === b.value && a.exit === b.exit;
+
+/** The words of the box the owner ticks: how many of what would run the earlier
+ *  checks did not have, or all of it where there are none to compare with. */
+export function readWords(plan: CheckPlan): string {
+	const before = [...(plan.was ?? [])];
+	// One for one: a command listed twice where it was listed once is new once.
+	const fresh = plan.willRun.filter((line) => {
+		const at = before.findIndex((was) => sameLine(was, line));
+		if (at >= 0) before.splice(at, 1);
+		return at < 0;
+	}).length;
+	if (fresh === 0)
+		return "I have read the checks above and what changed in them.";
+	const [many, check] = fresh === 1 ? ["", "check"] : [`${fresh} `, "checks"];
+	return `I have read the ${many}${plan.was ? "new or changed " : ""}${check} above.`;
 }
 
 /** Who changed the checks and when, as far as mfw knows. */
@@ -169,15 +201,18 @@ export function ChangedBy({
 
 /**
  * What will run, then what it was, who changed it and when: drawn while the
- * owner has something to read before approving.
+ * owner has something to read before approving. Every command is whole and
+ * wrapped in the page's own flow, and after the last of them is the box the
+ * owner ticks to say they have read them.
  */
 export function ChangedChecks({
 	plan,
-	onSeen = () => {},
+	read,
+	onRead,
 }: {
 	plan: CheckPlan;
-	/** The whole of what will run has been on the screen. */
-	onSeen?: () => void;
+	read: boolean;
+	onRead: (read: boolean) => void;
 }) {
 	return (
 		<section
@@ -204,7 +239,6 @@ export function ChangedChecks({
 				<div className="min-w-0 flex-1" data-testid="checks-now">
 					<h3 className="mb-1">Will run if you approve</h3>
 					<Lines lines={plan.willRun} />
-					<SeenMark key={plan.hash} onSeen={onSeen} />
 				</div>
 				{plan.was ? (
 					<div className="min-w-0 flex-1" data-testid="checks-was">
@@ -231,6 +265,16 @@ export function ChangedChecks({
 					))}
 				</ul>
 			) : null}
+			<label className="flex min-h-9 items-start gap-2 py-1">
+				<input
+					type="checkbox"
+					data-testid="checks-read"
+					className="mfw-focus mt-0.5 size-4 shrink-0"
+					checked={read}
+					onChange={(e) => onRead(e.target.checked)}
+				/>
+				<span>{readWords(plan)}</span>
+			</label>
 		</section>
 	);
 }

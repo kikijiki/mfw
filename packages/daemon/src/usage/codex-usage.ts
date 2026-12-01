@@ -98,6 +98,8 @@ export interface CodexRpcTransport {
 
 export function spawnCodexTransport(command: string): CodexRpcTransport {
 	const proc = spawn(command, ["app-server"], {
+		// Not the server's own folder: a CLI can read settings from where it starts.
+		cwd: "/",
 		stdio: ["pipe", "pipe", "ignore"],
 	});
 	let buf = "";

@@ -114,10 +114,11 @@ export async function ensureBoardConfig(
 	 * an existing board.yaml is never replaced by it. */
 	render: (taskKey: string) => string = defaultBoardYaml,
 ): Promise<{ upgraded: boolean }> {
-	const { existsSync } = await import("node:fs");
 	const { join } = await import("node:path");
+	const { boardFiles } = await import("@mfw/board-core");
+	const board = boardFiles(boardFolder);
 	const path = join(boardFolder, "board.yaml");
-	if (existsSync(path)) {
+	if (await board.exists(path)) {
 		const { upgradeBoardYaml } = await import("./tasks/acceptance.ts");
 		const { upgradeRoutingFields } = await import("./tasks/routing-fields.ts");
 		const acceptance = await upgradeBoardYaml(path);
@@ -130,7 +131,6 @@ export async function ensureBoardConfig(
 		const provenance = await upgradeProvenanceFields(path);
 		return { upgraded: acceptance || routing || provenance };
 	}
-	const { writeFileAtomic } = await import("@mfw/board-core");
-	await writeFileAtomic(path, render(taskKey));
+	await board.writeAtomic(path, render(taskKey));
 	return { upgraded: false };
 }

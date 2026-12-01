@@ -318,26 +318,38 @@ describe("holds and dismissals survive a rename", () => {
 		expect(holdAppliesTo(projectHoldKey("k", ref), other)).toBe(false);
 	});
 
-	test("a main-red note set aside stays set aside after a rename", async () => {
+	test("a project-wide note keeps its id through a rename: a dismissal holds, and the red note's cannot", async () => {
 		const home = await temp("mfw-bind-home-");
 		const root = await repo();
 		let o = await serve(home, [["before", root]]);
 		const svc = o.get("before");
-		const value = { red: true, causeTaskId: null, checks: [], since: 1 };
-		await svc.handle.db
-			.insert(engineKv)
-			.values({ key: "main_red", value, updatedAt: new Date() });
-		const mainRed = async (s: ProjectServices) =>
-			(await s.inbox.list()).filter((i) => i.kind === "main_red");
-		const [item] = await mainRed(svc);
-		if (!item) throw new Error("no main_red item");
-		expect(item.id).not.toContain("before");
-		await svc.inbox.dismiss(item.id);
-		expect(await mainRed(svc)).toEqual([]);
+		await svc.handle.db.insert(engineKv).values([
+			{
+				key: "main_red",
+				value: { red: true, causeTaskId: null, checks: [], since: 1 },
+				updatedAt: new Date(),
+			},
+			{
+				key: "push_refused",
+				value: { at: 1, branch: "main", reason: "x" },
+				updatedAt: new Date(),
+			},
+		]);
+		const noteOf = async (s: ProjectServices, kind: string) =>
+			(await s.inbox.list()).find((i) => i.kind === kind)?.id;
+		const refused = await noteOf(svc, "push_refused");
+		const red = await noteOf(svc, "main_red");
+		if (!refused || !red) throw new Error("a note is missing");
+		expect(`${refused} ${red}`).not.toContain("before");
+		await svc.inbox.dismiss(refused);
+		await svc.inbox.dismiss(red);
+		expect(await noteOf(svc, "push_refused")).toBeUndefined();
 		await stop(o);
 
 		o = await serve(home, [["after", root]]);
-		expect(await mainRed(o.get("after"))).toEqual([]);
+		expect(await noteOf(o.get("after"), "push_refused")).toBeUndefined();
+		// The way out of a hold: no dismissal speaks of it.
+		expect(await noteOf(o.get("after"), "main_red")).toBe(red);
 	});
 });
 

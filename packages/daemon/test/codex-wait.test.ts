@@ -12,7 +12,13 @@ import {
 	spyOn,
 	test,
 } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import {
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	rmSync,
+	symlinkSync,
+} from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -279,6 +285,7 @@ describe("what the lane asks to wait", () => {
 				tree: project,
 				projectRoot: project,
 				stateDir: join(project, ".mfw"),
+				db: {} as never,
 				mfwHome: home,
 				argv: ["codex"],
 				prompt: "x",
@@ -292,6 +299,45 @@ describe("what the lane asks to wait", () => {
 		);
 	});
 
+	test("a review that waited asks about its run folder again, and refuses a link left meanwhile", async () => {
+		const ticket = acquireCodexLogin(home, { what: "task" });
+		const project = join(home, "p3");
+		const runs = join(project, ".mfw", "runs");
+		mkdirSync(runs, { recursive: true });
+		const outside = join(home, "outside");
+		mkdirSync(outside);
+		// While it waits for the login: what a pull can put there.
+		const pulled = Bun.sleep(300).then(() => {
+			rmSync(runs, { recursive: true });
+			symlinkSync(outside, runs);
+			releaseCodexLogin(home, ticket);
+		});
+		let launching = false;
+		await expect(
+			runOneShotAgent({
+				role: "reviewer",
+				cli: "codex",
+				tree: project,
+				projectRoot: project,
+				stateDir: join(project, ".mfw"),
+				db: {} as never,
+				mfwHome: home,
+				argv: ["codex"],
+				prompt: "x",
+				timeoutMs: 20_000,
+				maxOutputBytes: 1000,
+				startProxy: async () => {
+					launching = true;
+					throw new Error("stop here");
+				},
+			}),
+		).rejects.toMatchObject({ code: "MFW_REFUSED_PATH" });
+		await pulled;
+		expect(launching).toBe(false);
+		expect(readdirSync(outside)).toEqual([]);
+		expect(readCodexHold(home)).toBeNull();
+	}, 30_000);
+
 	test("a review that found the login free keeps it until its launcher has it", async () => {
 		const project = join(home, "p2");
 		mkdirSync(join(project, ".mfw"), { recursive: true });
@@ -303,6 +349,7 @@ describe("what the lane asks to wait", () => {
 				tree: project,
 				projectRoot: project,
 				stateDir: join(project, ".mfw"),
+				db: {} as never,
 				mfwHome: home,
 				argv: ["codex"],
 				prompt: "x",

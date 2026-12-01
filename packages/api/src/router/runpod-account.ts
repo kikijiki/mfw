@@ -10,6 +10,13 @@ import { createTRPCRouter, publicProcedure } from "../trpc.ts";
 export const runpodAccountRouter = createTRPCRouter({
 	get: publicProcedure.query(({ ctx }) => ctx.orchestrator.runpod.readModel()),
 
+	/**
+	 * The Pods held for a run's result, each with what is true of it now: what
+	 * Home and the RunPod page show, with or without a desk, and with RunPod
+	 * turned off.
+	 */
+	held: publicProcedure.query(({ ctx }) => ctx.orchestrator.runpod.heldPods()),
+
 	refresh: publicProcedure
 		.input(
 			z

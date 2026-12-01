@@ -1,4 +1,5 @@
 import { join } from "node:path";
+import { errorText } from "@mfw/board-core";
 import { mutateConfig, normalizeRoot } from "./config.ts";
 import { moveBrainTranscripts } from "./containment/brain-transcript.ts";
 import {
@@ -159,7 +160,8 @@ export async function runAdoptCommand(
 			await assertPlainStateDir(root);
 		} catch (error) {
 			if (!(error instanceof StateFolderRefused)) throw error;
-			d.err(`mfw adopt-database: ${error.message}`);
+			// Its sentence, then the paths in quotes: nothing in a name moves the cursor.
+			d.err(`mfw adopt-database: ${errorText(error)}`);
 			return 1;
 		}
 		const binding = await readProjectBinding(root);

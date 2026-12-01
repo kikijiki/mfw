@@ -1,6 +1,5 @@
-import { mkdir, readFile } from "node:fs/promises";
-import { isAbsolute, join } from "node:path";
-import { writeFileAtomic } from "@mfw/core/fsatomic";
+import { readFile } from "node:fs/promises";
+import { isAbsolute } from "node:path";
 import { SecretEnvironment } from "./execution-environment.ts";
 import type {
 	CollectExecutionResult,
@@ -29,6 +28,8 @@ import {
 	bundledRemoteRuntime,
 	bundleRemoteSupport,
 	RemoteEvidenceSecretsUnavailableError,
+	remoteBridgeArgv,
+	remoteBun,
 	remoteErrorCode,
 	syncRemoteArtifacts,
 } from "./remote-execution-support.ts";
@@ -40,7 +41,12 @@ import {
 import {
 	applyRemoteCollection,
 	createRemoteStage,
+	keepDownload,
 } from "./remote-workspace.ts";
+import {
+	recordRemoteBroughtNothing,
+	recordRemoteStarting,
+} from "./run-workspace/clone-record.ts";
 import {
 	newestImportedWork,
 	projectWorkspacePort,
@@ -56,6 +62,7 @@ import {
 	mfwRunPodCpuBootstrapCommand,
 } from "./runpod-runtime.ts";
 import { redeemLaunchPermit } from "./spend-gate.ts";
+import { sleepUnless } from "./ssh-transport.ts";
 
 export {
 	RemoteEvidenceSecretsUnavailableError,
@@ -63,6 +70,14 @@ export {
 } from "./remote-execution-support.ts";
 
 const DEFAULT_READINESS_MS = 10 * 60_000;
+
+/**
+ * How long to wait before asking again after a Pod that is not reachable: each
+ * second at first, since a Pod mostly comes up soon, then twice as long each
+ * time, and never over 15 s, so that one which comes back is collected soon.
+ */
+export const readinessDelayMs = (attempt: number): number =>
+	attempt <= 5 ? 1_000 : Math.min(15_000, 1_000 * 2 ** (attempt - 5));
 const DEFAULT_TRANSFER_BYTES = 64 * 1024 * 1024;
 
 export interface RunPodExecutionAccount {
@@ -74,10 +89,19 @@ export interface RunPodExecutionAccount {
 	connection(ref: string): Promise<RunPodLeaseConnection | null>;
 	podPresent(podId: string): Promise<boolean>;
 	leaseOwner: RunPodAccountService["leaseOwner"];
+	holdResult: RunPodAccountService["holdResult"];
+	releaseResult: RunPodAccountService["releaseResult"];
+	noteResultKept: RunPodAccountService["noteResultKept"];
+	stopRequested: RunPodAccountService["stopRequested"];
+	/** Aborted once the account is stopping. */
+	readonly stopping?: AbortSignal;
 }
 
 export interface RunPodExecutionTransport {
-	waitUntilReady(deadlineMs: number): Promise<void>;
+	waitUntilReady(
+		deadlineMs: number,
+		opts?: { delayMs?: (attempt: number) => number; signal?: AbortSignal },
+	): Promise<void>;
 	run(
 		command: readonly string[],
 		opts?: { timeoutMs?: number },
@@ -99,6 +123,8 @@ export interface RunPodExecutionTargetOptions {
 	workspaces?: WorkspacePort;
 	transport?: (connection: RunPodLeaseConnection) => RunPodExecutionTransport;
 	readinessMs?: number;
+	/** How the pauses between asks for a Pod are waited out (tests). */
+	sleep?: (ms: number) => Promise<void>;
 	maxTransferBytes?: number;
 	remoteRoot?: string;
 	/** Explicit absolute Git path in the selected image. */
@@ -240,7 +266,10 @@ export class RunPodExecutionTarget implements ExecutionTarget {
 				throw error;
 			},
 		);
-		if (prior?.state === "running" || prior?.state === "exited") return;
+		if (prior?.state === "running" || prior?.state === "exited") {
+			await this.options.account.holdResult(ref);
+			return;
+		}
 
 		await this.options.account.command(
 			ref,
@@ -279,7 +308,7 @@ export class RunPodExecutionTarget implements ExecutionTarget {
 		if (bridgeBytes) await transport.upload(remote.bridge, bridgeBytes);
 		await transport.run(
 			[
-				"bun",
+				...remoteBun("bun"),
 				"run",
 				remote.runtime,
 				"stage",
@@ -290,9 +319,10 @@ export class RunPodExecutionTarget implements ExecutionTarget {
 			{ timeoutMs: 10 * 60_000 },
 		);
 
-		const bridgeArgv = request.driver.bridgeArgv?.map((value) =>
+		const named = request.driver.bridgeArgv?.map((value) =>
 			value === bridgeLocal ? remote.bridge : value,
 		);
+		const bridgeArgv = named && remoteBridgeArgv(named);
 		const publicEnvironment = {
 			...request.driver.env,
 			MFW_REPORT_PATH: `${remote.workspace}/MFW_REPORT.json`,
@@ -324,12 +354,16 @@ export class RunPodExecutionTarget implements ExecutionTarget {
 			`${request.owner.ownerKey}/phase/executing`,
 			{ type: "phase", phase: "executing" },
 		);
+		// From here the agent's work may exist on the other machine alone. The
+		// account's record comes first: without it no agent is started.
+		await this.options.account.holdResult(ref);
+		recordRemoteStarting(request.workspace.canonicalPath);
 		try {
 			await transport.runWithSecrets(
 				[
 					"/usr/bin/setsid",
 					"-f",
-					"bun",
+					...remoteBun("bun"),
 					"run",
 					remote.runtime,
 					"run",
@@ -348,6 +382,14 @@ export class RunPodExecutionTarget implements ExecutionTarget {
 				throw new ExecutionLaunchUncertainError(
 					"remote detached launch response was uncertain",
 				);
+			}
+			// The command ran and failed, so nothing was left running.
+			if (
+				error instanceof RemoteTransportError &&
+				error.failure === "remote_exit"
+			) {
+				recordRemoteBroughtNothing(request.workspace.canonicalPath);
+				await this.options.account.releaseResult(ref, "never_started");
 			}
 			throw error;
 		}
@@ -397,7 +439,7 @@ export class RunPodExecutionTarget implements ExecutionTarget {
 		const remote = paths(leaseRef, this.remoteRoot);
 		const encoded = Buffer.from(JSON.stringify(command)).toString("base64");
 		await transport.run([
-			"bun",
+			...remoteBun("bun"),
 			"run",
 			remote.runtime,
 			"control",
@@ -434,9 +476,9 @@ export class RunPodExecutionTarget implements ExecutionTarget {
 			ref.runDir,
 			ref.secretEnvironment,
 		);
-		const result = await transport.run(
+		const collected = await transport.run(
 			[
-				"bun",
+				...remoteBun("bun"),
 				"run",
 				remote.runtime,
 				"collect",
@@ -446,7 +488,7 @@ export class RunPodExecutionTarget implements ExecutionTarget {
 			],
 			{ timeoutMs: 10 * 60_000 },
 		);
-		const manifest = JSON.parse(result.stdout) as {
+		const manifest = JSON.parse(collected.stdout) as {
 			collectionPath: string;
 			digest: string;
 		};
@@ -463,25 +505,34 @@ export class RunPodExecutionTarget implements ExecutionTarget {
 			bytes,
 			ref.secretEnvironment ?? new SecretEnvironment({}),
 		);
-		const collectionPath = join(
-			ref.runDir,
-			"remote-workspace",
-			"collections",
-			`${manifest.digest}.json`,
-		);
-		await mkdir(join(ref.runDir, "remote-workspace", "collections"), {
-			recursive: true,
-			mode: 0o700,
-		});
-		await writeFileAtomic(collectionPath, bytes, { mode: 0o600 });
-		await applyRemoteCollection({
-			canonicalPath: ref.workspace.canonicalPath,
+		// Whole on this machine, once this returns: the Pod no longer has the
+		// only copy, whether or not it applies.
+		const result = await keepDownload({
 			runDir: ref.runDir,
-			stagePath: join(ref.runDir, "remote-workspace", "stage.json"),
-			collectionPath,
+			digest: manifest.digest,
+			bytes,
 			maxTransferBytes: this.maxTransferBytes,
 		});
+		await this.options.account.releaseResult(leaseRef, "downloaded");
+		await applyRemoteCollection({
+			...result,
+			canonicalPath: ref.workspace.canonicalPath,
+			runDir: ref.runDir,
+		});
 		return { observedShape: connection.lease.observedShape };
+	}
+
+	/** The run's finalization left its result on the Pod. */
+	async keepingResult(ref: ExecutionTargetRef, gaveUp: boolean): Promise<void> {
+		await this.options.account.noteResultKept(
+			await this.ownLease(ref),
+			gaveUp ? "collect_gave_up" : "collect_retrying",
+		);
+	}
+
+	/** Why the run should be stopped so that its result can be brought back. */
+	async stopRequested(ref: ExecutionTargetRef): Promise<string | null> {
+		return this.options.account.stopRequested(await this.ownLease(ref));
 	}
 
 	async dispose(ref: ExecutionTargetRef): Promise<DisposeExecutionResult> {
@@ -584,11 +635,17 @@ export class RunPodExecutionTarget implements ExecutionTarget {
 	}> {
 		const deadline =
 			Date.now() + (this.options.readinessMs ?? DEFAULT_READINESS_MS);
-		for (;;) {
+		const { stopping } = this.options.account;
+		for (let attempt = 1; ; attempt++) {
+			if (stopping?.aborted)
+				throw new Error("RunPod readiness wait given up: mfw is stopping");
 			const connection = await this.options.account.connection(ref);
 			if (connection) {
 				const transport = this.transport(connection);
-				await transport.waitUntilReady(deadline);
+				await transport.waitUntilReady(deadline, {
+					delayMs: readinessDelayMs,
+					signal: stopping,
+				});
 				if (connection.lease.requestedShape.image === MFW_RUNPOD_CPU_IMAGE) {
 					await transport.run(mfwRunPodCpuBootstrapCommand(), {
 						timeoutMs: Math.max(1, deadline - Date.now()),
@@ -608,8 +665,15 @@ export class RunPodExecutionTarget implements ExecutionTarget {
 			}
 			if (Date.now() >= deadline)
 				throw new Error("RunPod readiness deadline elapsed");
-			await Bun.sleep(Math.min(1_000, deadline - Date.now()));
+			await this.pause(
+				Math.min(readinessDelayMs(attempt), deadline - Date.now()),
+			);
 		}
+	}
+
+	private async pause(ms: number): Promise<void> {
+		if (this.options.sleep) return this.options.sleep(ms);
+		await sleepUnless(ms, this.options.account.stopping);
 	}
 
 	private async remoteObservation(
@@ -617,7 +681,7 @@ export class RunPodExecutionTarget implements ExecutionTarget {
 		remote: RemotePaths,
 	): Promise<ExecutionObservation> {
 		const result = await transport.run([
-			"bun",
+			...remoteBun("bun"),
 			"run",
 			remote.runtime,
 			"observe",

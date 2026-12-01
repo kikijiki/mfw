@@ -22,7 +22,8 @@ Type=simple
 # serves UI + /api/trpc and runs the engine in-process. Build once
 # (`bun run build`) then run the Nitro (bun-preset) server output under Bun.
 WorkingDirectory=%h/dev/mfw
-ExecStart=/usr/bin/env bun run apps/start/.output/server/index.mjs
+# The flags keep bun from reading a .env or bunfig.toml in the checkout.
+ExecStart=/usr/bin/env bun --config=/dev/null --no-env-file run apps/start/.output/server/index.mjs
 Restart=on-failure
 RestartSec=2
 # A user manager's PATH is minimal. bun, bwrap and tmux must all be found here:

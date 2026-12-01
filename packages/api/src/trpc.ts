@@ -1,6 +1,7 @@
 import { runAsTokenActor } from "@mfw/daemon/auth/actor";
 import type { Principal } from "@mfw/daemon/auth/service";
 import { PLAIN } from "@mfw/daemon/lead/plain-errors";
+import { refusalView } from "@mfw/daemon/refusal-view";
 import type { Orchestrator, ProjectServices } from "@mfw/daemon/services";
 import { initTRPC, TRPCError } from "@trpc/server";
 import superjson from "superjson";
@@ -54,6 +55,28 @@ function refusalFix(
 	return { kind, text: fix.text };
 }
 
+/** What a screen may say about a refused close: facts, with no id and no path. */
+function unmergedFacts(
+	cause: unknown,
+): { unreadable: boolean; commits: number; target: string } | null {
+	const error = cause as
+		| {
+				name?: unknown;
+				unmerged?: {
+					unreadable?: unknown;
+					ahead?: number;
+					integrationBranch?: string;
+				};
+		  }
+		| undefined;
+	if (error?.name !== "TaskUnmergedError" || !error.unmerged) return null;
+	return {
+		unreadable: error.unmerged.unreadable !== undefined,
+		commits: error.unmerged.ahead ?? 0,
+		target: error.unmerged.integrationBranch ?? "",
+	};
+}
+
 const t = initTRPC.context<Context>().create({
 	transformer: superjson,
 	// Not derived from NODE_ENV, which the packaged unit does not set: with it
@@ -71,6 +94,11 @@ const t = initTRPC.context<Context>().create({
 					error.cause instanceof ZodError ? z.flattenError(error.cause) : null,
 				// A refusal's exact remedy (`{kind, text}`), when the daemon gave one.
 				fix: refusalFix(error.cause),
+				// What a path refusal is about. Its message is a fixed sentence; the
+				// values a repository chose come only here, to be shown as quotes.
+				refusal: refusalView(error.cause),
+				// Set for a close refused over work that never landed.
+				unmerged: unmergedFacts(error.cause),
 				// The daemon error class (e.g. `TaskUnmergedError`), so a screen can
 				// offer the matching follow-up action without parsing the message.
 				domainError:
@@ -127,6 +155,11 @@ const ERROR_CODES: Record<string, TRPCError["code"]> = {
 	// The remedy is in `data.fix`: stop the run / merge or discard the branch.
 	RunLiveError: "PRECONDITION_FAILED",
 	TaskUnmergedError: "PRECONDITION_FAILED",
+	// An approval of a change mfw cannot show, or other than the one shown: the
+	// message is the sentence the owner reads.
+	ChangeNotApprovableError: "PRECONDITION_FAILED",
+	// A repository read for a page failed: never shown as an empty answer.
+	RepoUnreadableError: "PRECONDITION_FAILED",
 	// A board `error` rule refused the write; the message lists each violation.
 	RuleViolationError: "PRECONDITION_FAILED",
 	// A checklist selector matched nothing or several items, or empty text.
@@ -149,6 +182,9 @@ const ERROR_CODES: Record<string, TRPCError["code"]> = {
 	RerouteError: "PRECONDITION_FAILED",
 	// Path resolved outside the workspace. FORBIDDEN, not NOT_FOUND, so clients can tell them apart.
 	PathEscapeError: "FORBIDDEN",
+	// A path mfw will not use because a repository leads it elsewhere. The
+	// message is one of mfw's fixed sentences, which the desk shows as it is.
+	RefusedPathError: "PRECONDITION_FAILED",
 	// An API token's write that the task's current state does not allow.
 	TokenTaskStateError: "FORBIDDEN",
 	// A change to a task whose work is landing, or a rejection of work that

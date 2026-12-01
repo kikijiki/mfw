@@ -240,6 +240,8 @@ describe("the event to beat table", () => {
 			// A wait beginning or ending is no work: it moves the node, with no ripple.
 			"run.waiting",
 			"run.wait_over",
+			// Nor is a refused landing.
+			"merge.deferred",
 		]);
 		for (const t of PLAN_EVENTS)
 			expect(known.has(t) || ignored.has(t)).toBe(true);

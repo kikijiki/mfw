@@ -109,9 +109,10 @@ export function projectWorkspacePort(projectRoot: string): WorkspacePort {
 }
 
 /**
- * The newest work the host imported for the run at `path` (its WIP snapshot
- * when that builds on the branch tip), or null: none yet, or the project
- * never attached.
+ * What a continuation of the run at `path` starts from: the newest work the
+ * host imported for it (its WIP snapshot when that builds on the branch tip),
+ * or null when there is none to carry over, or the project never attached.
+ * Throws when the host cannot tell, or holds none of work the clone has.
  */
 export async function newestImportedWork(
 	projectRoot: string,
@@ -119,7 +120,8 @@ export async function newestImportedWork(
 ): Promise<string | null> {
 	const options = settings.get(resolve(projectRoot));
 	if (!options) return null;
-	return new CloneRunWorkspace(resolve(projectRoot), options)
-		.newestWorkOf({ path })
-		.catch(() => null);
+	return new CloneRunWorkspace(
+		resolve(projectRoot),
+		options,
+	).continuationSource({ path });
 }

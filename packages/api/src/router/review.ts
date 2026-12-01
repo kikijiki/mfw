@@ -1,6 +1,7 @@
 import { PLAIN } from "@mfw/daemon/lead/plain-errors";
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
+import { CommitId } from "../shown-change.ts";
 import { createTRPCRouter, projectProcedure } from "../trpc.ts";
 
 /**
@@ -47,6 +48,30 @@ export const reviewRouter = createTRPCRouter({
 			ctx.svc.review.bundle(input.taskId, input.runId),
 		),
 
+	/** One page of the diff of a file too large for one screen. */
+	page: projectProcedure
+		.input(
+			z.object({
+				taskId: z.string(),
+				runId: z.string().optional(),
+				commit: CommitId,
+				key: z
+					.string()
+					.regex(/^[0-9a-f]+$/)
+					.max(8192),
+				page: z.number().int().min(0).max(100_000),
+			}),
+		)
+		.query(({ ctx, input }) =>
+			ctx.svc.review.page(
+				input.taskId,
+				input.commit,
+				input.key,
+				input.page,
+				input.runId,
+			),
+		),
+
 	/** Every reviewer verdict on the task, oldest first, with the current round count. */
 	verdicts: projectProcedure
 		.input(z.object({ taskId: z.string() }))
@@ -68,7 +93,9 @@ export const reviewRouter = createTRPCRouter({
 		retry: projectProcedure
 			.input(z.object({ jobId: z.number().int() }))
 			.mutation(async ({ ctx, input }) => {
-				await parkedJob(() => ctx.svc.mergeQueue.retry(input.jobId));
+				await parkedJob(() =>
+					ctx.svc.mergeQueue.retry(input.jobId, { byOwner: true }),
+				);
 				return { ok: true };
 			}),
 
@@ -76,7 +103,9 @@ export const reviewRouter = createTRPCRouter({
 		abandon: projectProcedure
 			.input(z.object({ jobId: z.number().int() }))
 			.mutation(async ({ ctx, input }) => {
-				await parkedJob(() => ctx.svc.mergeQueue.abandon(input.jobId));
+				await parkedJob(() =>
+					ctx.svc.mergeQueue.abandon(input.jobId, { byOwner: true }),
+				);
 				return { ok: true };
 			}),
 

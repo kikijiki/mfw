@@ -51,6 +51,7 @@ export type ProcedurePath =
 	| "holds.list"
 	| "board.schema"
 	| "system.projects"
+	| "system.notices"
 	| "system.refusedDesks"
 	| "system.projectDirectory"
 	| "system.scheduler.status"
@@ -92,6 +93,7 @@ export type ProcedurePath =
 	| "hostResources.read"
 	| "hostResources.audit"
 	| "runpod.get"
+	| "runpod.held"
 	| "runpod.refresh"
 	| "runpod.updatePolicy"
 	| "runpod.updateSafety"
@@ -201,6 +203,7 @@ export const ROUTES = {
 		screen: "-",
 		queries: [
 			"system.projects",
+			"system.notices",
 			"system.projectDirectory",
 			"inbox.list",
 			"system.health",
@@ -230,6 +233,8 @@ export const ROUTES = {
 			"sessions.open",
 			"system.projects",
 			"system.refusedDesks",
+			// The Pods held for a result: told of with or without a desk.
+			"runpod.held",
 			"flow.live",
 		],
 		notes:
@@ -269,6 +274,7 @@ export const ROUTES = {
 		screen: "capacity",
 		queries: [
 			"runpod.get",
+			"runpod.held",
 			"runpod.refresh",
 			"runpod.setPaused",
 			"runpod.cleanup",

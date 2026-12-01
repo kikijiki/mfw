@@ -5,6 +5,7 @@ import {
 	type FieldSpec,
 	type TypeSpec,
 } from "./config.ts";
+import { isSafeDocumentId } from "./ids.ts";
 
 /**
  * Generic document format: YAML frontmatter + markdown body. Every field
@@ -318,6 +319,13 @@ export function parseDocument(
 	}
 	if (typeof obj.id !== "string" || obj.id.length === 0) {
 		return { ok: false, reason: "missing 'id'" };
+	}
+	if (!isSafeDocumentId(obj.id)) {
+		return {
+			ok: false,
+			reason:
+				"'id' cannot be part of a file name: use letters, digits, '.', '_' and '-' (no '..', no '/')",
+		};
 	}
 	const rev =
 		typeof obj.rev === "number" && Number.isInteger(obj.rev) ? obj.rev : 1;

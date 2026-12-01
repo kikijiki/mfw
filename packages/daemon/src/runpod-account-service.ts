@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, rm } from "node:fs/promises";
+import { mkdir, readdir, rm, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type {
 	ExecutionAccountServicePort,
@@ -7,7 +7,7 @@ import type {
 	ProviderLeaseCommand,
 	ProviderLeaseIntent,
 } from "./execution-target.ts";
-import type { CapDeletedPod } from "./host-notes.ts";
+import type { DeletedPod } from "./host-notes.ts";
 import type { Logger } from "./log.ts";
 import {
 	type EphemeralRunPodSshKey,
@@ -21,6 +21,7 @@ import type { RunPodCorePort } from "./resources/runpod-bridge.ts";
 import {
 	RunPodAccountStore,
 	type RunPodCleanupRecord,
+	type RunPodHeldRecord,
 	type RunPodLeaseRecord,
 	type RunPodOperationState,
 	type RunPodOperatorSettingsRecord,
@@ -30,6 +31,20 @@ import {
 	RunPodApiError,
 	type RunPodPod,
 } from "./runpod-client.ts";
+import {
+	CAP_HELD,
+	CAP_UNLISTED,
+	CAP_UNPRICED_HELD,
+	HELD_REFUSAL,
+	type HeldFacts,
+	type HeldLimit,
+	type HeldOwnerNow,
+	type HeldVerdict,
+	heldDeleteRefusal,
+	judgeHeld,
+	LOOK_STEP_MS,
+	UNLISTED_CONFIRM_MS,
+} from "./runpod-held.ts";
 import {
 	decodeRunPodOwnership,
 	encodeRunPodOwnership,
@@ -55,14 +70,51 @@ import {
 } from "./runpod-policy.ts";
 
 const DEFAULT_RECONCILE_INTERVAL_MS = 60_000;
+/** How often held Pods are looked over, however far apart the passes are. */
+const WATCH_BEAT_MS = 60_000;
+/** A hold's watched time is not written more often than this. */
+const WATCH_WRITE_MS = 30_000;
+
+/** What a run of looks covers: when the latest was, and how much time. */
+interface Covered {
+	lastAt: number;
+	coveredMs: number;
+}
+
+/** The looks so far and one at `now`, which adds the time since the last. */
+const covering = (before: Covered | null, now: number): Covered => ({
+	lastAt: now,
+	coveredMs: before
+		? before.coveredMs +
+			Math.min(Math.max(0, now - before.lastAt), LOOK_STEP_MS)
+		: 0,
+});
 const UNBOUND_GATE =
-	"a RunPod Pod's record names no project repository: it is left running and untouched until the owner removes it";
+	"a RunPod Pod's record names no project repository: mfw leaves it running and does nothing to it";
 const CAP_OVER =
 	"the RunPod account is over its hard caps and the Pods left over are ones mfw may not delete: the caps are not being enforced";
 const CAP_UNPRICED =
 	"a RunPod Pod mfw may not delete has no trustworthy price: the spend cap cannot be enforced in full";
+const UNLISTED_REFUSAL =
+	"RunPod's latest listing did not include this Pod, and a run's result may be only on it: mfw concludes nothing from one listing, and has not deleted it.";
+const CANNOT_TELL_REFUSAL =
+	"mfw will not delete this Pod: its project is not attached, so mfw cannot tell whether a run's result is only on it.";
+/** A run's own end: the run's record says what became of its Pod. */
+const TEARDOWN_REASONS: ReadonlySet<string> = new Set([
+	"run_finalization",
+	"prepare_failed",
+	"project_link_failed",
+]);
+/** The newest deletes a desk is told of. */
+const MAX_TOLD_DELETIONS = 100;
 const CAP_CLEANUP =
 	"a RunPod cleanup failed, so the account's hard caps are not being enforced until it succeeds";
+
+const stoppedError = () =>
+	new RunPodControlPlaneError(
+		"shutting_down",
+		"the RunPod account service has stopped",
+	);
 
 /** The Pods one reconcile pass leaves alone, and why. */
 class KeptPods {
@@ -71,6 +123,11 @@ class KeptPods {
 	unavailable = false;
 	/** Some record names no owner mfw may act for. */
 	unbound = false;
+
+	/** A Pod that may hold a result: left alone, and the pass is complete. */
+	holds(podId: string): void {
+		this.ids.add(podId);
+	}
 
 	keep(podId: string, why: { unbound?: boolean }): void {
 		this.ids.add(podId);
@@ -174,15 +231,33 @@ export interface RunPodAccountServiceOptions {
 	resolveSshHostKey?: (host: string, port: number) => Promise<string>;
 	/** The resource core: account capacity and the durable cleanup record. */
 	core?: RunPodCorePort;
+	/** How often held Pods are looked over between passes. */
+	watchBeatMs?: number;
 }
 
 export type RunPodOwnerResolution =
-	| { state: "active"; projectName: string }
-	| { state: "ended"; projectName: string; resumeFinalization: () => void }
+	/** `holdsResult`: the project's records say a result may be only on the Pod. */
+	| { state: "active"; projectName: string; holdsResult: boolean }
+	| {
+			state: "ended";
+			projectName: string;
+			holdsResult: boolean;
+			resumeFinalization: () => void;
+	  }
+	/**
+	 * Nothing here is about to bring the result back: the run is settled without
+	 * it, or is left alone until the owner acts.
+	 */
+	| {
+			state: "holding";
+			projectName: string;
+			reason: "result_not_recorded" | "waits_for_owner";
+	  }
 	| {
 			state: "unavailable";
 			projectName: string;
-			reason: "project_unavailable";
+			/** `records_unreadable`: attached, and not readable on this look. */
+			reason: "project_unavailable" | "records_unreadable";
 			/** The record names no project and repository, nor a run any attached project records. */
 			unbound?: boolean;
 	  }
@@ -195,6 +270,72 @@ export type RunPodOwnerResolution =
 				| "identity_mismatch"
 				| "terminal";
 	  };
+
+/** A Pod held for a result, what mfw says of it now, and what it costs. */
+export interface RunPodHeldPod {
+	podId: string;
+	projectId: string;
+	projectName: string;
+	runId: string;
+	since: number;
+	/** What was found on this look. */
+	facts: HeldFacts;
+	/** What mfw makes of it (`runpod-held.ts`). */
+	verdict: HeldVerdict;
+	hourlyUsd: number | null;
+	spentUsd: number | null;
+	spendLimitUsd: number | null;
+	runtimeLimitMinutes: number | null;
+	overSpend: boolean;
+	overRuntime: boolean;
+}
+
+/** How a run stands, in the terms its held Pod is judged in. */
+function ownerNow(owner: RunPodOwnerResolution | null): HeldOwnerNow {
+	if (!owner) return "not_asked";
+	switch (owner.state) {
+		case "active":
+			return "working";
+		case "ended":
+			return "bringing_back";
+		case "holding":
+			return owner.reason === "waits_for_owner"
+				? "waits_for_owner"
+				: "run_over";
+		case "unavailable":
+			if (owner.unbound) return "no_record";
+			return owner.reason === "records_unreadable"
+				? "unreadable"
+				: "not_attached";
+		case "unrecoverable":
+			return owner.reason === "terminal" ? "run_over" : "no_record";
+	}
+}
+
+/** The limits a lease's violations amount to. A wrong key is none of them. */
+function limitsOf(violations: readonly string[]): HeldLimit[] {
+	const found = new Set<HeldLimit>();
+	for (const violation of violations) {
+		if (violation === "ssh_bootstrap_mismatch") continue;
+		found.add(
+			violation === "runtime_limit_reached"
+				? "runtime"
+				: violation === "spend_limit_reached"
+					? "spend"
+					: "policy",
+		);
+	}
+	return (["runtime", "spend", "policy"] as const).filter((limit) =>
+		found.has(limit),
+	);
+}
+
+/** What the delete gate knows of one Pod. */
+interface HeldAnswer {
+	hold: RunPodHeldRecord | null;
+	/** Why it must not be deleted, or null when it may be. */
+	refusal: string | null;
+}
 
 export interface RunPodProviderClient {
 	credentialReady(): Promise<boolean>;
@@ -233,6 +374,8 @@ export type RunPodOwnershipClassification =
 	| "owned_untracked"
 	| "foreign_account"
 	| "unknown";
+
+export type RunPodPriceBasis = "listing" | "last_listed" | "gone" | "ended";
 
 export interface RunPodAccountReadModel {
 	enabled: boolean;
@@ -292,12 +435,21 @@ export interface RunPodAccountReadModel {
 		ownershipFingerprint: string | null;
 		leaseRef: string | null;
 		phase: string;
+		/** A run's result may be only on it: mfw will not delete it. */
+		resultHeld: boolean;
 		requestedShape: Record<string, unknown> | null;
 		actualShape: ObservedRunPodShape;
 		ceilings: {
 			hard: Record<string, unknown> | null;
 			effective: Record<string, unknown> | null;
 		};
+		/**
+		 * What the prices of this row are: of the latest listing; the last
+		 * listed, of a Pod it left out that may still be billing; the last
+		 * listed, of a Pod with a result on it that is taken as gone; or of one
+		 * that ended with nothing on it and bills no more.
+		 */
+		priceBasis: RunPodPriceBasis;
 		costPerHr: number | null;
 		adjustedCostPerHr: number | null;
 		hourlyBurn: number | null;
@@ -319,6 +471,8 @@ export interface RunPodAccountReadModel {
 			adjustedCostPerHr: number | null;
 			hourlyBurn: number | null;
 			estimatedCost: number | null;
+			/** Pods in the hourly sums at a last listed price, not a current one. */
+			lastListedPods: number;
 		};
 		agentTokens: {
 			label: "Agent tokens";
@@ -522,6 +676,30 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 	private lastCredentialValidationError: string | null = null;
 	private credentialChangeInProgress = false;
 	private latestInventory: RunPodPod[] = [];
+	/** The leases the latest cap pass asked to have their runs stopped. */
+	private capsAsked = new Set<string>();
+	/**
+	 * By hold: what this server's requests that its run stop cover, without a
+	 * break in the Pod being past a limit. Not recorded: what an earlier server
+	 * asked is not something this one has asked.
+	 */
+	private readonly asked = new Map<string, Covered>();
+	/**
+	 * By hold: watched time that could not be written, so that a disk that takes
+	 * no writes does not stop the owner being told.
+	 */
+	private readonly unwritten = new Map<string, Covered>();
+	private beat: ReturnType<typeof setInterval> | null = null;
+	/** The look the beat has under way. */
+	private beating: Promise<void> | null = null;
+	/** `stop` has begun: no new work is taken on. */
+	private ending = false;
+	/** `stop` has ended: no record is opened again. */
+	private ended = false;
+	/** Aborted when `stop` begins, for what waits on a Pod. */
+	private closing = new AbortController();
+	/** Other accounts' databases under this home, opened to tell of their holds. */
+	private readonly otherStores = new Map<string, RunPodAccountStore>();
 	private capProblem: string | null = null;
 	private readonly absenceAttempts: number;
 	private readonly absenceDelayMs: number;
@@ -557,7 +735,17 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 		this.gate.open();
 	}
 
+	/** Aborted once the service is stopping: a wait for a Pod gives up. */
+	get stopping(): AbortSignal {
+		return this.closing.signal;
+	}
+
+	private assertRunning(): void {
+		if (this.ended) throw stoppedError();
+	}
+
 	private async accountStore(): Promise<RunPodAccountStore> {
+		this.assertRunning();
 		if (!this.store) {
 			const store = await RunPodAccountStore.open(
 				this.options.mfwHome,
@@ -692,26 +880,597 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 			: null;
 	}
 
-	/** The Pods deleted lately to keep the account's caps, with whose each was. */
-	async capDeletions(
+	/**
+	 * Every Pod mfw deleted lately other than at a run's own end or at the
+	 * owner's click, with whose each was and why: what the desk is told.
+	 */
+	async deletions(
 		sinceMs: number,
-	): Promise<(CapDeletedPod & { projectId: string })[]> {
+	): Promise<(DeletedPod & { projectId: string })[]> {
 		if (!this.policy.enabled) return [];
 		const store = await this.accountStore();
-		const out: (CapDeletedPod & { projectId: string })[] = [];
-		for (const d of await store.completedDeletes(
-			["account_hard_cap", "unknown_live_burn"],
-			sinceMs,
-		)) {
-			const lease = await store.getLease(d.leaseRef);
+		const out: (DeletedPod & { projectId: string })[] = [];
+		const told = (await store.completedDeletes(sinceMs)).filter(
+			(d) => !d.byOwner && !TEARDOWN_REASONS.has(d.reason),
+		);
+		for (const d of told.slice(0, MAX_TOLD_DELETIONS)) {
+			const lease = d.leaseRef ? await store.getLease(d.leaseRef) : null;
 			out.push({
 				podId: d.podId,
-				why: d.reason as CapDeletedPod["why"],
+				why: d.leaseRef ? d.reason : "untracked",
 				at: d.at,
-				projectId: lease?.owner.projectId ?? "",
+				projectId:
+					lease?.owner.projectId ??
+					(await store.getCleanup(d.podId))?.projectId ??
+					"",
 			});
 		}
 		return out;
+	}
+
+	/**
+	 * Record that a run's result may from now be only on its Pod. Called before
+	 * the remote agent can start; it throws when it cannot be recorded.
+	 */
+	async holdResult(leaseRef: string): Promise<void> {
+		await this.serializeMutation(async () => {
+			const store = await this.accountStore();
+			await store.withMutationLock(async () => {
+				const lease = await store.getLease(leaseRef);
+				if (!lease) throw new Error(`unknown RunPod lease ${leaseRef}`);
+				await store.holdResult({
+					subject: lease.ref,
+					leaseRef: lease.ref,
+					ownerKey: lease.owner.ownerKey,
+					projectId: lease.owner.projectId,
+					projectName: lease.owner.projectName,
+					runId: lease.owner.runId,
+				});
+			});
+		});
+	}
+
+	/**
+	 * The one way a hold ends: the result is whole on this machine, or no agent
+	 * ever ran, so there is none.
+	 */
+	async releaseResult(
+		leaseRef: string,
+		why: "downloaded" | "never_started",
+	): Promise<void> {
+		await this.serializeMutation(async () => {
+			const store = await this.accountStore();
+			await store.withMutationLock(async () => {
+				const lease = await store.getLease(leaseRef);
+				await store.releaseResult(
+					leaseRef,
+					lease?.owner.ownerKey ?? leaseRef,
+					why,
+				);
+			});
+		});
+	}
+
+	/** The run's finalization left its result on the Pod. */
+	async noteResultKept(
+		leaseRef: string,
+		why: "collect_retrying" | "collect_gave_up",
+	): Promise<void> {
+		await this.holdResult(leaseRef);
+		await this.serializeMutation(async () => {
+			const store = await this.accountStore();
+			await store.setHeldCollect(leaseRef, {
+				at: Date.now(),
+				gaveUp: why === "collect_gave_up",
+			});
+		});
+	}
+
+	/**
+	 * Why a run should be stopped so that its result can be brought back: what
+	 * its Pod is past right now, or that the latest cap pass asked for it. It is
+	 * worked out each time and never stored.
+	 */
+	async stopRequested(leaseRef: string): Promise<HeldLimit | null> {
+		if (!this.policy.enabled) return null;
+		const store = await this.accountStore();
+		const lease = await store.getLease(leaseRef);
+		if (!lease) return null;
+		const hold = await store.openHold(leaseRef, lease.owner.ownerKey);
+		if (!hold) return null;
+		const limits = this.limitsNow(lease, this.latestPodOf(lease));
+		const key = this.holdKey(store, hold);
+		if (limits.length === 0) {
+			this.asked.delete(key);
+			return null;
+		}
+		await this.countWatched(store, hold);
+		this.asked.set(key, covering(this.asked.get(key) ?? null, Date.now()));
+		return limits[0] ?? null;
+	}
+
+	/** A hold taken again after it ended is another hold. */
+	private holdKey(store: RunPodAccountStore, hold: RunPodHeldRecord): string {
+		return `${store.path}\n${hold.subject}\n${hold.since}`;
+	}
+
+	/** One more look at a hold whose Pod is past a limit. */
+	private async countWatched(
+		store: RunPodAccountStore,
+		hold: RunPodHeldRecord,
+	): Promise<void> {
+		const now = Date.now();
+		const before = this.watchedOf(store, hold);
+		const since = before ? now - before.lastAt : null;
+		if (since !== null && since >= 0 && since < WATCH_WRITE_MS) return;
+		const watched = covering(before, now);
+		const key = this.holdKey(store, hold);
+		try {
+			await store.setHeldWatched(hold.subject, hold.since, watched);
+			this.unwritten.delete(key);
+		} catch (error) {
+			// A request that the run stop must not fail over this.
+			this.unwritten.set(key, watched);
+			this.options.log.warn(
+				{ code: safeCode(error) },
+				"how long a held RunPod Pod has been watched could not be written",
+			);
+		}
+	}
+
+	/** The looks at a hold so far, written or not. */
+	private watchedOf(
+		store: RunPodAccountStore,
+		hold: RunPodHeldRecord,
+	): Covered | null {
+		return this.unwritten.get(this.holdKey(store, hold)) ?? hold.watched;
+	}
+
+	/**
+	 * Looks over every hold of an account, after a pass, finished or not: what
+	 * stops one pass must not stop the owner being told. It only ever adds: that
+	 * a Pod is past nothing is for a whole pass to say (`dateHolds`).
+	 */
+	private async watchHolds(
+		store: RunPodAccountStore,
+		current: boolean,
+	): Promise<void> {
+		for (const hold of await store.openHolds()) {
+			const lease = hold.leaseRef ? await store.getLease(hold.leaseRef) : null;
+			if (!lease) continue;
+			const listed = current ? this.latestPodOf(lease) : null;
+			if (this.limitsShown(lease, current, listed).length > 0)
+				await this.countWatched(store, hold);
+		}
+	}
+
+	/**
+	 * What a held Pod's note says it is past. Of an account mfw is not checking,
+	 * the current policy and caps say nothing.
+	 */
+	private limitsShown(
+		lease: RunPodLeaseRecord,
+		current: boolean,
+		listed: RunPodPod | null,
+	): HeldLimit[] {
+		return current
+			? this.limitsNow(lease, listed)
+			: limitsOf(this.violationsNow(lease, null, false));
+	}
+
+	/** The same between passes, which may be an hour apart. Asks RunPod nothing. */
+	private lookOver(): void {
+		if (this.beating || this.ending) return;
+		this.beating = this.heldStores()
+			.then(async (stores) => {
+				for (const { store, current } of stores)
+					await this.watchHolds(store, current);
+			})
+			.catch((error) => {
+				this.options.log.warn(
+					{ code: safeCode(error) },
+					"RunPod Pods held for a result could not be looked over",
+				);
+			})
+			.finally(() => {
+				this.beating = null;
+			});
+	}
+
+	/** The leases of a project that still hold a result, attached or not. */
+	async heldLeases(
+		projectIds: ReadonlySet<string>,
+		projectName: string,
+	): Promise<string[]> {
+		if (!this.policy.enabled) return [];
+		return (await (await this.accountStore()).openHolds()).flatMap((hold) =>
+			hold.leaseRef &&
+			(projectIds.has(hold.projectId) || hold.projectName === projectName)
+				? [hold.leaseRef]
+				: [],
+		);
+	}
+
+	/**
+	 * The Pods to tell the owner about, each judged on what is true now
+	 * (`runpod-held.ts`): by this account's latest look, by what the run's
+	 * project says at this moment, and by the limits as they stand. It reads
+	 * every account database under this home, so a hold is told of with RunPod
+	 * turned off, or set up for another account. Changes nothing.
+	 */
+	async heldPods(): Promise<RunPodHeldPod[]> {
+		const out: RunPodHeldPod[] = [];
+		for (const { store, current } of await this.heldStores()) {
+			for (const hold of await store.openHolds()) {
+				const report = await this.reportHeld(store, hold, current);
+				if (report) out.push(report);
+			}
+		}
+		return out.sort((a, b) => a.podId.localeCompare(b.podId));
+	}
+
+	/**
+	 * Every account database under this home, with whether it is the one mfw is
+	 * checking now. Only databases that are there are opened.
+	 */
+	private async heldStores(): Promise<
+		{ store: RunPodAccountStore; current: boolean }[]
+	> {
+		this.assertRunning();
+		const root = dirname(dirname(this.dbPath));
+		const home = dirname(root);
+		const names = await readdir(root).catch((error: NodeJS.ErrnoException) => {
+			if (error.code === "ENOENT") return [] as string[];
+			throw error;
+		});
+		const out: { store: RunPodAccountStore; current: boolean }[] = [];
+		for (const name of names.sort()) {
+			let path: string;
+			try {
+				path = RunPodAccountStore.path(home, name);
+			} catch {
+				continue;
+			}
+			if (!(await stat(path).catch(() => null))?.isFile()) continue;
+			if (path === this.dbPath) {
+				out.push({
+					store: await this.accountStore(),
+					current: this.policy.enabled,
+				});
+				continue;
+			}
+			try {
+				const other =
+					this.otherStores.get(name) ??
+					(await RunPodAccountStore.open(home, name));
+				this.otherStores.set(name, other);
+				out.push({ store: other, current: false });
+			} catch (error) {
+				this.options.log.warn(
+					{ code: safeCode(error) },
+					"a RunPod account database could not be read",
+				);
+			}
+		}
+		return out;
+	}
+
+	private async reportHeld(
+		store: RunPodAccountStore,
+		hold: RunPodHeldRecord,
+		current: boolean,
+	): Promise<RunPodHeldPod | null> {
+		const lease = hold.leaseRef ? await store.getLease(hold.leaseRef) : null;
+		const podId =
+			lease?.providerPodId ??
+			(hold.subject.startsWith("pod:") ? hold.subject.slice(4) : null);
+		if (!podId) return null;
+		const now = Date.now();
+		const listed =
+			current && this.lastInventoryAt !== null
+				? lease
+					? this.latestPodOf(lease)
+					: (this.latestInventory.find((item) => item.id === podId) ?? null)
+				: null;
+		/** Taken as gone only once listing after listing has missed it. */
+		const goneForGood = lease
+			? lease.phase === "absent"
+			: (hold.unlisted?.coveredMs ?? 0) >= UNLISTED_CONFIRM_MS;
+		let pod: HeldFacts["pod"] = "unchecked";
+		let unchecked: HeldFacts["unchecked"] = null;
+		if (goneForGood && !listed) pod = "gone";
+		else if (!current)
+			unchecked = this.policy.enabled ? "other_account" : "runpod_off";
+		else if (this.lastInventoryError !== null) unchecked = "listing_failed";
+		else if (this.lastInventoryAt === null) unchecked = "not_yet";
+		else if (!listed) pod = "unlisted";
+		else pod = isLivePod(listed) ? "running" : "stopped";
+
+		const metadata = lease
+			? decodeRunPodOwnership(lease.ownershipEncoded)
+			: listed
+				? decodeRunPodOwnership(listed.env[RUNPOD_OWNERSHIP_ENV])
+				: null;
+		let owner: HeldOwnerNow = "not_asked";
+		if (current && metadata) {
+			try {
+				owner = ownerNow(
+					await this.resolveOwner(
+						metadata,
+						lease?.ref ?? null,
+						lease?.owner.projectName,
+					),
+				);
+			} catch {
+				owner = "unreadable";
+			}
+		}
+		const limits = lease ? this.limitsShown(lease, current, listed) : [];
+		const hourlyUsd =
+			(listed ? podHourlyPrice(listed) : null) ??
+			lease?.observedHourlyPrice ??
+			null;
+		/** When it went past the first of them: dated by mfw, or worked out. */
+		const since: number[] = [];
+		if (lease && limits.length > 0) {
+			if (hold.overSince !== null) since.push(hold.overSince);
+			if (limits.includes("runtime"))
+				since.push(lease.createdAt + lease.request.maxRuntimeMinutes * 60_000);
+			if (limits.includes("spend") && hourlyUsd)
+				since.push(
+					lease.createdAt + (lease.request.maxSpend / hourlyUsd) * 3_600_000,
+				);
+		}
+		const over = limits.length > 0;
+		const watched = this.watchedOf(store, hold);
+		const facts: HeldFacts = {
+			watchedForMs: over && watched ? covering(watched, now).coveredMs : 0,
+			askedForMs: over
+				? (this.asked.get(this.holdKey(store, hold))?.coveredMs ?? null)
+				: null,
+			owner,
+			pod,
+			unchecked,
+			keyMismatch: Boolean(lease && listed && this.keyMismatch(lease, listed)),
+			limits,
+			overForMs: since.length > 0 ? Math.max(0, now - Math.min(...since)) : 0,
+			collectFailed: hold.collectFailedAt !== null,
+			gaveUp: hold.gaveUpAt !== null,
+		};
+		const verdict = judgeHeld(facts);
+		if (!verdict) return null;
+		const end =
+			pod === "gone"
+				? (hold.unlisted?.since ?? lease?.lastObservedAt ?? now)
+				: now;
+		const hours = lease ? Math.max(0, end - lease.createdAt) / 3_600_000 : null;
+		const spentUsd =
+			hourlyUsd === null || hours === null ? null : hourlyUsd * hours;
+		const spendLimitUsd = lease?.request.maxSpend ?? null;
+		const runtimeLimitMinutes = lease?.request.maxRuntimeMinutes ?? null;
+		return {
+			podId,
+			projectId: hold.projectId,
+			projectName: hold.projectName,
+			runId: hold.runId,
+			since: hold.since,
+			facts,
+			verdict,
+			hourlyUsd,
+			spentUsd,
+			spendLimitUsd,
+			runtimeLimitMinutes,
+			overSpend:
+				spentUsd !== null &&
+				spendLimitUsd !== null &&
+				spentUsd >= spendLimitUsd,
+			overRuntime:
+				hours !== null &&
+				runtimeLimitMinutes !== null &&
+				hours * 60 >= runtimeLimitMinutes,
+		};
+	}
+
+	/** A lease's Pod in the latest listing, by its ownership record. */
+	private latestPodOf(lease: RunPodLeaseRecord): RunPodPod | null {
+		const expected = decodeRunPodOwnership(lease.ownershipEncoded);
+		if (!expected) return null;
+		return (
+			this.latestInventory.find((pod) => {
+				const actual = decodeRunPodOwnership(pod.env[RUNPOD_OWNERSHIP_ENV]);
+				return actual ? sameRunPodOwnership(actual, expected) : false;
+			}) ?? null
+		);
+	}
+
+	/** Whether a Pod lacks the SSH key mfw made for its lease. */
+	private keyMismatch(lease: RunPodLeaseRecord, pod: RunPodPod): boolean {
+		return (
+			!lease.sshPublicKey ||
+			pod.env.SSH_PUBLIC_KEY !== lease.sshPublicKey ||
+			(pod.env.PUBLIC_KEY !== undefined &&
+				!sameSshPublicKey(pod.env.PUBLIC_KEY, lease.sshPublicKey))
+		);
+	}
+
+	/**
+	 * What a lease breaks right now: its listed Pod's shape and key, the current
+	 * policy (`policyApplies`), and its own runtime and spend limits. Without a
+	 * listed Pod, only what needs none can be told.
+	 */
+	private violationsNow(
+		lease: RunPodLeaseRecord,
+		pod: RunPodPod | null,
+		policyApplies: boolean,
+	): string[] {
+		const observed = pod ? observedRunPodShape(pod) : null;
+		const violations = observed
+			? runPodShapeViolations(lease.request, observed)
+			: [];
+		if (pod && this.keyMismatch(lease, pod))
+			violations.push("ssh_bootstrap_mismatch");
+		if (policyApplies && this.policy.enabled) {
+			try {
+				enforceRunPodRequest(
+					lease.request,
+					effectiveRunPodPolicy(
+						this.policy,
+						this.options.projectPolicy?.(lease.owner.projectId),
+					),
+				);
+			} catch {
+				violations.push("current_policy_rejects_lease");
+			}
+		}
+		const ageHours = Math.max(0, Date.now() - lease.createdAt) / 3_600_000;
+		if (ageHours * 60 >= lease.request.maxRuntimeMinutes)
+			violations.push("runtime_limit_reached");
+		const price = observed ? observed.hourlyPrice : lease.observedHourlyPrice;
+		if (price !== null && price * ageHours >= lease.request.maxSpend)
+			violations.push("spend_limit_reached");
+		return violations;
+	}
+
+	private limitsNow(
+		lease: RunPodLeaseRecord,
+		pod: RunPodPod | null,
+	): HeldLimit[] {
+		return [
+			...limitsOf(this.violationsNow(lease, pod, true)),
+			...(this.capsAsked.has(lease.ref) ? (["caps"] as const) : []),
+		];
+	}
+
+	/**
+	 * One more listing missed a held Pod. How much time the listings that did,
+	 * one after another, now cover: each adds the time since the one before, and
+	 * no more than a few minutes, so a sleeping host or a stopped server adds
+	 * almost nothing.
+	 */
+	private async countMiss(
+		store: RunPodAccountStore,
+		hold: RunPodHeldRecord,
+	): Promise<number> {
+		const now = Date.now();
+		const before = hold.unlisted;
+		const misses = {
+			since: before?.since ?? now,
+			...covering(before, now),
+		};
+		await store.setHeldUnlisted(hold.subject, misses);
+		return misses.coveredMs;
+	}
+
+	/**
+	 * A listing missed a lease's Pod. True while the lease holds a result and
+	 * the Pod may not be taken as gone yet: one listing concludes nothing about
+	 * a Pod that may have a run's only result.
+	 */
+	private async missingButHeld(lease: RunPodLeaseRecord): Promise<boolean> {
+		const store = await this.accountStore();
+		const hold = await store.openHold(lease.ref, lease.owner.ownerKey);
+		if (!hold || lease.phase === "absent") return false;
+		return (await this.countMiss(store, hold)) < UNLISTED_CONFIRM_MS;
+	}
+
+	/**
+	 * Any listing that shows a held Pod, whoever asked for it, ends the count of
+	 * those that missed it.
+	 */
+	private async noteSightings(inventory: Inventory): Promise<void> {
+		const store = await this.accountStore();
+		for (const hold of await store.openHolds()) {
+			if (!hold.unlisted) continue;
+			const lease = hold.leaseRef ? await store.getLease(hold.leaseRef) : null;
+			const shown = lease
+				? this.latestPodOf(lease) !== null
+				: inventory.pods.some((pod) => `pod:${pod.id}` === hold.subject);
+			if (shown) await store.setHeldUnlisted(hold.subject, null);
+		}
+	}
+
+	/**
+	 * The held Pods this listing left out that are not on record as gone. One
+	 * listing proves nothing, so against a cap each is still there, at its last
+	 * listed price (null where none is on record). `except` is the lease a Pod
+	 * is being rented for.
+	 */
+	private async unlistedHeld(
+		inventory: Inventory,
+		except?: string,
+	): Promise<{ id: string; hourlyPrice: number | null; projectId: string }[]> {
+		const store = await this.accountStore();
+		const cleanup = await store.listCleanup();
+		const out: {
+			id: string;
+			hourlyPrice: number | null;
+			projectId: string;
+		}[] = [];
+		for (const hold of await store.openHolds()) {
+			if (!hold.leaseRef) {
+				const id = hold.subject.slice("pod:".length);
+				if (
+					inventory.pods.some((pod) => pod.id === id) ||
+					(hold.unlisted?.coveredMs ?? 0) >= UNLISTED_CONFIRM_MS
+				)
+					continue;
+				const record = cleanup.find((item) => item.podId === id);
+				out.push({
+					id,
+					hourlyPrice: record
+						? podHourlyPrice(record.observedPod as RunPodPod) || null
+						: null,
+					projectId: hold.projectId,
+				});
+				continue;
+			}
+			const lease = await store.getLease(hold.leaseRef);
+			if (
+				!lease?.providerPodId ||
+				lease.ref === except ||
+				lease.phase === "absent" ||
+				this.matchingPods(lease, inventory).length > 0
+			)
+				continue;
+			out.push({
+				id: lease.providerPodId,
+				hourlyPrice: lease.observedHourlyPrice || null,
+				projectId: lease.owner.projectId,
+			});
+		}
+		return out;
+	}
+
+	/**
+	 * Keep each hold's dates true to the listing just made. A pass that set the
+	 * caps aside (`capsJudged` false) cannot say that one no longer asks, so it
+	 * ends nothing.
+	 */
+	private async dateHolds(
+		inventory: Inventory,
+		capsJudged: boolean,
+	): Promise<void> {
+		const store = await this.accountStore();
+		const now = Date.now();
+		for (const hold of await store.openHolds()) {
+			if (!hold.leaseRef) {
+				const there = inventory.pods.some(
+					(pod) => `pod:${pod.id}` === hold.subject,
+				);
+				if (!there) await this.countMiss(store, hold);
+				continue;
+			}
+			const lease = await store.getLease(hold.leaseRef);
+			if (!lease) continue;
+			const pod = this.matchingPods(lease, inventory)[0] ?? null;
+			const over = this.limitsNow(lease, pod).length > 0;
+			if (!over && !capsJudged) continue;
+			await store.setHeldOver(hold.subject, over ? now : null);
+			if (!over) {
+				this.asked.delete(this.holdKey(store, hold));
+				this.unwritten.delete(this.holdKey(store, hold));
+			}
+		}
 	}
 
 	/**
@@ -720,6 +1479,171 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 	 */
 	capNotEnforced(): string | null {
 		return this.capProblem;
+	}
+
+	/**
+	 * How many live Pods in the latest listing mfw has no record of renting: no
+	 * mark of this mfw's namespace, and no lease, cleanup record or hold naming
+	 * them. They count toward the caps like any other. 0 where the latest try at
+	 * a listing failed, or where it cannot be told.
+	 */
+	async unrentedListed(): Promise<number> {
+		const policy = this.policy;
+		if (!policy.enabled || this.lastInventoryError !== null) return 0;
+		try {
+			const store = await this.accountStore();
+			const [leases, cleanup, holds] = await Promise.all([
+				store.listLeases(),
+				store.listCleanup(),
+				store.openHolds(),
+			]);
+			const known = new Set([
+				...leases.map((lease) => lease.providerPodId),
+				...cleanup.map((record) => record.podId),
+				...holds.map((hold) => hold.subject.replace(/^pod:/, "")),
+			]);
+			return this.latestInventory.filter(
+				(pod) =>
+					isLivePod(pod) &&
+					!known.has(pod.id) &&
+					decodeRunPodOwnership(pod.env[RUNPOD_OWNERSHIP_ENV])?.ns !==
+						policy.ownershipNamespace,
+			).length;
+		} catch (error) {
+			this.options.log.warn(
+				{ code: safeCode(error) },
+				"could not count the RunPod Pods mfw has no record of renting",
+			);
+			return 0;
+		}
+	}
+
+	/**
+	 * What forbids deleting one Pod. The account's own hold decides by itself.
+	 * Where it has none, the project is asked, and its yes is recorded, so that
+	 * it still holds when the project cannot be asked any more. A project that
+	 * cannot be asked at all forbids it too, except to the owner's own
+	 * confirmed cleanup of that Pod (`byOwner`): that is the owner's call to
+	 * make where mfw knows of no result. A record that names no repository is
+	 * left to `refuseUnbound`: only the owner's own cleanup reaches it.
+	 */
+	private async heldAnswer(
+		lease: RunPodLeaseRecord | null,
+		ownership: RunPodOwnershipMetadata | null,
+		podId: string,
+		byOwner = false,
+	): Promise<HeldAnswer> {
+		const store = await this.accountStore();
+		const metadata =
+			ownership ??
+			(lease ? decodeRunPodOwnership(lease.ownershipEncoded) : null);
+		const ownerKey = metadata?.owner ?? lease?.owner.ownerKey ?? "";
+		const open = await store.openHold(lease?.ref ?? null, ownerKey);
+		if (open) return { hold: open, refusal: HELD_REFUSAL };
+		const owner = metadata
+			? await this.resolveOwner(
+					metadata,
+					lease?.ref ?? null,
+					lease?.owner.projectName,
+				)
+			: null;
+		if (owner?.state === "unavailable")
+			return {
+				hold: null,
+				refusal: owner.unbound || byOwner ? null : CANNOT_TELL_REFUSAL,
+			};
+		const says =
+			owner?.state === "holding" ||
+			((owner?.state === "active" || owner?.state === "ended") &&
+				owner.holdsResult);
+		if (!says || !metadata) return { hold: null, refusal: null };
+		const hold = await store.holdResult({
+			subject: lease?.ref ?? `pod:${podId}`,
+			leaseRef: lease?.ref ?? null,
+			ownerKey: metadata.owner,
+			projectId: metadata.project,
+			projectName: lease?.owner.projectName ?? owner.projectName,
+			runId: metadata.run,
+		});
+		return { hold, refusal: HELD_REFUSAL };
+	}
+
+	private async refuseHeldDelete(
+		lease: RunPodLeaseRecord | null,
+		ownership: RunPodOwnershipMetadata | null,
+		podId: string,
+		byOwner: boolean,
+	): Promise<void> {
+		const { refusal, hold } = await this.heldAnswer(
+			lease,
+			ownership,
+			podId,
+			byOwner,
+		);
+		if (!refusal) return;
+		throw new RunPodControlPlaneError(
+			"result_held",
+			byOwner && hold ? await this.refusalNow(hold, refusal) : refusal,
+		);
+	}
+
+	/**
+	 * The refusal shown to the owner at once, with what is true of the Pod now.
+	 * Anything automatic gets the bare fact, which may be saved.
+	 */
+	private async refusalNow(
+		hold: RunPodHeldRecord,
+		bare: string,
+	): Promise<string> {
+		try {
+			const report = await this.reportHeld(
+				await this.accountStore(),
+				hold,
+				true,
+			);
+			return heldDeleteRefusal(report?.verdict ?? null);
+		} catch {
+			return bare;
+		}
+	}
+
+	/** What is true of one lease's held Pod now; null for a healthy or unheld one. */
+	async heldVerdictOf(leaseRef: string): Promise<HeldVerdict | null> {
+		const store = await this.accountStore();
+		const lease = await store.getLease(leaseRef);
+		if (!lease) return null;
+		const hold = await store.openHold(leaseRef, lease.owner.ownerKey);
+		if (!hold) return null;
+		return (await this.reportHeld(store, hold, true))?.verdict ?? null;
+	}
+
+	/** The only place a Pod is deleted. */
+	private async deleteAtProvider(
+		podId: string,
+		lease: RunPodLeaseRecord | null,
+		ownership: RunPodOwnershipMetadata | null,
+		byOwner: boolean,
+	): Promise<void> {
+		await this.refuseHeldDelete(lease, ownership, podId, byOwner);
+		await this.options.client.deletePod(podId);
+	}
+
+	/** Leave a Pod running for its result, and record the decision. */
+	private async retain(
+		inventory: Inventory,
+		lease: RunPodLeaseRecord,
+		podId: string,
+		why: "stopped" | "unlisted" | "run_over" | "waits_for_owner" | "no_owner",
+	): Promise<void> {
+		await this.auditDecision(inventory, {
+			kind: "runpod_decision",
+			reason: "a run's result may be only on this Pod",
+			decision: "retain_owned_pod",
+			attempt: 1,
+			result: why,
+			leaseRef: lease.ref,
+			extra: { podId },
+		});
 	}
 
 	/** Refuse to act on a lease whose owner names no repository, and keep remote dispatch closed. */
@@ -854,6 +1778,10 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 	}
 
 	private async removeLeaseBootstrap(lease: RunPodLeaseRecord): Promise<void> {
+		// The key of a held Pod is how its result comes back: whatever a listing
+		// said, it stays until the hold ends.
+		const store = await this.accountStore();
+		if (await store.openHold(lease.ref, lease.owner.ownerKey)) return;
 		if (
 			lease.sshBootstrapId === null &&
 			lease.sshPrivateKeyPath === null &&
@@ -876,6 +1804,7 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 	}
 
 	private serializeMutation<T>(fn: () => Promise<T>): Promise<T> {
+		if (this.ending) return Promise.reject(stoppedError());
 		const next = this.mutationQueue.then(fn, fn);
 		this.mutationQueue = next.catch(() => {});
 		return next;
@@ -884,6 +1813,9 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 	async start(): Promise<void> {
 		if (this.started) return;
 		this.started = true;
+		this.ending = false;
+		this.ended = false;
+		if (this.closing.signal.aborted) this.closing = new AbortController();
 		try {
 			const store = await this.accountStore();
 			this.operatorSettings = await store.initializeOperatorSettings(
@@ -939,13 +1871,35 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 			this.timer.unref?.();
 		};
 		schedule();
+		this.beat = setInterval(
+			() => this.lookOver(),
+			this.options.watchBeatMs ?? WATCH_BEAT_MS,
+		);
+		this.beat.unref?.();
 	}
 
-	async stop(): Promise<void> {
+	/**
+	 * No more timed passes, and any under way is finished. What closes the
+	 * project databases a pass reads waits for this first.
+	 */
+	async quiesce(): Promise<void> {
 		this.started = false;
 		if (this.timer) clearTimeout(this.timer);
 		this.timer = null;
+		if (this.beat) clearInterval(this.beat);
+		this.beat = null;
+		await this.beating;
 		await this.mutationQueue.catch(() => {});
+	}
+
+	async stop(): Promise<void> {
+		// A stop still waiting on a Pod must give up, open nothing again, and
+		// ask RunPod nothing more.
+		this.ending = true;
+		this.closing.abort();
+		await this.quiesce();
+		for (const other of this.otherStores.values()) other.close();
+		this.otherStores.clear();
 		if (this.store) {
 			const pending = (await this.store.listLeases()).filter(
 				(lease) => lease.phase !== "absent",
@@ -961,6 +1915,7 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 		this.store?.close();
 		this.store = null;
 		this.operatorSettings = null;
+		this.ended = true;
 	}
 
 	/** Credential write, provider validation and ownership reconciliation share the create/delete queue and cross-process lock. */
@@ -1250,7 +2205,50 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 		this.latestInventory = pods;
 		this.lastInventoryAt = observedAt;
 		this.lastInventoryError = null;
-		return { pods, metadata, observedAt, cause };
+		const inventory = { pods, metadata, observedAt, cause };
+		await this.noteSightings(inventory);
+		await this.noteListedPrices(inventory);
+		return inventory;
+	}
+
+	/**
+	 * Saves the price every listing shows of each Pod on record, whoever asked
+	 * for the listing and whatever is then done with the Pod. A Pod a later
+	 * listing leaves out is shown, and counted against the caps, at what the
+	 * latest listing to show it said, or as unknown where that gave no price.
+	 */
+	private async noteListedPrices(inventory: Inventory): Promise<void> {
+		const marked = inventory.pods.filter((pod) =>
+			inventory.metadata.get(pod.id),
+		);
+		if (marked.length === 0) return;
+		const store = await this.accountStore();
+		for (const lease of await store.listLeases()) {
+			const expected = decodeRunPodOwnership(lease.ownershipEncoded);
+			if (!expected) continue;
+			const [shown, ...others] = marked.filter((pod) => {
+				const actual = inventory.metadata.get(pod.id);
+				return actual ? sameRunPodOwnership(actual, expected) : false;
+			});
+			// Two Pods under one record: neither is known to be its Pod.
+			if (!shown || others.length > 0) continue;
+			const price = podHourlyPrice(shown);
+			if (price !== lease.observedHourlyPrice)
+				await store.updateLease(lease.ref, { observedHourlyPrice: price });
+		}
+		for (const record of await store.listCleanup()) {
+			const shown = marked.find(
+				(pod) =>
+					pod.id === record.podId &&
+					pod.env[RUNPOD_OWNERSHIP_ENV] === record.ownershipEncoded,
+			);
+			if (
+				shown &&
+				(shown.costPerHr !== record.observedPod.costPerHr ||
+					shown.adjustedCostPerHr !== record.observedPod.adjustedCostPerHr)
+			)
+				await store.setCleanupObserved(record.podId, shown);
+		}
 	}
 
 	private async assertUnambiguousInventory(
@@ -1458,9 +2456,14 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 				!knownOwnership.has(encoded ?? "")
 			);
 		});
+		const held = new Set(
+			(await store.openHolds()).map((hold) => hold.leaseRef),
+		);
 		if (
 			cleanup.some((record) => record.absenceConfirmedAt === null) ||
-			leases.some((lease) => lease.phase === "terminating") ||
+			leases.some(
+				(lease) => lease.phase === "terminating" && !held.has(lease.ref),
+			) ||
 			leases.some(
 				(lease) => lease.phase !== "absent" && this.unbound(lease.owner),
 			) ||
@@ -1490,6 +2493,8 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 		pod: RunPodPod,
 		operationId: string,
 		inventory?: Inventory,
+		/** `launch`: an agent is about to be started on it. */
+		purpose: "keep" | "launch" = "keep",
 	): Promise<RunPodLeaseRecord> {
 		this.refuseUnbound(lease);
 		const store = await this.accountStore();
@@ -1514,39 +2519,14 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 		});
 		await this.options.core?.created(lease.ref, pod.id);
 		const observed = observedRunPodShape(pod);
-		const violations = runPodShapeViolations(lease.request, observed);
-		if (
-			!lease.sshPublicKey ||
-			pod.env.SSH_PUBLIC_KEY !== lease.sshPublicKey ||
-			(pod.env.PUBLIC_KEY !== undefined &&
-				!sameSshPublicKey(pod.env.PUBLIC_KEY, lease.sshPublicKey))
-		) {
-			violations.push("ssh_bootstrap_mismatch");
-		}
-		try {
-			const currentPolicy = effectiveRunPodPolicy(
-				this.policy,
-				this.options.projectPolicy?.(lease.owner.projectId),
-			);
-			enforceRunPodRequest(lease.request, currentPolicy);
-		} catch {
-			violations.push("current_policy_rejects_lease");
-		}
-		const ageHours = Math.max(0, Date.now() - lease.createdAt) / 3_600_000;
-		if (ageHours * 60 >= lease.request.maxRuntimeMinutes) {
-			violations.push("runtime_limit_reached");
-		}
-		if (
-			observed.hourlyPrice !== null &&
-			observed.hourlyPrice * ageHours >= lease.request.maxSpend
-		) {
-			violations.push("spend_limit_reached");
-		}
+		const violations = this.violationsNow(lease, pod, true);
+		let stopping = false;
 		if (violations.length > 0) {
+			const { hold, refusal } = await this.heldAnswer(lease, null, pod.id);
 			await this.auditDecision(decisionInventory, {
 				kind: "runpod_decision",
 				reason: violations.join(","),
-				decision: "reject_and_cleanup",
+				decision: refusal ? "retain_owned_pod" : "reject_and_cleanup",
 				attempt: lease.teardownAttempts + 1,
 				result: "policy_violation",
 				leaseRef: lease.ref,
@@ -1565,27 +2545,47 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 					},
 				},
 			});
-			await store.finishOperation(operationId, "failed", {
-				errorCode: violations[0],
-				result: { podId: pod.id, violations },
-			});
-			await this.deleteAndConfirm(
-				lease,
-				pod,
-				`${operationId}/policy-delete`,
-				violations.join(","),
-			);
-			throw new RunPodControlPlaneError(
-				"live_shape_policy_violation",
-				"RunPod returned a Pod outside the enforced shape or price policy",
-			);
+			const mismatch = violations.includes("ssh_bootstrap_mismatch");
+			// A Pod that is kept for its result stays reachable, so that the
+			// result can be brought back first. One whose key is not the lease's
+			// is not connected to, and no agent is started on any of them.
+			stopping = hold !== null && !mismatch && purpose === "keep";
+			if (!stopping) {
+				await store.finishOperation(operationId, "failed", {
+					errorCode: violations[0],
+					result: { podId: pod.id, violations },
+				});
+				if (!refusal)
+					await this.deleteAndConfirm(
+						lease,
+						pod,
+						`${operationId}/policy-delete`,
+						violations.join(","),
+					);
+				else if (purpose === "keep") return lease;
+				throw new RunPodControlPlaneError(
+					"live_shape_policy_violation",
+					"RunPod returned a Pod outside the enforced shape or price policy",
+				);
+			}
 		}
-		const verified = isRunPodShapeVerified(lease.request, observed);
+		const verified = stopping || isRunPodShapeVerified(lease.request, observed);
+		// A lease with a result to bring back keeps a phase it can be collected
+		// in, whatever can be said of the Pod's shape right now.
+		const holds =
+			(await store.openHold(lease.ref, lease.owner.ownerKey)) !== null;
+		const collectable =
+			holds && ["executing", "collecting"].includes(lease.phase);
 		const phase = verified
 			? ["staging", "executing", "collecting"].includes(lease.phase)
 				? lease.phase
 				: "ready"
-			: "provisioning";
+			: collectable
+				? lease.phase
+				: // One taken back after it went unlisted: usable, to collect.
+					holds && lease.phase === "absent"
+					? "ready"
+					: "provisioning";
 		await this.auditDecision(decisionInventory, {
 			kind: "runpod_decision",
 			reason: "strong ownership and current shape policy verified",
@@ -1751,6 +2751,11 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 						operationId,
 						extra: { podId: matching[0]?.id },
 					});
+					if (command.phase === "collecting") {
+						// A new try at the result: how the last one went is past.
+						const hold = await store.openHold(lease.ref, lease.owner.ownerKey);
+						if (hold) await store.setHeldCollect(hold.subject, null);
+					}
 					return providerLease(
 						await store.updateLease(leaseRefValue, { phase: command.phase }),
 					);
@@ -1814,6 +2819,7 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 						liveMatching[0] as RunPodPod,
 						`${lease.createOperationId}/adopt`,
 						inventory,
+						"launch",
 					);
 					await this.openGateIfSafe(store);
 					return providerLease(adopted);
@@ -1833,15 +2839,22 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 					this.options.projectPolicy?.(lease.owner.projectId),
 				);
 				enforceRunPodRequest(lease.request, currentPolicy);
-				const live = inventory.pods.filter(isLivePod).map((pod) => ({
-					id: pod.id,
-					hourlyPrice: podHourlyPrice(pod),
-				}));
+				const unseen = await this.unlistedHeld(inventory, lease.ref);
+				const live = [
+					...inventory.pods.filter(isLivePod).map((pod) => ({
+						id: pod.id,
+						hourlyPrice: podHourlyPrice(pod),
+					})),
+					...unseen,
+				];
 				enforceRunPodAccountCaps(live, lease.request, {
 					...currentPolicy,
 					maxConcurrentPods: currentPolicy.machine.maxConcurrentPods ?? null,
 				});
-				const projectLive = inventory.pods.filter((pod) => {
+				const projectUnseen = unseen.filter(
+					(pod) => pod.projectId === lease.owner.projectId,
+				).length;
+				const projectListed = inventory.pods.filter((pod) => {
 					if (!isLivePod(pod)) return false;
 					const metadata = inventory.metadata.get(pod.id);
 					return (
@@ -1850,6 +2863,7 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 						metadata.project === lease.owner.projectId
 					);
 				}).length;
+				const projectLive = projectListed + projectUnseen;
 				if (
 					currentPolicy.maxConcurrentPods !== null &&
 					projectLive >= currentPolicy.maxConcurrentPods
@@ -1960,6 +2974,7 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 		pod: RunPodPod,
 		operationId: string,
 		reason: string,
+		byOwner = false,
 	): Promise<RunPodLeaseRecord> {
 		const store = await this.accountStore();
 		const decisionInventory = await this.fullInventory(
@@ -1977,6 +2992,8 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 					"RunPod lease ownership moved to a different Pod id",
 				);
 			}
+			if (await this.missingButHeld(lease))
+				throw new RunPodControlPlaneError("result_held", UNLISTED_REFUSAL);
 			await this.auditDecision(decisionInventory, {
 				kind: "runpod_decision",
 				reason,
@@ -2003,11 +3020,13 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 				"RunPod delete refused because ownership proof failed",
 			);
 		}
+		// Before anything is recorded or marked as being deleted.
+		await this.refuseHeldDelete(lease, actual, freshPod.id, byOwner);
 		await store.recordOperationIntent({
 			operationId,
 			leaseRef: lease.ref,
 			kind: "delete",
-			request: { podId: pod.id, reason },
+			request: { podId: pod.id, reason, ...(byOwner ? { byOwner } : {}) },
 		});
 		await this.auditDecision(decisionInventory, {
 			kind: "runpod_decision",
@@ -2026,7 +3045,7 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 		});
 		let deleteError: unknown = null;
 		try {
-			await this.options.client.deletePod(freshPod.id);
+			await this.deleteAtProvider(freshPod.id, lease, actual, byOwner);
 		} catch (error) {
 			deleteError = error;
 		}
@@ -2100,6 +3119,7 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 	private async cleanupUntrackedOwned(
 		record: RunPodCleanupRecord,
 		reason: string,
+		byOwner = false,
 	): Promise<void> {
 		const store = await this.accountStore();
 		const inventory = await this.fullInventory(
@@ -2156,12 +3176,18 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 				"RunPod untracked cleanup refused because ownership proof changed",
 			);
 		}
+		await this.refuseHeldDelete(null, actual, pod.id, byOwner);
 		const operationId = `cleanup/${pod.id}/${record.cleanupAttempts + 1}`;
 		await store.recordOperationIntent({
 			operationId,
 			leaseRef: null,
 			kind: "delete",
-			request: { podId: pod.id, reason, ownership: "strong_token" },
+			request: {
+				podId: pod.id,
+				reason,
+				ownership: "strong_token",
+				...(byOwner ? { byOwner } : {}),
+			},
 		});
 		await this.auditDecision(inventory, {
 			kind: "runpod_decision",
@@ -2175,7 +3201,7 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 		await store.recordCleanupAttempt(pod.id, null);
 		let deleteError: unknown = null;
 		try {
-			await this.options.client.deletePod(pod.id);
+			await this.deleteAtProvider(pod.id, null, actual, byOwner);
 		} catch (error) {
 			deleteError = error;
 		}
@@ -2245,6 +3271,11 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 				});
 				continue;
 			}
+			const held = await this.heldAnswer(null, metadata, pod.id);
+			if (held.refusal) {
+				kept.holds(pod.id);
+				continue;
+			}
 			const record = await store.enqueueCleanup({
 				podId: pod.id,
 				pod,
@@ -2283,6 +3314,8 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 				const matching = this.matchingPods(lease, inventory);
 				if (matching.length > 0) this.refuseUnbound(lease);
 				if (matching.length === 0) {
+					if (await this.missingButHeld(lease))
+						throw new RunPodControlPlaneError("result_held", UNLISTED_REFUSAL);
 					await this.auditDecision(inventory, {
 						kind: "runpod_decision",
 						reason,
@@ -2342,6 +3375,15 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 					if (isAmbiguousCreateBoundary(createState)) {
 						this.closeAmbiguousCreate();
 					}
+					if (lease.phase !== "intent" && (await this.missingButHeld(lease))) {
+						await this.retain(
+							inventory,
+							lease,
+							lease.providerPodId ?? "",
+							"unlisted",
+						);
+						return providerLease(lease);
+					}
 					if (lease.phase !== "intent") {
 						await this.auditDecision(inventory, {
 							kind: "runpod_decision",
@@ -2380,6 +3422,20 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 					if (isAmbiguousCreateBoundary(createState)) {
 						this.closeAmbiguousCreate();
 					}
+					const stopped = await this.heldAnswer(
+						lease,
+						null,
+						(matching[0] as RunPodPod).id,
+					);
+					if (stopped.refusal) {
+						await this.retain(
+							inventory,
+							lease,
+							(matching[0] as RunPodPod).id,
+							"stopped",
+						);
+						return providerLease(lease);
+					}
 					return providerLease(
 						await this.deleteAndConfirm(
 							lease,
@@ -2398,14 +3454,20 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 					!recoveredCreate &&
 					(lease.phase === "absent" || lease.phase === "failed")
 				) {
-					return providerLease(
-						await this.deleteAndConfirm(
-							lease,
-							pod,
-							`${lease.ref}/observe-orphan-delete/${Date.now()}`,
-							"owned_orphan",
-						),
-					);
+					const orphan = await this.heldAnswer(lease, null, pod.id);
+					if (!orphan.refusal) {
+						return providerLease(
+							await this.deleteAndConfirm(
+								lease,
+								pod,
+								`${lease.ref}/observe-orphan-delete/${Date.now()}`,
+								"owned_orphan",
+							),
+						);
+					}
+					// With a result on it, it is taken back so that the result can
+					// be collected. Where mfw cannot tell, it is left as it is.
+					if (!orphan.hold) return providerLease(lease);
 				}
 				return providerLease(
 					await this.adopt(
@@ -2525,6 +3587,26 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 				(pod) => pod.id === podId,
 			),
 		);
+	}
+
+	/**
+	 * Whether a lease has no Pod left, by what the account has recorded or a
+	 * fresh listing. Reads only: nothing is deleted or adopted.
+	 */
+	async leaseHasNoPod(ref: string): Promise<boolean> {
+		if (!this.policy.enabled) return false;
+		return this.serializeMutation(async () => {
+			const store = await this.accountStore();
+			const lease = await store.getLease(ref);
+			if (!lease || lease.phase === "absent") return true;
+			// A create that may still arrive is not a Pod that is gone.
+			const create = await store.getOperationState(lease.createOperationId);
+			if (isAmbiguousCreateBoundary(create)) return false;
+			const inventory = await this.fullInventory("held-result-check");
+			if (this.matchingPods(lease, inventory).length > 0) return false;
+			// A held one is gone only once listing after listing has missed it.
+			return !(await this.missingButHeld(lease));
+		});
 	}
 
 	async inventory(targetKind: string): Promise<readonly ProviderLease[]> {
@@ -2934,6 +4016,7 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 						pod,
 						`${lease.ref}/operator-delete/${Date.now()}`,
 						reason,
+						true,
 					);
 					return;
 				}
@@ -2970,7 +4053,7 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 						},
 					});
 				}
-				await this.cleanupUntrackedOwned(queued, reason);
+				await this.cleanupUntrackedOwned(queued, reason, true);
 			});
 		});
 		return this.readModel();
@@ -3002,6 +4085,10 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 			error: accountBalance?.errorCode ?? null,
 		};
 		if (!this.policy.enabled) {
+			const mayBill = (await this.heldPods()).some(
+				(held) => held.facts.pod !== "gone",
+			);
+			const none = mayBill ? null : 0;
 			return {
 				enabled: false,
 				accountId: this.accountId,
@@ -3048,10 +4135,11 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 				costs: {
 					providerInfrastructure: {
 						label: "RunPod infrastructure",
-						costPerHr: 0,
-						adjustedCostPerHr: 0,
-						hourlyBurn: 0,
-						estimatedCost: 0,
+						costPerHr: none,
+						adjustedCostPerHr: none,
+						hourlyBurn: none,
+						estimatedCost: none,
+						lastListedPods: 0,
 					},
 					agentTokens: {
 						label: "Agent tokens",
@@ -3100,6 +4188,18 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 		);
 		const enabledPolicy = this.requireEnabled();
 		const now = Date.now();
+		const holds = await store.openHolds();
+		const isHeld = (
+			podId: string,
+			leaseRef: string | null,
+			ownerKey: string | null,
+		): boolean =>
+			holds.some(
+				(hold) =>
+					hold.subject === `pod:${podId}` ||
+					(leaseRef !== null && hold.leaseRef === leaseRef) ||
+					(ownerKey !== null && hold.ownerKey === ownerKey),
+			);
 		const pods: RunPodAccountReadModel["pods"] = inventoryRows.map((row) => {
 			const metadata = decodeRunPodOwnership(row.ownershipEncoded ?? undefined);
 			const lease = row.ownershipEncoded
@@ -3160,9 +4260,15 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 				leaseRef: lease?.ref ?? null,
 				phase:
 					lease?.phase ?? (cleanupPending ? "cleanup_pending" : "observed"),
+				resultHeld: isHeld(
+					row.pod.id,
+					lease?.ref ?? null,
+					lease?.owner.ownerKey ?? metadata?.owner ?? null,
+				),
 				requestedShape: lease ? { ...lease.request } : null,
 				actualShape: observedRunPodShape(row.pod as RunPodPod),
 				ceilings: { hard, effective },
+				priceBasis: "listing" as const,
 				costPerHr: row.pod.costPerHr,
 				adjustedCostPerHr: row.pod.adjustedCostPerHr,
 				hourlyBurn,
@@ -3209,8 +4315,22 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 			} catch {
 				effective = effectiveCeilings(lease.policy);
 			}
-			const end = lease.lastObservedAt ?? now;
+			const resultHeld = isHeld(
+				lease.providerPodId,
+				lease.ref,
+				lease.owner.ownerKey,
+			);
+			const priceBasis: RunPodPriceBasis =
+				lease.phase !== "absent"
+					? "last_listed"
+					: resultHeld
+						? "gone"
+						: "ended";
+			// One that may still be there may have billed up to now.
+			const end =
+				priceBasis === "last_listed" ? now : (lease.lastObservedAt ?? now);
 			const runtime = Math.max(0, end - lease.createdAt) / 3_600_000;
+			const price = lease.observedHourlyPrice || null;
 			const cleanupRequestedAt = firstDeleteAttempts.get(lease.ref) ?? null;
 			const pending = lease.phase === "terminating";
 			pods.push({
@@ -3230,17 +4350,16 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 					.digest("hex"),
 				leaseRef: lease.ref,
 				phase: lease.phase,
+				resultHeld,
 				requestedShape: { ...lease.request },
 				actualShape: lease.observedShape,
 				ceilings: { hard, effective },
-				costPerHr: lease.observedHourlyPrice,
+				priceBasis,
+				costPerHr: price,
 				adjustedCostPerHr: null,
-				hourlyBurn: pending ? lease.observedHourlyPrice : 0,
+				hourlyBurn: priceBasis === "ended" ? 0 : price,
 				estimatedRuntimeHours: runtime,
-				estimatedInfrastructureCost:
-					lease.observedHourlyPrice === null
-						? null
-						: lease.observedHourlyPrice * runtime,
+				estimatedInfrastructureCost: price === null ? null : price * runtime,
 				lifecycleAttempts: {
 					teardown: lease.teardownAttempts,
 					cleanup: 0,
@@ -3270,8 +4389,21 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 			const metadata = decodeRunPodOwnership(record.ownershipEncoded);
 			const end = record.absenceConfirmedAt ?? now;
 			const runtime = Math.max(0, end - record.firstSeenAt) / 3_600_000;
-			const rate = podHourlyPrice(record.observedPod as RunPodPod);
+			const rate = podHourlyPrice(record.observedPod as RunPodPod) || null;
 			const pending = record.absenceConfirmedAt === null;
+			const resultHeld = isHeld(record.podId, null, record.ownerKey);
+			const takenAsGone =
+				!pending ||
+				holds.some(
+					(hold) =>
+						hold.subject === `pod:${record.podId}` &&
+						(hold.unlisted?.coveredMs ?? 0) >= UNLISTED_CONFIRM_MS,
+				);
+			const priceBasis: RunPodPriceBasis = !takenAsGone
+				? "last_listed"
+				: resultHeld
+					? "gone"
+					: "ended";
 			pods.push({
 				podId: record.podId,
 				name: record.observedPod.name,
@@ -3289,12 +4421,14 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 					.digest("hex"),
 				leaseRef: null,
 				phase: pending ? "cleanup_pending" : "absent",
+				resultHeld,
 				requestedShape: null,
 				actualShape: observedRunPodShape(record.observedPod as RunPodPod),
 				ceilings: { hard, effective: null },
-				costPerHr: record.observedPod.costPerHr,
-				adjustedCostPerHr: record.observedPod.adjustedCostPerHr,
-				hourlyBurn: pending ? rate : 0,
+				priceBasis,
+				costPerHr: record.observedPod.costPerHr || null,
+				adjustedCostPerHr: record.observedPod.adjustedCostPerHr || null,
+				hourlyBurn: priceBasis === "ended" ? 0 : rate,
 				estimatedRuntimeHours: runtime,
 				estimatedInfrastructureCost: rate === null ? null : rate * runtime,
 				lifecycleAttempts: {
@@ -3312,7 +4446,11 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 				},
 			});
 		}
-		const present = pods.filter((pod) => currentPodIds.has(pod.podId));
+		// What the account may be billing for: the listed Pods, and each one a
+		// listing left out that is not on record as gone.
+		const counted = pods.filter(
+			(pod) => currentPodIds.has(pod.podId) || pod.priceBasis === "last_listed",
+		);
 		const sumOrNull = (values: Array<number | null>): number | null =>
 			values.every((value) => value !== null)
 				? values.reduce<number>((sum, value) => sum + (value ?? 0), 0)
@@ -3375,12 +4513,14 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 			costs: {
 				providerInfrastructure: {
 					label: "RunPod infrastructure",
-					costPerHr: sumOrNull(present.map((pod) => pod.costPerHr)),
+					costPerHr: sumOrNull(counted.map((pod) => pod.costPerHr)),
 					adjustedCostPerHr: sumOrNull(
-						present.map((pod) => pod.adjustedCostPerHr),
+						counted.map((pod) => pod.adjustedCostPerHr),
 					),
-					hourlyBurn: sumOrNull(present.map((pod) => pod.hourlyBurn)),
+					hourlyBurn: sumOrNull(counted.map((pod) => pod.hourlyBurn)),
 					estimatedCost,
+					lastListedPods: counted.filter((pod) => !currentPodIds.has(pod.podId))
+						.length,
 				},
 				agentTokens: {
 					label: "Agent tokens",
@@ -3400,8 +4540,10 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 
 	/**
 	 * Keeps the account under its hard caps by deleting its own newest Pods. A
-	 * Pod it may not act for (`kept`) still counts and is never the one deleted;
-	 * if the caps then cannot be met, the others are still enforced and
+	 * Pod it may not act for (`kept`), or one that may hold a run's result,
+	 * still counts and is never the one deleted; the newest of the runs with
+	 * results are asked to stop instead, as many as would bring the account
+	 * within the caps. Until then the others are still enforced and
 	 * {@link capNotEnforced} says so.
 	 */
 	private async enforceLiveAccountPolicy(
@@ -3416,12 +4558,35 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 			leases.find(
 				(lease) => this.matchingPods(lease, inventory)[0]?.id === pod.id,
 			) ?? null;
-		let unpriced = false;
+		/** A Pod with no price that cannot be deleted, and whether it is kept. */
+		let unpricedOther = false;
+		let unpricedHeld = false;
+		/** By Pod: those that may hold a result, with the lease each is for. */
+		const held = new Map<
+			string,
+			{ lease: RunPodLeaseRecord; answer: HeldAnswer }
+		>();
+		for (const lease of leases) {
+			const pod = this.matchingPods(lease, inventory).find(isLivePod);
+			if (!pod || kept.has(pod.id)) continue;
+			const answer = await this.heldAnswer(lease, null, pod.id);
+			if (answer.refusal) held.set(pod.id, { lease, answer });
+		}
+		const untouchable = (pod: { id: string }) =>
+			kept.has(pod.id) || held.has(pod.id);
+		const askToStop = (podId: string) => {
+			const entry = held.get(podId);
+			if (entry?.answer.hold) this.capsAsked.add(entry.lease.ref);
+		};
+		// What this pass asks for replaces what the last one did.
+		this.capsAsked = new Set();
 
 		for (const pod of [...live]) {
 			if (podHourlyPrice(pod) !== null) continue;
-			if (kept.has(pod.id)) {
-				unpriced = true;
+			if (untouchable(pod)) {
+				if (held.has(pod.id)) unpricedHeld = true;
+				else unpricedOther = true;
+				askToStop(pod.id);
 				continue;
 			}
 			const lease = leaseForPod(pod);
@@ -3442,8 +4607,8 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 			deleted = true;
 		}
 
-		const burn = () =>
-			live.reduce((sum, pod) => sum + (podHourlyPrice(pod) ?? 0), 0);
+		const burn = (pods: readonly RunPodPod[]) =>
+			pods.reduce((sum, pod) => sum + (podHourlyPrice(pod) ?? 0), 0);
 		const newestOwned = leases
 			.map((lease) => ({
 				lease,
@@ -3451,20 +4616,30 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 			}))
 			.filter(
 				(entry): entry is { lease: RunPodLeaseRecord; pod: RunPodPod } =>
-					entry.pod !== undefined && !kept.has(entry.pod.id),
+					entry.pod !== undefined && !untouchable(entry.pod),
 			)
 			.sort((a, b) => b.lease.createdAt - a.lease.createdAt);
-		const over = () =>
+		const over = (pods: readonly RunPodPod[]) =>
 			(policy.maxConcurrentPods !== undefined &&
-				live.length > policy.maxConcurrentPods) ||
-			burn() > policy.maxAggregateHourlyPrice;
-		while (over()) {
+				pods.length > policy.maxConcurrentPods) ||
+			burn(pods) > policy.maxAggregateHourlyPrice;
+		while (over(live)) {
 			const candidate = newestOwned.find((entry) =>
 				live.some((pod) => pod.id === entry.pod.id),
 			);
-			if (!candidate && live.some((pod) => kept.has(pod.id))) {
-				this.capProblem = CAP_OVER;
-				this.gate.close(CAP_OVER);
+			if (!candidate && live.some(untouchable)) {
+				let without = live;
+				for (const [podId] of [...held].sort(
+					(a, b) => b[1].lease.createdAt - a[1].lease.createdAt,
+				)) {
+					if (!over(without)) break;
+					askToStop(podId);
+					without = without.filter((pod) => pod.id !== podId);
+				}
+				// Over even without every kept Pod: those do not account for it.
+				const problem = held.size === 0 || over(without) ? CAP_OVER : CAP_HELD;
+				this.capProblem = problem;
+				this.gate.close(problem);
 				return deleted;
 			}
 			if (!candidate) {
@@ -3483,7 +4658,25 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 			live = live.filter((pod) => pod.id !== candidate.pod.id);
 			deleted = true;
 		}
-		this.capProblem = unpriced ? CAP_UNPRICED : null;
+		// A Pod the listing left out never costs another Pod its life: it only
+		// keeps mfw from saying the account is within its caps.
+		const unseen = await this.unlistedHeld(inventory);
+		const unseenUnpriced = unseen.some((pod) => pod.hourlyPrice === null);
+		const overWithUnseen =
+			unseen.length > 0 &&
+			((policy.maxConcurrentPods !== undefined &&
+				live.length + unseen.length > policy.maxConcurrentPods) ||
+				unseen.reduce((sum, pod) => sum + (pod.hourlyPrice ?? 0), burn(live)) >
+					policy.maxAggregateHourlyPrice);
+		this.capProblem = unpricedOther
+			? CAP_UNPRICED
+			: unpricedHeld || unseenUnpriced
+				? CAP_UNPRICED_HELD
+				: overWithUnseen
+					? CAP_UNLISTED
+					: null;
+		if (this.capProblem !== null && (unseenUnpriced || overWithUnseen))
+			this.gate.close(this.capProblem);
 		return deleted;
 	}
 
@@ -3498,7 +4691,13 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 		const cause = maybeCause ?? targetKindOrCause;
 		await this.serializeMutation(async () => {
 			const store = await this.accountStore();
-			await store.withMutationLock(() => this.reconcileWithLock(cause, store));
+			await store.withMutationLock(async () => {
+				try {
+					await this.reconcileWithLock(cause, store);
+				} finally {
+					await this.watchHolds(store, true).catch(() => {});
+				}
+			});
 		});
 	}
 
@@ -3553,7 +4752,8 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 						"owned Pod has no recoverable global lease",
 					);
 				} catch (error) {
-					cleanupError ??= error;
+					// Kept for a result is not a cleanup that failed.
+					if (safeCode(error) !== "result_held") cleanupError ??= error;
 				}
 			}
 
@@ -3597,8 +4797,11 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 					for (const pod of this.matchingPods(lease, inventory))
 						kept.keep(pod.id, { unbound: true });
 			}
-			if (cleanupError) this.capProblem = CAP_CLEANUP;
-			else if (
+			const capsJudged = !cleanupError;
+			if (cleanupError) {
+				this.capProblem = CAP_CLEANUP;
+				this.capsAsked = new Set();
+			} else if (
 				await this.enforceLiveAccountPolicy(inventory, leases, kept.ids)
 			) {
 				inventory = await this.fullInventory(
@@ -3616,6 +4819,15 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 				if (matching.length === 0) {
 					if (isAmbiguousCreateBoundary(createState)) {
 						this.closeAmbiguousCreate();
+					}
+					if (lease.phase !== "intent" && (await this.missingButHeld(lease))) {
+						await this.retain(
+							inventory,
+							lease,
+							lease.providerPodId ?? "",
+							"unlisted",
+						);
+						continue;
 					}
 					if (lease.phase !== "intent") {
 						await this.auditDecision(inventory, {
@@ -3657,9 +4869,15 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 					});
 					continue;
 				}
+				const found = (matching[0] as RunPodPod).id;
+				const held = await this.heldAnswer(lease, null, found);
 				if (liveMatching.length === 0) {
 					if (isAmbiguousCreateBoundary(createState)) {
 						this.closeAmbiguousCreate();
+					}
+					if (held.refusal) {
+						await this.retain(inventory, lease, found, "stopped");
+						continue;
 					}
 					await this.deleteAndConfirm(
 						lease,
@@ -3670,6 +4888,20 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 					continue;
 				}
 				const pod = liveMatching[0] as RunPodPod;
+				// Listed again after it was taken as gone, with a result on it: its
+				// lease is taken back, so that the result can be collected, whatever
+				// becomes of the run.
+				const phase =
+					lease.phase === "absent" && held.hold
+						? (
+								await this.adopt(
+									lease,
+									pod,
+									`${lease.ref}/listed-again/${Date.now()}`,
+									inventory,
+								)
+							).phase
+						: lease.phase;
 				const metadata = inventory.metadata.get(pod.id);
 				if (!metadata) {
 					throw new RunPodControlPlaneError(
@@ -3697,7 +4929,30 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 					});
 					continue;
 				}
-				if (lease.phase === "terminating") {
+				// Nothing here is about to bring the result back: it is left as
+				// it is, and not adopted for more work.
+				if (ownerResolution?.state === "holding") {
+					await this.retain(
+						inventory,
+						lease,
+						pod.id,
+						ownerResolution.reason === "waits_for_owner"
+							? "waits_for_owner"
+							: "run_over",
+					);
+					continue;
+				}
+				if (held.refusal && ownerResolution?.state === "unrecoverable") {
+					await this.retain(
+						inventory,
+						lease,
+						pod.id,
+						ownerResolution.reason === "terminal" ? "run_over" : "no_owner",
+					);
+					continue;
+				}
+				// A delete asked for earlier is not retried over a held result.
+				if (phase === "terminating" && !held.refusal) {
 					try {
 						await this.deleteAndConfirm(
 							lease,
@@ -3727,7 +4982,7 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 				if (recoveredCreate) {
 					await this.completeRecoveredCreate(store, lease, pod);
 				}
-				if (lease.phase === "absent" || lease.phase === "failed") {
+				if (phase === "absent" || phase === "failed") {
 					if (recoveredCreate) {
 						await this.adopt(
 							lease,
@@ -3740,13 +4995,16 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 						}
 						continue;
 					}
-					await this.deleteAndConfirm(
-						lease,
-						pod,
-						`${lease.ref}/orphan-delete/${Date.now()}`,
-						"owned_orphan",
-					);
-					continue;
+					if (!held.refusal) {
+						await this.deleteAndConfirm(
+							lease,
+							pod,
+							`${lease.ref}/orphan-delete/${Date.now()}`,
+							"owned_orphan",
+						);
+						continue;
+					}
+					// With a result on it, it is taken back, below.
 				}
 				await this.adopt(
 					lease,
@@ -3758,6 +5016,7 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 					ownerResolution.resumeFinalization();
 				}
 			}
+			await this.dateHolds(inventory, capsJudged);
 			if (cleanupError) throw cleanupError;
 			if (kept.unavailable) {
 				throw new RunPodControlPlaneError(
@@ -3765,18 +5024,25 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 					"RunPod ownership cannot be reconciled until every configured owner project attaches or is explicitly detached",
 				);
 			}
+			const holds = await store.openHolds();
 			const [pending, pendingLeases] = await Promise.all([
 				store
 					.listCleanup()
 					.then((records) =>
-						records.filter((record) => record.absenceConfirmedAt === null),
+						records.filter(
+							(record) =>
+								record.absenceConfirmedAt === null &&
+								!holds.some((hold) => hold.ownerKey === record.ownerKey),
+						),
 					),
 				store
 					.listLeases()
 					.then((records) =>
 						records.filter(
 							(lease) =>
-								lease.phase === "terminating" && !this.unbound(lease.owner),
+								lease.phase === "terminating" &&
+								!this.unbound(lease.owner) &&
+								!holds.some((hold) => hold.leaseRef === lease.ref),
 						),
 					),
 			]);

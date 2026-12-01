@@ -471,6 +471,8 @@ export function applyEvent(
 			tasksList();
 			runsList();
 			inbox();
+			// Which attempt the review shows, and what it offers, follow the pick.
+			review(event.taskId);
 			break;
 
 		case "human.override":
@@ -521,6 +523,8 @@ export function applyEvent(
 
 		case "merge.deferred":
 			flowSpans();
+			// Its run may now be said to be stuck at landing (`runPhase`).
+			runsActive();
 			taskGet(event.taskId);
 			tasksList();
 			inbox();

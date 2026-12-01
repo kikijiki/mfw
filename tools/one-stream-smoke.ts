@@ -120,9 +120,23 @@ async function main(): Promise<number> {
 		);
 
 		// Restarted, so boot reconciliation (which ends runs the supervisor does
-		// not own) has already run; the runs below are added afterwards.
+		// not own) is over before the runs below are added. A live server is not a
+		// started one: `/api/health` answers while desks are still being opened. A
+		// signed-in query answers only after that, and lists the desks that did.
 		await stopServer(server);
 		server = await startServer(env, logFile, port);
+		const reopened = (await call("query", "system.projects")) as {
+			result?: { data?: { json?: Array<{ name: string }> } };
+		};
+		const back = reopened.result?.data?.json?.map((p) => p.name);
+		const missing = names.filter((n) => !back?.includes(n));
+		check(
+			`all ${DESKS} desks opened again after the restart`,
+			missing.length === 0,
+			back
+				? `missing: ${missing.join(" ")}`
+				: JSON.stringify(reopened).slice(0, 300),
+		);
 
 		// Two live transcripts: runs in a non-terminal state with a few lines.
 		// Written straight into the project's database, which SQLite shares.

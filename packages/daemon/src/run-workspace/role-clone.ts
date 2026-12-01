@@ -51,11 +51,16 @@ const MAKING = new Set<string>();
 
 export const roleCloneId = (runId: string): string => `${ID_PREFIX}${runId}`;
 
-/** Seed a private clone of `rev`, a commit in the trusted primary. */
+/**
+ * Seed a private clone of `rev`, a commit in the trusted primary. It holds that
+ * commit's own tree and no history; `alsoCommits` adds each named commit the
+ * same way, so a reviewer can diff the work against its base.
+ */
 export async function createRoleClone(
 	projectRoot: string,
 	runId: string,
 	rev = "HEAD",
+	opts: { alsoCommits?: readonly string[] } = {},
 ): Promise<RoleClone> {
 	const primaryRoot = resolve(projectRoot);
 	const workspaceRoot = workspaceRootOf(primaryRoot);
@@ -83,6 +88,7 @@ export async function createRoleClone(
 			primaryRoot,
 			baseSha: sha,
 			history: "tip",
+			...(opts.alsoCommits ? { alsoCommits: opts.alsoCommits } : {}),
 		});
 		await writeFile(
 			join(seeded.dir, MARKER),

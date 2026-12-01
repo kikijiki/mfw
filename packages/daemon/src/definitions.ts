@@ -1,11 +1,14 @@
 import { createHash } from "node:crypto";
-import { mkdir, readdir } from "node:fs/promises";
-import { join } from "node:path";
-import { splitFrontmatter } from "@mfw/core/frontmatter";
+import { basename, dirname, join } from "node:path";
 import {
-	MAX_PROJECT_FILE_BYTES,
-	readProjectFile,
-} from "./containment/safe-file.ts";
+	type ConfinedDir,
+	errorText,
+	isRefusedPath,
+	repoFiles,
+	treeFiles,
+} from "@mfw/board-core";
+import { splitFrontmatter } from "@mfw/core/frontmatter";
+import { MAX_PROJECT_FILE_BYTES } from "./containment/safe-file.ts";
 import type { Logger } from "./log.ts";
 
 /**
@@ -63,17 +66,53 @@ export function hashDefinition(raw: string): string {
 	return `sha256:${createHash("sha256").update(raw, "utf8").digest("hex")}`;
 }
 
+/**
+ * `<repo>/.mfw/<kind>` is read as files the repository carries; any other
+ * folder is held to the folder it is in (which also lets the load create it).
+ */
+function definitionFiles(dir: string): ConfinedDir {
+	const state = dirname(dir);
+	return basename(state) === ".mfw"
+		? repoFiles(dirname(state))
+		: treeFiles(state);
+}
+
+/** The file's text, or null unless it is a small regular file itself. */
+async function definitionText(
+	folder: ConfinedDir,
+	path: string,
+): Promise<string | null> {
+	try {
+		const st = await folder.lstat(path);
+		if (!st.isFile() || st.size > MAX_PROJECT_FILE_BYTES) return null;
+		return await folder.readText(path);
+	} catch (e) {
+		if (isRefusedPath(e)) throw e;
+		return null;
+	}
+}
+
 export class DefinitionLoader<T> {
 	constructor(private readonly deps: DefinitionLoaderDeps<T>) {}
 
 	async load(): Promise<DefinitionLoad<T>> {
 		const { dir, log, kind } = this.deps;
-		if (this.deps.create !== false) await mkdir(dir, { recursive: true });
+		const folder = definitionFiles(dir);
 		const out: DefinitionLoad<T> = { defs: [], quarantined: [] };
 		let files: string[];
 		try {
-			files = await readdir(dir);
-		} catch {
+			if (this.deps.create !== false) await folder.mkdir(dir);
+			files = (await folder.readdir(dir)).map((e) => e.name);
+		} catch (e) {
+			if (isRefusedPath(e)) {
+				// The whole folder leads elsewhere: reported like a bad definition,
+				// so it is never silently "no definitions".
+				log.warn({ err: e }, `${kind} definitions were refused`);
+				out.quarantined.push({ file: ".", id: null, reason: errorText(e) });
+			} else if (this.deps.create !== false) {
+				const code = (e as NodeJS.ErrnoException).code;
+				if (code !== "ENOENT") throw e;
+			}
 			return out; // no directory (and mkdir could not make one): no definitions
 		}
 		for (const file of files.sort()) {
@@ -81,7 +120,7 @@ export class DefinitionLoader<T> {
 			let id: string | null = null;
 			try {
 				// A cloned repository controls this path: it may be a link or a FIFO.
-				const raw = await readProjectFile(join(dir, file));
+				const raw = await definitionText(folder, join(dir, file));
 				if (raw === null) {
 					throw new Error(
 						`${kind} definition must be a regular file of at most ${MAX_PROJECT_FILE_BYTES} bytes`,
@@ -114,7 +153,7 @@ export class DefinitionLoader<T> {
 				}
 				out.defs.push(def);
 			} catch (e) {
-				const reason = e instanceof Error ? e.message : String(e);
+				const reason = errorText(e);
 				log.warn({ err: e, file }, `${kind} definition is malformed, skipped`);
 				out.quarantined.push({ file, id, reason });
 			}

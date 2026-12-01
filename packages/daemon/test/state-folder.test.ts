@@ -13,6 +13,7 @@ import {
 	writeFile,
 } from "node:fs/promises";
 import { join } from "node:path";
+import { errorText } from "@mfw/board-core";
 import { openProjectDb } from "@mfw/db/client";
 import { runMaintenance } from "@mfw/db/maintenance";
 import { boot } from "../src/boot.ts";
@@ -23,6 +24,7 @@ import { projectBinding } from "../src/project-binding.ts";
 import { openResourceStore } from "../src/resources/store.ts";
 import type { Orchestrator } from "../src/services.ts";
 import { cleanDirs, repo, temp } from "./support/legacy-upgrade.ts";
+import { LOCAL_TRANSPORT } from "./support/local-transport.ts";
 
 const running: Orchestrator[] = [];
 afterEach(async () => {
@@ -61,7 +63,8 @@ async function attachRefused(root: string): Promise<string> {
 	running.push(o);
 	const refusal = await o.attach({ name: "clone", root }).then(
 		() => null,
-		(error: Error) => error.message,
+		// The sentence, then what it is about, each in quotes.
+		(error: Error) => errorText(error),
 	);
 	// A count: a failed comparison of the services themselves has bun print
 	// every project's whole object graph, which takes tens of gigabytes.
@@ -69,6 +72,22 @@ async function attachRefused(root: string): Promise<string> {
 	if (refusal === null) throw new Error("the attach was not refused");
 	return refusal;
 }
+
+describe("a link that only the whole check of .mfw looks for", () => {
+	// Nothing else asks about it before the database step, by which time attach
+	// would have written the exclude block, its lock and the identity.
+	test("is refused before attach writes anything", async () => {
+		const root = await repo();
+		const elsewhere = await temp("mfw-up-elsewhere-");
+		await mkdir(join(root, ".mfw"), { recursive: true });
+		await symlink(elsewhere, join(root, ".mfw", "set-aside"));
+		const before = await snapshot(root);
+		const refusal = await attachRefused(root);
+		expect(refusal).toContain(join(root, ".mfw", "set-aside"));
+		expect(await snapshot(root)).toEqual(before);
+		expect(await readdir(elsewhere)).toEqual([]);
+	});
+});
 
 describe("a cloned repository that ships .mfw as a link", () => {
 	test("is refused, and nothing outside it is moved, written or removed", async () => {
@@ -80,7 +99,7 @@ describe("a cloned repository that ships .mfw as a link", () => {
 		await git(["add", "-f", ".mfw"], upstream);
 		await git(["commit", "-qm", "ship a link"], upstream);
 		const clone = join(base, "clone");
-		await git(["clone", "-q", upstream, clone], base);
+		await git(["clone", "-q", upstream, clone], base, LOCAL_TRANSPORT);
 
 		const refusal = await attachRefused(clone);
 		expect(refusal).toContain(join(clone, ".mfw"));

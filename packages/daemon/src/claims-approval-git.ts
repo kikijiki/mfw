@@ -1,5 +1,5 @@
 import type { Standing, Withdrawal } from "./claims-approval-validity.ts";
-import { git } from "./git.ts";
+import { git, gitComplete } from "./git.ts";
 import { quarantineRef } from "./host-git/fetch.ts";
 
 /**
@@ -30,7 +30,9 @@ export async function repoWithdrawal(
 		if (!root) return null;
 		const tip =
 			(await resolve(quarantineRef(runId))) ?? (await resolve(s.job.branch));
-		return tip !== null && tip !== commit ? "tip_moved" : null;
+		// Work that cannot be found has not been shown to be the approved commit.
+		if (tip === null) return "unchecked";
+		return tip !== commit ? "tip_moved" : null;
 	}
 	// Landed work can have been reverted, and only the repository knows.
 	if (!root) return "unchecked";
@@ -55,7 +57,8 @@ export async function repoWithdrawal(
 	);
 	if (said.exitCode !== 0) return "unchecked";
 	if (said.stdout.trim() !== "") return "reverted";
-	const changed = await git(
+	// The whole list or none: a cut one would compare only some of the files.
+	const changed = await gitComplete(
 		[
 			"diff",
 			"--name-only",
@@ -66,9 +69,9 @@ export async function repoWithdrawal(
 			sha,
 		],
 		root,
-	);
-	if (changed.exitCode !== 0) return "unchecked";
-	const paths = changed.stdout.split("\0").filter(Boolean);
+	).catch(() => null);
+	if (changed === null) return "unchecked";
+	const paths = changed.split("\0").filter(Boolean);
 	if (paths.length === 0) return null;
 	const same = await git(
 		[

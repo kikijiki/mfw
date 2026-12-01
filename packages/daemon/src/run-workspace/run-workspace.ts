@@ -98,11 +98,18 @@ export interface RunWorkspace {
 		name: WorkspaceName,
 	): Promise<WipArchive | null>;
 
-	/** Archive, then throw the workspace and its `mfw/` branch away. */
+	/**
+	 * Archive, then throw the workspace and its `mfw/` branch away. A workspace
+	 * whose work could not be saved is kept, and the answer says `unsaved`.
+	 */
 	discard(
 		handle: RunWorkspaceHandle,
 		name: WorkspaceName,
-	): Promise<{ archive: WipArchive | null; removed: boolean }>;
+	): Promise<{
+		archive: WipArchive | null;
+		removed: boolean;
+		unsaved?: true;
+	}>;
 
 	/** The durable identity at `path`, only when every marker agrees. */
 	ownership(path: string): Promise<OwnedRunWorkspace | null>;

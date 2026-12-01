@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
-import { mkdir } from "node:fs/promises";
 import { join, relative } from "node:path";
+import { boardFiles } from "@mfw/board-core";
 import { git } from "../git.ts";
 import type { Logger } from "../log.ts";
 
@@ -96,8 +96,16 @@ export class BoardRepo {
 		// only reliably un-ignores a path git can confirm is a directory, so a
 		// not-yet-created `adrs/` reads as still-ignored even with the exception
 		// in place. `board.yaml` is a bare file negation, no such requirement.
-		await mkdir(join(this.deps.boardDir, "tasks"), { recursive: true });
-		await mkdir(join(this.deps.boardDir, "adrs"), { recursive: true });
+		// Only what is missing is made, and never through a link.
+		const board = boardFiles(this.deps.boardDir);
+		for (const name of ["tasks", "adrs"]) {
+			const path = join(this.deps.boardDir, name);
+			const there = await board.lstat(path).catch((e) => {
+				if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+				return null;
+			});
+			if (!there) await board.mkdir(path);
+		}
 
 		// An ignored board makes every commit a silent no-op; carry on unversioned.
 		for (const p of this.paths) {
@@ -257,6 +265,11 @@ export class BoardRepo {
 		}
 
 		const described = await this.describeStaged(paths);
+		if (described === "unread") {
+			// `dirty` stays set: not knowing what is staged is not "nothing is".
+			log.error("could not list board changes, the board is NOT committed");
+			return null;
+		}
 		if (described === null) {
 			// Nothing to record: settled.
 			this.dirty = false;
@@ -333,12 +346,12 @@ export class BoardRepo {
 	 */
 	private async describeStaged(
 		paths: readonly string[],
-	): Promise<{ summary: string; paths: string[] } | null> {
+	): Promise<{ summary: string; paths: string[] } | "unread" | null> {
 		const diff = await git(
 			["diff", "--cached", "--name-status", "-M", "--", ...paths],
 			this.deps.projectRoot,
 		);
-		if (diff.exitCode !== 0) return null;
+		if (diff.exitCode !== 0) return "unread";
 		const lines = diff.stdout.split("\n").filter((l) => l.trim().length > 0);
 		if (lines.length === 0) return null;
 

@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto";
 import type { Dirent } from "node:fs";
-import { mkdir, readdir, readFile, rm } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import {
 	type BoardConfig,
 	type FieldSpec,
@@ -11,12 +10,18 @@ import {
 	type TypeSpec,
 } from "./config.ts";
 import {
+	boardFiles,
+	type ConfinedDir,
+	isRefusedPath,
+	type PinnedDir,
+	stateFiles,
+} from "./confined.ts";
+import {
 	looksLikeBoardDocument,
 	materializeFields,
 	parseDocument,
 	renderDocument,
 } from "./document.ts";
-import { writeFileAtomic } from "./fsatomic.ts";
 import {
 	formatId,
 	idPattern,
@@ -25,6 +30,7 @@ import {
 	slugify,
 } from "./ids.ts";
 import { KeyedLock } from "./lock.ts";
+import { errorText } from "./refusal-text.ts";
 import { newViolations, type RuleViolation } from "./rules.ts";
 
 /**
@@ -198,14 +204,31 @@ export interface ValidationIssue {
 interface ScannedEntry {
 	path: string;
 	raw: string;
+	/** Why the file was not read: it leads out of the board. Never silent. */
+	refused?: string;
 }
 
-async function safeRead(path: string): Promise<string | null> {
-	try {
-		return await readFile(path, "utf8");
-	} catch {
-		return null;
-	}
+/** Where a type's entry keeps its document, below the type's folder. */
+function segmentsOf(type: TypeSpec, name: string): string[] {
+	return type.layout === "flat"
+		? [name]
+		: [
+				name,
+				...(type.primary as string)
+					.split("/")
+					.filter((s) => s !== "" && s !== "."),
+			];
+}
+
+/** `parseDocument` of a scanned entry; one that was refused says so. */
+function parseEntry(
+	entry: ScannedEntry,
+	typeName: string,
+	type: TypeSpec,
+): ReturnType<typeof parseDocument> {
+	return entry.refused
+		? { ok: false, reason: entry.refused }
+		: parseDocument(entry.raw, typeName, type);
 }
 
 const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
@@ -235,14 +258,24 @@ export class BoardStore {
 	private readonly lock: KeyedLock;
 	private readonly stateDir: string;
 	private readonly overrides: ReadonlySet<string>;
+	/** Every read and write of a document goes through this. */
+	private readonly files: ConfinedDir;
+	/** And of the locks and counters through this: no links there at all. */
+	private readonly state: ConfinedDir;
+	private readonly root: string;
 
 	constructor(
-		private readonly root: string,
+		root: string,
 		private readonly config: BoardConfig,
 		private readonly options: BoardStoreOptions = {},
 	) {
-		this.stateDir = options.stateDir ?? join(root, ".board");
-		this.lock = new KeyedLock(join(this.stateDir, "locks"));
+		this.root = resolve(root);
+		this.stateDir = resolve(options.stateDir ?? join(this.root, ".board"));
+		this.files = boardFiles(this.root);
+		this.state = stateFiles(options.stateDir ? this.stateDir : this.root);
+		this.lock = new KeyedLock(join(this.stateDir, "locks"), {
+			files: this.state,
+		});
 		this.overrides = new Set(options.overrideRules ?? []);
 	}
 
@@ -292,80 +325,108 @@ export class BoardStore {
 			: join(this.typeDir(type), name, type.primary as string);
 	}
 
-	/** Names of the files/directories in a type's dir that could be one of its
-	 * documents (one `readdir`, no file reads), in directory order. */
-	private async entryNames(type: TypeSpec): Promise<string[]> {
-		let entries: Dirent[];
+	/**
+	 * Run `fn` with the type's folder held open and the names in it that could be
+	 * its documents (one `readdir`, no file reads), in directory order. A folder
+	 * that is not there holds none; one that leads out of the board is refused.
+	 */
+	private async withTypeDir<T>(
+		type: TypeSpec,
+		fn: (names: string[], dir: PinnedDir | null) => Promise<T>,
+	): Promise<T> {
+		let dir: PinnedDir | null = null;
 		try {
-			entries = await readdir(this.typeDir(type), { withFileTypes: true });
-		} catch {
-			return [];
+			let entries: Dirent[] = [];
+			try {
+				dir = await this.files.pin(this.typeDir(type));
+				entries = await dir.readdir();
+			} catch (e) {
+				if (isRefusedPath(e)) throw e;
+			}
+			const names = entries
+				.filter((e) => {
+					if (e.name.startsWith(".")) return false;
+					return type.layout === "flat"
+						? e.isFile() && e.name.endsWith(".md")
+						: e.isDirectory();
+				})
+				.map((e) => e.name);
+			return await fn(names, dir);
+		} finally {
+			await dir?.close();
 		}
-		return entries
-			.filter((e) => {
-				if (e.name.startsWith(".")) return false;
-				return type.layout === "flat"
-					? e.isFile() && e.name.endsWith(".md")
-					: e.isDirectory();
-			})
-			.map((e) => e.name);
 	}
 
-	/** One entry of `entryNames`, unparsed; null when it is not a document. */
+	/** One entry of `withTypeDir`, unparsed; null when it is not a document. */
 	private async readEntry(
 		type: TypeSpec,
+		dir: PinnedDir,
 		name: string,
 	): Promise<ScannedEntry | null> {
-		if (type.layout === "flat") {
-			const path = join(this.typeDir(type), name);
-			const raw = await safeRead(path);
-			return raw === null || !looksLikeBoardDocument(raw)
-				? null
-				: { path, raw };
+		const segments = segmentsOf(type, name);
+		const path = join(this.typeDir(type), ...segments);
+		let raw: string;
+		try {
+			raw = await dir.readText(...segments);
+		} catch (e) {
+			// No primary file: not a document (an attachments-only leftover). A
+			// refused one is kept, so it is reported and never silently gone.
+			return isRefusedPath(e) ? { path, raw: "", refused: errorText(e) } : null;
 		}
-		const path = join(this.typeDir(type), name, type.primary as string);
-		const raw = await safeRead(path);
-		return raw === null ? null : { path, raw }; // no primary file: not a document (e.g. attachments-only leftover)
+		return type.layout === "flat" && !looksLikeBoardDocument(raw)
+			? null
+			: { path, raw };
 	}
 
 	/**
 	 * Entries whose document file is there but cannot be read (permissions, a
-	 * directory in its place). `list` and `validate` pass over them, so a caller
-	 * that must not read "unreadable" as "deleted" asks here.
+	 * directory in its place, a path that is refused). `list` and `validate` do
+	 * not give them, so a caller that must not read "unreadable" as "deleted"
+	 * asks here.
 	 */
 	async unreadableEntries(
 		typeName: string,
 	): Promise<{ name: string; path: string; reason: string }[]> {
 		const type = this.typeOf(typeName);
-		const out: { name: string; path: string; reason: string }[] = [];
-		for (const name of await this.entryNames(type)) {
-			const path =
-				type.layout === "flat"
-					? join(this.typeDir(type), name)
-					: join(this.typeDir(type), name, type.primary as string);
-			try {
-				await readFile(path, "utf8");
-			} catch (e) {
-				const code = (e as NodeJS.ErrnoException).code ?? "unknown";
-				if (code !== "ENOENT")
-					out.push({ name, path, reason: `the file cannot be read (${code})` });
+		return this.withTypeDir(type, async (names, dir) => {
+			const out: { name: string; path: string; reason: string }[] = [];
+			if (!dir) return out;
+			for (const name of names) {
+				const segments = segmentsOf(type, name);
+				const path = join(this.typeDir(type), ...segments);
+				try {
+					await dir.readText(...segments);
+				} catch (e) {
+					const code = (e as NodeJS.ErrnoException).code ?? "unknown";
+					if (isRefusedPath(e)) out.push({ name, path, reason: errorText(e) });
+					else if (code !== "ENOENT")
+						out.push({
+							name,
+							path,
+							reason: `the file cannot be read (${code})`,
+						});
+				}
 			}
-		}
-		return out;
+			return out;
+		});
 	}
 
 	/** Every file/directory in a type's dir that could be one of its documents, unparsed. */
 	private async scan(type: TypeSpec): Promise<ScannedEntry[]> {
-		const names = await this.entryNames(type);
-		const out: ScannedEntry[] = [];
-		// Bounded parallel reads; results keep directory order.
-		for (let i = 0; i < names.length; i += SCAN_BATCH) {
-			const batch = await Promise.all(
-				names.slice(i, i + SCAN_BATCH).map((n) => this.readEntry(type, n)),
-			);
-			for (const e of batch) if (e) out.push(e);
-		}
-		return out;
+		return this.withTypeDir(type, async (names, dir) => {
+			const out: ScannedEntry[] = [];
+			if (!dir) return out;
+			// Bounded parallel reads; results keep directory order.
+			for (let i = 0; i < names.length; i += SCAN_BATCH) {
+				const batch = await Promise.all(
+					names
+						.slice(i, i + SCAN_BATCH)
+						.map((n) => this.readEntry(type, dir, n)),
+				);
+				for (const e of batch) if (e) out.push(e);
+			}
+			return out;
+		});
 	}
 
 	private toDocument(
@@ -373,7 +434,7 @@ export class BoardStore {
 		type: TypeSpec,
 		entry: ScannedEntry,
 	): BoardDocument {
-		const parsed = parseDocument(entry.raw, typeName, type);
+		const parsed = parseEntry(entry, typeName, type);
 		if (!parsed.ok)
 			throw new MalformedDocumentError(typeName, entry.path, parsed.reason);
 		return {
@@ -438,14 +499,17 @@ export class BoardStore {
 		id: string,
 	): Promise<BoardDocument | null> {
 		const type = this.typeOf(typeName);
-		for (const name of await this.entryNames(type)) {
-			if (!nameMatchesId(name, id)) continue;
-			const entry = await this.readEntry(type, name);
-			if (!entry) continue;
-			const doc = this.tryToDocument(typeName, type, entry);
-			if (doc?.id === id) return doc;
-		}
-		return this.readDocumentByScan(typeName, type, id);
+		const named = await this.withTypeDir(type, async (names, dir) => {
+			for (const name of names) {
+				if (!dir || !nameMatchesId(name, id)) continue;
+				const entry = await this.readEntry(type, dir, name);
+				if (!entry) continue;
+				const doc = this.tryToDocument(typeName, type, entry);
+				if (doc?.id === id) return doc;
+			}
+			return null;
+		});
+		return named ?? this.readDocumentByScan(typeName, type, id);
 	}
 
 	private async readDocumentByScan(
@@ -454,7 +518,7 @@ export class BoardStore {
 		id: string,
 	): Promise<BoardDocument | null> {
 		for (const entry of await this.scan(type)) {
-			const parsed = parseDocument(entry.raw, typeName, type);
+			const parsed = parseEntry(entry, typeName, type);
 			if (parsed.ok) {
 				if (parsed.doc.id === id) {
 					return {
@@ -536,7 +600,7 @@ export class BoardStore {
 		const num = parseIdNum(idSpec.key, idSpec.suffix, id);
 		for (const [otherName, otherType] of this.sequenceGroup(typeName, type)) {
 			for (const entry of await this.scan(otherType)) {
-				const parsed = parseDocument(entry.raw, otherName, otherType);
+				const parsed = parseEntry(entry, otherName, otherType);
 				if (!parsed.ok) continue;
 				if (parsed.doc.id === id) throw new DocumentExistsError(otherName, id);
 				if (parseIdNum(idSpec.key, idSpec.suffix, parsed.doc.id) === num) {
@@ -570,7 +634,7 @@ export class BoardStore {
 			let max = 0;
 			for (const [otherName, otherType] of sharing) {
 				for (const entry of await this.scan(otherType)) {
-					const parsed = parseDocument(entry.raw, otherName, otherType);
+					const parsed = parseEntry(entry, otherName, otherType);
 					if (!parsed.ok) continue;
 					const num = parseIdNum(key, suffix, parsed.doc.id);
 					if (num !== null && num > max) max = num;
@@ -578,7 +642,10 @@ export class BoardStore {
 			}
 			const counterPath = join(this.stateDir, "state", `${counterKey}.json`);
 			let stored = 0;
-			const raw = await safeRead(counterPath);
+			const raw = await this.state.readText(counterPath).catch((e) => {
+				if (isRefusedPath(e)) throw e;
+				return null;
+			});
 			if (raw !== null) {
 				try {
 					stored = Number((JSON.parse(raw) as { next?: unknown }).next) || 0;
@@ -591,10 +658,10 @@ export class BoardStore {
 			// need +1. Mixing the two under one `+1` double-increments whichever
 			// one came from the counter file.
 			const num = Math.max(stored || 1, max + 1);
-			await mkdir(join(this.stateDir, "state"), { recursive: true });
-			await writeFileAtomic(
+			await this.state.writeAtomic(
 				counterPath,
 				`${JSON.stringify({ next: num + 1 })}\n`,
+				{ parents: true },
 			);
 			return formatId(key, num, suffix, pad);
 		});
@@ -724,7 +791,7 @@ export class BoardStore {
 			path,
 			hash: sha256(content),
 		};
-		await mkdir(dirname(path), { recursive: true });
+		await this.files.mkdir(dirname(path));
 		await this.replaceDocument(path, content);
 		return doc;
 	}
@@ -946,7 +1013,7 @@ export class BoardStore {
 
 	/** The one place a document's file is written. */
 	private async replaceDocument(path: string, content: string): Promise<void> {
-		const write = () => writeFileAtomic(path, content);
+		const write = () => this.files.writeAtomic(path, content);
 		await (this.options.aroundWrite
 			? this.options.aroundWrite(path, write)
 			: write());
@@ -1100,8 +1167,12 @@ export class BoardStore {
 	}
 
 	private async removeFiles(type: TypeSpec, doc: BoardDocument): Promise<void> {
-		const target = type.layout === "directory" ? dirname(doc.path) : doc.path;
-		await rm(target, { recursive: true, force: true });
+		// A directory document is its own folder: the first name below the
+		// type's folder, however deep its primary file sits.
+		const typeDir = this.typeDir(type);
+		const own = relative(typeDir, doc.path).split(sep)[0] as string;
+		const target = type.layout === "directory" ? join(typeDir, own) : doc.path;
+		await this.files.removeWithin(target, { recursive: true, force: true });
 	}
 
 	/** Delete every document of a type as one declared operation. The id
@@ -1526,7 +1597,7 @@ export class BoardStore {
 			const docs: BoardDocument[] = [];
 			const seenIds = new Set<string>();
 			for (const entry of await this.scan(type)) {
-				const parsed = parseDocument(entry.raw, typeName, type);
+				const parsed = parseEntry(entry, typeName, type);
 				if (!parsed.ok) {
 					issues.push({
 						kind: "document",

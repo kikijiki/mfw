@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import {
 	mkdir,
 	mkdtemp,
@@ -9,6 +9,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { BUN_NO_AUTOLOAD } from "../../core/src/bun-start.ts";
 import {
 	BASE_EXECUTION_ENVIRONMENT,
 	SecretEnvironment,
@@ -21,6 +22,7 @@ import type {
 import { ExecutionLaunchUncertainError } from "../src/execution-target.ts";
 import { git, gitOk } from "../src/git.ts";
 import { RemoteTransportError } from "../src/remote-agent-host.ts";
+import { remoteResultAwaited } from "../src/run-workspace/clone-record.ts";
 import type { RunPodLeaseConnection } from "../src/runpod-account-service.ts";
 import { MFW_RUNPOD_CPU_IMAGE } from "../src/runpod-client.ts";
 import {
@@ -29,7 +31,9 @@ import {
 	type RunPodExecutionAccount,
 	RunPodExecutionTarget,
 	type RunPodExecutionTransport,
+	readinessDelayMs,
 } from "../src/runpod-execution-target.ts";
+import { SshTransport } from "../src/ssh-transport.ts";
 import { permitted } from "./support/launch-permit.ts";
 
 const roots: string[] = [];
@@ -61,8 +65,32 @@ const owner: ExecutionOwnership = {
 };
 
 class FakeAccount implements RunPodExecutionAccount {
+	stopping: AbortSignal | undefined;
 	readonly ref = "runpod_0123456789abcdef0123456789abcdef";
 	readonly commands: ProviderLeaseCommand[] = [];
+	/** What the target told the account of the run's result, in order. */
+	readonly results: string[] = [];
+	holdFailure: Error | null = null;
+
+	async holdResult(): Promise<void> {
+		if (this.holdFailure) throw this.holdFailure;
+		this.results.push("held");
+	}
+
+	async releaseResult(
+		_ref: string,
+		why: "downloaded" | "never_started",
+	): Promise<void> {
+		this.results.push(`released: ${why}`);
+	}
+
+	async noteResultKept(_ref: string, why: string): Promise<void> {
+		this.results.push(`kept: ${why}`);
+	}
+
+	async stopRequested(): Promise<null> {
+		return null;
+	}
 	disposeHook?: () => Promise<void>;
 	private phase = "intent";
 	requestedShape: Record<string, unknown> = { computeType: "CPU" };
@@ -133,7 +161,16 @@ class FakeAccount implements RunPodExecutionAccount {
 }
 
 class LocalRemoteTransport implements RunPodExecutionTransport {
+	/** Every command asked of the pod, the detached launch without `setsid -f`. */
+	asked: string[][] = [];
 	runWithSecretsCalls = 0;
+	/** What had been told of the result when the agent was started. */
+	toldAtLaunch: string[] | null = null;
+	account: FakeAccount | null = null;
+	/** The launch command runs on the other machine and fails there. */
+	launchExits = false;
+	/** What a download comes back as, instead of the file. */
+	corrupt: ((bytes: Uint8Array) => Uint8Array) | null = null;
 	downloadCalls = 0;
 	forbidDownloads = false;
 	launchResponseFailure?: "network_lost" | "deadline_exceeded";
@@ -154,6 +191,7 @@ class LocalRemoteTransport implements RunPodExecutionTransport {
 			this.runtimeReadyChecks++;
 			return { stdout: "", stderr: "" };
 		}
+		this.asked.push([...command]);
 		const child = Bun.spawn([...command], { stdout: "pipe", stderr: "pipe" });
 		const [stdout, stderr, code] = await Promise.all([
 			new Response(child.stdout).text(),
@@ -180,9 +218,13 @@ class LocalRemoteTransport implements RunPodExecutionTransport {
 		truncated: boolean;
 	}> {
 		this.runWithSecretsCalls++;
+		this.toldAtLaunch = [...(this.account?.results ?? [])];
+		if (this.launchExits)
+			throw new RemoteTransportError("remote_exit", "secret launch failed", 1);
 		// Execute the detached payload synchronously in the fake so assertions see
 		// deterministic artifacts; production uses the pinned SSH transport.
 		const launch = [...command.slice(2)];
+		this.asked.push(command.slice(2));
 		launch[0] = process.execPath;
 		const child = Bun.spawn(launch, {
 			env: {
@@ -239,7 +281,11 @@ class LocalRemoteTransport implements RunPodExecutionTransport {
 			throw new Error("evidence download must be blocked");
 		}
 		try {
-			return await readFile(path);
+			const bytes = await readFile(path);
+			// Only the collected result: evidence is downloaded too.
+			return this.corrupt && path.includes("collection")
+				? this.corrupt(bytes)
+				: bytes;
 		} catch (error) {
 			if (
 				typeof error === "object" &&
@@ -254,9 +300,18 @@ class LocalRemoteTransport implements RunPodExecutionTransport {
 	}
 }
 
-async function fixture() {
-	const root = await mkdtemp(join(tmpdir(), "mfw-runpod-target-"));
-	roots.push(root);
+async function fixture(opts: { clone?: boolean } = {}) {
+	const space = await mkdtemp(join(tmpdir(), "mfw-runpod-target-"));
+	roots.push(space);
+	// As a run clone: its host-only record sits beside the tree.
+	const root = opts.clone ? join(space, "tree") : space;
+	if (opts.clone) {
+		await mkdir(root);
+		await writeFile(
+			join(space, "mfw-workspace.json"),
+			JSON.stringify({ work: "none" }),
+		);
+	}
 	await git(["init", "-q", "-b", "main"], root);
 	await git(["config", "user.email", "test@example.invalid"], root);
 	await git(["config", "user.name", "test"], root);
@@ -284,6 +339,7 @@ await Bun.write(runDir + "/events.jsonl", JSON.stringify({ type: "done", reason:
 	account.disposeHook = () =>
 		rm(join(root, "remote-machine"), { recursive: true, force: true });
 	const transport = new LocalRemoteTransport();
+	transport.account = account;
 	const target = permitted(
 		new RunPodExecutionTarget({
 			account,
@@ -297,6 +353,262 @@ await Bun.write(runDir + "/events.jsonl", JSON.stringify({ type: "done", reason:
 	);
 	return { root, runDir, driver, baseSha, account, transport, target };
 }
+
+// A Pod that cannot be reached is asked after for as long as the wait lasts,
+// and each time costs a listing of the account and two records of it.
+describe("waiting for a Pod that is not reachable", () => {
+	/** A target whose pauses are recorded and pass at once, on a clock of its own. */
+	async function waiting(over: {
+		reachableAfter?: number;
+		stopping?: AbortController;
+	}) {
+		const account = new FakeAccount();
+		let asked = 0;
+		const reach = account.connection.bind(account);
+		account.connection = async () => {
+			asked += 1;
+			return over.reachableAfter !== undefined && asked > over.reachableAfter
+				? reach()
+				: null;
+		};
+		account.stopping = over.stopping?.signal;
+		const pauses: number[] = [];
+		const waits: unknown[] = [];
+		const sent: string[] = [];
+		const target = new RunPodExecutionTarget({
+			account,
+			projectRoot: "/nowhere",
+			integrationBranch: "main",
+			enabled: true,
+			readinessMs: 10 * 60_000,
+			sleep: async (ms) => {
+				pauses.push(ms);
+				if (over.stopping && pauses.length === 3) over.stopping.abort();
+				setSystemTime(new Date(Date.now() + ms));
+			},
+			transport: () =>
+				({
+					waitUntilReady: async (_deadline: number, opts?: unknown) => {
+						waits.push(opts);
+					},
+					run: async (command: readonly string[]) => {
+						sent.push(command.join(" "));
+						return { stdout: "", stderr: "" };
+					},
+					download: async () => new Uint8Array(),
+				}) as unknown as RunPodExecutionTransport,
+		});
+		const runDir = await mkdtemp(join(tmpdir(), "mfw-runpod-waiting-"));
+		roots.push(runDir);
+		const stop = async () => {
+			await account.command("", "up", { type: "provision" });
+			return target.control(
+				{
+					owner,
+					runDir,
+					globalLeaseRef: account.ref,
+					workspace: null,
+				} as never,
+				{ type: "kill", reason: "over its limit" } as never,
+			);
+		};
+		return { account, stop, pauses, waits, sent, asked: () => asked };
+	}
+
+	afterEach(() => setSystemTime());
+
+	test("each second at first, then ever longer, and never over 15 s", async () => {
+		const w = await waiting({});
+		await expect(w.stop()).rejects.toThrow("readiness deadline");
+		expect(w.pauses.slice(0, 10)).toEqual([
+			1000, 1000, 1000, 1000, 1000, 2000, 4000, 8000, 15000, 15000,
+		]);
+		expect(Math.max(...w.pauses)).toBe(15_000);
+		// Ten minutes of it: about fifty asks, where each second made 600.
+		expect(w.asked()).toBeLessThan(50);
+	});
+
+	test("one that comes back is reached within the longest pause", async () => {
+		const w = await waiting({ reachableAfter: 20 });
+		await w.stop();
+		expect(w.asked()).toBe(21);
+		expect(w.pauses.at(-1)).toBeLessThanOrEqual(15_000);
+		expect(w.sent.at(-1)).toContain("control");
+		// The SSH wait backs off the same way, and gives up with the account.
+		expect(w.waits).toEqual([
+			{ delayMs: readinessDelayMs, signal: w.account.stopping },
+		]);
+	});
+
+	// The real wait, with only the command that would run `ssh` replaced.
+	test("the SSH wait itself pauses as long as it is told after each failed try", async () => {
+		const root = await mkdtemp(join(tmpdir(), "mfw-runpod-ssh-wait-"));
+		roots.push(root);
+		const privateKeyPath = join(root, "key");
+		await writeFile(privateKeyPath, "not-a-real-private-key", { mode: 0o600 });
+		const tried: number[] = [];
+		const told: number[] = [];
+		const transport = new SshTransport({
+			endpoint: {
+				alias: "pod",
+				host: "pod.example.invalid",
+				user: "agent",
+				port: 2222,
+				privateKeyPath,
+				hostPublicKey: `ssh-ed25519 ${Buffer.alloc(32, 7).toString("base64")}`,
+			},
+			policy: () => {},
+			carrierRoot: root,
+			// Refused three times, then reached.
+			runner: async () => {
+				tried.push(performance.now());
+				return {
+					exitCode: tried.length < 4 ? 255 : 0,
+					stdout: "",
+					stderr: "",
+					timedOut: false,
+					truncated: false,
+					signalCode: null,
+				};
+			},
+		});
+		await transport.waitUntilReady(Date.now() + 20_000, {
+			pollMs: 25,
+			delayMs: (attempt) => {
+				told.push(attempt);
+				return attempt * 150;
+			},
+		});
+		expect(told).toEqual([1, 2, 3]);
+		const pauses = tried.slice(1).map((at, i) => at - (tried[i] as number));
+		for (const [i, pause] of pauses.entries()) {
+			// A timer may fire a little early by this clock.
+			expect(pause).toBeGreaterThanOrEqual((i + 1) * 150 - 10);
+		}
+		expect(pauses).toHaveLength(3);
+	});
+
+	test("once the account is stopping, it asks nothing more", async () => {
+		const w = await waiting({ stopping: new AbortController() });
+		await expect(w.stop()).rejects.toThrow("stopping");
+		expect(w.asked()).toBe(3);
+	});
+});
+
+describe("what the account is told of a run's result", () => {
+	async function prepared(opts: { clone?: boolean } = {}) {
+		const f = await fixture(opts);
+		const made = await f.target.prepare({
+			owner,
+			runDir: f.runDir,
+			projectRoot: f.root,
+			integrationBranch: "main",
+			requestedShape: { computeType: "CPU" },
+			reuse: { workspacePath: f.root, branch: "main", baseSha: f.baseSha },
+		});
+		const ref = {
+			owner,
+			runDir: f.runDir,
+			globalLeaseRef: made.globalLeaseRef,
+			workspace: made.workspace,
+		};
+		const launch = () =>
+			f.target.launch({
+				...ref,
+				projectRoot: f.root,
+				driver: {
+					driverScript: f.driver,
+					agentArgv: ["true"],
+					env: { MFW_RUN_ID: owner.runId },
+					model: "test",
+					reasoningEffort: "medium",
+					initialMessage: "execute",
+					steer: true,
+					approvalMode: "interactive",
+					secretEnvironment: new SecretEnvironment({
+						CODEX_API_KEY: "MFW98_REMOTE_SECRET_7uK",
+					}),
+				},
+			});
+		return { ...f, ref, launch };
+	}
+
+	test("the clone too says the work may be there before the agent is started", async () => {
+		const f = await prepared({ clone: true });
+		const tree = f.ref.workspace.canonicalPath;
+		expect(remoteResultAwaited(tree)).toBe(false);
+		let atStart: boolean | undefined;
+		const start = f.transport.runWithSecrets.bind(f.transport);
+		f.transport.runWithSecrets = async (...args) => {
+			atStart = remoteResultAwaited(tree);
+			return start(...args);
+		};
+		await f.launch();
+		expect(atStart).toBe(true);
+	}, 30_000);
+
+	test("the hold is on record before the agent is started", async () => {
+		const f = await prepared();
+		await f.launch();
+		expect(f.transport.toldAtLaunch).toEqual(["held"]);
+		expect(f.account.results).toEqual(["held"]);
+	}, 30_000);
+
+	test("with no way to record it, no agent is started", async () => {
+		const f = await prepared();
+		f.account.holdFailure = new Error("the account database is read-only");
+		await expect(f.launch()).rejects.toThrow("read-only");
+		expect(f.transport.runWithSecretsCalls).toBe(0);
+	}, 30_000);
+
+	test("a start that ran and failed there leaves nothing to hold", async () => {
+		const f = await prepared();
+		f.transport.launchExits = true;
+		await expect(f.launch()).rejects.toThrow("secret launch failed");
+		expect(f.account.results).toEqual(["held", "released: never_started"]);
+	}, 30_000);
+
+	test("a start whose answer was lost stays held", async () => {
+		const f = await prepared();
+		f.transport.launchResponseFailure = "network_lost";
+		await expect(f.launch()).rejects.toThrow(ExecutionLaunchUncertainError);
+		expect(f.account.results).toEqual(["held"]);
+		// Found running or done on the retry: held again, started once.
+		f.transport.launchResponseFailure = undefined;
+		await f.launch();
+		expect(f.account.results).toEqual(["held", "held"]);
+		expect(f.transport.runWithSecretsCalls).toBe(1);
+	}, 30_000);
+
+	test("a download that is not a whole result releases nothing", async () => {
+		const f = await prepared();
+		await f.launch();
+		f.transport.corrupt = (bytes) => bytes.slice(0, bytes.length - 20);
+		await expect(f.target.collect(f.ref)).rejects.toThrow();
+		expect(f.account.results).toEqual(["held"]);
+	}, 30_000);
+
+	test("a whole download releases it even when it cannot be applied", async () => {
+		const f = await prepared();
+		await f.launch();
+		await writeFile(join(f.root, "remote-output.txt"), "mine\n");
+		await expect(f.target.collect(f.ref)).rejects.toThrow();
+		expect(f.account.results).toEqual(["held", "released: downloaded"]);
+		expect(await readFile(join(f.root, "remote-output.txt"), "utf8")).toBe(
+			"mine\n",
+		);
+	}, 30_000);
+
+	test("a finalization that leaves the result there says whether it will ask again", async () => {
+		const f = await prepared();
+		await f.target.keepingResult(f.ref, false);
+		await f.target.keepingResult(f.ref, true);
+		expect(f.account.results).toEqual([
+			"kept: collect_retrying",
+			"kept: collect_gave_up",
+		]);
+	});
+});
 
 describe("a lease the account recorded for another project or run", () => {
 	for (const [name, holder] of [
@@ -500,6 +812,14 @@ describe("RunPod ExecutionTarget integration", () => {
 			"dispose",
 		]);
 		expect(await scanTextArtifacts(f.root)).not.toContain(canary);
+		// Every bun on the pod starts without its folder's .env and bunfig.toml.
+		const bunCalls = f.transport.asked.filter(
+			(c) => c[0] === "bun" || c[0] === process.execPath,
+		);
+		expect(bunCalls.length).toBeGreaterThanOrEqual(4);
+		for (const call of bunCalls) {
+			expect(call.slice(1, 3)).toEqual([...BUN_NO_AUTOLOAD]);
+		}
 	}, 30_000);
 
 	test("redacts hostile logs and events, rejects a secret-bearing collection, then tears down", async () => {

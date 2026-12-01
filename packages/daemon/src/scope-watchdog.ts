@@ -177,31 +177,33 @@ export async function changedFilesInRef(
 export const MAX_SCOPE_PATHS = 20_000;
 
 /**
- * The finish-time scope fact. A truncated listing, or a run the live watchdog
- * could not sample, cannot prove the run stayed in scope, so it counts as
- * outside whatever the visible paths show.
+ * The finish-time scope fact. A truncated listing, a result there is nothing to
+ * list from, or a run the live watchdog could not sample, cannot prove the run
+ * stayed in scope, so it counts as outside whatever the visible paths show.
  */
 export function finishScope(
 	owns: readonly string[],
 	listed: { files: readonly string[]; truncated: boolean },
-	opts: { unsampled?: boolean } = {},
+	opts: { unsampled?: boolean; unreadable?: boolean } = {},
 ): {
 	files: number;
 	outside: number;
 	outsideFiles: string[];
 	truncated?: true;
 	unsampled?: true;
+	unreadable?: true;
 } {
 	const outside = filesOutsideOwns(owns, [...listed.files]);
 	return {
 		files: listed.files.length,
 		outside:
-			listed.truncated || opts.unsampled
+			listed.truncated || opts.unsampled || opts.unreadable
 				? Math.max(outside.length, 1)
 				: outside.length,
 		outsideFiles: outside.slice(0, LISTED),
 		...(listed.truncated ? { truncated: true as const } : {}),
 		...(opts.unsampled ? { unsampled: true as const } : {}),
+		...(opts.unreadable ? { unreadable: true as const } : {}),
 	};
 }
 

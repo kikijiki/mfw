@@ -10,16 +10,18 @@ import {
 	writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { gitOk } from "../src/git.ts";
 import {
 	applyRemoteCollection,
 	createRemoteCollection,
 	createRemoteStage,
+	isRemoteWorkspacePathAllowed,
 	materializeRemoteStage,
 	RemoteCollectionConflictError,
 	RemoteWorkspaceError,
 } from "../src/remote-workspace.ts";
+import { LOCAL_TRANSPORT } from "./support/local-transport.ts";
 
 const roots: string[] = [];
 afterEach(async () => {
@@ -49,13 +51,43 @@ async function fixture() {
 	const baseSha = await gitOk(["rev-parse", "HEAD"], root);
 	// The canonical local tree is a plain checkout of the base on the run branch.
 	const path = join(root, "canonical");
-	await gitOk(["clone", "-q", "--no-hardlinks", root, path], root);
+	await gitOk(
+		["clone", "-q", "--no-hardlinks", root, path],
+		root,
+		LOCAL_TRANSPORT,
+	);
 	await gitOk(["checkout", "-q", "-b", "mfw/run-97"], path);
 	const workspace = { path, branch: "mfw/run-97", baseSha };
 	const runDir = join(root, "run-dir");
 	await mkdir(runDir, { recursive: true });
 	return { root, baseSha, workspace, runDir };
 }
+
+// What a remote result writes lands in the run's clone: no part of a path may
+// be a name git takes for a repository's directory, at any depth.
+describe("the paths a remote workspace may carry", () => {
+	test("hold no .git, wherever it is in them", () => {
+		for (const path of [
+			".git",
+			".git/config",
+			"lib/.git",
+			"lib/.git/config",
+			"a/b/.git/hooks/x",
+			"lib/.GIT/config",
+		]) {
+			expect([path, isRemoteWorkspacePathAllowed(path)]).toEqual([path, false]);
+		}
+		for (const path of [
+			".gitignore",
+			"lib/.github/ci.yml",
+			"lib/.git-notes",
+			"lib/git/config",
+			"x.git/config",
+		]) {
+			expect([path, isRemoteWorkspacePathAllowed(path)]).toEqual([path, true]);
+		}
+	});
+});
 
 describe("remote workspace staging and collection", () => {
 	test("stages a fresh protected mirror from a clean shell and collects repeatably", async () => {
@@ -126,11 +158,19 @@ describe("remote workspace staging and collection", () => {
 			runDir,
 			stagePath: stage.stagePath,
 		});
+		// Nothing imports a remote result, so applying one is recorded in the
+		// clone's marker before a file changes.
+		const marker = join(dirname(workspace.path), "mfw-workspace.json");
+		await writeFile(marker, JSON.stringify({ runId: "run-97", work: "none" }));
 		const first = await applyRemoteCollection({
 			canonicalPath: workspace.path,
 			runDir,
 			stagePath: stage.stagePath,
 			collectionPath: collection.collectionPath,
+		});
+		expect(JSON.parse(await readFile(marker, "utf8"))).toEqual({
+			runId: "run-97",
+			work: "untaken",
 		});
 		expect(first.changed).toEqual([
 			"MFW_REPORT.json",

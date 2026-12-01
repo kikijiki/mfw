@@ -57,6 +57,8 @@ export interface PlanRun {
 	startedAt: number;
 	/** Set while its review waits for the Codex login. */
 	waits?: ReviewWait | null;
+	/** Its landing keeps failing. */
+	stuck?: boolean;
 }
 
 export interface PlanEnv {
@@ -258,7 +260,10 @@ export function buildPlan(
 						: phase === "starting"
 							? { kind: "starting", at: lead?.run.startedAt ?? null }
 							: {
-									kind: phase === "merging" ? "merging" : "wrapping",
+									kind:
+										phase === "merging" || phase === "stuck"
+											? phase
+											: "wrapping",
 									at: null,
 								};
 				break;

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { openProjectDb } from "@mfw/db/client";
 import { dispatchAdmissions, runs } from "@mfw/db/schema";
 import {
+	collectHostNotes,
 	type HostNote,
 	hostNoteText,
 	podRemoveCommand,
@@ -286,6 +287,58 @@ describe("the note about a RunPod run mfw does not contact", () => {
 			expect(note.command).toBeNull();
 			expect(note.where).not.toContain("created-1");
 		}
+	});
+});
+
+// The command deletes a Pod whose agent may be working: said as plainly as
+// anything else that tells the owner to delete one.
+describe("a command that deletes a run's Pod says what that destroys", () => {
+	const noteOf = async (deletes: boolean) => {
+		const [note] = await collectHostNotes({
+			binding: { id: "p", root: "/p" } as never,
+			leases: [],
+			unownedPods: async () => [],
+			remoteRuns: async () => [
+				{
+					runId: "R1",
+					state: "unreachable",
+					where: "somewhere",
+					command: "runpodctl pod delete created-1",
+					...(deletes ? { deletes: true as const } : {}),
+				},
+			],
+		});
+		return {
+			sentence: note?.sentence ?? "",
+			labels: note?.data.map((d) => d.label) ?? [],
+		};
+	};
+
+	test("in the note and above the command", async () => {
+		const said = await noteOf(true);
+		expect(said.sentence).toContain(
+			"The command below deletes the run's Pod. Deleting it destroys whatever the run did there that has not reached this machine.",
+		);
+		expect(said.labels).toContain(
+			"Command that deletes its Pod and what is on it, to run yourself",
+		);
+	});
+
+	test("one that only stops processes is called that", async () => {
+		const said = await noteOf(false);
+		expect(said.sentence).not.toMatch(/delet|destroys/i);
+		expect(said.labels).toContain("Command that stops it, to run yourself");
+	});
+
+	test("the RunPod command is marked as one that deletes", async () => {
+		const note = await noteFor({
+			row: sshRow({
+				executionTarget: "runpod",
+				targetLeaseRef: "runpod_x",
+			}),
+			pod: { projectId: "mine", runId: "R1", podId: "created-1" },
+		});
+		expect(note.deletes).toBe(true);
 	});
 });
 

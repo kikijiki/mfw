@@ -51,6 +51,11 @@ const NAMED_QUOTES = new Set(
 		"\u02EE", // modifier double apostrophe
 		"\u05F4", // gershayim
 		"\u3003", // ditto mark
+		"\u2033", // \u2033 double, triple and quadruple primes, and the reversed ones
+		"\u2034",
+		"\u2036",
+		"\u2037",
+		"\u2057",
 		"\u2035", // reversed prime (what NFKC leaves of the double and triple ones)
 		"\u02f5", // modifier middle double grave \u02f5
 		"\u02f6", // modifier middle double acute \u02f6
@@ -197,6 +202,78 @@ function oneLine(raw: unknown, name: boolean): string {
 	}
 	return out.replace(/ +/g, " ").trim();
 }
+
+/** A character written out, for text where dropping it would hide what is there. */
+const writtenOut = (ch: string): string =>
+	`⟨U+${(ch.codePointAt(0) ?? 0).toString(16).toUpperCase().padStart(4, "0")}⟩`;
+
+/**
+ * A file name to be shown between quotation marks, by its exact characters:
+ * nothing is normalised or dropped, so two names never look alike by it. Every
+ * unseen or reordering character, every space but the plain one, every mark
+ * that could close the frame (the `⟨ ⟩` of these escapes among them) and any
+ * flood of combining marks is written out as `⟨U+XXXX⟩`.
+ */
+export function showName(name: string): string {
+	let out = "";
+	let marks = 0;
+	for (const ch of name) {
+		marks = /\p{M}/u.test(ch) ? marks + 1 : 0;
+		const hidden =
+			INVISIBLE.test(ch) ||
+			marks > MAX_MARKS ||
+			(ch !== " " && /\s/u.test(ch)) ||
+			NAMED_QUOTES.has(ch) ||
+			quoteLike(ch);
+		out += hidden ? writtenOut(ch) : ch;
+	}
+	return out;
+}
+
+/** A stretch of exact text: `hidden` ones are a character written out. */
+interface RawPart {
+	text: string;
+	hidden: boolean;
+}
+
+/**
+ * Text that has to be read exactly (a line of a file, what a command printed,
+ * what an agent reported): nothing is normalised or dropped. Every unseen or
+ * reordering character, every space but the plain one, and any flood of
+ * combining marks is written out as `⟨U+XXXX⟩`, in a part of its own so a
+ * screen can set it apart from the same letters typed into the text. Tabs and
+ * line breaks stay. Passing the result through again changes nothing.
+ */
+export function rawParts(text: string): RawPart[] {
+	// Nearly every line of code: nothing in it to look for.
+	if (/^[\x20-\x7e\t\n]+$/.test(text)) return [{ text, hidden: false }];
+	const parts: RawPart[] = [];
+	let plain = "";
+	let marks = 0;
+	for (const ch of text) {
+		marks = /\p{M}/u.test(ch) ? marks + 1 : 0;
+		const hidden =
+			ch !== " " &&
+			ch !== "\t" &&
+			ch !== "\n" &&
+			(INVISIBLE.test(ch) || marks > MAX_MARKS || /\s/u.test(ch));
+		if (!hidden) {
+			plain += ch;
+			continue;
+		}
+		if (plain) parts.push({ text: plain, hidden: false });
+		plain = "";
+		parts.push({ text: writtenOut(ch), hidden: true });
+	}
+	if (plain) parts.push({ text: plain, hidden: false });
+	return parts;
+}
+
+/** `rawParts` as one string, for where nothing can be set apart. */
+export const showRaw = (text: string): string =>
+	rawParts(text)
+		.map((part) => part.text)
+		.join("");
 
 /** The first `n` code points of `text`: never half of a surrogate pair, never half of an emoji's code points counted as two. */
 export function sliceCodePoints(text: string, n: number): string {

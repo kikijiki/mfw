@@ -1,7 +1,6 @@
-import { mkdir } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
-import { type BoardConfig, writeFileAtomic } from "@mfw/board-core";
-import { readProjectFile } from "./containment/safe-file.ts";
+import { type BoardConfig, stateFiles } from "@mfw/board-core";
+import { MAX_PROJECT_FILE_BYTES } from "./containment/safe-file.ts";
 
 /**
  * Where the board sits relative to the repository, as far as the code that
@@ -98,18 +97,29 @@ export async function recordBoardLocation(
 	repoRoot: string,
 	record: BoardLayoutRecord,
 ): Promise<void> {
-	await mkdir(join(repoRoot, ".mfw", "state"), { recursive: true });
-	await writeFileAtomic(
+	await stateFiles(join(repoRoot, ".mfw")).writeAtomic(
 		locationFile(repoRoot),
 		`${JSON.stringify(record, null, 2)}\n`,
+		{ parents: true },
 	);
 }
 
 const LAYOUTS: readonly string[] = ["in-repo", "separate-repo"];
 const PUSH: readonly string[] = ["with-code", "board-repo", "untracked"];
 
-function isStringArray(v: unknown): v is string[] {
-	return Array.isArray(v) && v.every((p) => typeof p === "string");
+/** Entries become git pathspecs: plain relative paths, no pathspec magic. */
+function isPathList(v: unknown): v is string[] {
+	return (
+		Array.isArray(v) &&
+		v.every(
+			(p) =>
+				typeof p === "string" &&
+				p !== "" &&
+				!p.startsWith(":") &&
+				!p.startsWith("/") &&
+				!p.split("/").includes(".."),
+		)
+	);
 }
 
 /** The recorded layout, or `null` when none was recorded or the file is not a valid record. */
@@ -117,9 +127,14 @@ export async function readBoardLayout(
 	repoRoot: string,
 ): Promise<BoardLayoutRecord | null> {
 	try {
-		const text = await readProjectFile(locationFile(repoRoot));
-		if (text === null) return null;
-		const raw = JSON.parse(text) as Record<string, unknown>;
+		const state = stateFiles(join(repoRoot, ".mfw"));
+		const path = locationFile(repoRoot);
+		const st = await state.statIfPresent(path);
+		if (!st?.isFile() || st.size > MAX_PROJECT_FILE_BYTES) return null;
+		const raw = JSON.parse(await state.readText(path)) as Record<
+			string,
+			unknown
+		>;
 		if (
 			raw.version === 1 &&
 			typeof raw.layout === "string" &&
@@ -128,7 +143,7 @@ export async function readBoardLayout(
 			typeof raw.commitRepo === "string" &&
 			typeof raw.push === "string" &&
 			PUSH.includes(raw.push) &&
-			isStringArray(raw.protectedPaths)
+			isPathList(raw.protectedPaths)
 		) {
 			return raw as unknown as BoardLayoutRecord;
 		}

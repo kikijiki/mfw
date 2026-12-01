@@ -185,12 +185,22 @@ async function candidateBlob(
 	return { blob: gitBlobId(read.buffer) };
 }
 
-async function baseFile(gate: CheckGate, rel: string): Promise<string | null> {
+/**
+ * A file at the base: null when the base does not have it. `undefined` when the
+ * repository cannot say which, or cannot give its content.
+ */
+async function baseFile(
+	gate: CheckGate,
+	rel: string,
+): Promise<string | null | undefined> {
+	const listed = await committedBlobs(gate.primaryRoot, gate.baseRev, [rel]);
+	if (!listed) return undefined;
+	if (!listed.has(rel)) return null;
 	const r = await git(
 		["cat-file", "blob", `${gate.baseRev}:${rel}`],
 		gate.primaryRoot,
 	);
-	return r.exitCode === 0 ? r.stdout : null;
+	return r.exitCode === 0 ? r.stdout : undefined;
 }
 
 /** The `scripts` block with sorted keys; null when the file is absent or unparsable. */
@@ -336,7 +346,15 @@ export async function checkGateRefusal(
 				? null
 				: await readRegularFile(join(root, rel), MAX_ENTRY_BYTES);
 		const scripts = scriptsOf(read ? read.buffer.toString("utf8") : null);
-		const baseScripts = scriptsOf(await baseFile(gate, rel));
+		const atBase = await baseFile(gate, rel);
+		if (atBase === undefined) {
+			return {
+				path: rel,
+				reason: `cannot read ${rel} at the base revision ${gate.baseRev}`,
+				fix: "Check that the run's base commit still exists in the primary.",
+			};
+		}
+		const baseScripts = scriptsOf(atBase);
 		// The whole block: `pre<name>` and `post<name>` run without being named,
 		// and removing a script makes the runner fall back to a file of that name.
 		if (JSON.stringify(scripts ?? {}) !== JSON.stringify(baseScripts ?? {})) {

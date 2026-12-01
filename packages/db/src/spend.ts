@@ -175,6 +175,11 @@ export async function recordBrainUsage(
 		cumulative: SpendUsage | null | undefined;
 		previous?: SpendUsage | null;
 		ts?: Date;
+		/**
+		 * The row already written for this run may be an earlier total of the
+		 * same call series: keep the larger figures, at the later instant.
+		 */
+		running?: boolean;
 	},
 ): Promise<{ usd: number | null; tokensIn: number | null } | null> {
 	const c = input.cumulative;
@@ -189,19 +194,24 @@ export async function recordBrainUsage(
 	const tokensOut = p
 		? cumulativeDelta(c.outputTokens, p.outputTokens)
 		: tokens(c.outputTokens);
-	await recordSpend(db, {
-		kind: "brain",
-		accountKey: input.accountKey,
-		source: "brain_usage",
-		runId: input.runId,
-		brainSessionId: input.brainSessionId,
-		taskId: input.taskId,
-		usd,
-		tokensIn,
-		tokensOut,
-		estimated: spendAmount(c.costUsd) === null,
-		ts: input.ts,
-	});
+	await recordSpend(
+		db,
+		{
+			kind: "brain",
+			accountKey: input.accountKey,
+			source: "brain_usage",
+			runId: input.runId,
+			brainSessionId: input.brainSessionId,
+			taskId: input.taskId,
+			usd,
+			tokensIn,
+			tokensOut,
+			estimated: spendAmount(c.costUsd) === null,
+			ts: input.ts,
+		},
+		input.running ? "raise" : "keep",
+		{ moveTs: input.running === true },
+	);
 	return { usd, tokensIn };
 }
 

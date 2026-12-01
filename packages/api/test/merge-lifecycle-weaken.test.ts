@@ -387,7 +387,10 @@ describe("manual approval shows the checks that will run, and approves only thos
 
 	test("approving without having seen the change is refused", async () => {
 		const run = await weakened();
-		const reply = await f.api("tasks.approve", { id: run.taskId });
+		const reply = await f.api("tasks.approve", {
+			id: run.taskId,
+			checksHash: undefined,
+		});
 		expect(reply.status).toBe(409);
 		expect(reply.message).toBe(
 			"You have not accepted these checks. Read them on the review screen and approve there.",
@@ -426,6 +429,24 @@ describe("manual approval shows the checks that will run, and approves only thos
 		await f.svc.tasks.refresh();
 		const after = await checkPlan(run.taskId);
 		expect(after.changes.map((c) => c.by)).toEqual(["outside"]);
+	}, 120_000);
+
+	// Unchanged checks are no exception: an approval names what it was shown.
+	test("an approval that names no checks makes no job, whatever they are", async () => {
+		const run = await setup();
+		await f.svc.tasks.move(run.taskId, "review", "scheduler");
+		expect((await checkPlan(run.taskId)).changed).toBe(false);
+		for (const checksHash of [undefined, ""]) {
+			const reply = await f.api("tasks.approve", {
+				id: run.taskId,
+				checksHash,
+			});
+			expect([reply.status, reply.message]).toEqual([
+				409,
+				"You have not accepted these checks. Read them on the review screen and approve there.",
+			]);
+		}
+		expect(await f.job(run.runId)).toBeNull();
 	}, 120_000);
 
 	test("the owner who saw the change may approve it", async () => {

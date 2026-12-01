@@ -1,19 +1,33 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { loadBoardConfig } from "@mfw/board-core";
 import { openProjectDb, type ProjectDbHandle } from "@mfw/db/client";
 import { EventBus } from "@mfw/db/eventlog";
 import { ulid } from "@mfw/db/ids";
 import { brainActions, mergeJobs, runs } from "@mfw/db/schema";
 import { eq } from "drizzle-orm";
+import { lookalikeFiles } from "../../board-core/test/support/lookalike.ts";
+import { removeTemps } from "../../board-core/test/support/outside.ts";
+import { plantedProgram } from "../../board-core/test/support/partial-clone.ts";
 import { PROVIDER_CATALOGUE } from "../src/agents/catalogue.ts";
+import {
+	applyBoardConfigEdit,
+	readBoardConfig,
+} from "../src/board-config-edit.ts";
+import {
+	buildBoardLayoutRecord,
+	recordBoardLocation,
+} from "../src/board-layout.ts";
 import {
 	HARNESS_CONFIG_PATHS,
 	isHostExecutedPath,
 } from "../src/brain-runtime/decision-rights.ts";
 import { EVALUATED_ENV_PATHS } from "../src/containment/dev-env-sources.ts";
-import { git, gitOk } from "../src/git.ts";
+import { defaultBoardYaml } from "../src/default-board-config.ts";
+import { git, gitOk, gitRaw } from "../src/git.ts";
 import { InboxService } from "../src/inbox.ts";
 import { silentLogger } from "../src/log.ts";
 import {
@@ -28,6 +42,7 @@ import {
 	noProjectChecks,
 	ONE_CHECK,
 } from "./fixtures/merge-approval.ts";
+import { LOCAL_TRANSPORT } from "./support/local-transport.ts";
 
 interface Gate {
 	root: string;
@@ -62,7 +77,7 @@ async function gate(
 	await git(["add", "-A"], root);
 	await git(["commit", "-q", "-m", "init"], root);
 	await git(["remote", "add", "origin", bare], root);
-	await git(["push", "-q", "origin", "main"], root);
+	await git(["push", "-q", "origin", "main"], root, LOCAL_TRANSPORT);
 	await writeFile(join(root, ".git/info/exclude"), MFW_EXCLUDE);
 	const handle = await openProjectDb(join(root, ".mfw"));
 	const merged: string[] = [];
@@ -158,7 +173,11 @@ async function gate(
 					.where(eq(mergeJobs.runId, runId))
 			)[0]?.state,
 		tip: () => gitOk(["rev-parse", "refs/heads/main"], root),
-		remoteTip: () => gitOk(["rev-parse", "refs/heads/main"], bare),
+		// The bare remote is named: git takes no bare repository from a folder.
+		remoteTip: () =>
+			gitOk(["rev-parse", "refs/heads/main"], tmpdir(), {
+				env: { GIT_DIR: bare },
+			}),
 	};
 	open.push(g);
 	return g;
@@ -170,6 +189,114 @@ afterEach(async () => {
 		await rm(g.root, { recursive: true, force: true });
 		await rm(g.bare, { recursive: true, force: true });
 	}
+	await removeTemps();
+});
+
+describe("a run whose files make a folder a git repository", () => {
+	/** The code repository with its board in a subfolder, as the owner has it. */
+	async function withBoard() {
+		const g = await gate();
+		const board = join(g.root, "board");
+		await mkdir(join(board, "tasks"), { recursive: true });
+		await writeFile(join(board, "board.yaml"), defaultBoardYaml("DM"));
+		await writeFile(join(board, "tasks", ".keep"), "");
+		await gitOk(["add", "-A", "--", "board"], g.root);
+		await gitOk(["commit", "-q", "-m", "board"], g.root);
+		await recordBoardLocation(
+			g.root,
+			buildBoardLayoutRecord({
+				repoRoot: g.root,
+				boardFolder: board,
+				config: await loadBoardConfig(join(board, "board.yaml")),
+			}),
+		);
+		const program = await plantedProgram();
+		const runId = await g.branchRun(
+			"mfw/a",
+			lookalikeFiles("board", program.path),
+		);
+		await g.enqueue(runId, "mfw/a");
+		return { g, board, program, runId };
+	}
+
+	/** The save the owner makes from the board's settings: mfw's git, in `board`. */
+	async function saveSettings(board: string) {
+		const view = await readBoardConfig(board, {});
+		const statuses = [...(view.statuses as { value: string; role: string }[])];
+		return applyBoardConfigEdit(
+			board,
+			{
+				statuses: [
+					...statuses,
+					{ value: "extra", role: statuses[0]?.role },
+				] as never,
+			},
+			{ integrationBranch: "main" },
+		);
+	}
+
+	test("is held, and the card names the files", async () => {
+		const { g, program } = await withBoard();
+		const before = await g.tip();
+		expect(await g.queue.tick()).toBe("held");
+		expect(await g.tip()).toBe(before);
+		const paths = ((await g.card())?.args as { paths: string[] }).paths;
+		expect(paths).toContain("board/HEAD");
+		expect(paths).toContain("board/commondir");
+		expect(paths).toContain("board/gitdata/config");
+		expect(program.ran()).toBe(false);
+	});
+
+	test("once the owner lets it land, mfw's own git there still runs nothing", async () => {
+		const { g, board, program } = await withBoard();
+		expect(await g.queue.tick()).toBe("held");
+		expect(await g.decide((await g.card())?.id as string, true)).toBe(true);
+		expect(await g.queue.tick()).toBe("merged");
+		expect(existsSync(join(board, "gitdata", "config"))).toBe(true);
+
+		// The file is saved, and no commit is made: mfw's git is refused there.
+		const saved = (await saveSettings(board)) as {
+			ok: boolean;
+			committed?: string | null;
+		};
+		expect([saved.ok, saved.committed, program.ran()]).toEqual([
+			true,
+			null,
+			false,
+		]);
+		const staged = await git(["add", "--", "board.yaml"], board);
+		expect([staged.exitCode, program.ran()]).toEqual([128, false]);
+		expect(staged.stderr).toContain("made to look like a git repository");
+	});
+
+	test("a later change to what it names is held again", async () => {
+		const { g } = await withBoard();
+		expect(await g.queue.tick()).toBe("held");
+		expect(await g.decide((await g.card())?.id as string, true)).toBe(true);
+		expect(await g.queue.tick()).toBe("merged");
+		const runId = await g.branchRun("mfw/b", {
+			"board/gitdata/info/attributes": "*.yaml filter=x\n",
+		});
+		await g.enqueue(runId, "mfw/b");
+		expect(await g.queue.tick()).toBe("held");
+		expect(((await g.card())?.args as { paths: string[] }).paths).toEqual([
+			"board/gitdata/info/attributes",
+		]);
+	});
+
+	test("files that only share those names land with no card", async () => {
+		const g = await gate();
+		const runId = await g.branchRun("mfw/names", {
+			"docs/HEAD": "the head of a page\n",
+			"docs/objects/chair.md": "a chair\n",
+			"lib/objects/a.ts": "export {};\n",
+			"lib/refs/b.ts": "export {};\n",
+			"app/config": "port = 1\n",
+		});
+		await g.enqueue(runId, "mfw/names");
+		expect(await g.queue.tick()).toBe("merged");
+		expect(await g.cards()).toEqual([]);
+	});
 });
 
 describe("a merge of host-executed files waits for the owner", () => {
@@ -327,6 +454,50 @@ describe("a merge of host-executed files waits for the owner", () => {
 		const change = await hostExecutedChange(g.root, from, to);
 		expect(change?.paths).toEqual(["cfg/env.sh"]);
 	});
+});
+
+describe("a merge whose files cannot be listed", () => {
+	test("is parked with no card: nobody is asked to approve what cannot be shown", async () => {
+		const g = await gate();
+		// More paths than a listing may carry, so the host cannot name any.
+		const blob = await gitOk(["rev-parse", "main:base.txt"], g.root);
+		const long = "n".repeat(180);
+		const tree = await gitRaw(["mktree"], g.root, {
+			input: Array.from(
+				{ length: 30_000 },
+				(_, i) => `100644 blob ${blob}\t${long}-${i}\n`,
+			).join(""),
+			timeoutMs: 60_000,
+		});
+		const commit = await gitOk(
+			["commit-tree", tree.stdout.trim(), "-p", "main", "-m", "many"],
+			g.root,
+		);
+		await git(["update-ref", "refs/heads/mfw/many", commit], g.root);
+		const runId = ulid();
+		await g.handle.db.insert(runs).values({
+			id: runId,
+			kind: "task",
+			label: "many",
+			model: "sonnet",
+			cwd: g.root,
+			branch: "mfw/many",
+			baseSha: await gitOk(["rev-parse", "main"], g.root),
+			integrationBranch: "main",
+			startedAt: new Date(),
+		});
+		const before = await g.tip();
+		await g.enqueueApproved(runId, "mfw/many");
+		expect(await g.queue.tick()).toBe("parked");
+		expect(await g.cards()).toEqual([]);
+		expect(await g.tip()).toBe(before);
+		const [job] = await g.handle.db
+			.select()
+			.from(mergeJobs)
+			.where(eq(mergeJobs.runId, runId));
+		expect(job?.state).toBe("parked");
+		expect(job?.error).toContain("could not be listed");
+	}, 90_000);
 });
 
 describe("package.json asks only when what it executes changes", () => {

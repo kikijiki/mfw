@@ -1,10 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
-import { readFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { findOwnershipConflicts, type OwnershipConflict } from "@mfw/board";
 import {
 	type BoardConfig,
+	boardFiles,
 	FieldOpError,
+	isRefusedPath,
 	nextChecklistId,
 	RuleViolationError,
 	resolveChecklistItem,
@@ -249,6 +250,9 @@ export interface TaskWithRefs extends TaskRow {
 	 * (empty for epics and for types with no template). Computed per call by
 	 * `get` and `list` only, since it reads the template files. */
 	templateMissing?: string[];
+	/** mfw will not read this type's template, so it will not move the task to
+	 * `ready` by itself. The desk's notices say why. */
+	templateUnreadable?: true;
 }
 
 export interface BulkMoveResult {
@@ -506,6 +510,12 @@ export interface EditTaskPatch {
 	model?: string | null;
 	reopenWhen?: ReopenCondition[];
 }
+
+/** A moved task, and what a close with "discard" could not do. */
+export type MovedTask = TaskWithRefs & {
+	/** The discard saved nothing, so the run's clone was kept, not removed. */
+	keptClone?: true;
+};
 
 /**
  * A spec save lost a race: the file changed since the caller read it. Carries
@@ -1102,17 +1112,61 @@ export class TaskService {
 	 * The template for a task type: `<board folder>/templates/<type>.md`, else
 	 * `templates/task.md`, else null. Read per call (it is a small file a
 	 * human edits by hand, so no cache to invalidate).
+	 *
+	 * A template goes into prompts, so it is read from inside `templates/` only
+	 * (that folder itself may be a link to elsewhere in the board).
 	 */
 	async templateFor(type: TaskType): Promise<TaskTemplate | null> {
+		const board = boardFiles(this.boardDir).as("templates");
 		const dir = join(this.boardDir, "templates");
+		if (!(await board.statIfPresent(dir))?.isDirectory()) return null;
+		const own = await board.narrow(dir, "templates");
 		for (const name of [`${type}.md`, "task.md"]) {
-			try {
-				return parseTaskTemplate(await readFile(join(dir, name), "utf8"));
-			} catch (e) {
-				if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
-			}
+			const text = await own.readTextIfPresent(join(dir, name));
+			if (text !== null) return parseTaskTemplate(text);
 		}
 		return null;
+	}
+
+	/**
+	 * Reads each type's template once, so that one mfw will not read is listed
+	 * from the start and not only when a task first needs it.
+	 */
+	async checkTemplates(): Promise<void> {
+		for (const type of ["implementation", "spike", "maintenance"] as const) {
+			await this.templateFor(type).catch((err) => {
+				this.log.warn({ err }, "a task template could not be read");
+			});
+		}
+	}
+
+	/**
+	 * The required sections a task lacks, or null when its template is refused.
+	 * A refused template must not take the board's views down: the views carry
+	 * on and say so, and the readiness gate holds (it cannot tell that the
+	 * required sections are there). `templateFor` itself still refuses.
+	 */
+	private async missingOr(
+		rec: TaskRecord,
+		templates: (type: TaskType) => Promise<TaskTemplate | null>,
+	): Promise<string[] | null> {
+		try {
+			return await this.templateMissing(rec, templates);
+		} catch (e) {
+			if (!isRefusedPath(e)) throw e;
+			this.log.warn({ err: e }, "a task template was refused");
+			return null;
+		}
+	}
+
+	private async templateView(
+		rec: TaskRecord,
+		templates: (type: TaskType) => Promise<TaskTemplate | null>,
+	): Promise<{ templateMissing: string[]; templateUnreadable?: true }> {
+		const missing = await this.missingOr(rec, templates);
+		return missing === null
+			? { templateMissing: [], templateUnreadable: true }
+			: { templateMissing: missing };
 	}
 
 	/**
@@ -1548,10 +1602,9 @@ export class TaskService {
 		const rec = this.store.get(id);
 		if (!rec) return null;
 		const waiting = await this.waitingForAnswersTaskIds();
-		const missing = await this.templateMissing(rec, this.templateCache());
 		return {
 			...this.row(rec, { waitingForAnswers: waiting.has(id) }),
-			templateMissing: missing,
+			...(await this.templateView(rec, this.templateCache())),
 		};
 	}
 
@@ -1578,7 +1631,7 @@ export class TaskService {
 			if (status !== undefined && record.status !== status) continue;
 			out.push({
 				...this.row(record, { waitingForAnswers: waiting.has(record.id) }),
-				templateMissing: await this.templateMissing(record, templates),
+				...(await this.templateView(record, templates)),
 			});
 		}
 		return out;
@@ -2201,7 +2254,7 @@ export class TaskService {
 	/** The task's `spec.md`, or an empty doc if it has none. Null: no such task. */
 	async getSpec(id: string): Promise<SpecDoc | null> {
 		const rec = this.store.get(id);
-		return rec ? readSpec(dirname(rec.path)) : null;
+		return rec ? readSpec(boardFiles(this.boardDir), dirname(rec.path)) : null;
 	}
 
 	/**
@@ -2218,8 +2271,11 @@ export class TaskService {
 		this.assertBelievable("edit a task on");
 		const saved = await this.changingContent(id, by, () =>
 			this.store.withTaskDir(id, async (dir) => {
-				const doc = await writeSpec(dir, body, baseHash);
-				if (doc === null) throw new SpecConflictError(id, await readSpec(dir));
+				const board = boardFiles(this.boardDir);
+				const doc = await writeSpec(board, dir, body, baseHash);
+				if (doc === null) {
+					throw new SpecConflictError(id, await readSpec(board, dir));
+				}
 				return doc;
 			}),
 		);
@@ -2230,7 +2286,9 @@ export class TaskService {
 
 	async listTaskAttachments(id: string): Promise<AttachmentInfo[] | null> {
 		const rec = this.store.get(id);
-		return rec ? listAttachments(dirname(rec.path)) : null;
+		return rec
+			? listAttachments(boardFiles(this.boardDir), dirname(rec.path))
+			: null;
 	}
 
 	async addAttachment(
@@ -2240,7 +2298,9 @@ export class TaskService {
 	): Promise<AttachmentInfo | null> {
 		this.assertBelievable("edit a task on");
 		const info = await this.withdrawing(id, () =>
-			this.store.withTaskDir(id, (dir) => putAttachment(dir, name, bytes)),
+			this.store.withTaskDir(id, (dir) =>
+				putAttachment(boardFiles(this.boardDir), dir, name, bytes),
+			),
 		);
 		if (info === null) return null;
 		await this.emitExtrasEdit(id, "attachments");
@@ -2249,13 +2309,17 @@ export class TaskService {
 
 	async getAttachment(id: string, name: string): Promise<Buffer | null> {
 		const rec = this.store.get(id);
-		return rec ? readAttachment(dirname(rec.path), name) : null;
+		return rec
+			? readAttachment(boardFiles(this.boardDir), dirname(rec.path), name)
+			: null;
 	}
 
 	async removeAttachment(id: string, name: string): Promise<boolean> {
 		this.assertBelievable("edit a task on");
 		const removed = await this.withdrawing(id, () =>
-			this.store.withTaskDir(id, (dir) => deleteAttachment(dir, name)),
+			this.store.withTaskDir(id, (dir) =>
+				deleteAttachment(boardFiles(this.boardDir), dir, name),
+			),
 		);
 		if (!removed) return false;
 		await this.emitExtrasEdit(id, "attachments");
@@ -2910,7 +2974,7 @@ export class TaskService {
 			/** Why a merge job of this task is cancelled, when the move itself does not say. */
 			withdrawal?: CancelCause;
 		} = {},
-	): Promise<TaskWithRefs> {
+	): Promise<MovedTask> {
 		return this.withdrawing(id, () =>
 			this.moveGuarded(id, to, actor, reason, opts),
 		);
@@ -2960,7 +3024,7 @@ export class TaskService {
 			token?: TokenAuthor;
 			withdrawal?: CancelCause;
 		},
-	): Promise<TaskWithRefs> {
+	): Promise<MovedTask> {
 		if (opts.token && to === "archived" && (await this.dropsAcceptedChecks(id)))
 			throw new TokenTaskStateError(
 				id,
@@ -2994,21 +3058,37 @@ export class TaskService {
 			(cur.state.leadRunId ?? cur.state.claimedByGroupId);
 		if (liveRun) throw new TaskClaimedError(id, liveRun);
 		const unmerged = await guard.unmergedBranch(id);
+		let keptClone = false;
 		if (unmerged) {
 			if (!opts.discard) throw new TaskUnmergedError(id, unmerged);
-			await guard.discardRun(
+			const discarded = await guard.discardRun(
 				unmerged.runId,
 				actor,
 				`closed as ${to} with discard`,
 			);
+			keptClone = discarded.unsaved === true;
 		}
 		// The branch check ran outside any lock: re-check under the claim lock,
 		// so a run that claimed the task and committed since cannot be closed over.
 		return this.store.withClaimLock(async () => {
 			await this.store.catchUp(id);
 			const again = await guard.unmergedBranch(id);
-			if (again) throw new TaskUnmergedError(id, again);
-			return this.moveChecked(id, to, actor, reason, undefined, opts.token);
+			// Work that cannot be read cannot be saved either, so the discard
+			// kept its clone: the owner's "discard" of that same run stands.
+			const keptByDiscard =
+				again?.unreadable !== undefined &&
+				opts.discard === true &&
+				unmerged?.runId === again.runId;
+			if (again && !keptByDiscard) throw new TaskUnmergedError(id, again);
+			const moved = await this.moveChecked(
+				id,
+				to,
+				actor,
+				reason,
+				undefined,
+				opts.token,
+			);
+			return keptClone ? { ...moved, keptClone: true as const } : moved;
 		});
 	}
 
@@ -3800,7 +3880,8 @@ export class TaskService {
 				(d) => byId.get(d)?.status !== "done",
 			);
 			if (unmet) return;
-			if ((await this.templateMissing(rec, templates)).length > 0) return;
+			const lacking = await this.missingOr(rec, templates);
+			if (lacking === null || lacking.length > 0) return;
 			await this.store.setStatus(rec.id, "ready", null);
 			await this.emit({
 				type: "task.status_changed",
@@ -3898,9 +3979,8 @@ export class TaskService {
 		const result = await this.store.reopen(id, conditions, async (rec) => {
 			if (!isParked(rec) || rec.state.claimedByGroupId !== null) return false;
 			if (!rec.file.body.trim() && rec.file.criteria.length === 0) return false;
-			return (
-				(await this.templateMissing(rec, this.templateCache())).length === 0
-			);
+			const lacking = await this.missingOr(rec, this.templateCache());
+			return lacking?.length === 0;
 		});
 		if (!result) return false;
 		await this.emit({

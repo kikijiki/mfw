@@ -27,6 +27,7 @@ import {
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { BUN_NO_AUTOLOAD } from "../packages/core/src/bun-start.ts";
 import { validateTestHome } from "./root-test.ts";
 
 const ROOT = resolve(import.meta.dir, "..");
@@ -58,15 +59,20 @@ function installedBundleArgv(prefix: string): string[] {
 /** The command line that starts the server under test. */
 const SERVER_ARGV = INSTALL
 	? [join(INSTALL, "bin/mfw"), "server"]
-	: [process.execPath, "run", ENTRY];
+	: [process.execPath, ...BUN_NO_AUTOLOAD, "run", ENTRY];
 /** The same server, started past `mfw server`, for the bind refusals. */
 const BUNDLE_ARGV = INSTALL
 	? installedBundleArgv(INSTALL)
-	: [process.execPath, "run", ENTRY];
+	: [process.execPath, ...BUN_NO_AUTOLOAD, "run", ENTRY];
 /** The `mfw` CLI under test. */
 const MFW_CLI = INSTALL
 	? [join(INSTALL, "bin/mfw")]
-	: [process.execPath, "run", join(ROOT, "packages/cli/src/main.ts")];
+	: [
+			process.execPath,
+			...BUN_NO_AUTOLOAD,
+			"run",
+			join(ROOT, "packages/cli/src/main.ts"),
+		];
 const PASSWORD = "smoke test owner passphrase";
 const Q = "brain.states";
 const AGENT_CLI =
@@ -135,6 +141,14 @@ async function rawFrom(
 	};
 }
 
+/**
+ * How long an answer that has not begun is waited for. A write waits on the
+ * disk, which on a busy machine takes seconds: cut off early, it was read as
+ * status 0 and failed whatever was being checked.
+ */
+const SLOW_ANSWER_MS = 30_000;
+
+/** `ms`, where given, is kept to. Otherwise 3 s ends an answer that has begun. */
 function raw(
 	port: number,
 	payload: string,
@@ -147,8 +161,10 @@ function raw(
 			? net.connect({ path: unixPath })
 			: net.connect({ port, host: "127.0.0.1" });
 		let buffer = "";
+		let late: ReturnType<typeof setTimeout> | undefined;
 		const finish = () => {
 			clearTimeout(timer);
+			clearTimeout(late);
 			socket.destroy();
 			const at = buffer.indexOf("\r\n\r\n");
 			const head = at >= 0 ? buffer.slice(0, at) : buffer;
@@ -158,7 +174,10 @@ function raw(
 				body: at >= 0 ? buffer.slice(at + 4) : "",
 			});
 		};
-		const timer = setTimeout(finish, opts.ms ?? 3000);
+		const timer = setTimeout(() => {
+			if (opts.ms !== undefined || buffer.includes("\r\n\r\n")) finish();
+			else late = setTimeout(finish, SLOW_ANSWER_MS - 3000);
+		}, opts.ms ?? 3000);
 		socket.on("connect", () => socket.write(payload));
 		socket.on("data", (d) => {
 			buffer += d.toString("latin1");
@@ -173,6 +192,7 @@ function raw(
 			if (buffer) finish();
 			else {
 				clearTimeout(timer);
+				clearTimeout(late);
 				fail(e);
 			}
 		});
@@ -211,7 +231,7 @@ async function authPost(
 			{ "Content-Type": "application/json", "x-mfw-auth": "1", ...headers },
 			JSON.stringify(payload),
 		),
-		{ ms: 8000, ...(from ? { from } : {}) },
+		from ? { from } : {},
 	);
 	// The session's cookie: the other Set-Cookie headers delete shadow cookies.
 	const setCookie =
@@ -230,6 +250,42 @@ async function authPost(
 		key: String(json.requestKey ?? ""),
 		json,
 	};
+}
+
+/** Waits until `done` says so, or `ms` have gone by. */
+async function waitFor(done: () => boolean, ms: number): Promise<void> {
+	const end = Date.now() + ms;
+	while (!done() && Date.now() < end) await Bun.sleep(25);
+}
+
+/**
+ * The most wrong guesses one source can have had counted in `ms`: five, then one
+ * more each time a lock has run out, and each lock is twice the one before (1 s,
+ * 2 s, 4 s, ...). Under a second it is five.
+ */
+const countedWithin = (ms: number) => 5 + Math.floor(Math.log2(ms / 1000 + 1));
+
+/**
+ * Guesses wrongly until eight have been counted, waiting out each lock as the
+ * refusal says to, and returns how long the source is then locked for at least:
+ * 8 s, against the 1 s that follows the fifth. What is checked next does not
+ * turn on how fast this machine is. `counted` is what was counted before.
+ */
+async function guessUntilLongLock(
+	guess: (n: number) => Promise<{ status: number; head: string }>,
+	counted: number,
+): Promise<void> {
+	let have = counted;
+	for (let n = 0; have < 8 && n < 40; n++) {
+		const r = await guess(n);
+		if (r.status === 401) have++;
+		else if (r.status === 429)
+			await Bun.sleep(
+				1000 * Number(/retry-after: (\d+)/i.exec(r.head)?.[1] ?? 1),
+			);
+		else break;
+	}
+	check("eight wrong guesses are counted, waiting as told", have >= 8, have);
 }
 
 /** Every spelling the reviewer probed: traversal, encoding, case, internals. */
@@ -406,7 +462,7 @@ async function streamEndsOnLogout(port: number): Promise<void> {
 	socket.write(
 		`GET /mfw/api/trpc/live.stream HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\nCookie: ${session.cookie}\r\nx-mfw-key: ${session.key}\r\n\r\n`,
 	);
-	await Bun.sleep(600);
+	await waitFor(() => /text\/event-stream/i.test(buffer), 15_000);
 	check(
 		"SSE opens with cookie and key",
 		/text\/event-stream/i.test(buffer),
@@ -419,7 +475,7 @@ async function streamEndsOnLogout(port: number): Promise<void> {
 			"x-mfw-key": session.key,
 		}),
 	);
-	await Bun.sleep(2000);
+	await waitFor(() => ended || /0\r\n\r\n$/.test(buffer), 5000);
 	check("SSE ends on logout", ended || /0\r\n\r\n$/.test(buffer));
 	socket.destroy();
 
@@ -453,22 +509,24 @@ async function loopbackIsOneSource(
 	home: string,
 	env: Record<string, string>,
 ): Promise<void> {
-	let evaluated = 0;
-	for (let i = 1; i <= 9; i++) {
-		const r = await authPost(
+	const guess = (i: number) =>
+		authPost(
 			port,
 			"login",
 			{ password: `wrong guess number ${i}` },
 			{},
 			`127.66.0.${i}`,
 		);
-		if (r.status === 401) evaluated++;
-	}
+	let evaluated = 0;
+	const began = Date.now();
+	for (let i = 1; i <= 9; i++) if ((await guess(i)).status === 401) evaluated++;
+	const most = countedWithin(Date.now() - began);
 	check(
 		"rotating 127.x addresses does not escape the lock",
-		evaluated <= 5,
-		`${evaluated} guesses evaluated`,
+		evaluated <= most && most < 9,
+		`${evaluated} guesses evaluated, ${most} allowed`,
 	);
+	await guessUntilLongLock((n) => guess(10 + n), evaluated);
 	const shared = await authPost(
 		port,
 		"login",
@@ -1285,7 +1343,7 @@ async function refusesToStart(
 		stdout: Bun.file(logFile),
 		stderr: Bun.file(logFile),
 	});
-	const exit = await Promise.race([p.exited, Bun.sleep(15000).then(() => -1)]);
+	const exit = await Promise.race([p.exited, Bun.sleep(60_000).then(() => -1)]);
 	if (exit === -1) p.kill("SIGKILL");
 	await p.exited;
 	const log = readFileSync(logFile, "utf8");
@@ -1518,14 +1576,17 @@ async function trustedProxy(): Promise<void> {
 			local.status,
 		);
 
-		for (let i = 0; i < 5; i++)
-			await authPost(
-				port,
-				"login",
-				{ password: "wrong password!" },
-				viaProxy("203.0.113.7"),
-				PROXY_PEER,
-			);
+		await guessUntilLongLock(
+			() =>
+				authPost(
+					port,
+					"login",
+					{ password: "wrong password!" },
+					viaProxy("203.0.113.7"),
+					PROXY_PEER,
+				),
+			0,
+		);
 		const locked = await authPost(
 			port,
 			"login",
@@ -1586,6 +1647,7 @@ async function trustedProxy(): Promise<void> {
 		);
 
 		let evaluated = 0;
+		const rotating = Date.now();
 		for (let i = 0; i < 9; i++) {
 			const r = await authPost(
 				port,
@@ -1596,10 +1658,11 @@ async function trustedProxy(): Promise<void> {
 			);
 			if (r.status === 401) evaluated++;
 		}
+		const most = countedWithin(Date.now() - rotating);
 		check(
 			"proxy: rotating the header from an untrusted peer does not rotate its bucket",
-			evaluated <= 5,
-			evaluated,
+			evaluated <= most && most < 9,
+			`${evaluated} evaluated, ${most} allowed`,
 		);
 	} finally {
 		server.kill("SIGTERM");
@@ -1787,14 +1850,17 @@ async function unixSocketProxy(): Promise<void> {
 			bare.status,
 		);
 
-		for (let i = 0; i < 5; i++)
-			await authPost(
-				0,
-				"login",
-				{ password: "wrong password!" },
-				serve("fd7a:115c:a1e0::aaaa"),
-				unix,
-			);
+		await guessUntilLongLock(
+			() =>
+				authPost(
+					0,
+					"login",
+					{ password: "wrong password!" },
+					serve("fd7a:115c:a1e0::aaaa"),
+					unix,
+				),
+			0,
+		);
 		const locked = await authPost(
 			0,
 			"login",
@@ -1830,6 +1896,7 @@ async function unixSocketProxy(): Promise<void> {
 			forged.status,
 		);
 		let evaluated = 0;
+		const rotating = Date.now();
 		for (let i = 0; i < 9; i++) {
 			const r = await authPost(
 				port,
@@ -1839,10 +1906,11 @@ async function unixSocketProxy(): Promise<void> {
 			);
 			if (r.status === 401) evaluated++;
 		}
+		const most = countedWithin(Date.now() - rotating);
 		check(
 			"unix: forged clients over loopback TCP share one bucket",
-			evaluated <= 5,
-			evaluated,
+			evaluated <= most && most < 9,
+			`${evaluated} evaluated, ${most} allowed`,
 		);
 
 		const outside = await new Promise<string>((done) => {
@@ -1883,7 +1951,7 @@ async function unixSocketProxy(): Promise<void> {
 		});
 		const secondExit = await Promise.race([
 			second.exited,
-			Bun.sleep(15000).then(() => -1),
+			Bun.sleep(60_000).then(() => -1),
 		]);
 		if (secondExit === -1) second.kill("SIGKILL");
 		await second.exited;
@@ -2451,7 +2519,7 @@ async function scopedTokens(
 		scopes: ["status:read", "board:read"],
 	});
 	const stream = openStream(live.token);
-	await Bun.sleep(600);
+	await waitFor(() => /text\/event-stream/i.test(stream.buffer), 15_000);
 	check(
 		"tokens: a stream opens",
 		/text\/event-stream/i.test(stream.buffer),
@@ -2471,7 +2539,7 @@ async function scopedTokens(
 		scopes: ["status:read", "board:read"],
 	});
 	const cliStream = openStream(cliLive.token);
-	await Bun.sleep(600);
+	await waitFor(() => /text\/event-stream/i.test(cliStream.buffer), 15_000);
 	check(
 		"tokens: a second stream opens",
 		/text\/event-stream/i.test(cliStream.buffer),
@@ -2485,7 +2553,7 @@ async function scopedTokens(
 		revoked.exitCode === 0,
 		revoked.stderr.toString().slice(0, 200),
 	);
-	await Bun.sleep(1800);
+	await waitFor(() => finished(cliStream), 5000);
 	check(
 		"tokens: a CLI revocation ends the stream within the recheck",
 		finished(cliStream),

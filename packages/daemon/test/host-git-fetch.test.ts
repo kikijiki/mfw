@@ -654,6 +654,13 @@ describe("mandatory validator and config prelude (security review m1, m2)", () =
 			join(t.primary, ".git", "objects", "info", "alternates"),
 			`${join(t.secret, ".git", "objects")}\n`,
 		);
+		// Git runs that command only for borrowed objects, and a primary that
+		// borrows any is refused before git is.
+		expect(await codeOf(fetchRunResult(fetchOpts(t)))).toBe(
+			"foreign_repository",
+		);
+		expect(await readFile(t.canaryLog, "utf8")).toBe("");
+		await rm(join(t.primary, ".git", "objects", "info", "alternates"));
 		await fetchRunResult(fetchOpts(t));
 		expect(await readFile(t.canaryLog, "utf8")).toBe("");
 	});

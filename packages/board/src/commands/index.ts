@@ -13,6 +13,7 @@ import { plan } from "./plan.ts";
 import { ready } from "./ready.ts";
 import { repair } from "./repair.ts";
 import { reparent } from "./reparent.ts";
+import { roots } from "./roots.ts";
 import { row } from "./row.ts";
 import { dec, inc, toggle, unset } from "./scalar-ops.ts";
 import { shim } from "./shim.ts";
@@ -32,6 +33,7 @@ export const commands: Command[] = [
 	claim,
 	release,
 	check,
+	roots,
 	skill,
 	shim,
 	ready,

@@ -100,8 +100,10 @@ const SAMPLES: Record<InboxKind, { item: InboxItem; facts?: CardFacts }> = {
 					selfRepair: true,
 					admits: "task",
 					checks: "bun test",
+					otherBranch: false,
 				},
 				newProject: null,
+				elsewhere: false,
 			},
 		},
 	},
@@ -224,7 +226,11 @@ const SAMPLES: Record<InboxKind, { item: InboxItem; facts?: CardFacts }> = {
 			repair: "open",
 			project: true,
 			own: false,
-			hold: { red: null, newProject: "test ! -e legacy.txt" },
+			hold: {
+				red: null,
+				newProject: "test ! -e legacy.txt",
+				elsewhere: false,
+			},
 		},
 	},
 	repair_task_idle: {
@@ -614,18 +620,23 @@ describe("the notes that say what holds merges stay short enough to read", () =>
 		null,
 		...BOTH.flatMap((escalated) =>
 			BOTH.flatMap((selfRepair) =>
-				(["run", "task", null] as const).map((admits) => ({
-					escalated,
-					selfRepair,
-					admits,
-					checks: "test -f y",
-				})),
+				BOTH.flatMap((otherBranch) =>
+					(["run", "task", null] as const).map((admits) => ({
+						escalated,
+						selfRepair,
+						otherBranch,
+						admits,
+						checks: "test -f y",
+					})),
+				),
 			),
 		),
 	];
 	/** Every state a hold can be in. */
 	const holds: HoldFacts[] = [null, "test -f x"].flatMap((newProject) =>
-		reds.map((red) => ({ red, newProject })),
+		BOTH.flatMap((elsewhere) =>
+			reds.map((red) => ({ red, newProject, elsewhere })),
+		),
 	);
 	const REPAIRS = [
 		"open",
@@ -662,7 +673,7 @@ describe("the notes that say what holds merges stay short enough to read", () =>
 				for (const line of [card.why, ...card.facts.map((f) => f.value)])
 					longest = Math.max(longest, Array.from(line).length);
 			}
-		expect(holds.length).toBe(26);
+		expect(holds.length).toBe(100);
 		// The limit the hostile fuzz holds every note to.
 		expect(longest).toBeLessThanOrEqual(900);
 	});

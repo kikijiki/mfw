@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { lstat, mkdir, readdir, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import type { ProjectDbHandle } from "./client.ts";
+import { type ProjectDbHandle, refuseLinkedProjectState } from "./client.ts";
 import { pruneEvents } from "./eventlog.ts";
 
 /**
@@ -20,6 +20,9 @@ export async function backupDb(
 ): Promise<{ path: string; pruned: string[] }> {
 	const keep = opts.keep ?? 7;
 	const day = (opts.now ?? new Date()).toISOString().slice(0, 10);
+	// In a project this folder is under `.mfw/`; what is below is written and
+	// pruned by name.
+	refuseLinkedProjectState(backupsDir);
 	await mkdir(backupsDir, { recursive: true });
 	// Old snapshots are deleted here: never through a link a repository ships.
 	for (const dir of [dirname(backupsDir), backupsDir])
@@ -45,6 +48,7 @@ export async function backupDb(
 		.sort() // date-named → lexicographic == chronological
 		.reverse();
 	const stale = entries.slice(keep);
+	refuseLinkedProjectState(backupsDir);
 	for (const f of stale) await rm(join(backupsDir, f), { force: true });
 	return { path, pruned: stale };
 }

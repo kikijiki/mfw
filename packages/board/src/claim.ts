@@ -7,6 +7,7 @@ import {
 	isTerminal,
 	KeyedLock,
 	overlappingPatterns,
+	stateFiles,
 } from "@mfw/board-core";
 import { readLease, writeLease } from "./state.ts";
 
@@ -65,7 +66,9 @@ export function withClaimLock<T>(
 	cfg: Pick<ClaimConfig, "root">,
 	fn: () => Promise<T>,
 ): Promise<T> {
-	return new KeyedLock(join(cfg.root, "locks")).with("::claim", fn);
+	return new KeyedLock(join(cfg.root, "locks"), {
+		files: stateFiles(cfg.root),
+	}).with("::claim", fn);
 }
 
 /** Are all of `self`'s dependencies satisfied, given every task document? */

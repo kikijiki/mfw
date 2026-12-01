@@ -564,13 +564,14 @@ export class Scheduler {
 				escalated?: boolean;
 				incidentId?: string;
 				repairRunId?: string;
+				branch?: string;
 			}>("main_red"),
 		]);
 		const until = hold?.until ?? 0;
 		const repair = red?.repairRunId
 			? await this.deps.registry.get(red.repairRunId)
 			: null;
-		const branch = branchPhrase(this.deps.integrationBranch);
+		const branch = branchPhrase(red?.branch ?? this.deps.integrationBranch);
 		const phase = red?.escalated
 			? "needs_attention"
 			: (repair?.state ?? (red?.repairRunId ? "pending" : "detected"));

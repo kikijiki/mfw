@@ -2,7 +2,9 @@ import { ErrorState } from "~/components/ErrorState";
 import { LoadingRows } from "~/components/Loading";
 import { Chip } from "~/components/Page";
 import { Button } from "~/components/ui/button";
+import { type RefusalQuote, RefusalQuotes } from "~/lib/RefusalQuotes";
 import { shown } from "../../lib/shownData";
+
 import {
 	type AddState,
 	type BoardTemplateInfo,
@@ -94,6 +96,8 @@ export function BoardStep({
 	templates,
 	summary,
 	error,
+	errorQuotes,
+	viewQuotes,
 }: {
 	state: AddState;
 	onChange: (state: AddState) => void;
@@ -107,6 +111,10 @@ export function BoardStep({
 	summary: SummaryLine[];
 	/** The last Add failure, shown where the action is. */
 	error: string | null;
+	/** What a path refusal in that failure is about. */
+	errorQuotes?: readonly RefusalQuote[] | null;
+	/** What a path refusal found in the folder is about. */
+	viewQuotes?: readonly RefusalQuote[] | null;
 }) {
 	const separate = state.board.kind === "folder";
 	const token = TONE_TOKEN[view.tone];
@@ -177,6 +185,9 @@ export function BoardStep({
 								{view.detail}
 							</p>
 						) : null}
+						{view.tone === "error" ? (
+							<RefusalQuotes quotes={viewQuotes} />
+						) : null}
 						{view.statuses.length > 0 ? (
 							<ul className="flex flex-wrap gap-1" aria-label="Statuses">
 								{view.statuses.map((status) => (
@@ -238,19 +249,25 @@ export function BoardStep({
 			</section>
 
 			{error ? (
-				<p
+				<div
 					role="alert"
-					className="border p-2"
+					className="flex flex-col gap-1 border p-2"
 					style={{
 						borderColor: "var(--mfw-critical)",
 						borderRadius: "var(--mfw-radius-sm)",
-						color: "var(--mfw-critical)",
-						fontSize: "var(--mfw-text-xs)",
-						whiteSpace: "pre-wrap",
 					}}
 				>
-					{error}
-				</p>
+					<p
+						style={{
+							color: "var(--mfw-critical)",
+							fontSize: "var(--mfw-text-xs)",
+							whiteSpace: "pre-wrap",
+						}}
+					>
+						{error}
+					</p>
+					<RefusalQuotes quotes={errorQuotes} />
+				</div>
 			) : null}
 		</div>
 	);

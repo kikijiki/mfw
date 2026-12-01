@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { HostEvidence, strongWordCount } from "../src/claims.ts";
+import { HOST_NOTE_TITLES } from "../src/inbox.ts";
 import {
 	buildNarration,
 	greeting,
@@ -85,6 +86,54 @@ describe("a spending pause is not a small thing", () => {
 		expect(text(narration)).toStartWith(
 			"A spending limit is holding work until you answer.",
 		);
+	});
+});
+
+describe("finished work that keeps failing to land", () => {
+	// Whatever else is on the desk, the day is not calm, and the work is not
+	// said to be queued.
+	test("is said, without its note on top, and is never a calm day", () => {
+		for (const over of [
+			{ stuck: 1 },
+			{ stuck: 2, working: 2, areas: [{ name: null, count: 2 }] },
+			{ stuck: 1, note, needsYou: 1 },
+		]) {
+			const { narration, meeting } = run(over);
+			expect(narration.tone).toBe("attention");
+			expect(text(narration)).toContain("keep");
+			expect(text(narration)).toContain("failing to land: see its note.");
+			expect(text(meeting)).toContain("failing to land");
+			for (const said of [text(narration), text(meeting)]) {
+				expect(said).not.toMatch(/calm|quiet/i);
+				expect(said).not.toContain("in the merge queue");
+			}
+			expect(text(narration)).not.toContain("claimed, no host record");
+		}
+	});
+
+	test("is not said twice while its own note is the one on the desk", () => {
+		const own = {
+			...note,
+			title: HOST_NOTE_TITLES.landing_blocked,
+			critical: true,
+			stuck: true,
+		};
+		const { narration } = run({ stuck: 1, note: own, needsYou: 1 });
+		expect(narration.tone).toBe("attention");
+		expect(text(narration)).not.toContain("see its note");
+		expect(text(narration)).toContain(`“${HOST_NOTE_TITLES.landing_blocked}”`);
+	});
+
+	// The greeting quotes a note's headline: a word of it that reads as a
+	// claim would be marked as one, in mfw's own sentence.
+	test("and no host note's headline is read there as a claim", () => {
+		const marked = Object.values(HOST_NOTE_TITLES).filter((title) =>
+			text(
+				run({ note: { ...note, title, critical: true }, needsYou: 1 })
+					.narration,
+			).includes("claimed, no host record"),
+		);
+		expect(marked).toEqual([]);
 	});
 });
 

@@ -125,6 +125,8 @@ export function nodeSub(
 			return "mfw is wrapping up its run";
 		case "merging":
 			return "in the merge queue";
+		case "stuck":
+			return "its landing keeps failing";
 		case "no_run":
 			return "marked in progress, nothing running";
 		case "needs_you":
@@ -402,6 +404,8 @@ export interface RunLite {
 	state: string;
 	/** Set while its review waits for the Codex login: who had it at the last try. */
 	reviewWaitsOn?: CodexLoginHolder | null;
+	/** Set while its landing keeps failing. */
+	landingStuck?: boolean;
 	taskId: string | null;
 	taskTitle: string | null;
 	label: string;
@@ -413,9 +417,15 @@ export interface RunLite {
 
 /** What an open run with no agent at work is doing, in the host's words. */
 export function openRunWords(
-	run: Pick<RunLite, "state" | "reviewWaitsOn">,
+	run: Pick<RunLite, "state" | "reviewWaitsOn" | "landingStuck">,
 ): string {
-	switch (runPhase({ state: run.state, waits: run.reviewWaitsOn })) {
+	switch (
+		runPhase({
+			state: run.state,
+			waits: run.reviewWaitsOn,
+			stuck: run.landingStuck,
+		})
+	) {
 		case "review_wait":
 			return run.reviewWaitsOn
 				? `waiting to be reviewed: ${lastTried(run.reviewWaitsOn)}`
@@ -424,6 +434,8 @@ export function openRunWords(
 			return "starting";
 		case "merging":
 			return "in the merge queue";
+		case "stuck":
+			return "its landing keeps failing: see the note on the desk";
 		case "working":
 			return "working";
 		default:

@@ -66,8 +66,6 @@ export interface SessionServiceDeps {
 	handle: ProjectDbHandle;
 	bus: EventBus;
 	log: Logger;
-	/** The project's stable id, as in the inbox ids this dismisses (`inbox.ts`). */
-	projectKey: string;
 	tasks: TaskService;
 	registry: RunRegistry;
 }
@@ -196,9 +194,10 @@ export class SessionService {
 
 	/**
 	 * Close the session with a disposition. `"dismissed"` requires a reason and
-	 * also clears the inbox row this session was raised for, since nothing else
-	 * would. `"fixed"` and `"retried"` need no reason: the underlying inbox row
-	 * clears itself once the operator's action takes effect.
+	 * also dismisses the inbox note this session was raised for, since nothing
+	 * else would; a red branch's note stays, as its hold does. `"fixed"` and
+	 * `"retried"` need no reason: the note clears itself once the operator's
+	 * action takes effect.
 	 */
 	async resolve(
 		id: string,
@@ -225,8 +224,9 @@ export class SessionService {
 			taskId: session.taskId ?? undefined,
 			payload: { sessionId: id, resolution, reason: trimmed },
 		});
-		if (resolution === "dismissed") {
-			await this.dismissInboxItem?.(this.itemId(session)).catch((e) => {
+		const note = this.itemId(session);
+		if (resolution === "dismissed" && note !== null) {
+			await this.dismissInboxItem?.(note).catch((e) => {
 				this.deps.log.warn(
 					{ err: e, sessionId: id },
 					"session dismissed but its inbox item could not be cleared",
@@ -236,17 +236,12 @@ export class SessionService {
 	}
 
 	/** The `InboxService` id this session's source item is keyed under
-	 *  (inbox.ts's `collect()`); keep in sync by hand.
-	 *
-	 *  `main_red` is scoped to `taskId` (the cause), not just the project: such
-	 *  a session only resolves via a human, so an old one can be open when a new
-	 *  regression raises its own, and a project-wide id would let dismissing the
-	 *  stale one swallow the current incident's inbox row. `causeTaskId` can be
-	 *  absent (see `unambiguousCauseTask`), hence the "unattributed" placeholder. */
-	private itemId(session: Session): string {
+	 *  (inbox.ts's `collect()`); keep in sync by hand. None for a red branch:
+	 *  no dismissal reaches its note. */
+	private itemId(session: Session): string | null {
 		switch (session.source) {
 			case "main_red":
-				return `main_red:${this.deps.projectKey}:${session.taskId ?? "unattributed"}`;
+				return null;
 			case "merge_parked":
 				return `merge_parked:${session.mergeJobId}`;
 			case "blocked":

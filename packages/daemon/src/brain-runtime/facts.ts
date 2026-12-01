@@ -23,8 +23,12 @@ export interface RunFacts {
 	verifyRan: boolean;
 	/** Files changed outside the task's own `owns`; 0 when no scope was declared. */
 	scopeOutside: number;
-	/** The review floor's verdict, when a critic ran. */
-	review: { status: "ok" | "failed"; verdict: string | null } | null;
+	/** The review floor's verdict, when a critic ran; `cause` says why it gave none. */
+	review: {
+		status: "ok" | "failed";
+		verdict: string | null;
+		cause: string | null;
+	} | null;
 }
 
 const TERMINAL = new Set([
@@ -84,6 +88,8 @@ export async function runFacts(
 						typeof critic.verdict === "string"
 							? (critic.verdict as string)
 							: null,
+					cause:
+						typeof critic.cause === "string" ? (critic.cause as string) : null,
 				}
 			: null,
 	};

@@ -12,6 +12,7 @@ import type { CodexLoginHolder, MfwEvent } from "@mfw/core/events";
 const OPEN_RUN_PHASES = [
 	"working",
 	"review_wait",
+	"stuck",
 	"starting",
 	"merging",
 	"wrapping",
@@ -27,16 +28,20 @@ export const RUN_PHASE_EVENTS = [
 	"run.state_changed",
 	"run.waiting",
 	"run.wait_over",
+	// A landing that was refused: it may now keep failing.
+	"merge.deferred",
 ] as const satisfies readonly MfwEvent["type"][];
 
 /**
  * The phase of one open run. `waits` is whether the host holds a record that
  * its review waits for the login; it counts only while the run is finalizing
- * (the caller reads it for such runs alone).
+ * (the caller reads it for such runs alone). `stuck` is whether its landing
+ * keeps failing (`landing-block.ts`): it is then never said to be queued.
  */
 export function runPhase(run: {
 	state: string;
 	waits?: unknown;
+	stuck?: boolean;
 }): OpenRunPhase {
 	switch (run.state) {
 		case "running":
@@ -44,7 +49,7 @@ export function runPhase(run: {
 		case "starting":
 			return "starting";
 		case "merging":
-			return "merging";
+			return run.stuck ? "stuck" : "merging";
 		case "finalizing":
 			return run.waits ? "review_wait" : "wrapping";
 		default:
@@ -53,9 +58,9 @@ export function runPhase(run: {
 }
 
 /** The run a card with these open runs speaks of, and its phase; null for none. */
-export function leadingRun<R extends { state: string; waits?: unknown }>(
-	runs: readonly R[],
-): { phase: OpenRunPhase; run: R } | null {
+export function leadingRun<
+	R extends { state: string; waits?: unknown; stuck?: boolean },
+>(runs: readonly R[]): { phase: OpenRunPhase; run: R } | null {
 	for (const phase of OPEN_RUN_PHASES) {
 		const run = runs.find((r) => runPhase(r) === phase);
 		if (run) return { phase, run };

@@ -7,12 +7,21 @@ import {
 	mkdtemp,
 	rm,
 	symlink,
+	utimes,
 	writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { git } from "../src/git.ts";
+import {
+	plainGit,
+	plantedProgram,
+} from "../../board-core/test/support/partial-clone.ts";
+import { runWorkspaceState } from "../src/agent-review.ts";
+import { GitDiffSource } from "../src/brain.ts";
+import type { BrainCallCtx } from "../src/finalize/step-runner.ts";
+import { git, gitComplete, gitRaw, hostGitCommand } from "../src/git.ts";
 import { sandboxBundleArgv } from "../src/host-git/fetch.ts";
+import { repoConfigRefusal } from "../src/host-git/repo-config.ts";
 import { CloneRunWorkspace } from "../src/run-workspace/clone-impl.ts";
 import {
 	clearRunWorkspace,
@@ -20,6 +29,7 @@ import {
 	createRunWorkspace,
 } from "../src/run-workspace/factory.ts";
 import type { RunWorkspace } from "../src/run-workspace/run-workspace.ts";
+import { nameProgramIn } from "./support/nested-repository.ts";
 
 const dirs: string[] = [];
 afterEach(async () => {
@@ -337,6 +347,145 @@ describe("E3b: a tampered clone cannot reach the primary", () => {
 		await ws.discard(h, { runId: "e3b", taskId: null });
 		expect(existsSync(canary)).toBe(false);
 		expect(fingerprint(p)).toBe(before);
+	});
+});
+
+/**
+ * A run's tree is its own to write, so it can make a repository inside it with
+ * any config. The host must never go in, from there or by way of the result.
+ */
+describe("a repository a run makes inside its own clone", () => {
+	/** What the agent does in its tree, with its own git: not the host's. */
+	const agent = (cwd: string, ...args: string[]) => {
+		const r = plainGit(cwd, ...ID, ...args);
+		if (r.code !== 0) throw new Error(`git ${args.join(" ")}: ${r.err}`);
+		return r.out;
+	};
+
+	/** `tree/vendor`, a repository of the agent's own with one commit. */
+	async function vendored(tree: string): Promise<string> {
+		const vendor = join(tree, "vendor");
+		await mkdir(vendor);
+		agent(vendor, "init", "-q", "-b", "main", ".");
+		await writeFile(join(vendor, "v.txt"), "v\n");
+		agent(vendor, "add", "-A");
+		agent(vendor, "commit", "-qm", "v");
+		return vendor;
+	}
+
+	test("no host git runs in the clone or in that repository", async () => {
+		const { root, p, ws, home } = await make();
+		const program = await plantedProgram();
+		const h = await ws.seed("n1", "main");
+		const vendor = await vendored(h.path);
+		await nameProgramIn(join(vendor, ".git"), program.path);
+		// The same content, newly dated: git reads it through the filter to see.
+		const old = new Date(Date.now() - 3_600_000);
+		await utimes(join(vendor, "v.txt"), old, old);
+		// Registers the guard, as attaching a project does.
+		configureRunWorkspace(p, { workspaceRoot: join(home, "workspaces") });
+		try {
+			const refused = "refusing to run host git in a run workspace";
+			for (const cwd of [h.path, vendor]) {
+				const calls: [string, () => Promise<unknown>][] = [
+					["git", () => git(["status", "--porcelain"], cwd)],
+					["gitRaw", () => gitRaw(["diff", "HEAD"], cwd)],
+					["gitComplete", () => gitComplete(["status", "--porcelain"], cwd)],
+					["hostGitCommand", () => hostGitCommand(["status"], cwd)],
+					["repoConfigRefusal", () => repoConfigRefusal(cwd)],
+				];
+				for (const [what, call] of calls) {
+					const said = await call().then(
+						() => "answered",
+						(e: Error) => e.message,
+					);
+					expect([what, said]).toEqual([
+						what,
+						expect.stringContaining(refused),
+					]);
+					expect([what, program.ran()]).toEqual([what, false]);
+				}
+			}
+			// The two server paths that are handed a run's folder run no git there:
+			// the review's tamper check reads files, and the brain's diff is read in
+			// the project from the run's imported result, which this run has none of.
+			expect(await runWorkspaceState(h.path)).toMatch(/^[0-9a-f]{64}$/);
+			await expect(
+				new GitDiffSource(p).collect({
+					runId: "n1",
+					workspacePath: h.path,
+					baseSha: h.baseSha,
+				} as BrainCallCtx),
+			).rejects.toThrow("refs/mfw/");
+			expect(program.ran()).toBe(false);
+			// The control: the agent's own git, in its clone, does go in.
+			const own = {
+				PATH: process.env.PATH ?? "",
+				HOME: "/nonexistent",
+				GIT_CONFIG_NOSYSTEM: "1",
+				GIT_DIR: join(home, "workspaces", "n1", "git"),
+				GIT_WORK_TREE: h.path,
+			};
+			for (const args of [
+				["add", "-A"],
+				["status", "--porcelain"],
+			]) {
+				Bun.spawnSync(["git", ...args], { cwd: h.path, env: own });
+			}
+			expect(program.ran()).toBe(true);
+		} finally {
+			clearRunWorkspace(p);
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	test("the result cannot bring it into the project, as a gitlink", async () => {
+		const { p, home, ws } = await make();
+		const h = await ws.seed("n2", "main");
+		const dir = join(home, "workspaces", "n2");
+		const sandbox = new FakeSandbox(dir, "n2");
+		await sandbox.checkoutRunBranch();
+		await vendored(h.path);
+		// The agent commits it, as git records an embedded repository.
+		await sandbox.commit("work.txt", "work\n");
+		await sandbox.bundle();
+		await expect(ws.fetchResult(h)).rejects.toThrow("added a gitlink");
+		expect((await git(["for-each-ref", "refs/mfw/quarantine"], p)).stdout).toBe(
+			"",
+		);
+	});
+
+	test("nor as files under a folder named .git, which only a hand-made tree can hold", async () => {
+		const { p, home, ws } = await make();
+		const h = await ws.seed("n3", "main");
+		const dir = join(home, "workspaces", "n3");
+		const sandbox = new FakeSandbox(dir, "n3");
+		await sandbox.checkoutRunBranch();
+		const mine = {
+			...process.env,
+			GIT_DIR: join(dir, "git"),
+			GIT_WORK_TREE: h.path,
+		};
+		const object = (args: string[], input: string) => {
+			const r = Bun.spawnSync(["git", ...ID, ...args], {
+				cwd: h.path,
+				env: mine,
+				stdin: Buffer.from(input),
+			});
+			expect([args, r.exitCode, r.stderr.toString()]).toEqual([args, 0, ""]);
+			return r.stdout.toString().trim();
+		};
+		const blob = object(["hash-object", "-w", "--stdin"], "[core]\n");
+		const store = object(["mktree"], `100644 blob ${blob}\tconfig\n`);
+		const lib = object(["mktree"], `040000 tree ${store}\t.git\n`);
+		const top = object(["mktree"], `040000 tree ${lib}\tlib\n`);
+		const commit = object(["commit-tree", top, "-p", h.baseSha, "-m", "x"], "");
+		object(["update-ref", "refs/heads/mfw/n3", commit], "");
+		await sandbox.bundle();
+		await expect(ws.fetchResult(h)).rejects.toThrow(/fsck|hasDotgit|\.git/);
+		expect((await git(["for-each-ref", "refs/mfw/quarantine"], p)).stdout).toBe(
+			"",
+		);
 	});
 });
 

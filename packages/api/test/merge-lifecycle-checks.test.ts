@@ -11,7 +11,6 @@ import {
 } from "../../daemon/src/merge-approval.ts";
 import type { VerificationPlan } from "../../daemon/src/tasks/types.ts";
 import { openTurn } from "../../daemon/test/support/brain-spawn.ts";
-import { OWNER } from "../../daemon/test/support/owner.ts";
 import {
 	type DaemonOptions,
 	type LifecycleFixture,
@@ -86,35 +85,20 @@ const rev = (id: string) =>
 	f.svc.tasks.store.get(id)?.file.frontmatter.rev as number;
 
 let calls = 0;
-/** One act-tool call as the lead makes it. A call the decision rights hold for
- *  the owner is approved: still the lead's change. */
-async function leadAct(tool: string, args: Record<string, unknown>) {
+/** A lead call that would change what an approved task asks for: refused while
+ *  the owner's approval waits (`owner-decision.ts`). */
+async function leadRefused(tool: string, args: Record<string, unknown>) {
 	const turnRunId = await openTurn(f.svc);
 	const r = await f.svc.brainRuntime.actions.act({
 		turnRunId,
 		tool,
 		args: { rationale: `test ${++calls}`, ...args },
 	});
-	expect(r.rejection).toBeUndefined();
-	if (r.status !== "held") {
-		expect(r.status).toBe("applied");
-		return { held: false };
-	}
-	const done = await f.svc.brainRuntime.actions.resolveHeld({
-		by: OWNER,
-		actionId: r.actionId,
-		approve: true,
-	});
-	expect(done.rejection).toBeUndefined();
-	return { held: true };
+	expect([r.status, r.rejection?.code]).toEqual([
+		"rejected",
+		"owners_decision",
+	]);
 }
-
-const leadSetsChecks = (id: string, verification: unknown) =>
-	leadAct("update_task", {
-		id,
-		baseRev: rev(id),
-		patch: { verification },
-	});
 
 const BY_THE_LEAD =
 	"Approval withdrawn because the task was changed by the lead. Approve again to land it.";
@@ -154,9 +138,10 @@ async function expectWithdrawn(run: SeededRun, sentence: string) {
 	expect(job?.error).toBe(sentence);
 }
 
-/** The lead's other tools that change what an approved task asks for, each
- *  called as the lead calls it. */
-describe("the lead's tools that reshape an approved task withdraw the approval", () => {
+/** The lead's tools that change what an approved task asks for, each called as
+ *  the lead calls it. A change made all the same withdraws the approval
+ *  (`merge-lifecycle-edits.test.ts`). */
+describe("the lead's tools that would reshape an approved task are refused", () => {
 	const part = (title: string, extra: Record<string, unknown> = {}) => ({
 		title,
 		type: "implementation",
@@ -167,7 +152,7 @@ describe("the lead's tools that reshape an approved task withdraw the approval",
 		[
 			"split_task keeping it as an epic",
 			(id: string) =>
-				leadAct("split_task", {
+				leadRefused("split_task", {
 					id,
 					into: [part("first half"), part("second half")],
 					keep_original: "epic",
@@ -176,7 +161,9 @@ describe("the lead's tools that reshape an approved task withdraw the approval",
 		[
 			"create_tasks under it",
 			(id: string) =>
-				leadAct("create_tasks", { tasks: [part("child", { parent: id })] }),
+				leadRefused("create_tasks", {
+					tasks: [part("child", { parent: id })],
+				}),
 		],
 		[
 			"reparent moving a task under it",
@@ -185,13 +172,13 @@ describe("the lead's tools that reshape an approved task withdraw the approval",
 					title: "other",
 					status: "backlog",
 				});
-				return leadAct("reparent", { id: other.id, parent: id });
+				return leadRefused("reparent", { id: other.id, parent: id });
 			},
 		],
 		[
 			"update_task rewriting its criteria",
 			(id: string) =>
-				leadAct("update_task", {
+				leadRefused("update_task", {
 					id,
 					baseRev: rev(id),
 					patch: { acceptance: [{ text: "something easier" }] },
@@ -207,9 +194,9 @@ describe("the lead's tools that reshape an approved task withdraw the approval",
 			await f.setMainRed(true);
 			await f.approve(run.taskId);
 			await act(run.taskId);
-			const job = await f.job(run.runId);
-			expect([job?.state, job?.error]).toEqual(["cancelled", BY_THE_LEAD]);
-			await expectNotLanded(run);
+			expect((await f.job(run.runId))?.state).toBe("queued");
+			await settleQueue();
+			expect(await f.onMain(run.tip)).toBe(true);
 		},
 		90_000,
 	);
@@ -574,7 +561,13 @@ describe("a changed verification plan does not keep the approval", () => {
 		async (_name, next) => {
 			f = await start();
 			const run = await approvedThenPoisoned();
-			await leadSetsChecks(run.taskId, next);
+			// The write the lead's tool makes: the tool itself is refused while
+			// the approval waits.
+			await f.svc.tasks.editByBrain(
+				run.taskId,
+				{ verification: next as never },
+				{ baseRev: rev(run.taskId), actionId: "a1" },
+			);
 			// At once, before any scan or tick.
 			const job = await f.job(run.runId);
 			await expectNotLanded(run);

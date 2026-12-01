@@ -212,6 +212,27 @@ a.dk-lead__held:focus-visible {
 	gap: 8px;
 }
 
+/* the red branch on the desk's settings: the note's words and its Stop */
+.dk-redbranch {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	flex: none;
+	min-width: 0;
+	padding: 12px;
+	border: 1px solid var(--line);
+	border-radius: 8px;
+	background: var(--paper);
+	overflow-wrap: anywhere;
+}
+.dk-redbranch h2,
+.dk-redbranch p {
+	margin: 0;
+}
+.dk-redbranch h2 {
+	font-size: var(--fs-m);
+}
+
 /* "you left here": a thin warm rule; what is under it is new */
 .dk-leftmark {
 	margin: 0;

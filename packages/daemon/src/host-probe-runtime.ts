@@ -181,6 +181,8 @@ export function createProductionHostProbeRuntime(): HostProbeRuntime {
 				let child: ReturnType<typeof Bun.spawn>;
 				try {
 					child = Bun.spawn([request.command, ...request.args], {
+						// A probe reads the host, not the server's own folder.
+						cwd: "/",
 						stdout: "pipe",
 						stderr: "pipe",
 						env: process.env,

@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { HostEvidence } from "@mfw/daemon/claims";
 import type { HostNoteKind } from "@mfw/daemon/host-notes";
 import {
@@ -16,6 +18,8 @@ import {
 	type NarrationFacts,
 } from "@mfw/daemon/lead/narration";
 import type { HoldFacts } from "@mfw/daemon/lead/red-hold";
+import type { RunPodHeldPod } from "@mfw/daemon/runpod-account-service";
+import { type HeldFacts, judgeHeld } from "@mfw/daemon/runpod-held";
 import { renderToString } from "react-dom/server";
 import {
 	HAS_INVISIBLE,
@@ -28,8 +32,10 @@ import {
 	unmarked,
 } from "../../../../../packages/daemon/test/support/hostile";
 import { DeskNoteView } from "./DeskNote";
+import { HeldPodList } from "./HeldPods";
 import { noteError, receiptFor } from "./noteActions";
 import { pickNote } from "./pickNote";
+import { RedBranchView } from "./RedBranch";
 import { StopRequiringView } from "./StopRequiring";
 
 /**
@@ -49,6 +55,11 @@ import { StopRequiringView } from "./StopRequiring";
  *  - a strong word is never unmarked in text someone else wrote.
  */
 
+/** The facts added later, drawn from a stream of their own so the seeded one
+ *  holds. */
+const laterRoll = mulberry32(20261130);
+const alsoOn = () => laterRoll() < 0.5;
+
 /** A red branch and a never-passed check, their lines hostile data. Each part
  *  is drawn on its own: tied to the round, it would move with the kind. */
 const hostileHold = (h: () => string, roll: () => number): HoldFacts => {
@@ -61,9 +72,11 @@ const hostileHold = (h: () => string, roll: () => number): HoldFacts => {
 					admits:
 						(["run", "task", null] as const)[Math.floor(roll() * 3)] ?? null,
 					checks: h(),
+					otherBranch: alsoOn(),
 				}
 			: null,
 		newProject: on() ? h() : null,
+		elsewhere: alsoOn(),
 	};
 };
 
@@ -80,14 +93,42 @@ const HOST_NOTE_KINDS = Object.keys({
 	remote_run: 0,
 	set_aside_database: 0,
 	pod_deleted: 0,
+	pod_held: 0,
+	pod_lost: 0,
 	held_merge: 0,
+	checkout_elsewhere: 0,
+	landing_blocked: 0,
+	decision_ended: 0,
 } satisfies Record<HostNoteKind, 0>) as HostNoteKind[];
+const BLOCKED_BY = ["git", "check", "error"] as const;
 /** Added later, and drawn from a stream of their own so the seeded one holds. */
 const LATER_NOTE_KINDS: ReadonlySet<HostNoteKind> = new Set([
 	"set_aside_database",
 	"pod_deleted",
 	"held_merge",
+	"checkout_elsewhere",
+	"pod_held",
+	"pod_lost",
+	"landing_blocked",
+	"decision_ended",
 ]);
+/**
+ * The label of every row a host note is built with, read from the builder: a
+ * rule that picks rows out by their name is fuzzed under the names in use.
+ */
+const NOTE_ROW_LABELS = [
+	...new Set(
+		[
+			...readFileSync(
+				join(
+					import.meta.dir,
+					"../../../../../packages/daemon/src/host-notes.ts",
+				),
+				"utf8",
+			).matchAll(/(?:\b(?:record|composed|inFull)\(|\blabel:)\s*"([^"]+)"/g),
+		].map((m) => m[1] as string),
+	),
+];
 const KINDS = Object.keys(ATTENTION_BY_KIND) as InboxKind[];
 const OPEN = "“";
 const CLOSE = "”";
@@ -195,6 +236,17 @@ describe(`hostile fuzz, ${ROUNDS} seeded rounds`, () => {
 		const h = () => hostileString(rng);
 		const second = mulberry32(20261128);
 		const later = () => hostileString(second);
+		const third = mulberry32(20261130);
+		const inRow = () => hostileString(third);
+		expect(NOTE_ROW_LABELS).toEqual(
+			expect.arrayContaining([
+				"Pod",
+				"Run",
+				"Pods",
+				"Tokens",
+				"Names the path",
+			]),
+		);
 		for (let round = 0; round < ROUNDS; round++) {
 			const kind = KINDS[round % KINDS.length] as InboxKind;
 			const base = item(kind, h);
@@ -289,10 +341,39 @@ describe(`hostile fuzz, ${ROUNDS} seeded rounds`, () => {
 							data: [
 								{ label: "Pods", text: `${TOKEN} ${draw()}`, by: "record" },
 								{ label: "Triggers", text: draw(), by: "repo" },
+								// One of the builder's own rows at a time, each in turn.
+								{
+									label: NOTE_ROW_LABELS[
+										(round + i) % NOTE_ROW_LABELS.length
+									] as string,
+									text: `${TOKEN} ${inRow()}`,
+									by: "record",
+								},
 							],
 							...(what === "remote_run"
 								? {
 										remote: (round + i) % 2 ? "unconfirmed" : "unreachable",
+									}
+								: {}),
+							...(what === "decision_ended"
+								? { decision: round % 2 ? "pick" : "approval" }
+								: {}),
+							// Its card names both branches in its own text.
+							...(what === "checkout_elsewhere"
+								? {
+										checkout: {
+											branch: `${TOKEN} ${draw()}`,
+											found: round % 3 ? draw() : null,
+										},
+									}
+								: {}),
+							// Its card names the branch in its own text.
+							...(what === "landing_blocked"
+								? {
+										blocked: {
+											branch: `${TOKEN} ${draw()}`,
+											by: BLOCKED_BY[round % BLOCKED_BY.length] as "git",
+										},
 									}
 								: {}),
 						},
@@ -736,6 +817,94 @@ describe("hostile fuzz through the rendered desk", () => {
 			const bare = textOf(html.replace(/<bdi[ >][\s\S]*?<\/bdi>/g, ""));
 			for (const leak of LEAKS)
 				expect(bare, `round ${round}: ${leak}`).not.toContain(leak);
+		}
+	});
+
+	test("the red branch on desk settings quotes the branch and says nothing else of anyone's", () => {
+		const rng = mulberry32(20261201);
+		const h = () => hostileString(rng);
+		for (let round = 0; round < 300; round++) {
+			const base = { ...item("main_red", h), onBranch: h() };
+			const card = describeCard(base, {
+				kind: "main_red",
+				hold: hostileHold(h, rng),
+				cause: h(),
+				stoppedBefore: round % 2 === 0,
+			});
+			const html = renderToString(
+				<RedBranchView note={{ ...base, card }} stop={null} />,
+			);
+			expect(html, `round ${round}`).not.toMatch(
+				/<(script|img|iframe|style|a)\b|\son(error|load|click)=|javascript:[^<]*"/i,
+			);
+			const seen = Array.from(textOf(html)).filter((c) =>
+				HAS_INVISIBLE_BLOCK.test(c),
+			);
+			expect(seen, `round ${round}`).toEqual([]);
+			const bare = outsideQuotes(textOf(html));
+			for (const leak of LEAKS)
+				expect(bare, `round ${round}: ${leak}`).not.toContain(leak);
+		}
+	});
+});
+
+describe("hostile fuzz through the held Pod list", () => {
+	// A Pod's id, its run and its project's name come from the provider and from
+	// records: every one of them is data.
+	test("ids and names stay inside their quotes, clean and capped", () => {
+		const rng = mulberry32(20261129);
+		const h = () => hostileString(rng);
+		const facts: HeldFacts = {
+			owner: "not_attached",
+			pod: "running",
+			unchecked: null,
+			keyMismatch: false,
+			limits: ["spend"],
+			overForMs: 3_600_000,
+			watchedForMs: 3_600_000,
+			askedForMs: 3_600_000,
+			collectFailed: false,
+			gaveUp: false,
+		};
+		const verdict = judgeHeld(facts) as NonNullable<
+			ReturnType<typeof judgeHeld>
+		>;
+		for (let round = 0; round < 300; round++) {
+			const pods: RunPodHeldPod[] = [0, 1].map((i) => ({
+				podId: `${i}${h()}`,
+				projectId: h(),
+				projectName: h(),
+				runId: h(),
+				since: 0,
+				facts,
+				verdict,
+				hourlyUsd: 0.5,
+				spentUsd: 36,
+				spendLimitUsd: 1,
+				runtimeLimitMinutes: 30,
+				overSpend: true,
+				overRuntime: false,
+			}));
+			const html = renderToString(<HeldPodList pods={pods} />);
+			expect(html, `round ${round}`).not.toMatch(
+				/<(script|img|iframe|style)\b|\son(error|load|click)=|href="javascript:/i,
+			);
+			const seen = textOf(html);
+			expect(
+				Array.from(seen).filter((c) => HAS_INVISIBLE_BLOCK.test(c)),
+				`round ${round}`,
+			).toEqual([]);
+			const bare = outsideQuotes(seen);
+			for (const leak of LEAKS)
+				expect(bare, `round ${round}: ${leak}`).not.toContain(leak);
+			for (const m of seen.matchAll(QUOTED)) {
+				const inner = m[1] ?? "";
+				expect(hasQuote(inner), `round ${round}: ${inner}`).toBe(false);
+				expect(points(inner)).toBeLessThanOrEqual(80);
+				expect(unmarked(inner, "records"), `round ${round}: ${inner}`).toBe(
+					false,
+				);
+			}
 		}
 	});
 });

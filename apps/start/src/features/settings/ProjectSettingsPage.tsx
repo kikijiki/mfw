@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { quotedName } from "~/lib/shown-name";
 import { Page, Panel } from "../../components/Page";
+import { RedBranch } from "../../desk/lead/RedBranch";
 import { cn } from "../../lib/utils";
 import { SeedRunActions } from "../board/SeedRuns";
 import { WipeBoard } from "../board/WipeBoard";
@@ -118,6 +119,7 @@ export function ProjectSettingsPage({ project }: { project: string }) {
 					{/* Keyed by project so a route change resets the drafts rather than
 					    trying to migrate one project's unsaved edits onto another. */}
 					<div className="flex min-w-0 max-w-[68rem] flex-1 flex-col gap-3">
+						<RedBranch key={`red:${project}`} project={project} />
 						<ProjectChecksCard key={`checks:${project}`} project={project} />
 						<ProjectAppearanceCard project={project} />
 						<ProjectConfig key={project} project={project} />

@@ -70,7 +70,11 @@ export function WorktreesPage({ project }: { project: string }) {
 		<div className="flex min-h-0 flex-col gap-3 p-3">
 			<Panel
 				pad={false}
-				title={`${data.data?.worktrees.length ?? 0} worktrees, against ${shown(data.data?.integrationBranch) ?? "the integration branch"}`}
+				title={
+					data.data
+						? `${data.data.worktrees.length} worktrees, against ${shown(data.data.integrationBranch)}`
+						: "Worktrees"
+				}
 				actions={
 					<Button
 						size="icon-sm"
@@ -159,6 +163,17 @@ export function WorktreePage({
 		return (
 			<div className="p-3">
 				<LoadingRows rows={6} />
+			</div>
+		);
+	}
+	if (!wt && list.error) {
+		return (
+			<div className="p-3">
+				<ErrorState
+					title="Could not list worktrees"
+					error={list.error}
+					onRetry={() => void list.refetch()}
+				/>
 			</div>
 		);
 	}

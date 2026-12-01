@@ -51,7 +51,9 @@ describe("the process-global RunPod operations route", () => {
 			"model.inventory.fresh",
 			"pod.ownership",
 			"pod.actualShape",
-			"pod.hourlyBurn",
+			"runPodBurnText(pod).burn",
+			"runPodBurnText(pod).estimate",
+			"model.costs.providerInfrastructure.lastListedPods",
 			"model.costs.providerInfrastructure.label",
 			"trpc.runpod.refresh.mutationOptions",
 			"trpc.runpod.setPaused.mutationOptions",
@@ -81,12 +83,12 @@ describe("the process-global RunPod operations route", () => {
 
 	test("uses plain ownership and cleanup language", () => {
 		expect(source).toContain("MFW created this Pod");
-		expect(source).toContain("terminate it and verify it is gone");
+		expect(source).toContain("verify that it is gone");
 		expect(source).toContain("Terminate and verify");
 		expect(source).not.toContain("cryptographically attributable");
 		expect(source).not.toContain("prove absent");
 		expect(source).not.toContain("proof of absence");
-		expect(source).toContain("runPodPhaseText(pod.phase)");
+		expect(source).toContain("runPodPhaseText(pod.phase, listed, gone)");
 		expect(source).toContain("Provider details");
 		expect(source).toContain("disabledReason");
 		expect(source).toContain("Latest lifecycle issue:");
@@ -138,6 +140,29 @@ describe("the process-global RunPod operations route", () => {
 			"Open this only when investigating account behavior",
 		);
 		expect(source).not.toContain("JSON.stringify(entry.detail");
+	});
+});
+
+describe("Pods held for a run's result", () => {
+	test("stand at the top of the page, whatever else it can read", () => {
+		const list = source.indexOf("<HeldPods />");
+		expect(list).toBeGreaterThan(-1);
+		// Above the account's own state, which may not load at all.
+		expect(list).toBeLessThan(source.indexOf("{account.isPending ?"));
+	});
+
+	test("are marked in the inventory, with no way to delete them", () => {
+		expect(source).toContain("trpc.runpod.held.queryOptions()");
+		expect(source).toContain("const listed = heldPods.has(pod.podId)");
+		expect(source).toContain("runPodPhaseText(pod.phase, listed, gone)");
+		expect(source).toMatch(/held: pod\.resultHeld \|\| listed,\s+listed,/);
+	});
+
+	// Wherever Terminate is offered, it says what terminating destroys.
+	test("say what terminating a Pod destroys, on the button and before it is done", () => {
+		expect(
+			source.match(/Terminating destroys the Pod and everything on it\./g),
+		).toHaveLength(2);
 	});
 });
 

@@ -1,9 +1,11 @@
+import { showName } from "@mfw/daemon/lead/quote-data";
 import { useQuery } from "@tanstack/react-query";
 
 import { Empty } from "../../components/Empty";
 import { ErrorState } from "../../components/ErrorState";
 import { LoadingRows } from "../../components/Loading";
 import { Chip, Panel } from "../../components/Page";
+import { FileName, Said } from "../../components/Raw";
 import type { RouterOutputs } from "../../lib/trpc";
 import { useTRPC } from "../../lib/trpc";
 
@@ -84,7 +86,7 @@ export function VerdictHistory({
 								<VerdictChip verdict={v.verdict} round={v.round} />
 								<Chip>{v.mode}</Chip>
 								<span className="mfw-num min-w-0 truncate">
-									{v.reviewerModel ?? "unknown reviewer"}
+									<Said text={v.reviewerModel ?? "unknown reviewer"} />
 								</span>
 								{v.independent === false ? (
 									<Chip
@@ -122,12 +124,12 @@ export function VerdictHistory({
 											<span className="min-w-0 flex-1">
 												{f.file ? (
 													<span className="mfw-num">
-														{f.file}
-														{f.line ? `:${f.line}` : ""}{" "}
+														<FileName shown={showName(f.file)} />
+														{f.line ? ` line ${f.line}` : ""}{" "}
 													</span>
 												) : null}
 												<span style={{ color: "var(--mfw-fg-muted)" }}>
-													{f.change}
+													<Said text={f.change} />
 												</span>
 											</span>
 										</li>

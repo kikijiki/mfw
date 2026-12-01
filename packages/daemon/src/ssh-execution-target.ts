@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto";
-import { mkdir, readFile } from "node:fs/promises";
-import { dirname, isAbsolute, join } from "node:path";
-import { writeFileAtomic } from "@mfw/core/fsatomic";
+import { readFile } from "node:fs/promises";
+import { dirname, isAbsolute } from "node:path";
 import { SecretEnvironment } from "./execution-environment.ts";
 import type {
 	CollectExecutionResult,
@@ -32,6 +31,8 @@ import {
 	bundledRemoteRuntime,
 	bundleRemoteSupport,
 	RemoteEvidenceSecretsUnavailableError,
+	remoteBridgeArgv,
+	remoteBun,
 	remoteErrorCode,
 	syncRemoteArtifacts,
 } from "./remote-execution-support.ts";
@@ -43,7 +44,12 @@ import {
 import {
 	applyRemoteCollection,
 	createRemoteStage,
+	keepDownload,
 } from "./remote-workspace.ts";
+import {
+	recordRemoteBroughtNothing,
+	recordRemoteStarting,
+} from "./run-workspace/clone-record.ts";
 import {
 	newestImportedWork,
 	projectWorkspacePort,
@@ -421,7 +427,7 @@ export class SshExecutionTarget implements ExecutionTarget {
 		if (bridgeBytes) await transport.upload(remote.bridge, bridgeBytes);
 		await transport.run(
 			[
-				bunPath,
+				...remoteBun(bunPath),
 				"run",
 				remote.runtime,
 				"stage",
@@ -433,9 +439,10 @@ export class SshExecutionTarget implements ExecutionTarget {
 		);
 		await transport.run(["mkdir", "-p", "-m", "700", "--", remote.runDir]);
 
-		const bridgeArgv = request.driver.bridgeArgv?.map((value) =>
+		const named = request.driver.bridgeArgv?.map((value) =>
 			value === bridgeLocal ? remote.bridge : value,
 		);
+		const bridgeArgv = named && remoteBridgeArgv(named);
 		const home = observed.home as string;
 		const publicEnvironment = {
 			...request.driver.env,
@@ -477,12 +484,14 @@ export class SshExecutionTarget implements ExecutionTarget {
 			remote.config,
 			new TextEncoder().encode(`${JSON.stringify(config)}\n`),
 		);
+		// From here the agent's work may exist on the other machine alone.
+		recordRemoteStarting(request.workspace.canonicalPath);
 		try {
 			await transport.runWithSecrets(
 				[
 					observed.setsidPath as string,
 					"-f",
-					bunPath,
+					...remoteBun(bunPath),
 					"run",
 					remote.runtime,
 					"run",
@@ -501,6 +510,13 @@ export class SshExecutionTarget implements ExecutionTarget {
 				throw new ExecutionLaunchUncertainError(
 					"remote detached launch response was uncertain",
 				);
+			}
+			// The command ran and failed, so nothing was left running.
+			if (
+				error instanceof RemoteTransportError &&
+				error.failure === "remote_exit"
+			) {
+				recordRemoteBroughtNothing(request.workspace.canonicalPath);
 			}
 			throw error;
 		}
@@ -541,7 +557,7 @@ export class SshExecutionTarget implements ExecutionTarget {
 		const remote = this.remote(ref, host, hex);
 		const encoded = Buffer.from(JSON.stringify(command)).toString("base64");
 		await transport.run([
-			this.bun(host),
+			...remoteBun(this.bun(host)),
 			"run",
 			remote.runtime,
 			"control",
@@ -577,7 +593,7 @@ export class SshExecutionTarget implements ExecutionTarget {
 		);
 		const result = await transport.run(
 			[
-				this.bun(host),
+				...remoteBun(this.bun(host)),
 				"run",
 				remote.runtime,
 				"collect",
@@ -604,16 +620,16 @@ export class SshExecutionTarget implements ExecutionTarget {
 			bytes,
 			ref.secretEnvironment ?? new SecretEnvironment({}),
 		);
-		const collections = join(ref.runDir, "remote-workspace", "collections");
-		await mkdir(collections, { recursive: true, mode: 0o700 });
-		const collectionPath = join(collections, `${manifest.digest}.json`);
-		await writeFileAtomic(collectionPath, bytes, { mode: 0o600 });
+		const kept = await keepDownload({
+			runDir: ref.runDir,
+			digest: manifest.digest,
+			bytes,
+			maxTransferBytes: this.maxTransferBytes,
+		});
 		await applyRemoteCollection({
+			...kept,
 			canonicalPath: ref.workspace.canonicalPath,
 			runDir: ref.runDir,
-			stagePath: join(ref.runDir, "remote-workspace", "stage.json"),
-			collectionPath,
-			maxTransferBytes: this.maxTransferBytes,
 		});
 		return { observedShape: { hostId, phase: "collected" } };
 	}
@@ -683,7 +699,7 @@ export class SshExecutionTarget implements ExecutionTarget {
 		bunPath: string,
 	): Promise<ExecutionObservation> {
 		const result = await transport.run([
-			bunPath,
+			...remoteBun(bunPath),
 			"run",
 			remote.runtime,
 			"observe",

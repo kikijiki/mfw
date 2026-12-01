@@ -37,21 +37,27 @@ export async function recordRunChecks(
 		.onConflictDoNothing();
 }
 
-/** Approve as the review screen does: naming the checks it shows. */
+/**
+ * Approve as the review screen does: naming the commit it shows, the files it
+ * cannot show and the checks. False when the screen would offer no approval.
+ */
 export async function approveAsShown(
 	base: string,
 	project: string,
 	id: string,
-): Promise<void> {
-	const res = await trpc<{ checkPlan: { hash: string } | null }>(
-		base,
-		"review.bundle",
-		{ project, taskId: id },
-		"query",
-	);
+): Promise<boolean> {
+	const res = await trpc<{
+		change: { commit?: string };
+		files: { key: string; unshown: unknown }[];
+		checkPlan: { hash: string } | null;
+	}>(base, "review.bundle", { project, taskId: id }, "query");
+	if (!res.change.commit || !res.checkPlan) return false;
 	await trpc(base, "tasks.approve", {
 		project,
 		id,
-		...(res.checkPlan ? { checksHash: res.checkPlan.hash } : {}),
+		commit: res.change.commit,
+		unshown: res.files.filter((f) => f.unshown).map((f) => f.key),
+		checksHash: res.checkPlan.hash,
 	});
+	return true;
 }

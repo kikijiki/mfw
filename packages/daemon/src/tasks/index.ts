@@ -1,5 +1,4 @@
 import { existsSync } from "node:fs";
-import { rm } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import {
 	releaseClaim as boardReleaseClaim,
@@ -19,13 +18,17 @@ import type {
 } from "@mfw/board-core";
 import {
 	BoardStore,
+	boardFiles,
 	DocumentNotFoundError,
+	documentIdSegment,
 	HierarchyError,
+	isRefusedPath,
 	KeyedLock,
 	MalformedDocumentError,
 	overlappingPatterns,
 	parentRuleProblem,
 	parseIdNum,
+	stateFiles,
 } from "@mfw/board-core";
 import type { TaskStatus } from "@mfw/core/types";
 import { parseStatusMap, type StatusMap } from "../board-status-map.ts";
@@ -339,7 +342,9 @@ export class TaskIndex {
 			stateDir: join(deps.stateDir, ".board"),
 			aroundWrite: deps.aroundWrite,
 		});
-		this.boardLock = new KeyedLock(join(deps.stateDir, "locks"));
+		this.boardLock = new KeyedLock(join(deps.stateDir, "locks"), {
+			files: stateFiles(deps.stateDir),
+		});
 		// Parsing here IS the attach check: a board whose statuses cannot be
 		// translated refuses to load, with the map to add in its message. A
 		// board with no task type has nothing to translate against; it stays
@@ -674,11 +679,14 @@ export class TaskIndex {
 
 	private async pruneOrphanState(): Promise<void> {
 		// Sidecars for a task no longer on the board are dead weight; drop them.
-		const { readdir } = await import("node:fs/promises");
+		const state = stateFiles(this.state);
+		const folder = join(this.state, "state", "tasks");
 		let names: string[];
 		try {
-			names = await readdir(join(this.state, "state", "tasks"));
-		} catch {
+			names = (await state.readdir(folder)).map((e) => e.name);
+		} catch (e) {
+			// A link in its place would have this delete every `.json` behind it.
+			if (isRefusedPath(e)) throw e;
 			return;
 		}
 		for (const name of names) {
@@ -686,10 +694,16 @@ export class TaskIndex {
 			const id = name.replace(/\.run\.json$|\.json$/, "");
 			// An unreadable card keeps its claim: it is still on the board.
 			if (this.index.has(id) || this.broken.has(id)) continue;
-			await rm(join(this.state, "state", "tasks", name), { force: true }).catch(
-				() => {},
-			);
+			await this.removeStateFile(join(folder, name));
 		}
+	}
+
+	private async removeStateFile(path: string): Promise<void> {
+		await stateFiles(this.state)
+			.removeWithin(path, { force: true })
+			.catch((e) => {
+				if (isRefusedPath(e)) throw e;
+			});
 	}
 
 	// --- dependency-cycle guard (mfw-specific; @mfw/board-core only checks on validate()) ---
@@ -786,7 +800,9 @@ export class TaskIndex {
 					title: String(doc.fields.title ?? ""),
 					body: doc.body,
 					criteria: criteriaOf(doc.fields),
-					spec: this.flatLayout ? "" : (await readSpec(dirname(doc.path))).body,
+					spec: this.flatLayout
+						? ""
+						: (await readSpec(boardFiles(this.root), dirname(doc.path))).body,
 					verification,
 					type: String(doc.fields.type ?? ""),
 					children: this.list()
@@ -1570,12 +1586,9 @@ export class TaskIndex {
 	}
 
 	private async removeSidecars(id: string): Promise<void> {
-		await rm(join(this.state, "state", "tasks", `${id}.json`), {
-			force: true,
-		}).catch(() => {});
-		await rm(join(this.state, "state", "tasks", `${id}.run.json`), {
-			force: true,
-		}).catch(() => {});
+		const base = join(this.state, "state", "tasks", documentIdSegment(id));
+		await this.removeStateFile(`${base}.json`);
+		await this.removeStateFile(`${base}.run.json`);
 	}
 
 	// --- sidecar state (disposable, merged lease+run-state) -------------------

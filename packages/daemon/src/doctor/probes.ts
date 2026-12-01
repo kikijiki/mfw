@@ -1,5 +1,6 @@
 import type { DaemonConfig, StoredProjectConfig } from "../config.ts";
 import type { HostReaders } from "../containment/host-caps.ts";
+import type { KeptClones } from "../run-workspace/clone-record.ts";
 
 /**
  * Everything the doctor may look at. The checks are pure over this interface,
@@ -135,6 +136,8 @@ export interface DoctorProbes {
 	>;
 	auth(): Promise<AuthFacts>;
 	build(): Promise<BuildFacts>;
+	/** The run clones kept because they hold work their project does not. */
+	keptClones(): Promise<KeptClones>;
 	/** The server's own exposure policy. Absent means the check is skipped. */
 	exposure?: (env: Record<string, string | undefined>) => {
 		problem: string | null;

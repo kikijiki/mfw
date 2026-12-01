@@ -45,15 +45,27 @@ import {
 	HostMergeGoneError,
 	recordHostMergeApproval,
 } from "../merge-gate.ts";
+import { isCardKind, landsOnYes } from "../owner-authority.ts";
+import {
+	decisionStands,
+	endedByOwner,
+	ownerAnswered,
+	ownerDecision,
+} from "../owner-decision.ts";
 import { isIndependent } from "../review-verdict.ts";
 import type { GroupRunSpec } from "../run-engine.ts";
-import { CLAIM_HOLDING_RUN_STATES, type RunRegistry } from "../run-registry.ts";
+import {
+	CLAIM_HOLDING_RUN_STATES,
+	type RunRegistry,
+	type RunRow,
+} from "../run-registry.ts";
 import type { TaskService, TaskWithRefs } from "../task-service.ts";
 import { orderBatch } from "../tasks/batch.ts";
 import {
 	TaskResourceRequirementSchema,
 	VerificationPlanSchema,
 } from "../tasks/types.ts";
+import { orUnreadable } from "../unreadable-card.ts";
 import {
 	ActBreaker,
 	type ActBreakerConfig,
@@ -507,6 +519,27 @@ const accept = (preview: Record<string, unknown> = {}): Verdict => ({
 
 const EFFORTS = ["none", "low", "medium", "high", "xhigh", "max"];
 
+/** The lead's tools that make a task out of another, or file one under it. */
+const MAKES_TASKS: ReadonlySet<ActTool> = new Set([
+	"create_tasks",
+	"split_task",
+	"merge_tasks",
+]);
+
+/** The fields of `update_task` that change what a task asks for
+ *  (`task-substance.ts`); the others keep an approval. */
+const CONTENT_PATCHES = [
+	"title",
+	"body",
+	"body_append",
+	"body_prepend",
+	"spec",
+	"acceptance",
+	"acceptance_edit",
+	"verification",
+	"checks_edit",
+] as const;
+
 const SECRET_WORDS =
 	/\b(password|passphrase|api[-_ ]?key|secret|token|credential|private key|ssh key)\b/i;
 
@@ -619,6 +652,19 @@ function heldResult(
 				? "This session read untrusted text, so the owner decides this action. Nothing ran. Do not retry it; you are woken with the answer."
 				: "This action is reserved for the owner. Nothing ran. Do not retry it; you are woken with the answer.",
 	};
+}
+
+/**
+ * Why a call the owner said yes to did not run, for the lead's own note. Where
+ * the owner's own decision stopped it, the owner was told in their words
+ * (`cardOverYourDecision`) and the lead in the lead's.
+ */
+function toTheLead(rejection: Rejection | undefined): string {
+	if (rejection?.code === "owners_decision")
+		return rejection.message === PLAIN.cardMakesTasksOverYou
+			? PLAIN.heldForOwner
+			: PLAIN.ownersDecision;
+	return rejection?.message ?? "it could not run";
 }
 
 /** What a call is about, for the loop guard and the audit row. */
@@ -913,7 +959,7 @@ export class BrainActionService {
 	async check(
 		tool: string,
 		args: Record<string, unknown>,
-		opts: { turnRunId?: string } = {},
+		opts: { turnRunId?: string; owner?: boolean } = {},
 	): Promise<
 		| {
 				ok: true;
@@ -930,6 +976,7 @@ export class BrainActionService {
 			tool as ActTool,
 			args,
 			null,
+			opts.owner === true,
 		);
 		if (!verdict.ok) return verdict;
 		return {
@@ -1064,7 +1111,7 @@ export class BrainActionService {
 		const change = await this.deps.world
 			.hostExecutedChange(run)
 			.catch(() => null);
-		return change
+		return change && !change.unlisted
 			? { approvedContent: { runId, fingerprint: change.fingerprint } }
 			: {};
 	}
@@ -1259,7 +1306,9 @@ export class BrainActionService {
 						status: "failed",
 						rejection: { code: "stale_on_approval", message: done.message },
 					};
-		} else if (!(ACT_TOOLS as readonly string[]).includes(row.tool)) {
+		} else if (!isCardKind(row.tool)) {
+			// A kind `owner-authority.ts` does not know cannot be said yes to: what
+			// its yes would land is not known.
 			throw new HeldCardError("invalid", PLAIN.cardUnknown);
 		} else {
 			const verdict = await this.validate(tool, row.args);
@@ -1270,11 +1319,24 @@ export class BrainActionService {
 					}
 				: {
 						status: "failed",
-						rejection: {
-							code: "stale_on_approval",
-							message: `approved, but no longer valid: ${verdict.rejection.message}`,
-							...(verdict.rejection.fix ? { fix: verdict.rejection.fix } : {}),
-						},
+						rejection:
+							// The owner's own decision, which the lead's call would have
+							// ended: said to them, not in the words meant for the lead.
+							verdict.rejection.code === "owners_decision"
+								? {
+										code: "owners_decision",
+										message:
+											verdict.rejection.message === PLAIN.heldForOwner
+												? PLAIN.cardMakesTasksOverYou
+												: PLAIN.cardOverYourDecision,
+									}
+								: {
+										code: "stale_on_approval",
+										message: `approved, but no longer valid: ${verdict.rejection.message}`,
+										...(verdict.rejection.fix
+											? { fix: verdict.rejection.fix }
+											: {}),
+									},
 					};
 		}
 		// A yes on the merge queue's card approves one run's pinned commit: read
@@ -1289,9 +1351,17 @@ export class BrainActionService {
 						await latestEventSeq(this.deps.handle.db),
 					)
 				: {};
+		const take = () => this.transitionHeld(row, next, input.approve, reason);
+		// A no to the merge queue's card gives up the work it was about.
+		const gaveUp =
+			row.tool === HOST_MERGE_TOOL && !input.approve ? subject.taskId : null;
 		let moved: boolean;
 		try {
-			moved = await this.transitionHeld(row, next, input.approve, reason);
+			moved = await (gaveUp
+				? endedByOwner(this.deps.handle, [gaveUp], take, {
+						keeps: (decision, won) => !won || decision.runId !== subject.runId,
+					})
+				: take());
 		} catch (error) {
 			if (error instanceof HostMergeGoneError)
 				throw new HeldCardError("stale", PLAIN.cardStale);
@@ -1434,6 +1504,17 @@ export class BrainActionService {
 					cur.id,
 				);
 			}
+			// A yes that sends a run to land is the owner's decision on it, in the
+			// write that moves the card: whatever the card kind, by the table of
+			// `owner-authority.ts`. A kind that lands nothing is not recorded.
+			if (
+				approved &&
+				(next.status === "accepted" || next.status === "applied")
+			) {
+				const runId = landsOnYes(cur.tool, cur);
+				const picked = runId ? await ownerAnswered(tx, runId) : null;
+				if (picked) published.push(picked);
+			}
 			// With the move, so the owner's yes is never taken and then forgotten.
 			if (approved)
 				await rememberCommands(tx, heldRuns(cur.effects), "card", nowMs);
@@ -1495,9 +1576,7 @@ export class BrainActionService {
 						type: "human.brain_message",
 						payload: {
 							text: `${approved ? "Approved" : "Declined"} your held ${cur.tool} (${cur.id}): ${
-								next.status === "failed"
-									? (next.rejection?.message ?? "it could not run")
-									: reason
+								next.status === "failed" ? toTheLead(next.rejection) : reason
 							}`,
 							about: `action:${cur.id}`,
 						},
@@ -1521,6 +1600,8 @@ export class BrainActionService {
 	async selectWinnerAsHuman(input: {
 		by: Actor;
 		runId: string;
+		/** What the owner was shown: the commit, and the files they were told they could not see. */
+		shown: { commit: string; unshown: readonly string[] };
 		groupId?: string;
 		reason?: string;
 	}): Promise<
@@ -1539,8 +1620,37 @@ export class BrainActionService {
 			...(input.groupId ? { groupId: input.groupId } : {}),
 			rationale: reason,
 		};
-		const verdict = await this.vSelectWinner(args);
+		const verdict = await this.vSelectWinner(args, true);
 		if (!verdict.ok) return { ok: false, rejection: verdict.rejection };
+		// A person's pick approves the attempt's content, by the same rule as an
+		// approval in review. With nobody to apply that rule, nothing is picked.
+		const chosen = await this.deps.registry.get(input.runId);
+		const refuse = (message: string) => ({
+			ok: false as const,
+			rejection: {
+				code: "change_unreadable",
+				message,
+				fix: {
+					kind: "ui" as const,
+					text: "Open the attempt's diff and choose from what it shows, or pick another attempt.",
+				},
+			},
+		});
+		const check = this.deps.world.assertApprovable;
+		if (!chosen?.taskId || !check) return refuse(PLAIN.changeUnreadable);
+		try {
+			await check(
+				chosen as RunRow & { taskId: string },
+				input.shown.commit,
+				input.shown.unshown,
+			);
+		} catch (e) {
+			// Only the review's own sentences are passed on.
+			if ((e as { name?: string }).name !== "ChangeNotApprovableError") {
+				throw e;
+			}
+			return refuse((e as Error).message);
+		}
 		const fx = (await this.effectsFor("select_winner", args)) as {
 			groupId: string;
 			runId: string;
@@ -1559,7 +1669,11 @@ export class BrainActionService {
 		});
 		let result: Record<string, unknown>;
 		try {
-			result = await this.deps.executor.applySelectWinner(fx, "human");
+			result = await this.deps.executor.applySelectWinner(
+				fx,
+				"human",
+				input.shown.commit,
+			);
 		} catch (e) {
 			await finishHumanOverride(this.deps.handle, decisionId, {
 				ok: false,
@@ -1724,6 +1838,8 @@ export class BrainActionService {
 		tool: ActTool,
 		rawArgs: Record<string, unknown>,
 		turnRunId: string | null,
+		/** The question is what a person may do. */
+		owner = false,
 	): Promise<{
 		verdict: Verdict;
 		args: Record<string, unknown>;
@@ -1772,7 +1888,8 @@ export class BrainActionService {
 		}
 		const guarded = turnRunId ? await this.guard(turnRunId, tool, args) : null;
 		const verdict =
-			guarded ?? (await this.validate(tool, args, turnRunId ?? undefined));
+			guarded ??
+			(await this.validate(tool, args, turnRunId ?? undefined, owner));
 		return {
 			args,
 			verdict,
@@ -2012,6 +2129,85 @@ export class BrainActionService {
 	// Validators. Each answers what the live executor would answer.
 	// -----------------------------------------------------------------------
 
+	/** Why a lead call is not its to make over a decision of the owner's
+	 *  (`owner-decision.ts`); null: it is. */
+	private async overOwner(
+		tool: ActTool,
+		a: Record<string, unknown>,
+	): Promise<string | null> {
+		const { db } = this.deps.handle;
+		// What these make is a task of its own, whose results would not wait.
+		const makesTasks = MAKES_TASKS.has(tool);
+		for (const taskId of await this.reaches(tool, a)) {
+			const held = await ownerDecision(db, taskId);
+			if (!held) continue;
+			const task = await orUnreadable(this.deps.tasks.approvalTask(taskId));
+			if (await decisionStands(db, held, task)) return PLAIN.ownersDecision;
+			if (makesTasks) return PLAIN.heldForOwner;
+		}
+		return null;
+	}
+
+	/**
+	 * The tasks whose waiting work a call could end, cancel or go around: one
+	 * it changes what is asked of (their children included), one it moves, and
+	 * one it starts, picks or reviews a run of.
+	 */
+	private async reaches(
+		tool: ActTool,
+		a: Record<string, unknown>,
+	): Promise<string[]> {
+		const named = (...ids: unknown[]) =>
+			ids.filter((id): id is string => typeof id === "string");
+		const parentsOf = async (ids: string[]) => {
+			const tasks = await Promise.all(ids.map((id) => this.deps.tasks.get(id)));
+			return named(...tasks.map((t) => t?.parentId));
+		};
+		const parentsNamed = (specs: unknown) =>
+			named(...(specs as { parent?: unknown }[]).map((s) => s.parent));
+		switch (tool) {
+			case "create_tasks":
+				return parentsNamed(a.tasks);
+			case "update_task": {
+				const patch = a.patch as Record<string, unknown>;
+				return CONTENT_PATCHES.some((field) => patch[field] !== undefined)
+					? named(a.id)
+					: [];
+			}
+			case "reparent":
+				// What it joins and leaves, and itself: a new parent changes the
+				// checks it is held to.
+				return [...named(a.id, a.parent), ...(await parentsOf(named(a.id)))];
+			case "split_task":
+				return [
+					...named(a.id),
+					...(await parentsOf(named(a.id))),
+					...parentsNamed(a.into),
+				];
+			case "merge_tasks": {
+				const ids = named(...(a.ids as unknown[]));
+				return [...ids, ...(await parentsOf(ids))];
+			}
+			case "set_status": {
+				const t = await this.deps.tasks.get(String(a.id));
+				return t && t.status !== a.to ? [t.id] : [];
+			}
+			case "answer_question":
+			case "select_winner":
+			case "request_review": {
+				const run = await this.deps.registry.get(String(a.runId));
+				return named(run?.taskId);
+			}
+			case "spawn":
+			case "spawn_attempts":
+				return named(a.taskId);
+			default:
+				// Nothing else ends or goes around a waiting merge: steering or
+				// stopping a run leaves a queued one be (`assertStoppable`).
+				return [];
+		}
+	}
+
 	private async validate(
 		tool: ActTool,
 		a: Record<string, unknown>,
@@ -2020,6 +2216,15 @@ export class BrainActionService {
 		/** A person's own start (`addAttemptAsHuman`). */
 		owner = false,
 	): Promise<Verdict> {
+		// Asked of a held call the owner says yes to as well: it stays the lead's.
+		if (!owner) {
+			const refused = await this.overOwner(tool, a);
+			if (refused)
+				return reject("owners_decision", refused, {
+					kind: "ui",
+					text: "notify_human with what you would change and why, then leave this task to them.",
+				});
+		}
 		switch (tool) {
 			case "create_tasks":
 				return this.vCreate(a.tasks as z.infer<typeof NewTask>[]);
@@ -2040,7 +2245,7 @@ export class BrainActionService {
 			case "spawn_attempts":
 				return this.vSpawnAttempts(a);
 			case "select_winner":
-				return this.vSelectWinner(a);
+				return this.vSelectWinner(a, owner);
 			case "request_review":
 				return this.vRequestReview(a);
 			case "steer":
@@ -3382,7 +3587,11 @@ export class BrainActionService {
 		});
 	}
 
-	private async vSelectWinner(a: Record<string, unknown>): Promise<Verdict> {
+	/** `owner`: a person is picking, and judges what no reviewer could. */
+	private async vSelectWinner(
+		a: Record<string, unknown>,
+		owner = false,
+	): Promise<Verdict> {
 		const runId = String(a.runId);
 		const f = await this.deps.executor.facts(runId);
 		if (!f.run) return reject("run_not_found", `no run '${runId}'`);
@@ -3436,7 +3645,8 @@ export class BrainActionService {
 		}
 		if (
 			f.review &&
-			(f.review.status !== "ok" || f.review.verdict !== "merge")
+			(f.review.status !== "ok" || f.review.verdict !== "merge") &&
+			!(owner && f.review.cause === "change_not_whole")
 		) {
 			return reject(
 				"review_not_passed",

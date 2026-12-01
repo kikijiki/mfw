@@ -41,6 +41,14 @@ export const TRUNCATION_MARKER = "[…truncated…]\n";
 
 const SIGKILL_GRACE_MS = 5_000;
 
+/**
+ * Where a command runs when its caller names no folder. Never the server's own:
+ * that may be a checkout somebody's merge can change, and a program can read
+ * settings from the folder it starts in (a bun-built one reads `.env` and
+ * `bunfig.toml`).
+ */
+const NO_FOLDER = "/";
+
 /** Rolling tail buffer: keeps at most `cap` bytes, dropping from the head. */
 class TailBuffer {
 	private chunks: Uint8Array[] = [];
@@ -116,14 +124,15 @@ export async function runProc(
 		);
 	}
 	if (argv.length === 0) throw new Error("runProc: empty argv");
-	if (!opts.hostGitChecked) assertLegacyGitAllowed(argv, opts.cwd, opts.env);
+	const cwd = opts.cwd ?? NO_FOLDER;
+	if (!opts.hostGitChecked) assertLegacyGitAllowed(argv, cwd, opts.env);
 
 	// detached ⇒ the child setsid()s and leads its own process group, so a
 	// negative-pid kill reaps everything it spawned.
 	let proc: ReturnType<typeof Bun.spawn>;
 	try {
 		proc = Bun.spawn(argv, {
-			cwd: opts.cwd,
+			cwd,
 			env: opts.env as Record<string, string | undefined> | undefined,
 			detached: true,
 			stdin:
@@ -226,9 +235,10 @@ export async function runProcRecords(
 	opts: ProcRecordsOpts,
 	onRecord: (record: string) => void,
 ): Promise<ProcRecordsResult> {
-	if (!opts.hostGitChecked) assertLegacyGitAllowed(argv, opts.cwd, opts.env);
+	const cwd = opts.cwd ?? NO_FOLDER;
+	if (!opts.hostGitChecked) assertLegacyGitAllowed(argv, cwd, opts.env);
 	const proc = Bun.spawn(argv, {
-		cwd: opts.cwd,
+		cwd,
 		env: opts.env as Record<string, string | undefined> | undefined,
 		detached: true,
 		stdin: "ignore",

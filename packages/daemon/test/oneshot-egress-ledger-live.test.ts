@@ -125,7 +125,18 @@ echo reviewed
 	});
 
 	test("what it tried to reach is in the host-observed ledger", async () => {
+		// The project's one writer: a handle of its own would meet this one's
+		// transactions as SQLITE_BUSY.
+		let transactions = 0;
+		const db = new Proxy(handle.db, {
+			get(target, prop) {
+				if (prop === "transaction") transactions++;
+				const value = Reflect.get(target, prop, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
 		const r = await runOneShotAgent({
+			db,
 			role: "reviewer",
 			cli: "claude",
 			tree,
@@ -146,6 +157,7 @@ echo reviewed
 		const row = rows.rows.find((x) => x.destination === "denied.invalid:443");
 		expect(row?.provenance).toBe("host-observed");
 		expect(Number(row?.denied)).toBeGreaterThan(0);
+		expect(transactions).toBeGreaterThan(0);
 		expect(String(row?.run_id)).toStartWith("review-");
 		// Recorded first, then the call's directories go.
 		expect(readdirSync(join(stateDir, "runs"))).toEqual([]);

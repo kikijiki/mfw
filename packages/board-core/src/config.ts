@@ -1,12 +1,19 @@
-import { readFile } from "node:fs/promises";
+import { basename, dirname } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { z } from "zod";
+import { boardFiles, isRefusedPath, RefusedPathError } from "./confined.ts";
 import {
 	type CoverageRule,
 	normalizeExternal,
 	type RefsRule,
 	rawExternalShape,
 } from "./external-config.ts";
+import { insidePath, SEQUENCE_NAME_RE } from "./paths.ts";
+import {
+	BOARD_CONFIG_SENTENCES,
+	type BoardConfigReason,
+	type RefusalFacts,
+} from "./refusal-text.ts";
 import {
 	normalizeWorkflow,
 	rawWorkflowShape,
@@ -38,10 +45,23 @@ export function anchoredPattern(p: string): RegExp {
 
 const SUFFIX_RE = /^[A-Z][A-Z0-9]*$/;
 
+/**
+ * board.yaml cannot be used. The message is mfw's own sentence. What the parser
+ * or the check said names what the file holds, so it is a fact, shown only in
+ * quotes (`errorText`, and the host's refusal view).
+ */
 export class BoardConfigError extends Error {
-	constructor(message: string) {
-		super(message);
+	readonly code = "MFW_BOARD_CONFIG";
+	readonly facts: RefusalFacts;
+
+	constructor(
+		said: string,
+		reason: BoardConfigReason = "setting",
+		path?: string,
+	) {
+		super(BOARD_CONFIG_SENTENCES[reason]);
 		this.name = "BoardConfigError";
+		this.facts = { ...(path === undefined ? {} : { path }), said };
 	}
 }
 
@@ -377,7 +397,13 @@ const rawIdSchema = z.discriminatedUnion("strategy", [
 			pad: z.number().int().min(1).max(10).optional(),
 			/** Share one counter and max-scan across every type with this same
 			 * name, instead of one counter per type. */
-			sequence: z.string().min(1).optional(),
+			sequence: z
+				.string()
+				.regex(
+					SEQUENCE_NAME_RE,
+					"must be a name (letters, digits, '.', '_', '-'; no '..' and no '/'): it names the counter file",
+				)
+				.optional(),
 		})
 		.strict(),
 	z
@@ -418,9 +444,9 @@ const rawRuleSchema = z
 const rawTypeSchema = z
 	.object({
 		layout: z.enum(["flat", "directory"]),
-		dir: z.string().min(1),
-		primary: z.string().min(1).optional(),
-		siblings: z.array(z.string().min(1)).optional(),
+		dir: insidePath({ rootItself: true }),
+		primary: insidePath().optional(),
+		siblings: z.array(insidePath()).optional(),
 		id: rawIdSchema,
 		slugFrom: z.string().regex(FIELD_NAME_RE).optional(),
 		fields: z
@@ -431,7 +457,7 @@ const rawTypeSchema = z
 		ownership: z
 			.object({
 				field: z.string().regex(FIELD_NAME_RE),
-				exemptions: z.string().min(1).optional(),
+				exemptions: insidePath().optional(),
 			})
 			.strict()
 			.optional(),
@@ -709,6 +735,14 @@ export function parseBoardConfig(raw: unknown): BoardConfig {
 	const split = splitExtensions(raw);
 	const parsed = rawConfigSchema.safeParse(split.core);
 	if (!parsed.success) {
+		for (const issue of parsed.error.issues) {
+			const found = issue.code === "custom" ? issue.params : undefined;
+			if (!found?.refused) continue;
+			throw new RefusedPathError(found.refused, "board-setting", {
+				root: `board.yaml ${issue.path.join(".")}`,
+				path: String(found.value),
+			});
+		}
 		throw new BoardConfigError(`board.yaml: ${formatIssues(parsed.error)}`);
 	}
 
@@ -1073,11 +1107,22 @@ function validateHierarchy(
 }
 
 export async function loadBoardConfig(path: string): Promise<BoardConfig> {
+	let text: string;
+	try {
+		// The board folder is the folder this file is in: a board.yaml that is a
+		// link out of it is not read (a parse error would quote what it holds).
+		text = await boardFiles(dirname(path)).readText(basename(path));
+	} catch (e) {
+		if (isRefusedPath(e)) throw e;
+		throw new BoardConfigError((e as Error).message, "unreadable", path);
+	}
 	let raw: unknown;
 	try {
-		raw = parseYaml(await readFile(path, "utf8"));
+		raw = parseYaml(text);
 	} catch (e) {
-		throw new BoardConfigError(`${path}: ${(e as Error).message}`);
+		// The first line says what and where; the rest is the file's own lines.
+		const first = (e as Error).message.split("\n", 1)[0] ?? "";
+		throw new BoardConfigError(first.replace(/:$/, ""), "not-yaml", path);
 	}
 	return parseBoardConfig(raw);
 }

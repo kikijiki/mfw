@@ -22,6 +22,7 @@ import {
 	Badges,
 	BranchLink,
 	errorMessage,
+	isMissingRef,
 	ShaLink,
 	TaskLinks,
 	WhenBy,
@@ -147,7 +148,7 @@ export function BranchesPage({
 							aria-pressed={active === k.id}
 							onClick={() => go(to({ kind: k.id }), { replace: true })}
 						>
-							{k.label} {counts[k.id]}
+							{k.label} {data.data ? counts[k.id] : null}
 						</Button>
 					))}
 				</fieldset>
@@ -155,7 +156,11 @@ export function BranchesPage({
 
 			<Panel
 				pad={false}
-				title={`${listed.length} of ${all.length} branches, against ${shown(data.data?.integrationBranch) ?? "the integration branch"}`}
+				title={
+					data.data
+						? `${listed.length} of ${all.length} branches, against ${shown(data.data.integrationBranch)}`
+						: "Branches"
+				}
 			>
 				{data.isLoading ? (
 					<div className="p-3">
@@ -414,10 +419,20 @@ export function BranchPage({
 							integrationBranch={integration}
 						/>
 					) : history.error ? (
-						<Empty
-							title="No such branch."
-							description={errorMessage(history.error)}
-						/>
+						isMissingRef(history.error) ? (
+							<Empty
+								title="No such branch."
+								description={errorMessage(history.error)}
+							/>
+						) : (
+							<div className="p-3">
+								<ErrorState
+									title="Could not read this branch's history"
+									error={history.error}
+									onRetry={() => void history.refetch()}
+								/>
+							</div>
+						)
 					) : null}
 				</Panel>
 			) : (

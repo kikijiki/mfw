@@ -46,6 +46,37 @@ async function check(
 const problems = (checks: readonly DoctorCheck[]) =>
 	checks.filter((c) => c.status === "problem");
 
+describe("the clones mfw keeps", () => {
+	const kept = (count: number, bytes: number, partial = false) => ({
+		keptClones: async () => ({ count, bytes, partial }),
+	});
+
+	test("none is no problem", async () => {
+		expect(await check(kept(0, 0), "storage.kept-clones")).toMatchObject({
+			status: "ok",
+		});
+	});
+
+	test("are a warning that says how many, how big and how to free them", async () => {
+		const found = await check(
+			kept(3, 5 * 1024 * 1024 * 1024),
+			"storage.kept-clones",
+		);
+		expect(found).toMatchObject({ status: "problem", severity: "warn" });
+		expect(found.detail).toBe(
+			"3 run clones are kept, 5.0 GiB on disk: each holds work that is not in its project, so mfw does not delete it",
+		);
+		expect(found.fix).toContain(`${HOME}/workspaces`);
+	});
+
+	test("a size that was not read to the end is given as a floor", async () => {
+		const found = await check(kept(1, 2048, true), "storage.kept-clones");
+		expect(found.detail).toStartWith(
+			"1 run clone is kept, at least 2.0 KiB on disk",
+		);
+	});
+});
+
 describe("a healthy host", () => {
 	test("has no problems, a valid schema and exit code 0", async () => {
 		const report = await runDoctor(fixture());
@@ -79,6 +110,7 @@ describe("a healthy host", () => {
 			"tool.bun",
 			"tool.openssl",
 			"storage.home",
+			"storage.kept-clones",
 			"storage.persistence",
 			"storage.reflink",
 			"storage.socket",

@@ -7,6 +7,7 @@ import { ModelId } from "@mfw/core/model-id";
 import { parseAgentEvents } from "@mfw/daemon/agents/events";
 import { actorOf, requireOwner, statusActorOf } from "@mfw/daemon/auth/actor";
 import { recordHumanAction, taskOfRun } from "@mfw/daemon/human-actions";
+import { blockedLandings } from "@mfw/daemon/landing-block";
 import { PLAIN } from "@mfw/daemon/lead/plain-errors";
 import { type ReviewWait, reviewWaits } from "@mfw/daemon/lead/review-waits";
 import { rerouteRun } from "@mfw/daemon/reroute";
@@ -17,10 +18,12 @@ import { runPipsByTask } from "@mfw/daemon/run-pips";
 import type { ProjectServices } from "@mfw/daemon/services";
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
+import { refuseTokenOverOwner } from "../owner-decision.ts";
 import {
 	createTRPCRouter,
 	projectProcedure,
 	publicProcedure,
+	tokenAuthor,
 	tokenTaskRunOnly,
 } from "../trpc.ts";
 
@@ -92,6 +95,11 @@ export const runsRouter = createTRPCRouter({
 							finalizing.map((r) => r.id),
 						)
 					: new Map<string, ReviewWait>();
+			const stuck = new Set(
+				rows.some((r) => r.state === "merging")
+					? (await blockedLandings(svc.handle.db)).map((b) => b.runId)
+					: [],
+			);
 			out.push(
 				...rows.map((r) => ({
 					project: svc.name,
@@ -102,6 +110,7 @@ export const runsRouter = createTRPCRouter({
 					...(waits.has(r.id)
 						? { reviewWaitsOn: waits.get(r.id)?.holder }
 						: {}),
+					...(stuck.has(r.id) ? { landingStuck: true } : {}),
 					label: r.label,
 					model: r.model,
 					providerId: r.providerId,
@@ -421,6 +430,11 @@ export const runsRouter = createTRPCRouter({
 		)
 		.mutation(async ({ ctx, input }) => {
 			const by = actorOf(ctx.principal);
+			await refuseTokenOverOwner(
+				ctx.svc,
+				tokenAuthor(ctx.principal),
+				input.taskId,
+			);
 			const started = await ctx.svc.engine.startTask(input.taskId, {
 				model: input.model,
 				by,

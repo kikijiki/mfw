@@ -505,7 +505,11 @@ describe("useNodeActions: group and task", () => {
 			h.trpc.flow.tree.queryKey({ project: "alpha" }),
 			flowWith() as never,
 		);
-		mountNode(h, groupTarget()).group.selectWinner.send("A2", "cleaner");
+		mountNode(h, groupTarget()).group.selectWinner.send(
+			"A2",
+			{ commit: "c".repeat(40), unshown: ["6c6f676f"] },
+			"cleaner",
+		);
 		await settle();
 		expect(h.ops).toEqual([
 			{
@@ -515,6 +519,8 @@ describe("useNodeActions: group and task", () => {
 					project: "alpha",
 					groupId: "G1",
 					runId: "A2",
+					commit: "c".repeat(40),
+					unshown: ["6c6f676f"],
 					reason: "cleaner",
 				},
 			},
@@ -553,7 +559,10 @@ describe("useNodeActions: group and task", () => {
 		const flowKey = h.trpc.flow.tree.queryKey({ project: "alpha" });
 		h.queryClient.setQueryData(groupKey, groupView() as never);
 		h.queryClient.setQueryData(flowKey, flowWith() as never);
-		mountNode(h, groupTarget()).group.selectWinner.send("A2");
+		mountNode(h, groupTarget()).group.selectWinner.send("A2", {
+			commit: "c".repeat(40),
+			unshown: [],
+		});
 		await settle();
 		expect(h.queryClient.getQueryData(groupKey)).toMatchObject({
 			status: "open",

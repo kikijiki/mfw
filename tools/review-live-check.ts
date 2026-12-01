@@ -136,6 +136,8 @@ async function project(name: string) {
 		const tip = git(tree, "rev-parse", "HEAD");
 		git(repo, "worktree", "remove", "--force", tree);
 		const runId = ulid();
+		// Where the host keeps a finished run's work, and reads it from.
+		git(repo, "update-ref", `refs/mfw/quarantine/${runId}`, tip);
 		await handle.withTx(async (tx) => {
 			await tx.insert(runs).values({
 				id: runId,
@@ -254,11 +256,13 @@ async function expectWithin2s(what: string, test: (b: Bar) => boolean) {
 	);
 }
 
-/** Click, with the mouse, the middle of the element `find` evaluates to. */
+/** Click, with the mouse, the middle of the element `find` evaluates to,
+ *  scrolled to first: on a short screen the decision bar ends the page. */
 async function clickAt(find: string): Promise<boolean> {
 	const at = await browser.eval<{ x: number; y: number } | null>(`(() => {
 		const b = ${find};
 		if (!b || b.disabled) return null;
+		b.scrollIntoView({ block: "nearest" });
 		const r = b.getBoundingClientRect();
 		return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
 	})()`);
@@ -289,8 +293,6 @@ interface Changed {
 	/** Whether the first command that WILL run is itself on the screen: its
 	 *  first line is what is hit where it is drawn, nothing over it. */
 	newCommand: boolean;
-	/** Whether the end of everything that will run is on the screen. */
-	endSeen: boolean;
 	/** Whether Approve can be pressed. */
 	approvable: boolean;
 	/** How far either decision button reaches past the window. */
@@ -321,13 +323,6 @@ const changed = () =>
 				return [[b.left + 14, b.top + 8], [b.left + 14, b.top + 18]].every(([x, y]) =>
 					el.contains(document.elementFromPoint(x, y)));
 			})(),
-			endSeen: (() => {
-				const el = box?.querySelector('[data-testid="checks-now-end"]');
-				if (!el) return false;
-				const b = el.getBoundingClientRect();
-				const hit = document.elementFromPoint(b.left + b.width / 2, b.top);
-				return hit !== null && (box?.contains(hit) ?? false);
-			})(),
 			approvable: !(document.querySelector('[data-testid="approve"]')?.disabled ?? true),
 			buttons: Math.max(
 				...['approve', 'reject'].map((id) => {
@@ -342,25 +337,26 @@ const changed = () =>
 	})()`);
 
 /**
- * Approve waits until the end of what will run has been on the screen: scroll
- * there as a person would, and hold the button to it both ways.
+ * Approve waits for the owner's tick in the box after the new checks: it is off
+ * before, and a real click on the box turns it on.
  */
-async function readToTheEnd() {
-	const before = await changed();
+async function tickTheBox() {
 	check(
-		before.endSeen || !before.approvable,
-		`Approve is off while the new checks have not all been seen (end ${before.endSeen}, on ${before.approvable})`,
+		!(await changed()).approvable,
+		"Approve is off before the box under the new checks is ticked",
 	);
 	await browser.eval(
-		`document.querySelector('[data-testid="checks-now-end"]')?.scrollIntoView({ block: "center" })`,
+		`document.querySelector('[data-testid="checks-read"]')?.scrollIntoView({ block: "center" })`,
 	);
+	await Bun.sleep(300);
+	await clickAt(`document.querySelector('[data-testid="checks-read"]')`);
 	const t0 = Date.now();
 	let after = await changed();
-	while (!after.approvable && Date.now() - t0 < 3_000) {
-		await Bun.sleep(50);
+	while (!after.approvable && Date.now() - t0 < 2_000) {
+		await Bun.sleep(100);
 		after = await changed();
 	}
-	check(after.approvable, "once the end was on the screen, Approve is on");
+	check(after.approvable, "ticked, Approve is on");
 }
 
 /** The checks changed after the run: what the open screen shows and approves. */
@@ -426,7 +422,7 @@ async function changedChecks(
 		`the new command itself is on the first screen (alert top ${now.top}px)`,
 	);
 	await shot("5-checks-changed");
-	await readToTheEnd();
+	await tickTheBox();
 	if (await clickApprove())
 		await expectWithin2s(
 			"the owner who saw the change approves it",
@@ -500,7 +496,7 @@ async function unacceptedChecks(
 		["echo written-by-somebody", "mfw does not know who wrote these."],
 		() => shot("8-checks-never-accepted"),
 	);
-	await readToTheEnd();
+	await tickTheBox();
 	if (await clickApprove())
 		await expectWithin2s(
 			"approving what was shown queues it",
@@ -599,7 +595,7 @@ try {
 			);
 			check(toasts === "", `no toast about the approval: “${toasts}”`);
 			const header = await browser.eval<string>(
-				`[...document.querySelectorAll('a.mfw-num')].map((a) => a.textContent ?? '').find((t) => t.startsWith('mfw/live-')) ?? ''`,
+				`[...document.querySelectorAll('a.mfw-num')].map((a) => a.textContent ?? '').find((t) => t.includes('→')) ?? ''`,
 			);
 			check(
 				header.endsWith("→ trunk"),

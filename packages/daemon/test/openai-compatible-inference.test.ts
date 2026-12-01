@@ -74,6 +74,47 @@ describe("OpenAICompatibleInference", () => {
 		).toBeUndefined();
 	});
 
+	// Some servers cut a prompt to their context window and answer as if
+	// nothing happened. The token count they report is the one sign they give.
+	describe("a prompt the server may have shortened", () => {
+		const answering = (usage: Record<string, number> | undefined) =>
+			new OpenAICompatibleInference({
+				baseUrl: "http://127.0.0.1:8080/v1",
+				fetch: fakeFetch(
+					{
+						body: {
+							choices: [{ message: { content: "fine" } }],
+							...(usage ? { usage } : {}),
+						},
+					},
+					[],
+				),
+			});
+		const ask = (prompt: string, usage?: Record<string, number>) =>
+			answering(usage).complete(prompt, { model: "m", timeoutMs: 5_000 });
+		const long = "const answer = compute(input);\n".repeat(3_500);
+
+		test("too few tokens for a long prompt fails, and what it cost is kept", async () => {
+			const err = await ask(long, {
+				prompt_tokens: 4096,
+				completion_tokens: 7,
+			}).catch((e: unknown) => e);
+			expect(String(err)).toContain("shortened");
+			expect(String(err)).toContain("4096");
+			expect(err).toMatchObject({
+				usage: { inputTokens: 4096, outputTokens: 7 },
+			});
+		});
+
+		test.each([
+			["a count that fits the prompt", long, { prompt_tokens: 26_000 }],
+			["a short prompt, however few", "judge this", { prompt_tokens: 1 }],
+			["no count at all, which shows nothing either way", long, undefined],
+		])("%s is answered", async (_what, prompt, usage) => {
+			expect((await ask(prompt, usage)).text).toBe("fine");
+		});
+	});
+
 	test("honours the call's timeout", async () => {
 		const client = new OpenAICompatibleInference({
 			baseUrl: "http://127.0.0.1:1/v1",

@@ -231,6 +231,8 @@ export const NOTE_KINDS = [
 	"review_wait",
 	"wrapping",
 	"merging",
+	/** Its landing keeps failing. */
+	"stuck",
 ] as const;
 
 const countSchema = z.number().int().nonnegative();

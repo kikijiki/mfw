@@ -12,7 +12,35 @@ import type {
 	RunPodPlacementRequest,
 } from "./runpod-policy.ts";
 
-const ACCOUNT_SCHEMA_VERSION = 8;
+const ACCOUNT_SCHEMA_VERSION = 9;
+
+/**
+ * A run's result that may be only on its Pod. While a row is open the Pod is
+ * not deleted. It is the account's own record, so it holds whether or not the
+ * project is attached, readable, or still says anything about the run. `subject`
+ * is the lease, or `pod:<id>` for a Pod the account has no lease for.
+ */
+const HELD_RESULTS_TABLE = `
+	CREATE TABLE IF NOT EXISTS held_results (
+		subject TEXT PRIMARY KEY,
+		lease_ref TEXT,
+		owner_key TEXT NOT NULL,
+		project_id TEXT NOT NULL,
+		project_name TEXT NOT NULL,
+		run_id TEXT NOT NULL,
+		since INTEGER NOT NULL,
+		unlisted_since INTEGER,
+		unlisted_seen_at INTEGER,
+		unlisted_ms INTEGER,
+		over_since INTEGER,
+		over_seen_at INTEGER,
+		over_watched_ms INTEGER,
+		over_watched_of INTEGER,
+		collect_failed_at INTEGER,
+		gave_up_at INTEGER,
+		released_at INTEGER,
+		released_why TEXT
+	);`;
 const WRITER_WAIT_MS = 5_000;
 const MUTATION_LOCK_MS = 120_000;
 
@@ -104,6 +132,50 @@ export interface RunPodCleanupRecord {
 	absenceConfirmedAt: number | null;
 }
 
+/**
+ * A hold. Why its Pod is kept and what is to be done about it are never stored:
+ * they are worked out from what is true when asked (`runpod-held.ts`). Only
+ * what a later look cannot find out again is dated here, and each date is
+ * cleared once it stops being so.
+ */
+/** The listings in a row that missed a held Pod. */
+export interface RunPodHeldMisses {
+	/** When the first of them was made. */
+	since: number;
+	/** When the latest was. */
+	lastAt: number;
+	/** How much time they cover between them: what a gone Pod is judged by. */
+	coveredMs: number;
+}
+
+/** The looks at a held Pod while it was past a limit or cap. */
+export interface RunPodHeldWatch {
+	/** When the latest was. */
+	lastAt: number;
+	/** How much time they cover between them, whichever server made them. */
+	coveredMs: number;
+}
+
+export interface RunPodHeldRecord {
+	subject: string;
+	leaseRef: string | null;
+	ownerKey: string;
+	projectId: string;
+	projectName: string;
+	runId: string;
+	since: number;
+	/** Since when listing after listing has missed the Pod, with none showing it. */
+	unlisted: RunPodHeldMisses | null;
+	/** Since when it has been past a limit or cap, without a break. */
+	overSince: number | null;
+	/** How long it has been watched so, without a break. */
+	watched: RunPodHeldWatch | null;
+	/** The last try at the result failed. Cleared when the next one begins. */
+	collectFailedAt: number | null;
+	/** mfw stopped trying. Cleared when a try begins again. */
+	gaveUpAt: number | null;
+}
+
 export interface RunPodDetachedProjectRecord {
 	projectId: string;
 	projectName: string;
@@ -156,6 +228,38 @@ function parseJson<T>(value: unknown): T {
 	if (typeof value !== "string")
 		throw new Error("RunPod account DB JSON is invalid");
 	return JSON.parse(value) as T;
+}
+
+function heldFromRow(row: Record<string, unknown>): RunPodHeldRecord {
+	return {
+		subject: rowString(row.subject),
+		leaseRef: nullableString(row.lease_ref),
+		ownerKey: rowString(row.owner_key),
+		projectId: rowString(row.project_id),
+		projectName: rowString(row.project_name),
+		runId: rowString(row.run_id),
+		since: rowNumber(row.since),
+		unlisted:
+			row.unlisted_since === null
+				? null
+				: {
+						since: rowNumber(row.unlisted_since),
+						lastAt: rowNumber(row.unlisted_seen_at),
+						coveredMs: rowNumber(row.unlisted_ms),
+					},
+		overSince: nullableNumber(row.over_since),
+		// Counted for this taking of the hold only. A version that does not know
+		// these columns takes a hold again without clearing them.
+		watched:
+			row.over_seen_at === null || row.over_watched_of !== row.since
+				? null
+				: {
+						lastAt: rowNumber(row.over_seen_at),
+						coveredMs: rowNumber(row.over_watched_ms),
+					},
+		collectFailedAt: nullableNumber(row.collect_failed_at),
+		gaveUpAt: nullableNumber(row.gave_up_at),
+	};
 }
 
 function rowNumber(value: unknown): number {
@@ -462,6 +566,7 @@ export class RunPodAccountStore {
 					project_name TEXT NOT NULL,
 					detached_at INTEGER NOT NULL
 				);
+				${HELD_RESULTS_TABLE}
 				PRAGMA user_version=${ACCOUNT_SCHEMA_VERSION};
 				COMMIT;
 			`);
@@ -576,6 +681,39 @@ export class RunPodAccountStore {
 				COMMIT;
 			`);
 		}
+		if (version > 0 && version <= 8) {
+			// Before this table nothing recorded it, so every lease whose agent
+			// may have been let start is held until its result is recorded.
+			await client.executeMultiple(`
+				BEGIN IMMEDIATE;
+				${HELD_RESULTS_TABLE}
+				INSERT OR IGNORE INTO held_results
+					(subject, lease_ref, owner_key, project_id, project_name, run_id, since)
+					SELECT ref, ref, owner_key, project_id, project_name, run_id, updated_at
+					FROM leases WHERE phase IN ('executing', 'collecting');
+				PRAGMA user_version=${ACCOUNT_SCHEMA_VERSION};
+				COMMIT;
+			`);
+		}
+		// Columns added to the table since schema 9 was first written, which no
+		// release has: a database made before them gets them here.
+		const heldColumns = new Set(
+			(await client.execute("PRAGMA table_info(held_results)")).rows.map(
+				(row) => rowString(row.name),
+			),
+		);
+		if (heldColumns.size > 0) {
+			for (const column of [
+				"over_seen_at",
+				"over_watched_ms",
+				"over_watched_of",
+			]) {
+				if (!heldColumns.has(column))
+					await client.execute(
+						`ALTER TABLE held_results ADD COLUMN ${column} INTEGER`,
+					);
+			}
+		}
 		const requiredColumns: ReadonlyArray<readonly [string, readonly string[]]> =
 			[
 				[
@@ -644,6 +782,24 @@ export class RunPodAccountStore {
 					],
 				],
 				["detached_projects", ["project_id", "project_name", "detached_at"]],
+				[
+					"held_results",
+					[
+						"subject",
+						"lease_ref",
+						"owner_key",
+						"unlisted_since",
+						"unlisted_seen_at",
+						"unlisted_ms",
+						"over_since",
+						"over_seen_at",
+						"over_watched_ms",
+						"over_watched_of",
+						"collect_failed_at",
+						"gave_up_at",
+						"released_at",
+					],
+				],
 			];
 		for (const [table, required] of requiredColumns) {
 			const columns = await client.execute(`PRAGMA table_info(${table})`);
@@ -898,32 +1054,44 @@ export class RunPodAccountStore {
 		);
 	}
 
-	/** Completed deletes whose recorded reason is one of `reasons`, newest first. */
-	async completedDeletes(
-		reasons: readonly string[],
-		sinceMs: number,
-	): Promise<
-		{ leaseRef: string; podId: string; reason: string; at: number }[]
+	/**
+	 * Deletes mfw made since a time, newest first: those confirmed, and those of
+	 * a lease whose Pod was found gone only later. Not cut short here: what the
+	 * caller leaves out must not crowd out what it keeps.
+	 */
+	async completedDeletes(sinceMs: number): Promise<
+		{
+			operationId: string;
+			leaseRef: string | null;
+			podId: string;
+			reason: string;
+			byOwner: boolean;
+			at: number;
+		}[]
 	> {
 		const result = await this.client.execute({
-			sql: `SELECT lease_ref, request_json, updated_at FROM operations
-				WHERE kind = 'delete' AND state = 'completed' AND lease_ref IS NOT NULL AND updated_at >= ?
-				ORDER BY updated_at DESC LIMIT 100`,
+			sql: `SELECT o.operation_id, o.lease_ref, o.request_json, o.updated_at
+				FROM operations o LEFT JOIN leases l ON l.ref = o.lease_ref
+				WHERE o.kind = 'delete' AND o.updated_at >= ?
+					AND (o.state = 'completed' OR (o.state = 'ambiguous' AND l.phase = 'absent'))
+				ORDER BY o.updated_at DESC`,
 			args: [sinceMs],
 		});
 		return result.rows.flatMap((row) => {
 			const request = JSON.parse(rowString(row.request_json)) as {
 				podId?: unknown;
 				reason?: unknown;
+				byOwner?: unknown;
 			};
 			return typeof request.podId === "string" &&
-				typeof request.reason === "string" &&
-				reasons.includes(request.reason)
+				typeof request.reason === "string"
 				? [
 						{
-							leaseRef: rowString(row.lease_ref),
+							operationId: rowString(row.operation_id),
+							leaseRef: nullableString(row.lease_ref),
 							podId: request.podId,
 							reason: request.reason,
+							byOwner: request.byOwner === true,
 							at: rowNumber(row.updated_at),
 						},
 					]
@@ -1311,6 +1479,18 @@ export class RunPodAccountStore {
 		);
 	}
 
+	/** What the latest listing to show a cleanup record's Pod said of it. */
+	async setCleanupObserved(podId: string, pod: RunPodPod): Promise<void> {
+		await this.serialize(() =>
+			this.immediate(async () => {
+				await this.client.execute({
+					sql: "UPDATE cleanup_queue SET observed_json = ?, last_seen_at = ? WHERE pod_id = ?",
+					args: [json(durablePodFact(pod)), Date.now(), podId],
+				});
+			}),
+		);
+	}
+
 	async getCleanup(podId: string): Promise<RunPodCleanupRecord | null> {
 		const result = await this.client.execute({
 			sql: "SELECT * FROM cleanup_queue WHERE pod_id = ?",
@@ -1419,6 +1599,165 @@ export class RunPodAccountStore {
 					sql: "DELETE FROM detached_projects WHERE project_id = ?",
 					args: [projectId],
 				});
+			}),
+		);
+	}
+
+	/** Open the hold on a subject, or keep the one already open as it is. */
+	async holdResult(
+		input: Pick<
+			RunPodHeldRecord,
+			| "subject"
+			| "leaseRef"
+			| "ownerKey"
+			| "projectId"
+			| "projectName"
+			| "runId"
+		>,
+	): Promise<RunPodHeldRecord> {
+		await this.serialize(() =>
+			this.immediate(async () => {
+				await this.client.execute({
+					sql: `INSERT INTO held_results
+						(subject, lease_ref, owner_key, project_id, project_name, run_id, since)
+						VALUES (?, ?, ?, ?, ?, ?, ?)
+						ON CONFLICT(subject) DO UPDATE SET
+							since = excluded.since, unlisted_since = NULL,
+							unlisted_seen_at = NULL, unlisted_ms = NULL, over_since = NULL,
+							over_seen_at = NULL, over_watched_ms = NULL,
+							over_watched_of = NULL,
+							collect_failed_at = NULL, gave_up_at = NULL,
+							released_at = NULL, released_why = NULL
+						WHERE released_at IS NOT NULL`,
+					args: [
+						input.subject,
+						input.leaseRef,
+						input.ownerKey,
+						input.projectId,
+						input.projectName,
+						input.runId,
+						Date.now(),
+					],
+				});
+			}),
+		);
+		return (await this.openHold(
+			input.leaseRef,
+			input.ownerKey,
+		)) as RunPodHeldRecord;
+	}
+
+	/** The open hold on a lease, or on whatever its owner key was held under. */
+	async openHold(
+		leaseRef: string | null,
+		ownerKey: string,
+	): Promise<RunPodHeldRecord | null> {
+		const result = await this.client.execute({
+			sql: `SELECT * FROM held_results WHERE released_at IS NULL
+				AND (lease_ref = ? OR owner_key = ?) ORDER BY since LIMIT 1`,
+			args: [leaseRef, ownerKey],
+		});
+		return result.rows[0] ? heldFromRow(result.rows[0]) : null;
+	}
+
+	async openHolds(): Promise<RunPodHeldRecord[]> {
+		const result = await this.client.execute(
+			"SELECT * FROM held_results WHERE released_at IS NULL ORDER BY since, subject",
+		);
+		return result.rows.map(heldFromRow);
+	}
+
+	/** Close every hold of a lease: its result is recorded, or there is none. */
+	async releaseResult(
+		leaseRef: string,
+		ownerKey: string,
+		why: string,
+	): Promise<void> {
+		await this.serialize(() =>
+			this.immediate(async () => {
+				await this.client.execute({
+					sql: `UPDATE held_results SET released_at = ?, released_why = ?
+						WHERE released_at IS NULL AND (lease_ref = ? OR owner_key = ?)`,
+					args: [Date.now(), why, leaseRef, ownerKey],
+				});
+			}),
+		);
+	}
+
+	/** A listing missed the Pod, or one showed it again (`null`). */
+	async setHeldUnlisted(
+		subject: string,
+		misses: RunPodHeldMisses | null,
+	): Promise<void> {
+		await this.serialize(() =>
+			this.immediate(async () => {
+				await this.client.execute({
+					sql: "UPDATE held_results SET unlisted_since = ?, unlisted_seen_at = ?, unlisted_ms = ? WHERE subject = ?",
+					args: [
+						misses?.since ?? null,
+						misses?.lastAt ?? null,
+						misses?.coveredMs ?? null,
+						subject,
+					],
+				});
+			}),
+		);
+	}
+
+	/** How the latest try at the result went; `null` while one is under way. */
+	async setHeldCollect(
+		subject: string,
+		failed: { at: number; gaveUp: boolean } | null,
+	): Promise<void> {
+		await this.serialize(() =>
+			this.immediate(async () => {
+				await this.client.execute({
+					sql: "UPDATE held_results SET collect_failed_at = ?, gave_up_at = ? WHERE subject = ?",
+					args: [
+						failed?.at ?? null,
+						failed?.gaveUp ? failed.at : null,
+						subject,
+					],
+				});
+			}),
+		);
+	}
+
+	/** One more look at a Pod past a limit or cap, in the hold taken `since`. */
+	async setHeldWatched(
+		subject: string,
+		since: number,
+		watched: RunPodHeldWatch,
+	): Promise<void> {
+		await this.serialize(() =>
+			this.immediate(async () => {
+				await this.client.execute({
+					sql: "UPDATE held_results SET over_seen_at = ?, over_watched_ms = ?, over_watched_of = ? WHERE subject = ?",
+					args: [watched.lastAt, watched.coveredMs, since, subject],
+				});
+			}),
+		);
+	}
+
+	/**
+	 * The Pod is past a limit or cap now, or it is not (`null`). The first
+	 * date is kept until it is cleared, which also forgets how long it was
+	 * watched.
+	 */
+	async setHeldOver(subject: string, at: number | null): Promise<void> {
+		await this.serialize(() =>
+			this.immediate(async () => {
+				await this.client.execute(
+					at === null
+						? {
+								sql: "UPDATE held_results SET over_since = NULL, over_seen_at = NULL, over_watched_ms = NULL, over_watched_of = NULL WHERE subject = ?",
+								args: [subject],
+							}
+						: {
+								sql: "UPDATE held_results SET over_since = COALESCE(over_since, ?) WHERE subject = ?",
+								args: [at, subject],
+							},
+				);
 			}),
 		);
 	}

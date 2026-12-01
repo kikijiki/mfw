@@ -133,6 +133,7 @@ env | sed 's/^/env:/'
 			projectRoot: project,
 			mfwHome,
 			stateDir,
+			db: handle.db,
 			steps: cagedSteps(cage),
 		}).complete("DIFF-TEXT", { model: "m", timeoutMs: 30_000 });
 		const text = typeof reply === "string" ? reply : reply.text;

@@ -49,17 +49,24 @@ import type { HostTemplate } from "./lead/host-text.ts";
 import { isWaiting } from "./lead/note-order.ts";
 import { branchPhrase } from "./lead/plain-errors.ts";
 import { cap, sanitizeData, sanitizeLabel } from "./lead/quote-data.ts";
-import { type HoldFacts, type LandingNow, recovery } from "./lead/red-hold.ts";
+import {
+	type HoldFacts,
+	type LandingNow,
+	recovery,
+	worksLand,
+} from "./lead/red-hold.ts";
 import { reviewWaits } from "./lead/review-waits.ts";
 import { LOGIN_WAIT_NOTE_MS, lastTried } from "./lead/run-phase.ts";
 import { spendPauseDetail } from "./lead/spend-pause-card.ts";
 import { offeredCommands } from "./lead-commands.ts";
 import { ESCALATE_AFTER_SWEEPS } from "./maintenance.ts";
+import { type CancelCause, returnedSentence } from "./merge-approval.ts";
 import {
 	DEPENDENCY_CHANGES_KEY,
 	HOST_MERGE_TOOL,
 	readDependencyChanges,
 } from "./merge-gate.ts";
+import { type RedRow, redHold } from "./merge-holds.ts";
 import {
 	CHECKS_KEPT_KEY,
 	type ProjectChecksView,
@@ -199,6 +206,10 @@ export interface InboxItem {
 	redFor?: RedFor[];
 	/** The branch a note about landing is about, from the job or the project's settings: data. */
 	onBranch?: string;
+	/** The way out of something that holds merges: listed, never set aside or
+	 *  hidden, for as long as it does. A parked job's and a held call's notes
+	 *  can be set aside instead, and stay listed with their answers. */
+	holds?: true;
 	/** Set on the fields mfw's own template wrote: only the data in them is guarded. */
 	hostText?: HostTemplate;
 }
@@ -265,15 +276,25 @@ export const HOST_NOTE_TITLES: Record<HostNoteKind, string> = {
 	runpod_cap: "the RunPod account's hard caps need you",
 	tokens: "older API tokens reach nothing now",
 	set_aside_database: "a database that is not this project's was set aside",
-	pod_deleted: "mfw deleted a RunPod Pod to keep the spend caps",
+	pod_deleted: "mfw deleted a RunPod Pod",
+	pod_held: "mfw is keeping a RunPod Pod for a run's result",
+	pod_lost: "a RunPod Pod that may have held a run's result is gone",
 	remote_run: "a run's remote machine is out of reach",
-	held_merge: "a finished run's merge is held here",
+	held_merge: "a run's merge is held here",
+	checkout_elsewhere: "merges are held: mfw’s branch is not checked out",
+	landing_blocked: "work cannot be put on the branch",
+	decision_ended: "what you chose to merge for a task no longer stands",
 };
 
-const COSTLY_NOTES: ReadonlySet<HostNoteKind> = new Set([
+/** What may be costing money, or stops finished work from landing: never
+ *  folded away. */
+const CRITICAL_NOTES: ReadonlySet<HostNoteKind> = new Set([
 	"pods",
 	"runpod_cap",
 	"remote_run",
+	"checkout_elsewhere",
+	"landing_blocked",
+	"decision_ended",
 ]);
 
 /** How long the note of what mfw ended stays among the owner's notes. */
@@ -348,10 +369,10 @@ const SEVERITY: Record<InboxKind, InboxSeverity> = {
 	default_check: "info",
 };
 
-/** Only an answer clears this: a dismissal changes nothing about it. */
+/** Only an answer clears this: a dismissal changes nothing about it. A note
+ *  that is the way out of a hold on merges says so itself (`InboxItem.holds`). */
 const UNDISMISSABLE: ReadonlySet<InboxKind> = new Set([
 	"brain_breaker",
-	"project_checks",
 	"unreadable_card",
 	// Only an answer ends a spending pause: what it covers stays held.
 	"budget",
@@ -411,6 +432,8 @@ export class InboxService {
 				activeByTask(): Promise<{ taskId: string }[]>;
 				/** The sentence of a review held because its checks changed. */
 				changedChecksNotice?(taskId: string): Promise<string | null>;
+				/** Why a task in review was handed back from the queue. */
+				returnedFromQueue?(taskId: string): Promise<CancelCause | null>;
 				/** The project's checks against what the owner accepted. */
 				projectChecks?(): Promise<ProjectChecksView>;
 				/** What an ordinary merge faces now, by what the queue admits by. */
@@ -485,6 +508,9 @@ export class InboxService {
 			),
 		);
 		const items = (await this.collect()).flatMap((i): InboxItem[] => {
+			// The way out of a hold on merges is listed for as long as the hold
+			// lasts: no dismissal, whenever it was stored, speaks of it.
+			if (i.holds) return [i];
 			// A note that can be set aside is never hidden by a dismissal, only moved to the ones to read.
 			if (DEFERRABLE_KINDS.has(i.kind))
 				return dismissed.has(deferKey(i))
@@ -572,14 +598,24 @@ export class InboxService {
 				// here until the owner acts: it waits on the desk.
 				severity: note.local
 					? SEVERITY.host_grant
-					: COSTLY_NOTES.has(note.what)
-						? "critical"
-						: SEVERITY.host_grant,
+					: note.held
+						? // A Pod held for a result: as urgent as what is asked of you.
+							note.held === "act"
+							? "critical"
+							: note.held === "lost"
+								? SEVERITY.host_grant
+								: "info"
+						: note.informs
+							? "info"
+							: CRITICAL_NOTES.has(note.what)
+								? "critical"
+								: SEVERITY.host_grant,
 				title: note.local
 					? "a run here is held: it may be another folder's"
 					: HOST_NOTE_TITLES[note.what],
 				detail: hostNoteText(note),
 				ts: 0,
+				...(note.holds ? { holds: true } : {}),
 				...(note.runId ? { runId: note.runId } : {}),
 				...(note.mergeJobId ? { mergeJobId: note.mergeJobId } : {}),
 				...(note.target ? { hostTarget: note.target } : {}),
@@ -680,17 +716,18 @@ export class InboxService {
 		// Checks the branch has never passed. Read now, as everything about them
 		// is. With the saved checks unreadable nothing can be said.
 		const unmet = await this.deps.tasks.unmetChecks?.().catch(() => null);
-		const [red] = await db
-			.select()
-			.from(engineKv)
-			.where(eq(engineKv.key, "main_red"));
-		const v = red?.value as RedRow | undefined;
-		// One reading of what holds merges, for every note that speaks of it.
-		const redItems = v?.red
+		// The reading the merge queue holds on, for every note that speaks of it.
+		const v = await redHold(db);
+		const redItems = v
 			? await redItemsOf(db, this.deps.tasks.stoppedChecks)
 			: [];
-		const hold = await this.holdFacts(v?.red ? v : null, redItems, unmet);
-		if (v?.red) {
+		const hold = await this.holdFacts(
+			v,
+			redItems,
+			unmet,
+			hostNotes.some((n) => n.what === "checkout_elsewhere"),
+		);
+		if (v) {
 			const main = await this.mainRedInfo(v.causeTaskId, hold);
 			const titled = async (id: string) =>
 				(await this.deps.tasks.get(id))?.title ?? null;
@@ -709,16 +746,16 @@ export class InboxService {
 							}
 						: null,
 				});
+			const redOn = v.branch ?? this.deps.integrationBranch;
 			items.push({
+				holds: true,
 				redFor,
-				// Scoped to the cause (see `SessionService.itemId()`) so a stale
-				// session for a past cause cannot dismiss the current one.
-				id: `main_red:${this.deps.projectKey ?? project}:${v.causeTaskId ?? "unattributed"}`,
+				id: `main_red:${this.deps.projectKey ?? project}`,
 				project,
 				kind: "main_red",
 				severity: main.severity,
-				title: `${branchPhrase(this.deps.integrationBranch)} is red${v.escalated ? " and has stayed red" : ""}`,
-				onBranch: this.deps.integrationBranch,
+				title: `${branchPhrase(redOn)} is red${v.escalated ? " and has stayed red" : ""}`,
+				onBranch: redOn,
 				detail: main.detail,
 				taskId: v.causeTaskId,
 				cardFacts: {
@@ -762,6 +799,8 @@ export class InboxService {
 				id: `project_checks:${this.deps.projectKey ?? project}`,
 				project,
 				kind: "project_checks",
+				// Merges wait on it, or will at their turn: only an answer ends it.
+				holds: true,
 				severity: "critical",
 				title: `the saved checks of ${project} cannot be read`,
 				detail: "",
@@ -776,6 +815,7 @@ export class InboxService {
 				id: `project_checks:${this.deps.projectKey ?? project}`,
 				project,
 				kind: "project_checks",
+				holds: true,
 				// With nothing waiting, the fleet moves on: the accepted checks run
 				// beside the saved ones.
 				severity: checks.waiting > 0 ? "critical" : SEVERITY.project_checks,
@@ -1116,6 +1156,12 @@ export class InboxService {
 							?.changedChecksNotice?.(t.id)
 							.catch(() => null)
 					: null;
+			const returned =
+				kind === "review"
+					? await this.deps.mergeQueue
+							?.returnedFromQueue?.(t.id)
+							.catch(() => null)
+					: null;
 			items.push({
 				id: `${kind}:${t.id}`,
 				project,
@@ -1127,6 +1173,14 @@ export class InboxService {
 						: `blocked: ${t.title}`,
 				detail: changed ?? t.blockedReason ?? "",
 				taskId: t.id,
+				...(returned
+					? {
+							cardFacts: {
+								kind: "returned" as const,
+								why: returnedSentence(returned),
+							},
+						}
+					: {}),
 				ts: t.statusChangedAt.getTime(),
 			});
 		}
@@ -1500,7 +1554,7 @@ export class InboxService {
 			const now = await this.deps.mergeQueue
 				?.landingNow?.()
 				.catch(() => undefined);
-			const lands = now && !now.red && !now.asks;
+			const lands = now && worksLand(now);
 			out.push({
 				id: `brain_stuck:${failed.id}`,
 				project,
@@ -1653,17 +1707,28 @@ export class InboxService {
 		red: RedRow | null,
 		redItems: readonly RedItem[],
 		unmet: Unmet | null | undefined,
+		elsewhere: boolean,
 	): Promise<HoldFacts> {
 		const fresh = unmet?.entries.filter((e) => e.project) ?? [];
 		const newProject =
 			fresh.length > 0 ? namedChecks(fresh.map((e) => e.check)) : null;
-		if (!red) return { red: null, newProject };
+		if (!red) return { red: null, newProject, elsewhere };
 		const selfRepair = this.deps.selfRepairMainRed?.() === true;
-		const through = recovery(red, selfRepair);
+		const through = recovery(
+			red,
+			selfRepair,
+			this.deps.integrationBranch ?? null,
+		);
+		const otherBranch =
+			red.branch !== undefined &&
+			this.deps.integrationBranch !== undefined &&
+			red.branch !== this.deps.integrationBranch;
 		return {
+			elsewhere,
 			red: {
 				escalated: red.escalated === true,
 				selfRepair,
+				otherBranch,
 				admits: through === null ? null : "run" in through ? "run" : "task",
 				checks: [
 					namedChecks(redItems.flatMap((i) => (i.check ? [i.check] : []))),
@@ -1690,7 +1755,13 @@ export class InboxService {
 		const detail = causeTaskId
 			? `broken by ${causeTaskId}`
 			: "not traced to one task";
-		if (!causeTaskId || !hold.red?.admits || hold.newProject !== null)
+		if (
+			!causeTaskId ||
+			!hold.red?.admits ||
+			hold.red.otherBranch ||
+			hold.elsewhere ||
+			hold.newProject !== null
+		)
 			return { detail, severity: "critical" };
 		const status = (await this.deps.tasks.get(causeTaskId))?.status;
 		return {
@@ -1699,15 +1770,6 @@ export class InboxService {
 				status === "in_progress" || status === "ready" ? "info" : "critical",
 		};
 	}
-}
-
-/** The `main_red` row, as the sweep writes it. */
-interface RedRow {
-	red?: boolean;
-	since?: number;
-	causeTaskId?: string;
-	repairRunId?: string;
-	escalated?: boolean;
 }
 
 /** Checks named beside a note's sentences, one line each: data. */

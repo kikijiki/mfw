@@ -1,7 +1,13 @@
 import { stat } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
-import { type BoardConfig, BoardStore, loadBoardConfig } from "@mfw/board-core";
+import {
+	type BoardConfig,
+	BoardStore,
+	isRefusedPath,
+	loadBoardConfig,
+} from "@mfw/board-core";
 import { parseStatusMap } from "./board-status-map.ts";
+import { type RefusalView, refusalView } from "./refusal-view.ts";
 
 /**
  * Read-only answer to "does this folder hold an mfw board, and what is in it",
@@ -42,7 +48,9 @@ export interface BoardInspection {
 	valid: boolean;
 	/** Why not valid (config error message), else null. */
 	error: string | null;
-	/** Id key of the first own-sequence type, e.g. "POOT". */
+	/** What `error`, or `statusMapError`, is about, to be shown as quotes. */
+	refusal?: RefusalView | null;
+	/** Id key of the first own-sequence type, e.g. "DEMO". */
 	key: string | null;
 	types: BoardTypeSummary[];
 	/** The task type's status value -> the daemon role it reads as (board-status-map.ts), null with no task type or an unusable map. */
@@ -63,7 +71,7 @@ async function isRepositoryRoot(path: string): Promise<boolean> {
 		.catch(() => false);
 }
 
-/** The id key of the first type declaring its own sequence ("POOT"), or null. */
+/** The id key of the first type declaring its own sequence ("DEMO"), or null. */
 function ownSequenceKey(config: BoardConfig): string | null {
 	for (const spec of Object.values(config.types)) {
 		if (spec.id.strategy === "own-sequence") return spec.id.key;
@@ -108,6 +116,7 @@ async function summarizeTypes(
 function readStatusRoles(config: BoardConfig): {
 	statusRoles: Record<string, string> | null;
 	statusMapError: string | null;
+	refusal?: RefusalView | null;
 } {
 	const task = config.types.task;
 	const status = task?.fields.status;
@@ -123,6 +132,7 @@ function readStatusRoles(config: BoardConfig): {
 		return {
 			statusRoles: null,
 			statusMapError: e instanceof Error ? e.message : String(e),
+			refusal: refusalView(e),
 		};
 	}
 }
@@ -169,15 +179,25 @@ export async function inspectBoardFolder(
 		return {
 			...summary,
 			error: e instanceof Error ? e.message : String(e),
+			refusal: refusalView(e),
 		};
 	}
-	const { statusRoles, statusMapError } = readStatusRoles(config);
+	const { statusRoles, statusMapError, refusal } = readStatusRoles(config);
+	let types: BoardTypeSummary[];
+	try {
+		types = await summarizeTypes(dirname(summary.boardYaml), config);
+	} catch (e) {
+		// A type folder that leads out of the board: the attach would refuse it.
+		if (!isRefusedPath(e)) throw e;
+		return { ...summary, error: e.message, refusal: refusalView(e) };
+	}
 	return {
 		...summary,
 		valid: true,
+		...(refusal ? { refusal } : {}),
 		statusRoles,
 		statusMapError,
 		key: ownSequenceKey(config),
-		types: await summarizeTypes(dirname(summary.boardYaml), config),
+		types,
 	};
 }

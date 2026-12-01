@@ -424,14 +424,9 @@ export function RunPage({
 								</span>
 							) : null}
 							{totals.turns != null ? <span>{totals.turns} turns</span> : null}
-							{run.branch ? (
-								<AppLink
-									to={href.repoBranch(project, run.branch)}
-									title="Open this branch in the repo view"
-								>
-									<Mono value={shown(run.branch)} />
-								</AppLink>
-							) : null}
+							{/* No link: this name exists only in the run's private copy,
+							never as a branch of the project repository. */}
+							{run.branch ? <Mono value={shown(run.branch)} /> : null}
 							<ScopeMeter sample={run.scopeSample} />
 							{killReasonLabel(run.killReason) ? (
 								<Chip

@@ -48,6 +48,12 @@ class FakeHost {
 /** A StepRunner double that records calls and can be made slow / concurrent. */
 class FakeStepRunner {
 	calls: string[] = [];
+	parked: string[] = [];
+	async parkHeldResult(runId: string): Promise<void> {
+		this.parked.push(runId);
+		await this.onPark?.(runId);
+	}
+	onPark?: (runId: string) => Promise<unknown>;
 	concurrent = 0;
 	maxConcurrent = 0;
 	delayMs = 0;
@@ -92,9 +98,10 @@ async function fixture(
 				state: "starting" | "running" | "unknown" | "exited" | "absent";
 			}>;
 			killRun(runId: string, reason: string): Promise<void>;
-			finalizeExecutionTarget(
-				runId: string,
-			): Promise<{ collectionError: unknown | null }>;
+			finalizeExecutionTarget(runId: string): Promise<{
+				collectionError: unknown | null;
+				held?: { giveUp: boolean };
+			}>;
 		};
 		ownedElsewhere?: (runId: string) => Promise<boolean>;
 		renewAdmission: (runId: string) => Promise<unknown>;
@@ -656,6 +663,47 @@ describe("Supervisor: activity", () => {
 		await f.sup.pass();
 		expect(f.host.killed).toEqual([]);
 		expect((await f.registry.get(run.id))?.activity).toBe("awaiting_approval");
+		await f.cleanup();
+	});
+});
+
+describe("a remote result that is still only on its host", () => {
+	test("waits without finalizing, holding its claim, then is parked once", async () => {
+		let giveUp = false;
+		const renewed: string[] = [];
+		const released: string[] = [];
+		const f = await fixture(undefined, {
+			execution: {
+				async observeRun() {
+					return { state: "exited" };
+				},
+				async killRun() {},
+				async finalizeExecutionTarget() {
+					return {
+						collectionError: new Error("network_lost"),
+						held: { giveUp },
+					};
+				},
+			},
+			renewAdmission: async (runId) => renewed.push(runId),
+			releaseSlots: async (runId) => released.push(runId),
+		});
+		const run = await seedRun(f, {
+			state: "running",
+			executionTarget: "ssh",
+		});
+		await f.sup.pass();
+		await f.sup.pass();
+		expect(f.stepRunner.calls).toEqual([]);
+		expect(f.stepRunner.parked).toEqual([]);
+		expect(renewed).toContain(run.id);
+		expect(released).toEqual([]);
+		giveUp = true;
+		f.stepRunner.onPark = (id) => f.registry.transition(id, "finalize_error");
+		await f.sup.pass();
+		expect(f.stepRunner.parked).toEqual([run.id]);
+		expect(f.stepRunner.calls).toEqual([]);
+		expect(released).toEqual([run.id]);
 		await f.cleanup();
 	});
 });
@@ -1264,6 +1312,241 @@ describe("Supervisor: diff-scope watchdog", () => {
 		},
 		SCOPE_TEST_MS,
 	);
+});
+
+describe("Supervisor: a downloaded result that was not applied", () => {
+	test("is parked for a person, never finalized as if the work were there", async () => {
+		const parked: string[] = [];
+		const f = await fixture({ idleMs: 0, wallMs: 0 }, {
+			execution: {
+				observeRun: async () => ({ state: "exited" as const }),
+				killRun: async () => {},
+				finalizeExecutionTarget: async () => ({
+					collectionError: new Error("conflict"),
+					unapplied: true,
+				}),
+			},
+		} as never);
+		try {
+			(
+				f.stepRunner as unknown as {
+					parkUnappliedResult: (id: string) => Promise<void>;
+				}
+			).parkUnappliedResult = async (id) => {
+				parked.push(id);
+			};
+			const run = await f.registry.create({
+				kind: "task",
+				label: "t",
+				model: "sonnet",
+				cwd: f.root,
+				executionTarget: "runpod",
+			});
+			await f.registry.transition(run.id, "ended");
+			await f.sup.pass();
+			expect(parked).toEqual([run.id]);
+			expect(f.stepRunner.calls).toEqual([]);
+		} finally {
+			await f.cleanup();
+		}
+	});
+});
+
+describe("Supervisor: stopping while a review runs beside the pass", () => {
+	test("waits for the review, which works on what stop's caller closes next", async () => {
+		const f = await fixture();
+		try {
+			let end = () => {};
+			const review = new Promise<void>((resolve) => {
+				end = resolve;
+			});
+			(
+				f.stepRunner as unknown as { reviewSettled: () => Promise<void> }
+			).reviewSettled = () => review;
+			let stopped = false;
+			const stopping = f.sup.stop().then(() => {
+				stopped = true;
+			});
+			await Bun.sleep(20);
+			expect(stopped).toBe(false);
+			end();
+			await stopping;
+			expect(stopped).toBe(true);
+		} finally {
+			await f.cleanup();
+		}
+	});
+});
+
+// The sweep is what lifts a red branch by a seen pass, and it runs only while
+// no provider work is under way: a review beside the passes is such work.
+describe("Supervisor: the sweep while a review runs beside the pass", () => {
+	test("waits for the review, then runs", async () => {
+		const modes: { exclusive: boolean }[] = [];
+		const f = await fixture(undefined, {
+			maintenanceEveryNPasses: 1,
+			maintenance: async (mode) => {
+				modes.push(mode);
+			},
+		});
+		try {
+			let reviewing = true;
+			const run = await seedRun(f, { state: "running" });
+			await f.registry.transition(run.id, "ended");
+			await f.registry.transition(run.id, "finalizing");
+			(
+				f.stepRunner as unknown as {
+					finalize: (id: string) => Promise<unknown>;
+				}
+			).finalize = async (id) => {
+				if (reviewing) return { waitingFor: "review" };
+				await f.registry.finish(id, "completed");
+				return null;
+			};
+			f.sup.requestMaintenance();
+			for (let i = 0; i < 4; i++) {
+				await f.sup.pass();
+				await Bun.sleep(0);
+			}
+			expect(modes.length).toBeGreaterThan(0);
+			expect(modes.filter((m) => m.exclusive)).toEqual([]);
+
+			reviewing = false;
+			await f.sup.pass();
+			await Bun.sleep(0);
+			await f.sup.pass();
+			await Bun.sleep(0);
+			expect(modes.at(-1)).toEqual({ exclusive: true });
+		} finally {
+			await f.cleanup();
+		}
+	});
+});
+
+describe("Supervisor: a remote run whose Pod passed a limit", () => {
+	async function remote(
+		why: string | Error | null,
+		seen: {
+			/** What observing the run finds; an Error: observing it fails. */
+			state?: "running" | "starting" | "unknown" | Error;
+			/** The run's own state on record. */
+			runState?: "starting" | "running";
+			/** The stop never comes back, as over a connection that hangs. */
+			hangs?: boolean;
+		} = {},
+	) {
+		const killed: string[] = [];
+		const asked: string[] = [];
+		const f = await fixture({ idleMs: 0, wallMs: 0 }, {
+			execution: {
+				observeRun: async () => {
+					const state = seen.state ?? "running";
+					if (state instanceof Error) throw state;
+					return { state };
+				},
+				killRun: async (_runId: string, reason: string) => {
+					killed.push(reason);
+					if (seen.hangs) await new Promise(() => {});
+				},
+				stopRequested: async (run: { id: string }) => {
+					asked.push(run.id);
+					if (why instanceof Error) throw why;
+					return why;
+				},
+				finalizeExecutionTarget: async () => ({ collectionError: null }),
+			},
+		} as never);
+		const run = await f.registry.create({
+			kind: "task",
+			label: "t",
+			model: "sonnet",
+			cwd: f.root,
+			workspacePath: join(f.root, "wt"),
+			branch: "mfw/x",
+			baseSha: "0".repeat(40),
+			executionTarget: "runpod",
+		});
+		if ((seen.runState ?? "running") === "running")
+			await f.registry.transition(run.id, "running");
+		return { f, run, killed, asked };
+	}
+
+	// A Pod that cannot be seen bills all the same: what is seen of the run
+	// must not decide whether it is stopped.
+	test.each([
+		["a run still starting", { runState: "starting", state: "starting" }],
+		["a Pod that is not reachable yet", { state: "starting" }],
+		["a driver that cannot be told", { state: "unknown" }],
+		[
+			"SSH that fails after it had connected",
+			{ state: new Error("ssh: connection reset by peer") },
+		],
+		[
+			"a start that cannot be looked at",
+			{ runState: "starting", state: new Error("no route to host") },
+		],
+	] as const)("is asked to stop whatever is seen: %s", async (_name, seen) => {
+		const r = await remote("runtime", seen);
+		try {
+			await r.f.sup.pass();
+			expect(r.killed).toEqual(["watchdog-pod-limit"]);
+		} finally {
+			await r.f.cleanup();
+		}
+	});
+
+	test("a stop that never comes back holds up no pass, and is not issued twice over", async () => {
+		const r = await remote("runtime", { hangs: true });
+		try {
+			for (let i = 0; i < 3; i++) {
+				r.f.now.value += 10 * 60_000;
+				await r.f.sup.pass();
+			}
+			expect(r.killed).toHaveLength(1);
+		} finally {
+			await r.f.cleanup();
+		}
+	}, 10_000);
+
+	test("is stopped, so that its result can come back", async () => {
+		const r = await remote("runtime");
+		try {
+			await r.f.sup.pass();
+			expect(r.killed).toEqual(["watchdog-pod-limit"]);
+			// Not on every pass, and again later: a stop that did not take is
+			// retried.
+			await r.f.sup.pass();
+			expect(r.killed).toHaveLength(1);
+			r.f.now.value += 61_000;
+			await r.f.sup.pass();
+			expect(r.killed).toHaveLength(2);
+		} finally {
+			await r.f.cleanup();
+		}
+	});
+
+	test("keeps its other watchdogs when the provider cannot be asked", async () => {
+		const r = await remote(new Error("the account database is locked"));
+		try {
+			r.f.sup.setLimits({ idleMs: 0, wallMs: 1_000 });
+			r.f.now.value += 5_000;
+			await r.f.sup.pass();
+			expect(r.killed).toEqual(["watchdog-wall"]);
+		} finally {
+			await r.f.cleanup();
+		}
+	});
+
+	test("is left running when nothing asks for it", async () => {
+		const r = await remote(null);
+		try {
+			await r.f.sup.pass();
+			expect(r.asked).toEqual([r.run.id]);
+			expect(r.killed).toEqual([]);
+		} finally {
+			await r.f.cleanup();
+		}
+	});
 });
 
 describe("Supervisor: live usage sampling (run.usage_sampled)", () => {

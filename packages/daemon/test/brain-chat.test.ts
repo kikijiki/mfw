@@ -35,7 +35,12 @@ import { SandboxedCriticInference } from "../src/critic-inference.ts";
 import { type BrainUnit, brainUnit } from "./support/brain-unit.ts";
 
 /** Where a sandboxed one-shot would launch; nothing here launches. */
-const CHAT_HOST = { projectRoot: "/p", mfwHome: "/h", stateDir: "/p/.mfw" };
+const CHAT_HOST = {
+	projectRoot: "/p",
+	mfwHome: "/h",
+	stateDir: "/p/.mfw",
+	db: {} as never,
+};
 
 let u: BrainUnit;
 afterEach(async () => {

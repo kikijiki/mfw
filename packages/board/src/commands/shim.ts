@@ -10,6 +10,7 @@ import {
 import { homedir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { buildKind } from "../../../core/src/build-info.ts";
+import { BUN_NO_AUTOLOAD } from "../../../core/src/bun-start.ts";
 import { CliError, type CliIo, type Command, UsageError } from "./types.ts";
 
 /** First line after the shebang; `install` only ever overwrites a file that has it. */
@@ -21,7 +22,9 @@ const cliPath = () => resolve(import.meta.dir, "../cli.ts");
 const quote = (s: string) => `'${s.replaceAll("'", `'\\''`)}'`;
 
 function shimText(): string {
-	return `#!/bin/sh\n${MARKER}\nexec bun ${quote(cliPath())} "$@"\n`;
+	// The flags: the launcher is run in any folder, and without them bun reads
+	// that folder's `.env` and `bunfig.toml`.
+	return `#!/bin/sh\n${MARKER}\nexec bun ${BUN_NO_AUTOLOAD.join(" ")} ${quote(cliPath())} "$@"\n`;
 }
 
 type State = "installed" | "outdated" | "missing" | "foreign";
@@ -63,7 +66,8 @@ const dirOnPath = (dir: string, env: CliIo["env"]): boolean =>
 /**
  * Puts a stable `mfw-board` on PATH: a two-line `sh` script that execs this
  * checkout's CLI under bun. Like `skill install` it is a plain file write, it
- * never replaces a file it did not write, and re-running it is a no-op.
+ * never replaces a file it did not write, and re-running it is a no-op. A
+ * launcher an older mfw wrote is `outdated` and is rewritten.
  */
 export const shim: Command = {
 	name: "shim",

@@ -299,6 +299,7 @@ describe("buildFleetSummary", () => {
 						live: true,
 						phase: "running",
 						costPerHr: 0.7,
+						priceBasis: "listing",
 						runId: "p1",
 						projectName: "mfw",
 					},
@@ -317,6 +318,36 @@ describe("buildFleetSummary", () => {
 		expect(rp?.hold).toMatchObject({ source: "paused", until: null });
 		// The pod's run is not also counted as running on this machine.
 		expect(s.hosts.find((h) => h.id === "local")?.occupants).toEqual([]);
+	});
+
+	// A price from an older listing is never handed on as a current one.
+	test("a RunPod price keeps what kind of price it is, and the sum says what it holds", () => {
+		const base = inputs({});
+		const row = (podId: string, priceBasis: string) => ({
+			podId,
+			name: podId,
+			live: false,
+			phase: "executing",
+			costPerHr: 0.7,
+			priceBasis,
+			runId: null,
+			projectName: null,
+		});
+		const s = buildFleetSummary({
+			...base,
+			runpod: {
+				...base.runpod,
+				costs: {
+					providerInfrastructure: { hourlyBurn: 1.4, lastListedPods: 1 },
+				},
+				pods: [row("left-out", "last_listed"), row("was", "gone")],
+			},
+		} as unknown as FleetInputs);
+		const rp = s.resources.find((r) => r.kind === "runpod");
+		expect(rp).toMatchObject({ hourlyBurn: 1.4, lastListedPods: 1 });
+		expect(
+			rp?.kind === "runpod" ? rp.pods.map((p) => p.priceBasis) : [],
+		).toEqual(["last_listed", "gone"]);
 	});
 
 	test("an unreachable SSH host is unavailable; OpenRouter lists its own vendor's runs", () => {

@@ -240,7 +240,7 @@ describe("the scan cancels a withdrawn job whatever main is", () => {
 			moveByHand(run.taskId, to);
 		});
 		await f.svc.tasks.refresh();
-		expect(await f.svc.mergeQueue.paused()).toBe(true);
+		expect((await f.svc.mergeQueue.paused())?.by).toBe("red");
 		const job = await f.job(run.runId);
 		expect(job?.state).toBe("cancelled");
 		expect(await f.svc.mergeQueue.activeByTask()).toEqual([]);

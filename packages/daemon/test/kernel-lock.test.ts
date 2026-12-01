@@ -54,6 +54,39 @@ describe("kernel lock", () => {
 		expect((await stat(path)).ino).toBe(inode);
 	});
 
+	test("with a bounded wait, only flock's own answer calls it held: giving up before one says nothing of a holder", async () => {
+		const root = await mkdtemp(join(tmpdir(), "mfw-kernel-lock-wait-"));
+		roots.push(root);
+		const path = join(root, "owner.lock");
+		const refusal = (waitMs: number, timeoutMs: number) =>
+			acquireKernelLock(path, { wait: true, waitMs, timeoutMs }).catch(
+				(e: unknown) => e as KernelLockError,
+			);
+		const first = await acquireKernelLock(path);
+		try {
+			// Given up on before flock has said anything, as with a helper slow
+			// to start: whatever the reason, it is not called held.
+			const unanswered = await refusal(20_000, 200);
+			expect(unanswered).toBeInstanceOf(KernelLockError);
+			expect((unanswered as KernelLockError).busy).toBe(false);
+			// flock waited its limit out and says so.
+			const held = await refusal(300, 20_000);
+			expect(held).toBeInstanceOf(KernelLockError);
+			expect((held as KernelLockError).busy).toBe(true);
+		} finally {
+			await first.release();
+		}
+		// And it takes a lock let go of while it waits.
+		const holder = await acquireKernelLock(path);
+		const waiting = acquireKernelLock(path, {
+			wait: true,
+			waitMs: 10_000,
+			timeoutMs: 20_000,
+		});
+		setTimeout(() => void holder.release(), 200);
+		await (await waiting).release();
+	});
+
 	test("reports fail-fast contention as a typed human error", async () => {
 		const root = await mkdtemp(join(tmpdir(), "mfw-kernel-lock-error-"));
 		roots.push(root);

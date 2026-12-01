@@ -4,7 +4,9 @@ import {
 	type BoardConfig,
 	BoardStore,
 	type BoardStoreOptions,
+	judgeBoardLinks,
 	loadBoardConfig,
+	pinBoardFolder,
 } from "@mfw/board-core";
 import type { ClaimConfig } from "./claim.ts";
 
@@ -23,6 +25,8 @@ export interface BoardLocation {
 	configPath: string;
 	/** Directory containing it: the board folder, where locks/state live. */
 	root: string;
+	/** Named with `--config` or `MFW_BOARD`, not found by searching upward. */
+	named: boolean;
 }
 
 export interface DiscoverOptions {
@@ -32,9 +36,9 @@ export interface DiscoverOptions {
 	env?: Record<string, string | undefined>;
 }
 
-function located(configPath: string): BoardLocation {
+function located(configPath: string, named: boolean): BoardLocation {
 	const abs = resolve(configPath);
-	return { configPath: abs, root: dirname(abs) };
+	return { configPath: abs, root: dirname(abs), named };
 }
 
 /**
@@ -49,7 +53,7 @@ export function discoverBoard(
 ): BoardLocation | null {
 	const explicit = opts.configPath ?? (opts.env ?? process.env).MFW_BOARD;
 	if (explicit) {
-		const loc = located(resolve(startDir, explicit));
+		const loc = located(resolve(startDir, explicit), true);
 		if (!existsSync(loc.configPath)) {
 			const via = opts.configPath ? "--config" : "MFW_BOARD";
 			throw new Error(`${via}: ${loc.configPath} does not exist`);
@@ -59,7 +63,7 @@ export function discoverBoard(
 	let dir = resolve(startDir);
 	for (;;) {
 		const direct = join(dir, "board.yaml");
-		if (existsSync(direct)) return located(direct);
+		if (existsSync(direct)) return located(direct, false);
 		const parent = dirname(dir);
 		if (parent === dir) return null;
 		dir = parent;
@@ -79,6 +83,10 @@ export interface MfwProject {
 	config: BoardConfig;
 	store: BoardStore;
 	claim: ClaimConfig;
+	/** The board was named with `--config` or `MFW_BOARD`. */
+	named: boolean;
+	/** Lets go of the folder: until then every use must find it where it was. */
+	release: () => void;
 }
 
 export async function openMfwProject(
@@ -91,16 +99,29 @@ export async function openMfwProject(
 			`no board found: looked for board.yaml in ${resolve(startDir)} and every parent up to / (override with --config <board.yaml> or MFW_BOARD)`,
 		);
 	}
-	const config = await loadBoardConfig(loc.configPath);
-	const store = new BoardStore(loc.root, config, {
-		...(opts.overrideRules ? { overrideRules: opts.overrideRules } : {}),
-		...(opts.onOverride ? { onOverride: opts.onOverride } : {}),
-	});
-	return {
-		root: loc.root,
-		configPath: loc.configPath,
-		config,
-		store,
-		claim: { root: loc.root, ...MFW_CLAIM_FIELDS, boardConfig: config },
-	};
+	// A named folder may be reached through a link a repository carries, so it
+	// is judged as the server judges its own, and then held to that place. A
+	// board found by searching upward is reached from where you already are.
+	const release = loc.named
+		? pinBoardFolder(loc.root, await judgeBoardLinks(loc.root))
+		: () => {};
+	try {
+		const config = await loadBoardConfig(loc.configPath);
+		const store = new BoardStore(loc.root, config, {
+			...(opts.overrideRules ? { overrideRules: opts.overrideRules } : {}),
+			...(opts.onOverride ? { onOverride: opts.onOverride } : {}),
+		});
+		return {
+			root: loc.root,
+			configPath: loc.configPath,
+			config,
+			store,
+			claim: { root: loc.root, ...MFW_CLAIM_FIELDS, boardConfig: config },
+			named: loc.named,
+			release,
+		};
+	} catch (e) {
+		release();
+		throw e;
+	}
 }

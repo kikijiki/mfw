@@ -1,6 +1,5 @@
-import { mkdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { writeFileAtomic } from "@mfw/board-core";
+import { documentIdSegment, isRefusedPath, stateFiles } from "@mfw/board-core";
 
 /**
  * The claim lease, as disposable machine state — never in markdown (ADR-0001's
@@ -42,16 +41,19 @@ export function emptyLease(): TaskLease {
 }
 
 function stateFile(root: string, id: string): string {
-	return join(root, "state", "tasks", `${id}.json`);
+	return join(root, "state", "tasks", `${documentIdSegment(id)}.json`);
 }
 
 export async function readLease(root: string, id: string): Promise<TaskLease> {
+	const path = stateFile(root, id);
 	try {
 		const raw = JSON.parse(
-			await readFile(stateFile(root, id), "utf8"),
+			await stateFiles(root).readText(path),
 		) as Partial<TaskLease>;
 		return { ...emptyLease(), ...raw };
-	} catch {
+	} catch (e) {
+		// "Unreadable" means unclaimed; a refused path must be told, not guessed.
+		if (isRefusedPath(e)) throw e;
 		return emptyLease();
 	}
 }
@@ -61,10 +63,10 @@ export async function writeLease(
 	id: string,
 	lease: TaskLease,
 ): Promise<void> {
-	await mkdir(join(root, "state", "tasks"), { recursive: true });
-	await writeFileAtomic(
+	await stateFiles(root).writeAtomic(
 		stateFile(root, id),
 		`${JSON.stringify(lease, null, 2)}\n`,
+		{ parents: true },
 	);
 }
 

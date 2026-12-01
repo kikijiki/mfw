@@ -1,7 +1,11 @@
-import { readFile, stat } from "node:fs/promises";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { existsSync, realpathSync } from "node:fs";
+import { stat } from "node:fs/promises";
+import { homedir } from "node:os";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { parse as parseYaml } from "yaml";
+import { sameFolder } from "./checkout.ts";
 import type { BoardConfig, BuiltinSeverity } from "./config.ts";
+import { boardFiles, ConfinedDir, isRefusedPath } from "./confined.ts";
 import { CoverageTableError, evaluateCoverage } from "./coverage.ts";
 import {
 	findOwnershipConflictsExempt,
@@ -12,8 +16,14 @@ import {
 	validateOwnsPattern,
 } from "./ownership.ts";
 import { evaluateRefs, grammarOf, type RefTarget } from "./refs.ts";
+import { errorText, quoted } from "./refusal-text.ts";
 import { evaluateRules } from "./rules.ts";
-import { type ScannedFile, type SkippedFile, scanRoot } from "./scan.ts";
+import {
+	type ScannedFile,
+	type SkippedFile,
+	scanFiles,
+	scanRoot,
+} from "./scan.ts";
 import type { BoardDocument, BoardStore, ValidationIssue } from "./store.ts";
 import {
 	blockedAfterCompletion,
@@ -215,12 +225,13 @@ export async function loadOwnershipExemptions(
 	if (!file) return undefined;
 	const path = join(root, file);
 	try {
-		const raw = parseYaml(await readFile(path, "utf8"));
+		const raw = parseYaml(await boardFiles(root).readText(path));
 		const ids = new Set(
 			docs.filter((d) => d.type === typeName).map((d) => d.id),
 		);
 		return parseOwnershipExemptions(raw, ids);
 	} catch (e) {
+		if (isRefusedPath(e)) throw new Error(errorText(e));
 		throw new Error(`${path}: ${e instanceof Error ? e.message : String(e)}`);
 	}
 }
@@ -313,6 +324,25 @@ export interface CollectOptions {
 	cwd?: string;
 	/** Environment for `MFW_BOARD_ROOT_<NAME>` overrides (default: `process.env`). */
 	env?: Readonly<Record<string, string | undefined>>;
+	/** The person's own record for this board; none: nothing is recorded. */
+	owner?: RootSettings;
+	/** Told when a root is read from somewhere the board does not itself mean. */
+	onRoot?: (name: string, dir: string, from: string) => void;
+}
+
+/**
+ * What the person running the checks has said, in their own settings outside
+ * any repository, about where one board's roots are on this computer.
+ */
+export interface RootSettings {
+	/** What is recorded for this board's root `name`, with board.yaml's value then. */
+	recorded(name: string): { path: string; declared: string } | undefined;
+	/** Another board that `dir`, or this checkout of it, is recorded for. */
+	recordedForAnother(dir: string): string | undefined;
+	/** `MFW_BOARD`, in the same environment, names this board. */
+	envNamesBoard: boolean;
+	/** The command that records `folder` for this board's root `name`. */
+	recordCommand(name: string, folder: string): string;
 }
 
 export type CheckStat =
@@ -340,25 +370,228 @@ export class CheckEnvironmentError extends Error {
 	}
 }
 
-/** Where root `name` is on this machine: `--root`, then `MFW_BOARD_ROOT_<NAME>`, then board.yaml. */
-export function resolveRoot(
+const realOr = (path: string): string => {
+	try {
+		return realpathSync(path);
+	} catch {
+		return path;
+	}
+};
+
+const insideOf = (base: string, path: string): boolean => {
+	const rel = relative(base, path);
+	return !(rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel));
+};
+
+/**
+ * The folder a `roots` entry written in board.yaml may not leave: the git work
+ * tree the board is in, else the board folder itself. A home folder or `/` that
+ * happens to be a repository is not a project.
+ */
+function boardProject(boardRoot: string): string {
+	const board = realOr(resolve(boardRoot));
+	const tooWide = new Set(["/", realOr(homedir())]);
+	for (let at = board; ; at = dirname(at)) {
+		if (existsSync(join(at, ".git"))) return tooWide.has(at) ? board : at;
+		if (dirname(at) === at) return board;
+	}
+}
+
+interface LocatedRoot {
+	/** The folder as it is shown. */
+	dir: string;
+	/** Where it was when it was judged, unless the person running this chose it. */
+	judged?: string;
+}
+
+/**
+ * Why a root is not read: mfw's own sentence, then every value on a line of its
+ * own in a quote frame, then what to do. Only mfw's words and a command made of
+ * plain paths stand outside the frames.
+ */
+function rootRefusal(
+	sentence: string,
+	values: readonly (readonly [string, string])[],
+	steps: readonly string[],
+): CheckEnvironmentError {
+	return new CheckEnvironmentError(
+		[
+			sentence,
+			...values.map(([label, value]) => `  ${label}: ${quoted(value)}`),
+			...steps,
+		].join("\n"),
+	);
+}
+
+const recordCommand = (opts: CollectOptions, name: string, folder: string) =>
+	opts.owner?.recordCommand(name, folder) ??
+	`mfw-board roots set ${name} <folder>`;
+
+/**
+ * A root that is not there. A command is offered only where it replaces no
+ * record, or where the record itself names the folder that is gone, and it
+ * names no folder: there is none to name.
+ */
+function noDirectory(
+	opts: CollectOptions,
+	name: string,
+	dir: string,
+): CheckEnvironmentError {
+	const kept = opts.owner?.recorded(name);
+	const gone = kept !== undefined && sameFolder(kept.path, dir);
+	const command = `  ${recordCommand(opts, name, "<folder>")}`;
+	return rootRefusal(
+		`refs root '${name}' is not a directory.`,
+		[
+			["the root", dir],
+			...(kept && !gone ? [["you recorded", kept.path] as const] : []),
+		],
+		gone
+			? [
+					"You recorded that folder. Record where it is now, which replaces what you recorded:",
+					command,
+				]
+			: kept
+				? [
+						`Use --root ${name}=<path> for one run with a folder that is there. Your record for this board stays as it is.`,
+					]
+				: [
+						`Set it under 'roots' in board.yaml, use --root ${name}=<path> for one run, or record your folder:`,
+						command,
+					],
+	);
+}
+
+/**
+ * Where root `name` is on this machine. board.yaml is repository content: what
+ * it names is read only inside the board's own repository, or where the person
+ * has recorded for this board and this root. `--root` and
+ * `MFW_BOARD_ROOT_<NAME>` are said for one run; neither can hand a board the
+ * folder that was meant for another.
+ */
+function locateRoot(
 	config: BoardConfig,
 	boardRoot: string,
 	name: string,
-	opts: CollectOptions = {},
-): string {
+	opts: CollectOptions,
+): LocatedRoot {
 	const cwd = opts.cwd ?? process.cwd();
 	const env = opts.env ?? process.env;
-	const flag = opts.rootOverrides?.[name];
-	if (flag !== undefined) return resolve(cwd, flag);
-	const fromEnv =
-		env[`MFW_BOARD_ROOT_${name.toUpperCase().replaceAll("-", "_")}`];
-	if (fromEnv) return resolve(cwd, fromEnv);
-	const configured = config.roots?.[name];
-	if (configured === undefined) {
+	const declared = config.roots?.[name];
+	if (declared === undefined) {
 		throw new CheckEnvironmentError(`root '${name}' is not declared`);
 	}
-	return resolve(boardRoot, configured);
+	const dir = resolve(boardRoot, declared);
+	const project = boardProject(boardRoot);
+	let judged: string | undefined;
+	try {
+		judged = realpathSync(dir);
+	} catch {
+		judged = undefined;
+	}
+	const leads =
+		judged ?? join(realOr(resolve(boardRoot)), relative(boardRoot, dir));
+	const stays = insideOf(project, leads);
+	const kept = opts.owner?.recorded(name);
+	// A record answers what board.yaml said when it was made, and nothing else.
+	const record = kept?.declared === declared ? kept : undefined;
+
+	const flag = opts.rootOverrides?.[name];
+	const variable = `MFW_BOARD_ROOT_${name.toUpperCase().replaceAll("-", "_")}`;
+	const override = flag ?? (env[variable] || undefined);
+	if (override !== undefined) {
+		const chosen = resolve(cwd, override);
+		/** What this board itself means by the root. */
+		const own = [
+			...(record ? [record.path] : []),
+			...(stays && judged ? [judged] : []),
+		];
+		if (own.some((folder) => sameFolder(folder, chosen))) {
+			return { dir: chosen };
+		}
+		// A variable is applied only where this board has nothing of its own on
+		// record, and MFW_BOARD says it is for this board. No refusal here may
+		// offer a command that would replace a record.
+		if (flag === undefined && kept) {
+			throw rootRefusal(
+				`mfw-board will not apply ${variable}: its folder is not one this board uses, and a variable does not take the place of this board's own record for '${name}'. It may be left over from another board.`,
+				[
+					["the variable says", chosen],
+					["you recorded", kept.path],
+				],
+				[`Unset it. For one run in that folder use --root ${name}=<path>.`],
+			);
+		}
+		if (flag === undefined && !opts.owner?.envNamesBoard) {
+			throw rootRefusal(
+				`mfw-board will not apply ${variable}: a variable like this does not say which board it is for, and its folder is not one this board uses. It may be left over from another board.`,
+				[["the variable says", chosen]],
+				[
+					`Unset it. For one run use --root ${name}=<path>. To keep a folder for this board:`,
+					`  ${recordCommand(opts, name, chosen)}`,
+					"(In a script, the variable is applied when MFW_BOARD names this board too.)",
+				],
+			);
+		}
+		// Either way, never a folder you recorded for another board.
+		const other = opts.owner?.recordedForAnother(chosen);
+		if (other !== undefined) {
+			const said = flag !== undefined ? "--root" : variable;
+			throw rootRefusal(
+				`mfw-board will not apply ${said} to '${name}': that folder is recorded for another board, and this board does not use it.`,
+				[
+					[flag !== undefined ? "--root says" : "the variable says", chosen],
+					["recorded for", other],
+					...(kept ? [["you recorded", kept.path] as const] : []),
+				],
+				[
+					...(flag !== undefined ? [] : [`Unset ${variable}.`]),
+					...(kept
+						? ["Your record for this board stays as it is."]
+						: [
+								"If this board should read it too, record it for this board:",
+								`  ${recordCommand(opts, name, chosen)}`,
+							]),
+				],
+			);
+		}
+		opts.onRoot?.(name, chosen, flag !== undefined ? "--root" : variable);
+		return { dir: chosen };
+	}
+	if (kept && !record) {
+		throw rootRefusal(
+			`mfw-board will not read the check root '${name}': board.yaml now names another folder than when you recorded yours, so it is not clear which you mean.`,
+			[
+				["board.yaml says now", declared],
+				["it said then", kept.declared],
+				["you recorded", kept.path],
+			],
+			[
+				"Record the folder you mean, which replaces what you recorded:",
+				`  ${recordCommand(opts, name, leads)}`,
+			],
+		);
+	}
+	if (record) return { dir: record.path, judged: record.path };
+	if (!stays) {
+		throw rootRefusal(
+			`mfw-board will not read the check root '${name}' that board.yaml names: it is outside the board's repository, and you have not recorded it for this board.`,
+			[
+				["board.yaml says", declared],
+				["which is", leads],
+				["the board's repository", project],
+			],
+			[
+				// A command that names a folder which is not there would only fail.
+				judged === undefined
+					? "There is no folder there. Record the folder you mean, once (kept in your own settings, outside every repository):"
+					: "If that is the folder you mean, record it once (kept in your own settings, outside every repository):",
+				`  ${recordCommand(opts, name, judged ?? "<folder>")}`,
+				`For one run only: --root ${name}=<path>`,
+			],
+		);
+	}
+	return { dir, ...(judged ? { judged } : {}) };
 }
 
 /** A path as the user would type it from `cwd`: relative when that stays close, else absolute. */
@@ -385,19 +618,18 @@ export async function refsIssues(
 		{ files: ScannedFile[]; skipped: SkippedFile[] }
 	>();
 	const byRoot = new Map<string, typeof rules>();
+	const dirs = new Map<string, string>();
 	for (const r of rules) byRoot.set(r.root, [...(byRoot.get(r.root) ?? []), r]);
 	for (const [name, group] of byRoot) {
-		const dir = resolveRoot(config, boardRoot, name, opts);
+		const { dir, judged } = locateRoot(config, boardRoot, name, opts);
+		dirs.set(name, dir);
 		const st = await stat(dir).catch(() => null);
-		if (!st?.isDirectory()) {
-			throw new CheckEnvironmentError(
-				`refs root '${name}' (${dir}) is not a directory; set it under 'roots' in board.yaml, or with --root ${name}=<path> or MFW_BOARD_ROOT_${name.toUpperCase().replaceAll("-", "_")}`,
-			);
-		}
+		if (!st?.isDirectory()) throw noDirectory(opts, name, dir);
 		scans.set(
 			name,
 			await scanRoot(dir, [...new Set(group.flatMap((r) => [...r.paths]))], {
 				maxBytes: Math.max(...group.map((r) => r.maxBytes)),
+				files: scanFiles(dir, judged),
 			}),
 		);
 	}
@@ -406,7 +638,7 @@ export async function refsIssues(
 			files: ScannedFile[];
 			skipped: SkippedFile[];
 		};
-		const dir = resolveRoot(config, boardRoot, r.root, opts);
+		const dir = dirs.get(r.root) as string;
 		const shown = (p: string) => displayPath(join(dir, p), opts.cwd);
 		const matches = (p: string) => r.paths.some((g) => ownsPathLike(g, p));
 		const target = config.types[r.to];
@@ -470,17 +702,25 @@ export async function coverageIssues(
 	for (const c of config.coverage ?? []) {
 		if (opts.rules && !opts.rules.has(c.id)) continue;
 		if (opts.boardOnly && c.root) continue;
-		const base = c.root
-			? resolveRoot(config, boardRoot, c.root, opts)
-			: boardRoot;
+		const located = c.root ? locateRoot(config, boardRoot, c.root, opts) : null;
+		const base = located?.dir ?? boardRoot;
+		// A table is read from inside its base folder, wherever links in it lead.
+		const files = located
+			? new ConfinedDir(base, {
+					area: "check-root",
+					links: "inside",
+					...(located.judged ? { pinned: () => located.judged as string } : {}),
+				})
+			: boardFiles(base);
 		const read = async (file: string) => {
 			const path = resolve(base, file);
 			try {
-				return { path, text: await readFile(path, "utf8") };
+				return { path, text: await files.readText(path) };
 			} catch (e) {
-				throw new CheckEnvironmentError(
-					`coverage '${c.id}': cannot read ${path}: ${e instanceof Error ? e.message : String(e)}`,
-				);
+				const why = isRefusedPath(e)
+					? errorText(e)
+					: `cannot read ${path}: ${e instanceof Error ? e.message : String(e)}`;
+				throw new CheckEnvironmentError(`coverage '${c.id}': ${why}`);
 			}
 		};
 		const source = await read(c.source);

@@ -19,15 +19,25 @@
  * The only operation meant to touch a clone is a fetch run from a host-owned
  * repository; see `fetch.ts`.
  */
-import { lstatSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
+import {
+	borrowedPart,
+	errorText,
+	gitReportedError,
+	NO_IMPLICIT_BARE,
+	NO_TRANSPORT_ENV,
+	RefusedPathError,
+} from "@mfw/board-core";
 import { type ProcResult, runProc, runProcRecords } from "../proc.ts";
 import { isUnder, resolveReal } from "./paths.ts";
+import { sealListing, seeSubmodules } from "./seal-listing.ts";
 
 export { isUnder, resolveReal };
 
 export type HostGitErrorCode =
 	| "path_under_workspace"
+	| "foreign_repository"
 	| "option_injection"
 	| "bad_argument"
 	| "bad_run_id"
@@ -327,6 +337,19 @@ const SUBCOMMANDS: Record<string, SubcommandSpec> = {
 	},
 };
 
+/** The subcommands whose output is an answer: an error beside it spoils it. */
+const LISTINGS = new Set([
+	"for-each-ref",
+	"rev-parse",
+	"cat-file",
+	"rev-list",
+	"show-ref",
+	"merge-base",
+	"ls-tree",
+	"diff-tree",
+	"config",
+]);
+
 function isDirectory(p: string): boolean {
 	try {
 		return lstatSync(p).isDirectory();
@@ -347,6 +370,24 @@ function readSmallFile(p: string): string | undefined {
 	} catch {
 		return undefined;
 	}
+}
+
+/**
+ * Refuse a git directory with a part that is another repository's. A repository
+ * this runner takes is a plain clone or a bare one: its `commondir`, where it
+ * has one, names itself.
+ */
+function assertOwnParts(gitDir: string, commondir: string | undefined): void {
+	const named =
+		commondir === undefined ? null : resolve(gitDir, commondir.trim());
+	const part =
+		named !== null && resolveReal(named) !== resolveReal(gitDir)
+			? new RefusedPathError("git-commondir", "git-part", {
+					path: join(gitDir, "commondir"),
+					target: named,
+				})
+			: borrowedPart(gitDir, gitDir);
+	if (part) throw new HostGitError("foreign_repository", errorText(part));
 }
 
 /** A url or path that git could parse as an option, or that is not an absolute local path. */
@@ -455,9 +496,16 @@ export class HostGit {
 		return this.ownedRoots.some((r) => isUnder(p, r));
 	}
 
-	/** The scrubbed environment every host git child gets. */
-	env(opts: { allowProtocol?: SeedProtocol } = {}): Record<string, string> {
-		const env: Record<string, string> = {};
+	/**
+	 * The scrubbed environment every host git child gets. No transport, unless
+	 * the call is made for one: `file` for a local source, or the seed's scheme.
+	 */
+	env(
+		opts: { allowFile?: boolean; allowProtocol?: SeedProtocol } = {},
+	): Record<string, string> {
+		const env: Record<string, string> = { ...NO_TRANSPORT_ENV };
+		const transport = opts.allowFile ? "file" : opts.allowProtocol;
+		if (transport) env.GIT_ALLOW_PROTOCOL = transport;
 		for (const k of INHERITED_ENV) {
 			const v = this.baseEnv[k];
 			if (v != null) env[k] = v;
@@ -485,6 +533,7 @@ export class HostGit {
 		allowProtocol?: SeedProtocol;
 	}): string[] {
 		const c = [
+			...NO_IMPLICIT_BARE,
 			"-c",
 			"protocol.allow=never",
 			"-c",
@@ -547,9 +596,10 @@ export class HostGit {
 
 	/**
 	 * The effective gitdir for `repo`, checked end to end: a `.git` that is a
-	 * symlink or a gitfile is refused (it can point at a clone), and neither the
+	 * symlink or a gitfile is refused (it can point at a clone), neither the
 	 * gitdir nor its common dir, alternates or the repo's own top-level entries
-	 * may resolve under the workspace root.
+	 * may resolve under the workspace root, and no part of it may be another
+	 * repository's: a `commondir` naming one, a link out, or borrowed objects.
 	 */
 	resolveGitDir(repo: string): string {
 		this.assertHostOwned("repo", repo);
@@ -599,6 +649,7 @@ export class HostGit {
 				this.assertHostOwned(`${alt} entry`, resolve(gitDir, "objects", l));
 			}
 		}
+		if (existsSync(gitDir)) assertOwnParts(gitDir, common);
 		return gitDir;
 	}
 
@@ -703,15 +754,17 @@ export class HostGit {
 				...(opts.allowProtocol ? { allowProtocol: opts.allowProtocol } : {}),
 			}),
 			...prefix,
-			...args,
+			// Added after `check`: it is the runner's, not an option of the caller's.
+			...seeSubmodules(args),
 		];
 	}
 
 	private commandEnv(opts: HostGitRunOpts): NodeJS.ProcessEnv {
 		return {
-			...this.env(
-				opts.allowProtocol ? { allowProtocol: opts.allowProtocol } : {},
-			),
+			...this.env({
+				allowFile: opts.allowFile === true,
+				...(opts.allowProtocol ? { allowProtocol: opts.allowProtocol } : {}),
+			}),
 			// Never discover a repo above cwd (a parent `.git` symlinked into a clone).
 			GIT_CEILING_DIRECTORIES: dirname(resolve(opts.cwd)),
 		};
@@ -746,7 +799,7 @@ export class HostGit {
 				`git ${args[0]} listed more than the ${limits.maxRecords} records a result may have`,
 			);
 		}
-		if (r.exitCode !== 0) {
+		if (r.exitCode !== 0 || gitReportedError(r.stderr)) {
 			throw new HostGitError(
 				"fetch_failed",
 				`git ${args[0]} failed (${r.exitCode ?? r.signalCode}): ${r.stderr.slice(-300)}`,
@@ -764,21 +817,37 @@ export class HostGit {
 			...(opts.maxOutputBytes ? { maxOutputBytes: opts.maxOutputBytes } : {}),
 			hostGitChecked: true,
 		});
-		return {
+		const result = {
 			exitCode: raw.exitCode ?? -1,
 			stdout: raw.stdout.trim(),
 			stderr: raw.stderr.trim(),
 			raw,
 		};
+		// A listing that failed or was cut has no output to read, here too.
+		const ended = {
+			exitCode: raw.timedOut ? null : raw.exitCode,
+			cut: raw.truncated === true,
+		};
+		sealListing(raw, args, ended, false);
+		return sealListing(result, args, ended, false);
 	}
 
-	/** run + throw on a non-zero exit. */
+	/** run + throw on a non-zero exit, or on a listing git reported an error about. */
 	async runOk(args: string[], opts: HostGitRunOpts): Promise<string> {
 		const r = await this.run(args, opts);
-		if (r.exitCode !== 0) {
+		if (
+			r.exitCode !== 0 ||
+			(LISTINGS.has(args[0] ?? "") && gitReportedError(r.stderr))
+		) {
+			let said = r.stderr;
+			try {
+				said ||= r.stdout;
+			} catch {
+				// A failed listing: stderr is all there is to say.
+			}
 			throw new HostGitError(
 				"fetch_failed",
-				`git ${args.slice(0, 2).join(" ")} failed (${r.exitCode}): ${r.stderr || r.stdout}`,
+				`git ${args.slice(0, 2).join(" ")} failed (${r.exitCode}): ${said}`,
 			);
 		}
 		// The output is tail-kept: a cut answer must not back a decision.

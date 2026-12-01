@@ -5,6 +5,7 @@
  * usage: bun review-launch.ts <input.json>
  */
 import { readFileSync } from "node:fs";
+import { openProjectDb } from "@mfw/db/client";
 import { runOneShotAgent } from "../../src/containment/oneshot-agent.ts";
 import { type CageConfig, cagedSteps } from "./caged-launch.ts";
 
@@ -16,8 +17,10 @@ const input = JSON.parse(readFileSync(process.argv[2] as string, "utf8")) as {
 	cage: CageConfig;
 };
 const { cage, ...where } = input;
+const handle = await openProjectDb(where.stateDir);
 const result = await runOneShotAgent({
 	...where,
+	db: handle.db,
 	role: "reviewer",
 	cli: "codex",
 	argv: ["codex"],
@@ -26,5 +29,6 @@ const result = await runOneShotAgent({
 	maxOutputBytes: 1024 * 1024,
 	steps: cagedSteps(cage),
 });
+handle.close();
 console.log(JSON.stringify({ exitCode: result.exitCode }));
 process.exit(0);

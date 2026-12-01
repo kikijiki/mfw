@@ -13,12 +13,15 @@ import {
 	type RunGroupStatus,
 	runGroups,
 } from "@mfw/db/schema";
-import { and, asc, eq, inArray } from "drizzle-orm";
+import { and, asc, desc, eq, inArray } from "drizzle-orm";
 import { evidenceOrNone } from "../claims-evidence.ts";
 import { CodexLoginBusyError } from "../containment/codex-checkout.ts";
 import { DispatchPreflightError } from "../dispatch-preflight.ts";
+import { judgePick } from "../group-pick.ts";
 import { eachIsolated } from "../isolated.ts";
+import { PLAIN } from "../lead/plain-errors.ts";
 import type { Logger } from "../log.ts";
+import { isTerminalJob } from "../merge-approval.ts";
 import type { Enqueued } from "../merge-queue.ts";
 import {
 	introduced,
@@ -26,14 +29,17 @@ import {
 	type OutwardText,
 	pageText,
 } from "../outward.ts";
+import { endDecision, ownerAnswered } from "../owner-decision.ts";
 import { AdmissionHeldError } from "../project-dispatch-admission.ts";
 import { GlobalStopError, type GroupRunSpec } from "../run-engine.ts";
-import type { RunRegistry, RunRow } from "../run-registry.ts";
+import type { RunGroupRow, RunRegistry, RunRow } from "../run-registry.ts";
+import { RunWorkUnsavedError } from "../run-workspace/clone-impl.ts";
 import { createRunWorkspace } from "../run-workspace/factory.ts";
 import type { StartedBy } from "../spend-gate.ts";
 import type { TaskService } from "../task-service.ts";
 import { TaskOwnershipHeldError } from "../tasks/index.ts";
 import type { VerificationPlan } from "../tasks/types.ts";
+import { orUnreadable } from "../unreadable-card.ts";
 import { clearAwaiting } from "./awaiting.ts";
 import {
 	type BoardRefusal,
@@ -191,6 +197,7 @@ export interface BrainExecutorDeps {
 		}): Promise<{ runId: string }>;
 	};
 	mergeQueue: {
+		cancelOtherAttempts(runId: string): Promise<number>;
 		enqueue(job: {
 			runId: string;
 			taskId?: string | null;
@@ -198,6 +205,10 @@ export interface BrainExecutorDeps {
 			targetBranch: string;
 			requireVerified?: boolean;
 			ownerApproved?: "review" | "select_winner";
+			/** The commit the owner was shown: the job is pinned to it, or not made. */
+			reviewedCommit?: string;
+			/** The pick of an attempt for a task already in review, holding no claim. */
+			waitsInReview?: boolean;
 		}): Promise<Enqueued>;
 		settleDeclinedHostMerge?(actionId: string): Promise<void>;
 	};
@@ -827,6 +838,8 @@ export class BrainActionExecutor {
 				case "select_winner":
 					result = await this.applySelectWinner(
 						row.effects as SelectEffects | null,
+						// The owner's yes on the lead's card is their pick.
+						saidYes(row) ? "owner_card" : "brain",
 					);
 					break;
 				case "create_tasks":
@@ -1310,7 +1323,14 @@ export class BrainActionExecutor {
 	 */
 	async applySelectWinner(
 		fx: SelectEffects | null,
-		actor: "brain" | "human" = "brain",
+		/**
+		 * `human`: the owner's own pick, shown a commit. `owner_card`: their yes on
+		 * the lead's card, which named no commit: what its content approves was
+		 * recorded with the card.
+		 */
+		actor: "brain" | "human" | "owner_card" = "brain",
+		/** What a person's pick was shown. */
+		reviewedCommit?: string,
 	): Promise<Record<string, unknown>> {
 		if (!fx) throw new Error("select_winner has no recorded effect ids");
 		const winner = await this.deps.registry.get(fx.runId);
@@ -1319,13 +1339,27 @@ export class BrainActionExecutor {
 		}
 		const taskId = winner.taskId;
 		const group = await this.deps.registry.getGroup(fx.groupId);
-		if (group && group.status === "open") {
+		const owner = actor !== "brain";
+		if (owner) {
+			// The owner's pick is theirs from here on (`owner-decision.ts`): the
+			// pick and the record are one write.
+			const pickEvent = await this.deps.handle.withTx((tx) =>
+				ownerAnswered(tx, fx.runId),
+			);
+			if (pickEvent) this.deps.bus.publish([pickEvent]);
+		} else if (group && group.status === "open") {
 			await this.deps.registry.setGroup(fx.groupId, {
 				status: "selecting",
 				winnerRunId: fx.runId,
 			});
 			await this.emitGroup(taskId, fx.groupId, "selecting", fx.runId);
 		}
+		// Another pick stands: this one cancels nothing of it.
+		const picked = await this.deps.registry.getGroup(fx.groupId);
+		if (picked && picked.winnerRunId !== fx.runId)
+			return { enqueued: false, why: PLAIN.otherAttemptPicked };
+		// Nothing made for another attempt may land from here on.
+		await this.deps.mergeQueue.cancelOtherAttempts(fx.runId);
 		await this.deps.crashAt?.("select.after_group");
 		for (const id of fx.losers) {
 			const loser = await this.deps.registry.get(id);
@@ -1345,19 +1379,25 @@ export class BrainActionExecutor {
 			.where(eq(mergeJobs.runId, fx.runId));
 		// A person picking again after a withdrawal queues a new job.
 		const revives =
-			actor === "human" &&
-			(job?.state === "cancelled" || job?.state === "abandoned");
+			owner && (job?.state === "cancelled" || job?.state === "abandoned");
 		if (job && !revives) {
 			return job.state === "cancelled"
 				? { enqueued: false, why: job.error ?? "the merge was cancelled" }
 				: { enqueued: true, replay: true };
 		}
-		if (task && task.status === "review") return { review: true, replay: true };
+		// Parked for the owner because no reviewer could judge the attempts: the
+		// owner's pick is that judgement, and goes on to the queue.
+		const ownerJudges =
+			actor === "human" && f.review?.cause === "change_not_whole";
+		if (task && task.status === "review" && !ownerJudges) {
+			return { review: true, replay: true };
+		}
 		const gated =
-			f.scopeOutside > 0 ||
-			(task
-				? (this.deps.humanReviewGate?.(task) ?? task.requireReview)
-				: false);
+			!ownerJudges &&
+			(f.scopeOutside > 0 ||
+				(task
+					? (this.deps.humanReviewGate?.(task) ?? task.requireReview)
+					: false));
 		if (gated) {
 			const reason =
 				f.scopeOutside > 0
@@ -1367,7 +1407,9 @@ export class BrainActionExecutor {
 				taskId,
 				fx.runId,
 				"review",
-				actor,
+				// The board names who moved it: the owner's own pick, or the lead's
+				// call (a yes on its card released nothing the lead could not).
+				actor === "human" ? "human" : "brain",
 				`${reason} (winner of attempt group ${fx.groupId})`,
 			);
 			return { review: true, reason };
@@ -1382,8 +1424,20 @@ export class BrainActionExecutor {
 			branch: winner.branch,
 			targetBranch,
 			requireVerified: await this.hasChecks(task),
+			...(reviewedCommit ? { reviewedCommit } : {}),
 			// A person's pick is their decision on this content; the brain's is not.
-			...(actor === "human" ? { ownerApproved: "select_winner" as const } : {}),
+			// It is never the review screen's approval, which names the checks the
+			// owner saw: a pick shows none. A task parked for the owner holds no
+			// claim, so the job waits with it in review.
+			...(owner
+				? {
+						ownerApproved: "select_winner" as const,
+						...(actor === "owner_card" ? { cardApproved: true as const } : {}),
+						...(ownerJudges && task?.status === "review"
+							? { waitsInReview: true }
+							: {}),
+					}
+				: {}),
 		});
 		if (!sent.queued) return { review: true, reason: sent.why };
 		return { enqueued: true, targetBranch };
@@ -1431,10 +1485,40 @@ export class BrainActionExecutor {
 		return !LIVE.includes(run.state as (typeof LIVE)[number]);
 	}
 
+	/** An attempt of an open group with work on its way, or landed, was
+	 *  approved before approvals recorded the pick: it is the pick. */
+	private async adoptApproved(
+		g: { id: string; taskId: string },
+		members: RunRow[],
+	): Promise<boolean> {
+		const jobs = await this.deps.handle.db
+			.select()
+			.from(mergeJobs)
+			.where(
+				inArray(
+					mergeJobs.runId,
+					members.map((m) => m.id),
+				),
+			)
+			.orderBy(desc(mergeJobs.id));
+		const job =
+			jobs.find((j) => j.state === "merged") ??
+			jobs.find((j) => !isTerminalJob(j.state));
+		if (!job) return false;
+		await this.deps.registry.setGroup(g.id, {
+			status: "selecting",
+			winnerRunId: job.runId,
+		});
+		await this.emitGroup(g.taskId, g.id, "selecting", job.runId);
+		await this.deps.mergeQueue.cancelOtherAttempts(job.runId);
+		return true;
+	}
+
 	private async settleOpen(
 		g: { id: string; taskId: string; selection: string },
 		members: RunRow[],
 	): Promise<number> {
+		if (await this.adoptApproved(g, members)) return 1;
 		if (members.some((m) => !this.ended(m))) {
 			if (g.selection !== "first_verified") return 0;
 		}
@@ -1461,6 +1545,7 @@ export class BrainActionExecutor {
 			return 1;
 		}
 		if (members.every((m) => this.ended(m)) && winnable.length === 0) {
+			if (await this.parkUnjudged(g, facts)) return 1;
 			// Nothing in the group can win. Verified-but-reviewed-down members
 			// still wait for the brain; only a group with no verified member is dead.
 			if (facts.some((f) => f.verified && f.run?.state === "completed"))
@@ -1504,35 +1589,79 @@ export class BrainActionExecutor {
 			if (await this.deps.registry.hasPendingCleanup(m.id)) continue;
 			if (await this.archiveLoser(m)) changed++;
 		}
-		if (winnerId) {
-			const [job] = await this.deps.handle.db
-				.select()
-				.from(mergeJobs)
-				.where(eq(mergeJobs.runId, winnerId));
-			if (job?.state === "cancelled") {
-				// The winner's work was withdrawn: the selection is over.
-				await this.deps.registry.setGroup(g.id, {
-					status: "abandoned",
-					closedAt: new Date(),
-				});
-				await this.emitGroup(
-					g.taskId,
-					g.id,
-					"abandoned",
-					winnerId,
-					job.error ?? "the merge was cancelled",
-				);
-				changed++;
-			} else if (job?.state === "merged") {
-				await this.deps.registry.setGroup(g.id, {
-					status: "merged",
-					closedAt: new Date(),
-				});
-				await this.emitGroup(g.taskId, g.id, "merged", winnerId);
-				changed++;
-			}
+		if (!grp || !winnerId) return changed;
+		return (await this.closeIfEnded(grp)) ? changed + 1 : changed;
+	}
+
+	/** Close a picked group whose pick has ended, by the rule the review and
+	 *  the queue ask (`group-pick.ts`). */
+	private async closeIfEnded(grp: RunGroupRow): Promise<boolean> {
+		const verdict = await judgePick(
+			this.deps.handle.db,
+			grp,
+			await orUnreadable(this.deps.tasks.approvalTask(grp.taskId)),
+		);
+		if (verdict.state === "stands") return false;
+		const { winnerRunId } = grp;
+		if (verdict.state === "over" && winnerRunId)
+			await this.deps.handle.withTx((tx) =>
+				endDecision(tx, grp.taskId, winnerRunId, verdict.why),
+			);
+		const status = verdict.state === "landed" ? "merged" : "abandoned";
+		await this.deps.registry.setGroup(grp.id, {
+			status,
+			closedAt: new Date(),
+		});
+		await this.emitGroup(
+			grp.taskId,
+			grp.id,
+			status,
+			grp.winnerRunId,
+			verdict.state === "over" ? verdict.why : undefined,
+		);
+		return true;
+	}
+
+	/** The task's groups whose pick has just ended, closed without waiting for
+	 *  a pass: its rejection shows at once. */
+	async closeEndedPicks(taskId: string): Promise<void> {
+		const groups = await this.deps.handle.db
+			.select()
+			.from(runGroups)
+			.where(
+				and(eq(runGroups.taskId, taskId), eq(runGroups.status, "selecting")),
+			);
+		for (const group of groups) await this.closeIfEnded(group);
+	}
+
+	/**
+	 * When no reviewer could be given any verified attempt whole, the brain can
+	 * pick none of them and nothing it does changes that: the task goes to the
+	 * owner, who picks among them. True when it moved the task now.
+	 */
+	private async parkUnjudged(
+		g: { id: string; taskId: string },
+		facts: RunFacts[],
+	): Promise<boolean> {
+		const candidates = facts.filter(
+			(f) => f.verified && f.run?.state !== "killed" && f.scopeOutside === 0,
+		);
+		if (
+			candidates.length === 0 ||
+			candidates.some((f) => f.review?.cause !== "change_not_whole")
+		) {
+			return false;
 		}
-		return changed;
+		const task = await this.deps.tasks.get(g.taskId);
+		if (task?.claimedByGroupId !== g.id) return false;
+		await this.deps.tasks.release(
+			g.taskId,
+			g.id,
+			"review",
+			"scheduler",
+			`review gate: change_not_whole (attempt group ${g.id})`,
+		);
+		return true;
 	}
 
 	/** Save a loser's work to `wip/<task>-<run>`, then drop its workspace and keep its branch. */
@@ -1548,10 +1677,22 @@ export class BrainActionExecutor {
 			(p) => p === run.workspacePath || p.endsWith(run.workspacePath as string),
 		);
 		if (!present) return false;
-		const archive = await wt.archive(handle, {
-			runId: run.id,
-			taskId: run.taskId,
-		});
+		let archive: Awaited<ReturnType<typeof wt.archive>>;
+		try {
+			archive = await wt.archive(handle, {
+				runId: run.id,
+				taskId: run.taskId,
+			});
+		} catch (e) {
+			// Work that cannot be saved keeps its clone; the group settles without
+			// it.
+			if (!(e instanceof RunWorkUnsavedError)) throw e;
+			this.deps.log.warn(
+				{ runId: run.id, err: String(e) },
+				"a losing attempt keeps its clone",
+			);
+			return false;
+		}
 		await wt.remove(handle, { force: true, deleteBranch: false });
 		const event = await this.deps.handle.withTx((tx) =>
 			appendEvent(tx, {
@@ -1646,6 +1787,14 @@ export class BrainActionExecutor {
 	static groupOf(run: { id: string; groupId: string | null }): string {
 		return groupIdOf(run);
 	}
+}
+
+/** Whether the owner said yes to the held card this action came from. */
+function saidYes(row: Pick<BrainAction, "effects">): boolean {
+	const answer = (
+		row.effects as { resolution?: { by?: unknown; approved?: unknown } } | null
+	)?.resolution;
+	return answer?.by === "owner" && answer.approved === true;
 }
 
 function isCrash(e: unknown): boolean {

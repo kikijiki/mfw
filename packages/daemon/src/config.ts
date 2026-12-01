@@ -1,6 +1,7 @@
 import { lstat, mkdir, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
+import { declareHostHome } from "@mfw/board-core";
 import { writeFileAtomic } from "@mfw/core/fsatomic";
 import { ModelId, OptionalModelId } from "@mfw/core/model-id";
 import { z } from "zod";
@@ -26,7 +27,10 @@ import {
  */
 
 export function mfwHome(): string {
-	return process.env.MFW_HOME ?? join(homedir(), ".local", "share", "mfw");
+	const home =
+		process.env.MFW_HOME ?? join(homedir(), ".local", "share", "mfw");
+	declareHostHome(home);
+	return home;
 }
 
 export function configPath(home = mfwHome()): string {

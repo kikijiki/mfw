@@ -1,12 +1,12 @@
 import { existsSync } from "node:fs";
-import { readFile } from "node:fs/promises";
 import { join, relative } from "node:path";
 import {
 	type BoardConfig,
 	BoardStore,
+	boardFiles,
+	errorText,
 	loadBoardConfig,
 	parseBoardConfig,
-	writeFileAtomic,
 } from "@mfw/board-core";
 import { TASK_STATUSES, type TaskStatus } from "@mfw/core/types";
 import { isMap, isScalar, isSeq, parse, parseDocument } from "yaml";
@@ -168,7 +168,7 @@ export async function readBoardConfig(
 	opts: BoardEditOptions = {},
 ): Promise<BoardConfigView> {
 	const path = boardYamlPath(boardDir);
-	const yaml = await readFile(path, "utf8");
+	const yaml = await boardFiles(boardDir).readText(path);
 	const config = await loadBoardConfig(path);
 	const schema = buildBoardSchema(config);
 	const task = config.types.task;
@@ -365,10 +365,10 @@ export async function planBoardConfigEdit(
 	let before: string;
 	let current: BoardConfig;
 	try {
-		before = await readFile(path, "utf8");
+		before = await boardFiles(boardDir).readText(path);
 		current = await loadBoardConfig(path);
 	} catch (e) {
-		return fail((e as Error).message);
+		return fail(errorText(e));
 	}
 	const problems = checkPatch(patch);
 	if (problems.length > 0) return fail(...problems);
@@ -700,14 +700,14 @@ export function validateBoardYaml(
 		const raw = parse(text);
 		config = parseBoardConfig(raw);
 	} catch (e) {
-		return fail((e as Error).message);
+		return fail(errorText(e));
 	}
 	const task = config.types.task;
 	if (task) {
 		try {
 			parseStatusMap(config.extensions, task);
 		} catch (e) {
-			return fail((e as Error).message);
+			return fail(errorText(e));
 		}
 	}
 	return { ok: true, config };
@@ -744,7 +744,7 @@ export async function applyBoardConfigEdit(
 		const transitionalText = transitional.toString();
 		const parsed = validateBoardYaml(transitionalText);
 		if (!parsed.ok) return parsed;
-		await writeFileAtomic(path, transitionalText);
+		await boardFiles(boardDir).writeAtomic(path, transitionalText);
 		const store = new BoardStore(boardDir, parsed.config, {
 			...(opts.stateDir ? { stateDir: join(opts.stateDir, ".board") } : {}),
 		});
@@ -755,7 +755,7 @@ export async function applyBoardConfigEdit(
 			touched.add(doc.path);
 		}
 	}
-	await writeFileAtomic(path, plan.yaml);
+	await boardFiles(boardDir).writeAtomic(path, plan.yaml);
 
 	const committed =
 		opts.commit === false
@@ -788,6 +788,8 @@ async function commitPaths(
 		["diff", "--cached", "--name-only", "-z", "--", ...rel],
 		dir,
 	);
+	// Null is "not committed", for a list that cannot be read as for an empty one.
+	if (staged.exitCode !== 0) return null;
 	if (staged.stdout.split("\0").filter(Boolean).length === 0) return null;
 	const message =
 		rel.length > 1

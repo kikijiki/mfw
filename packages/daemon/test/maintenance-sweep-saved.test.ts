@@ -708,6 +708,8 @@ describe("an upgrade from records that name tasks, not checks", () => {
 		greenSha?: string;
 		broken?: string[];
 		red?: boolean;
+		/** What a row called failing, when not the legacy file. */
+		details?: Record<string, string>;
 	}) {
 		for (const key of ["checks_on_main", "checks_landed:MFW-1", "main_red"])
 			await f.handle.db.delete(engineKv).where(eq(engineKv.key, key));
@@ -727,7 +729,7 @@ describe("an upgrade from records that name tasks, not checks", () => {
 						attempts: 2,
 						lastCheckedAt: 1,
 						// As that version wrote it: what the verifier calls each.
-						detail: "files_exist: legacy.txt",
+						detail: over.details?.[id] ?? "files_exist: legacy.txt",
 					},
 				]),
 			),
@@ -865,6 +867,55 @@ describe("an upgrade from records that name tasks, not checks", () => {
 			expect(await maint.isMainRed()).toBe(true);
 		}
 		expect((await maint.stopView(key))?.earlier?.taskId).toBe(id);
+	}, 60_000);
+
+	test("a row naming two checks, one of them gone, keeps both: the one found passing lifts nothing", async () => {
+		f = await fixture(LEGACY);
+		const maint = f.maint();
+		const id = await landed("first");
+		await dropLegacy();
+		await oldRecords({
+			broken: [id],
+			red: true,
+			details: { [id]: "files_exist: legacy.txt, files_exist: gone.txt" },
+		});
+		expect((await maint.regressionSweep()).mainRed).toBe(true);
+		expect(await maint.redItems()).toHaveLength(2);
+		await commit("restore", () => writeFile(join(f.root, "legacy.txt"), "x\n"));
+		expect((await maint.regressionSweep()).mainRed).toBe(true);
+		const left = await maint.redItems();
+		expect(left.map((i) => i.earlier?.taskId)).toEqual([id]);
+	}, 60_000);
+
+	test("one stop of a check leaves the branch red, at once, while an old row remains", async () => {
+		f = await fixture(LEGACY);
+		const stopped: string[] = [];
+		const maint = f.maint({
+			stopCheck: async (_by, command) => {
+				stopped.push(command);
+			},
+		});
+		const id = await landed("first");
+		await dropLegacy();
+		await oldRecords({
+			broken: [id, "MFW-99"],
+			red: true,
+			details: { "MFW-99": "files_exist: gone.txt" },
+		});
+		expect((await maint.regressionSweep()).mainRed).toBe(true);
+		const items = await maint.redItems();
+		expect(items.map((i) => i.earlier?.taskId ?? "check").sort()).toEqual([
+			"MFW-99",
+			"check",
+		]);
+		const check = items.find((i) => i.check)?.key as string;
+		await maint.stopRequiring(OWNER, check);
+		expect(stopped).toHaveLength(1);
+		// Before any sweep: the row alone still holds the branch red.
+		expect(await maint.isMainRed()).toBe(true);
+		expect((await maint.redItems()).map((i) => i.earlier?.taskId)).toEqual([
+			"MFW-99",
+		]);
 	}, 60_000);
 
 	test("a row whose task is gone keeps the branch red", async () => {

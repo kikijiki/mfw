@@ -407,6 +407,24 @@ describe("finalize machine: task rows", () => {
 		expect(terminal.note).toBe("review gate: reviewer_not_independent");
 	});
 
+	// A repair would not make the change smaller: no agent can act on this.
+	test("T14w a change no reviewer can be given whole goes straight to a person", () => {
+		const { steps, terminal } = drive(taskCtx(), {
+			critic: { status: "failed", flagged: false, cause: "change_not_whole" },
+		});
+		expect(steps).toEqual([
+			"classify",
+			"ingest_report",
+			"verify",
+			"critic",
+			"clear_stall",
+			"release_task(review)",
+			"notify",
+		]);
+		expect(terminal.row).toBe("T14w");
+		expect(terminal.note).toBe("review gate: change_not_whole");
+	});
+
 	test("verdict merge merges; verdict reject settles review_reject; fix settles review_fix", () => {
 		const merge = drive(taskCtx(), {
 			critic: { status: "ok", flagged: false, verdict: "merge", round: 1 },

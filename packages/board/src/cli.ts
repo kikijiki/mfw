@@ -1,7 +1,20 @@
-#!/usr/bin/env bun
+#!/usr/bin/env -S bun --config=/dev/null --no-env-file
 import { buildKind, buildStamp } from "../../core/src/build-info.ts";
+import { unflaggedStart } from "../../core/src/bun-start.ts";
 import pkg from "../package.json" with { type: "json" };
 import { runCli } from "./run.ts";
+
+// Before anything reads the environment: from source, bun takes settings and
+// code from the start folder unless it was started with the first line's flags.
+const unflagged = unflaggedStart("mfw-board", import.meta.path, {
+	execArgv: process.execArgv,
+	cwd: process.cwd(),
+	compiled: buildKind() === "compiled",
+});
+if (unflagged) {
+	process.stderr.write(`${unflagged.message}\n`);
+	if (unflagged.refuse) process.exit(78);
+}
 
 /** `mfw-board --version`: what `mfw version` reads from its sibling. */
 function versionLines(): string[] {

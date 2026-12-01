@@ -150,6 +150,7 @@ export const KILL_REASON_LABEL: Record<string, string> = {
 	"watchdog-timebox": "stopped: timebox",
 	"watchdog-scope": "stopped: touched another task's files",
 	"watchdog-files": "stopped: too many files changed",
+	"watchdog-pod-limit": "stopped: its RunPod Pod passed a limit",
 };
 
 export function killReasonLabel(reason: unknown): string | null {

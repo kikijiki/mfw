@@ -37,6 +37,7 @@ import { useDeskDispatch, useRoomDispatch } from "./dispatch";
 import { FaceMenu } from "./FaceMenu";
 import { glanceInput } from "./glanceInput";
 import { greeting } from "./greeting";
+import { HeldPods } from "./HeldPods";
 import { leftWhen } from "./leftWhen";
 import { Narration } from "./Narration";
 import { presenceOf } from "./presence";
@@ -537,6 +538,16 @@ export function HomeSide({
 				{refused.map((r) => (
 					<RefusedDesk key={r.project} refusal={r} />
 				))}
+				<HeldPods>
+					<p>
+						<DeskLink
+							to={linkTo({ kind: "capacity", tab: "runpod" }, null)}
+							navigate={navigate}
+						>
+							The RunPod page
+						</DeskLink>
+					</p>
+				</HeldPods>
 				{view.tabs.length > 0 ? (
 					<>
 						<Narration

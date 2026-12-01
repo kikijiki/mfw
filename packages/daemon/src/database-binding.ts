@@ -2,7 +2,11 @@ import { randomUUID } from "node:crypto";
 import { lstat, mkdir, readdir, rename } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { createClient } from "@libsql/client";
-import { openProjectDb, type ProjectDbHandle } from "@mfw/db/client";
+import {
+	BUSY_TIMEOUT_PRAGMA,
+	openProjectDb,
+	type ProjectDbHandle,
+} from "@mfw/db/client";
 import { engineKv, runs } from "@mfw/db/schema";
 import { type AnyColumn, and, eq, inArray, sql } from "drizzle-orm";
 import { assertPlainStateDir } from "./ownership.ts";
@@ -50,6 +54,24 @@ const exists = async (path: string) =>
 	);
 
 /**
+ * A short read of the database file at `path`: no migration, nothing kept open.
+ * Another process may have the file for a moment, so it waits for a lock as
+ * long as a project database's own connections do, and no longer.
+ */
+async function readRows<T>(
+	path: string,
+	read: (client: ReturnType<typeof createClient>) => Promise<T>,
+): Promise<T> {
+	const client = createClient({ url: `file:${path}` });
+	try {
+		await client.execute(BUSY_TIMEOUT_PRAGMA);
+		return await read(client);
+	} finally {
+		client.close();
+	}
+}
+
+/**
  * The identity written in the database file at `path`, or null when it carries
  * none. Runs no migration and reads that one row. A file that cannot be read
  * throws: it is never taken for a database without an identity.
@@ -57,8 +79,7 @@ const exists = async (path: string) =>
 export async function readDatabaseIdentity(
 	path: string,
 ): Promise<DatabaseIdentity | null> {
-	const client = createClient({ url: `file:${path}` });
-	try {
+	return readRows(path, async (client) => {
 		const table = await client.execute(
 			"SELECT 1 FROM sqlite_master WHERE type='table' AND name='engine_kv'",
 		);
@@ -75,9 +96,7 @@ export async function readDatabaseIdentity(
 			databaseId: typeof value?.databaseId === "string" ? value.databaseId : "",
 			ref: typeof value?.ref === "string" ? value.ref : "",
 		};
-	} finally {
-		client.close();
-	}
+	});
 }
 
 async function stamp(
@@ -535,18 +554,6 @@ const copyRefusal = (origin: DatabaseOrigin) =>
 
 /** Open runs listed by name; the rest are counted. */
 const LISTED_RUNS = 20;
-
-async function readRows<T>(
-	path: string,
-	read: (client: ReturnType<typeof createClient>) => Promise<T>,
-): Promise<T> {
-	const client = createClient({ url: `file:${path}` });
-	try {
-		return await read(client);
-	} finally {
-		client.close();
-	}
-}
 
 const OPEN_RUNS =
 	"state IN ('starting','running','ended','finalizing','merging')";

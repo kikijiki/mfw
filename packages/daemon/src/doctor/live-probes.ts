@@ -48,6 +48,7 @@ import { gitRaw } from "../git.ts";
 import { repoConfigRefusal } from "../host-git/repo-config.ts";
 import { runProc } from "../proc.ts";
 import { readProjectBinding } from "../project-binding.ts";
+import { keptClones } from "../run-workspace/clone-record.ts";
 import {
 	addAgentWritableRoots,
 	type PathTrustIo,
@@ -270,8 +271,10 @@ async function listFiles(
 		env: { GIT_OPTIONAL_LOCKS: "0" },
 		timeoutMs: GIT_TIMEOUT_MS,
 		maxOutputBytes: MAX_LIST_BYTES,
+		// A cut list is reported as cut (`fileList`); a failed one as unknown.
+		partial: true,
 	}).catch(() => null);
-	if (!r || r.timedOut || (!r.ok && !r.truncated)) return null;
+	if (!r?.ok) return null;
 	return fileList(r.stdout, r.truncated);
 }
 
@@ -572,6 +575,7 @@ export function liveDoctorProbes(o: LiveProbeOptions): DoctorProbes {
 		},
 		auth: async () => readAuth(home),
 		build: async () => readBuild(installRoot, env, home),
+		keptClones: () => keptClones(join(home, "workspaces")),
 		fleet: () =>
 			Promise.all(
 				FLEET_CLIS.map(async (cli) => {

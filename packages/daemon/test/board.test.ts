@@ -311,6 +311,28 @@ describe("edits made outside the daemon", () => {
 		expect((await tasks.get(good.id))?.title).toBe("healthy");
 	});
 
+	test("a card that cannot be read keeps its claim: it is still on the board", async () => {
+		const { dir, tasks } = await freshEnv();
+		const held = await tasks.create({ title: "held", status: "ready" });
+		expect(await tasks.tryClaim(held.id, "run-1", 60_000)).toBe(true);
+		const records = async () =>
+			(await readdir(join(dir, "state", "tasks")))
+				.filter((name) => name.startsWith(held.id))
+				.sort();
+		const kept = await records();
+		expect(kept.length).toBeGreaterThan(0);
+		const card = join(tasks.store.tasksDir, `${held.id}-held`, "task.md");
+		const text = await readFile(card, "utf8");
+		await writeFile(card, "---\nmfw: 1\nid: [unclosed\n---\n");
+		await tasks.load();
+		expect(tasks.unreadableCards().map((c) => c.id)).toContain(held.id);
+		expect(await records()).toEqual(kept);
+		// Mended, the claim is still the run's.
+		await writeFile(card, text);
+		await tasks.load();
+		expect((await tasks.get(held.id))?.claimedByRunId).toBe("run-1");
+	});
+
 	test("two files claiming one id: the first wins, the second is reported as a duplicate", async () => {
 		const { tasks } = await freshEnv();
 		const t = await tasks.create({ title: "original" });

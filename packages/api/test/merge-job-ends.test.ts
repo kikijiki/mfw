@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { appendEvent } from "@mfw/db/eventlog";
 import { brainActions, events, mergeJobs } from "@mfw/db/schema";
 import { and, eq } from "drizzle-orm";
+import { cancelSentence } from "../../daemon/src/merge-approval.ts";
 import { OWNER } from "../../daemon/test/support/owner.ts";
 import {
 	type LifecycleFixture,
@@ -186,6 +187,12 @@ describe("however a merge job ends, its run is closed with it", () => {
 		});
 
 		expect(await left(run)).toEqual(CLOSED);
+		// Closed saying how the job ended, which the run is there to show: the
+		// owner abandoned it, not that it is gone.
+		const closes = (await f.eventsOfType("run.state_changed")).filter(
+			(e) => e.runId === run.runId && e.payload.from === "merging",
+		);
+		expect(closes.at(-1)?.payload.note).toBe(cancelSentence("abandoned"));
 	}, 60_000);
 
 	test("two stopped parked merges free both places at the default cap", async () => {

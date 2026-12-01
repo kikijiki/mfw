@@ -1,4 +1,4 @@
-import type { TypeSpec } from "@mfw/board-core";
+import { BoardConfigError, type TypeSpec } from "@mfw/board-core";
 import { TASK_STATUSES, type TaskStatus } from "@mfw/core/types";
 
 /**
@@ -51,9 +51,13 @@ export const ROLE_PRIORITY: readonly TaskStatus[] = [
 	"archived",
 ];
 
-export class StatusMapError extends Error {
-	constructor(message: string) {
-		super(message);
+/**
+ * The board's statuses cannot be translated. As for any error about board.yaml,
+ * the message is fixed and what names the board's own values is a fact.
+ */
+export class StatusMapError extends BoardConfigError {
+	constructor(said: string) {
+		super(said, "statuses");
 		this.name = "StatusMapError";
 	}
 }

@@ -1,5 +1,28 @@
 /** Id grammar and slugging, generic across every document type. */
 
+import { quoted } from "./refusal-text.ts";
+
+const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+/**
+ * An id becomes part of file names (a document's folder, the lease and the
+ * host's own state files), and a document's `id:` is repository content: it
+ * must be one plain file name. Narrower than any id grammar a board declares.
+ */
+export function isSafeDocumentId(id: string): boolean {
+	return SAFE_ID_RE.test(id) && !id.includes("..");
+}
+
+/** `id` as a file name part; refused when it could name another place. */
+export function documentIdSegment(id: string): string {
+	if (!isSafeDocumentId(id)) {
+		throw new Error(
+			`not a document id: it cannot be part of a file name. The id: ${quoted(id, 80)}`,
+		);
+	}
+	return id;
+}
+
 /** Filename slug from a title: lowercase, ascii-ish, dash-separated, capped. Cosmetic; the id identifies the document. */
 export function slugify(title: string, max = 48): string {
 	return title

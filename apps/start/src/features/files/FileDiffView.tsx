@@ -1,6 +1,7 @@
 import { type ReactNode, useMemo, useState } from "react";
 
 import { cn } from "~/lib/utils";
+import { Stored } from "../../components/Raw";
 import type { RouterOutputs } from "../../lib/trpc";
 import type { DiffRow } from "../review/diff";
 import { collapse, countChanges, diffLines } from "../review/diff";
@@ -133,10 +134,16 @@ function SplitRow({ row }: { row: DiffRow }) {
 			<Side
 				line={row.oldLine}
 				text={row.oldText}
+				open={row.oldOpen}
 				background={bg.left}
 				borderRight
 			/>
-			<Side line={row.newLine} text={row.newText} background={bg.right} />
+			<Side
+				line={row.newLine}
+				text={row.newText}
+				open={row.newOpen}
+				background={bg.right}
+			/>
 		</div>
 	);
 }
@@ -148,12 +155,14 @@ function UnifiedRow({ row }: { row: DiffRow }) {
 				<Side
 					line={row.oldLine}
 					text={row.oldText}
+					open={row.oldOpen}
 					background="var(--mfw-diff-del-bg)"
 					marker="−"
 				/>
 				<Side
 					line={row.newLine}
 					text={row.newText}
+					open={row.newOpen}
 					background="var(--mfw-diff-add-bg)"
 					marker="+"
 				/>
@@ -166,6 +175,7 @@ function UnifiedRow({ row }: { row: DiffRow }) {
 		<Side
 			line={isDel ? row.oldLine : row.newLine}
 			text={isDel ? row.oldText : row.newText}
+			open={isDel ? row.oldOpen : row.newOpen}
 			background={
 				isAdd
 					? "var(--mfw-diff-add-bg)"
@@ -181,12 +191,15 @@ function UnifiedRow({ row }: { row: DiffRow }) {
 function Side({
 	line,
 	text,
+	open = false,
 	background,
 	borderRight = false,
 	marker,
 }: {
 	line: number | null;
 	text: string | null;
+	/** The file's last line, with no line break after it. */
+	open?: boolean;
 	background?: string;
 	borderRight?: boolean;
 	marker?: string;
@@ -216,8 +229,16 @@ function Side({
 				</span>
 			) : null}
 			<pre className="min-w-0 flex-1 px-2 whitespace-pre-wrap break-all">
-				{text ?? ""}
+				<Stored text={text ?? ""} />
 			</pre>
+			{open ? (
+				<span
+					className="shrink-0 self-end px-2"
+					style={{ color: "var(--mfw-fg-faint)" }}
+				>
+					no line break at the end
+				</span>
+			) : null}
 		</div>
 	);
 }

@@ -8,6 +8,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { BUN_NO_AUTOLOAD } from "../../core/src/bun-start.ts";
 import {
 	boardMissingMessage,
 	type Deps,
@@ -17,6 +18,8 @@ import {
 import { runForwarding } from "../src/run-child.ts";
 
 const MAIN = join(import.meta.dir, "../src/main.ts");
+/** `mfw` from a checkout, as it is meant to be started. */
+const FROM_SOURCE = [process.execPath, ...BUN_NO_AUTOLOAD, "run", MAIN];
 const dirs: string[] = [];
 function tmp(): string {
 	const d = realpathSync(mkdtempSync(join(tmpdir(), "mfw-cli-")));
@@ -150,6 +153,7 @@ describe("mfw board", () => {
 		await dispatch(["board", "ready"], t.d);
 		expect(t.ran[0]?.argv).toEqual([
 			"/bin/bun",
+			...BUN_NO_AUTOLOAD,
 			"run",
 			"/repo/packages/board/src/cli.ts",
 			"ready",
@@ -168,7 +172,7 @@ describe("mfw board", () => {
 	test("end to end: a planted mfw-board in a writable PATH directory never runs", async () => {
 		const dir = tmp();
 		fakeBoard(dir);
-		const p = Bun.spawn([process.execPath, "run", MAIN, "board", "--help"], {
+		const p = Bun.spawn([...FROM_SOURCE, "board", "--help"], {
 			env: { ...process.env, PATH: `${dir}:${process.env.PATH}` },
 			stdout: "pipe",
 			stderr: "pipe",
@@ -235,7 +239,12 @@ describe("mfw: other subcommands", () => {
 		await dispatch(["server"], t.d);
 		expect(t.ran).toEqual([
 			{
-				argv: ["/bin/bun", "run", "/repo/apps/start/.output/server/index.mjs"],
+				argv: [
+					"/bin/bun",
+					...BUN_NO_AUTOLOAD,
+					"run",
+					"/repo/apps/start/.output/server/index.mjs",
+				],
 				cwd: "/repo",
 			},
 		]);
@@ -257,7 +266,7 @@ describe("mfw: other subcommands", () => {
 	});
 
 	test("version reports mfw, mfw-board and bun", async () => {
-		const p = Bun.spawn([process.execPath, "run", MAIN, "version"], {
+		const p = Bun.spawn([...FROM_SOURCE, "version"], {
 			stdout: "pipe",
 		});
 		const out = await new Response(p.stdout).text();
@@ -277,7 +286,7 @@ describe("mfw: other subcommands", () => {
 describe("real entry point", () => {
 	test("`mfw board --help` reaches the board CLI (source fallback)", async () => {
 		const empty = tmp();
-		const p = Bun.spawn([process.execPath, "run", MAIN, "board", "--help"], {
+		const p = Bun.spawn([...FROM_SOURCE, "board", "--help"], {
 			env: { ...process.env, PATH: empty },
 			stdout: "pipe",
 			stderr: "pipe",
@@ -293,21 +302,18 @@ describe("real entry point", () => {
 describe("mfw mcp as a real process", () => {
 	test("stays up on stdio and answers initialize", async () => {
 		const home = mkdtempSync(join(tmpdir(), "mfw-cli-mcp-"));
-		const child = Bun.spawn(
-			[process.execPath, "run", join(import.meta.dir, "../src/main.ts"), "mcp"],
-			{
-				env: {
-					PATH: process.env.PATH ?? "",
-					HOME: home,
-					MFW_HOME: home,
-					// Never the default address: a developer's own server may be on it.
-					MFW_URL: "http://127.0.0.1:1/mfw/api/trpc",
-				},
-				stdin: "pipe",
-				stdout: "pipe",
-				stderr: "ignore",
+		const child = Bun.spawn([...FROM_SOURCE, "mcp"], {
+			env: {
+				PATH: process.env.PATH ?? "",
+				HOME: home,
+				MFW_HOME: home,
+				// Never the default address: a developer's own server may be on it.
+				MFW_URL: "http://127.0.0.1:1/mfw/api/trpc",
 			},
-		);
+			stdin: "pipe",
+			stdout: "pipe",
+			stderr: "ignore",
+		});
 		try {
 			const line = `${JSON.stringify({
 				jsonrpc: "2.0",

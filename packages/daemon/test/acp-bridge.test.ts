@@ -969,6 +969,35 @@ describe("binary identity before spawn", () => {
 		expect(events[0]).toMatchObject({ type: "hello", provider: "pi" });
 	}, 20_000);
 
+	test("pi: its help is asked for from /, not from the folder the bridge is in", async () => {
+		let asked = "";
+		const { events, code, stderr } = await withRun(
+			{
+				message: "hi",
+				env: (dir) => ({
+					MFW_ACP_AGENT: "pi",
+					MFW_ACP_PI_BIN: join(dir, "pi-that-says-where"),
+					SAYS_WHERE_IN: join(dir, "asked-from"),
+				}),
+				setup: async (dir) => {
+					const fake = join(dir, "pi-that-says-where");
+					await writeFile(
+						fake,
+						`#!/bin/sh\npwd -P >"$SAYS_WHERE_IN"\nexec sh '${FAKE_PI}' "$@"\n`,
+					);
+					await chmod(fake, 0o755);
+				},
+				after: async (dir) => {
+					asked = await readFile(join(dir, "asked-from"), "utf8");
+				},
+			},
+			undefined,
+		);
+		expect(fatalMessage(events)).toBe("");
+		expect(code, stderr).toBe(0);
+		expect(asked).toBe("/\n");
+	}, 20_000);
+
 	test("pi: an impostor is refused and the agent never starts", async () => {
 		let started = true;
 		const { events, code } = await withRun(

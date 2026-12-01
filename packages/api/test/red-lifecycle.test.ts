@@ -8,6 +8,7 @@ import {
 	type ActTool,
 } from "../../daemon/src/brain-runtime/actions.ts";
 import { TOKEN_PROCEDURES } from "../src/token-access.ts";
+import { dismissTheRed, redWayOut } from "./hold-way-out.ts";
 import { R, type RedHarness, redHarness } from "./red-harness.ts";
 import type { RepairHarness } from "./repair-task-harness.ts";
 
@@ -17,7 +18,8 @@ import type { RepairHarness } from "./repair-task-harness.ts";
  * (`ACT_TOOLS`), the routes a token may write through (`TOKEN_PROCEDURES`),
  * and the steps that finish a run (`StepName`). One added without a case here
  * fails. After every case the sweep runs again and the branch must still be
- * red for the same check. Real services and bwrap.
+ * red for the same check, and the note that carries Stop must be listed, with
+ * both of the owner's dismissals tried (`stillRed`). Real services and bwrap.
  */
 
 let h: RepairHarness;
@@ -336,10 +338,20 @@ function tally() {
 }
 
 /** The controls: the same branch does turn green when the check is seen to
- *  pass, so a lift the table missed could have been seen. */
+ *  pass, so a lift the table missed could have been seen. Then a second
+ *  incident, after every dismissal the case made: its way out is there. */
 async function stillCanTurnGreen(red: RedHarness) {
 	await h.f.commitOnMain("flag.txt", "");
 	expect((await red.sweep()).mainRed).toBe(false);
+	// The cases may have taken every holder away: a new one lands the check.
+	const later = await h.ownerTask("a later holder", h.plan(red.check));
+	expect((await h.land(later, "later.txt")).landed).toBe(true);
+	await red.sweep();
+	await h.f.commitOnMain("flag.txt", "broken again\n");
+	expect((await red.sweep()).mainRed).toBe(true);
+	await redWayOut(h);
+	await dismissTheRed(h);
+	await redWayOut(h);
 }
 
 describe("no operation lifts a red branch", () => {

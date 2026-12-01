@@ -172,7 +172,7 @@ describe("RunPod account read model and global policy", () => {
 		const migrated = createClient({ url: `file:${restarted.account.dbPath}` });
 		const version = await migrated.execute("PRAGMA user_version");
 		const columns = await migrated.execute("PRAGMA table_info(cleanup_queue)");
-		expect(Number(version.rows[0]?.user_version)).toBe(8);
+		expect(Number(version.rows[0]?.user_version)).toBe(9);
 		expect(columns.rows.map((row) => row.name)).toContain("observed_json");
 		const balanceColumns = await migrated.execute(
 			"PRAGMA table_info(account_balance)",
@@ -755,6 +755,7 @@ describe("RunPod account read model and global policy", () => {
 			resolveOwner: async () => ({
 				state: "ended",
 				projectName: "attached",
+				holdsResult: false,
 				resumeFinalization: () => {
 					wakes++;
 				},

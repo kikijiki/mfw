@@ -1,5 +1,5 @@
-import { readFile } from "node:fs/promises";
-import { parseBoardConfig, writeFileAtomic } from "@mfw/board-core";
+import { dirname } from "node:path";
+import { boardFiles, parseBoardConfig } from "@mfw/board-core";
 import { parseDocument } from "yaml";
 import { addFieldText } from "./routing-fields.ts";
 
@@ -37,7 +37,8 @@ export function addProvenanceFields(text: string): string {
 
 /** Idempotent in-place upgrade; returns whether the file changed. */
 export async function upgradeProvenanceFields(path: string): Promise<boolean> {
-	const text = await readFile(path, "utf8");
+	const board = boardFiles(dirname(path));
+	const text = await board.readText(path);
 	let out: string;
 	try {
 		out = addProvenanceFields(text);
@@ -47,6 +48,6 @@ export async function upgradeProvenanceFields(path: string): Promise<boolean> {
 		return false;
 	}
 	if (out === text) return false;
-	await writeFileAtomic(path, out);
+	await board.writeAtomic(path, out);
 	return true;
 }

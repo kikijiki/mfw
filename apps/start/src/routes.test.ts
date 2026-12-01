@@ -34,6 +34,11 @@ describe("procedure list", () => {
 		expect(ROUTES.index.queries).toContain("sessions.open");
 	});
 
+	test("Home and the RunPod page both read the Pods held for a result", () => {
+		expect(ROUTES.index.queries).toContain("runpod.held");
+		expect(ROUTES.fleetRunpod.queries).toContain("runpod.held");
+	});
+
 	test("the Agents surfaces are gone: no route, no link helper", () => {
 		expect("agents" in ROUTES).toBe(false);
 		expect("runs" in ROUTES).toBe(false);

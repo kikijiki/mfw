@@ -62,20 +62,67 @@ afterEach(async () => {
 	await rm(base, { recursive: true, force: true });
 });
 
+/** A bare repository by name: git takes none from the folder it is run in. */
+const inBare = (gitDir: string) => ({ env: { GIT_DIR: gitDir } });
+
 describe("hardenedPush", () => {
 	test("pushes the branch when the config is clean", async () => {
 		expect(await push()).toEqual({ status: "pushed" });
-		expect(await gitOk(["rev-parse", "main"], remote)).toBe(
+		expect(await gitOk(["rev-parse", "main"], base, inBare(remote))).toBe(
 			await gitOk(["rev-parse", "main"], root),
 		);
+	});
+
+	// The push is the one call that talks to a repository elsewhere: it gets the
+	// transports its approved URL can need, whatever the daemon was given.
+	test("an ssh push may use https and ssh, and fetches nothing", async () => {
+		const seen = join(base, "seen");
+		const ssh = join(base, "ssh.sh");
+		await writeFile(
+			ssh,
+			`#!/bin/sh\necho "$GIT_ALLOW_PROTOCOL $GIT_NO_LAZY_FETCH" > "${seen}"\nexit 1\n`,
+			{ mode: 0o755 },
+		);
+		await writeFile(
+			join(home, ".gitconfig"),
+			`[core]\n\tsshCommand = ${ssh}\n`,
+		);
+		const r = await hardenedPush({
+			projectRoot: root,
+			branch: "main",
+			target: { url: "ssh://git@host.invalid/repo.git" },
+			landingRoot: join(base, "landing"),
+			environment: { ...environment, GIT_ALLOW_PROTOCOL: "ext" },
+		});
+		expect(r.status).toBe("error");
+		expect((await readFile(seen, "utf8")).trim()).toBe("https:ssh 1");
+	});
+
+	// An approved local path runs that repository's hooks, which inherit these:
+	// one that mirrors elsewhere can still use https or ssh.
+	test("a push to a local path may use file too, hooks included", async () => {
+		const seen = join(base, "seen");
+		await writeFile(
+			join(remote, "hooks", "pre-receive"),
+			`#!/bin/sh\necho "$GIT_ALLOW_PROTOCOL $GIT_NO_LAZY_FETCH" > "${seen}"\n`,
+			{ mode: 0o755 },
+		);
+		expect(await push()).toEqual({ status: "pushed" });
+		expect((await readFile(seen, "utf8")).trim()).toBe("file:https:ssh 1");
 	});
 
 	test("pushes only the named branch", async () => {
 		await gitOk(["branch", "other"], root);
 		expect((await push()).status).toBe("pushed");
 		expect(
-			(await git(["rev-parse", "--verify", "-q", "other"], remote)).exitCode,
-		).not.toBe(0);
+			(
+				await git(
+					["rev-parse", "--verify", "-q", "other"],
+					base,
+					inBare(remote),
+				)
+			).exitCode,
+		).toBe(1);
 	});
 
 	test("a planted pre-push hook does not run", async () => {
@@ -116,8 +163,14 @@ describe("hardenedPush", () => {
 			expect(r.status === "refused" && r.reason).toContain("Fix:");
 			expect(existsSync(canary)).toBe(false);
 			expect(
-				(await git(["rev-parse", "--verify", "-q", "main"], remote)).exitCode,
-			).not.toBe(0);
+				(
+					await git(
+						["rev-parse", "--verify", "-q", "main"],
+						base,
+						inBare(remote),
+					)
+				).exitCode,
+			).toBe(1);
 		});
 	}
 
@@ -206,12 +259,13 @@ describe("the push destination", () => {
 		await gitOk(["remote", "set-url", "origin", evil], root);
 		expect((await push()).status).toBe("pushed");
 		expect(existsSync(canary)).toBe(false);
-		expect(await gitOk(["rev-parse", "main"], remote)).toBe(
+		expect(await gitOk(["rev-parse", "main"], base, inBare(remote))).toBe(
 			await gitOk(["rev-parse", "main"], root),
 		);
 		expect(
-			(await git(["rev-parse", "--verify", "-q", "main"], evil)).exitCode,
-		).not.toBe(0);
+			(await git(["rev-parse", "--verify", "-q", "main"], base, inBare(evil)))
+				.exitCode,
+		).toBe(1);
 	});
 
 	for (const key of [
@@ -227,8 +281,9 @@ describe("the push destination", () => {
 			expect(r.status).toBe("refused");
 			expect(existsSync(canary)).toBe(false);
 			expect(
-				(await git(["rev-parse", "--verify", "-q", "main"], evil)).exitCode,
-			).not.toBe(0);
+				(await git(["rev-parse", "--verify", "-q", "main"], base, inBare(evil)))
+					.exitCode,
+			).toBe(1);
 		});
 	}
 

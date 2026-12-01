@@ -1,7 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
+import { INVISIBLE } from "@mfw/daemon/lead/invisible";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import ts from "typescript";
+
+import { Quoted, Said, Stored } from "../components/Raw";
 
 /**
  * Display fields are cleaned where the data arrives (`shownData.ts`). A name
@@ -49,6 +54,39 @@ const CLEANERS = new Set([
 	"quoteData",
 	"deskName",
 ]);
+/**
+ * Components of `components/Raw.tsx` whose `text` is drawn with every hidden
+ * and reordering character written out (`rawParts`), so none reaches the page
+ * unseen. The test below renders each with such text. Only one imported from
+ * that module counts.
+ */
+const WRITES_OUT = new Set(["Said", "Stored", "Quoted"]);
+
+/** The names a file imports from `components/Raw`. */
+function rawImports(tree: ts.SourceFile): Set<string> {
+	const names = new Set<string>();
+	for (const st of tree.statements) {
+		if (
+			!ts.isImportDeclaration(st) ||
+			!ts.isStringLiteral(st.moduleSpecifier) ||
+			!/(^|\/)components\/Raw$|^\.\/Raw$/.test(st.moduleSpecifier.text)
+		)
+			continue;
+		const bound = st.importClause?.namedBindings;
+		if (bound && ts.isNamedImports(bound))
+			for (const el of bound.elements)
+				if (!el.propertyName) names.add(el.name.text);
+	}
+	return names;
+}
+
+/** Whether `attr` hands its text to one of `WRITES_OUT`. */
+function writtenOut(attr: ts.JsxAttribute, imported: Set<string>): boolean {
+	const tag = attr.parent.parent.tagName.getText();
+	return (
+		attr.name.getText() === "text" && WRITES_OUT.has(tag) && imported.has(tag)
+	);
+}
 
 /** [file, expression, why it is not someone else's text]. */
 const REVIEWED: [string, RegExp, string][] = [
@@ -110,13 +148,16 @@ function scan(file: string, source: string): string[] {
 		ts.ScriptKind.TSX,
 	);
 	const hits: string[] = [];
+	const imported = rawImports(tree);
 	const visit = (node: ts.Node): void => {
 		if (ts.isJsxExpression(node) && node.expression) {
 			const parent = node.parent;
 			const printed =
 				ts.isJsxElement(parent) ||
 				ts.isJsxFragment(parent) ||
-				(ts.isJsxAttribute(parent) && READ.has(parent.name.getText()));
+				(ts.isJsxAttribute(parent) &&
+					READ.has(parent.name.getText()) &&
+					!writtenOut(parent, imported));
 			if (printed) {
 				const found: ts.Node[] = [];
 				rawKeys(node.expression, found);
@@ -143,6 +184,42 @@ describe("old pages never print a raw name, path or branch", () => {
 				"const a = <p key={b.name} value={f.path} to={href(w.branch)}>{shown(r.path)}{e.name ? 1 : 2}</p>;",
 			),
 		).toEqual([]);
+	});
+
+	test("only the components that write hidden characters out are cleaners", () => {
+		const use =
+			"const a = <><Said text={c.name} /><Stored text={f.path} /></>;";
+		expect(
+			scan(
+				"x.tsx",
+				`import { Said, Stored } from "../../components/Raw";\n${use}`,
+			),
+		).toEqual([]);
+		// The same names from anywhere else, or another attribute, are not.
+		expect(
+			scan("x.tsx", `import { Said, Stored } from "./words";\n${use}`),
+		).toEqual(["c.name", "f.path"]);
+		expect(
+			scan(
+				"x.tsx",
+				'import { Said } from "../../components/Raw";\nconst a = <Said title={c.name} />;',
+			),
+		).toEqual(["c.name"]);
+	});
+
+	test("and each of them leaves no unseen character in what it draws", () => {
+		const char = (code: number) => String.fromCodePoint(code);
+		const hostile = `a${char(0x202e)}b${char(0x2066)}c${char(0x200b)}d${char(0xfeff)}e${char(0xa0)}f${char(0x1b)}g h`;
+		for (const drawn of [Said, Stored, Quoted]) {
+			const html = renderToStaticMarkup(
+				createElement(drawn, { text: hostile }),
+			);
+			expect(
+				Array.from(html).filter((c) => INVISIBLE.test(c) && c !== " "),
+			).toEqual([]);
+			expect(html).toContain("⟨U+202E⟩");
+			expect(html).toContain("⟨U+00A0⟩");
+		}
 	});
 
 	const hits = OLD.flatMap((dir) => walk(join(SRC, dir))).flatMap((file) =>

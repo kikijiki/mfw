@@ -192,6 +192,18 @@ export function humanizeError(error: unknown): string {
 		if (error.message.toLowerCase().includes("failed to fetch")) {
 			return "Server unreachable: the request never left the browser.";
 		}
+		// A path refusal: mfw's fixed sentence, then what it is about, each value
+		// already sanitised by the host and set here in its own quotation marks.
+		const quotes = (
+			error as {
+				data?: {
+					refusal?: { quotes?: { label: string; text: string }[] } | null;
+				};
+			}
+		).data?.refusal?.quotes;
+		const about = quotes?.length
+			? ` ${quotes.map((q) => `${q.label} “${q.text}”`).join("; ")}`
+			: "";
 		// A sentence the host wrote for the owner needs no code after it.
 		const base =
 			data?.code &&
@@ -202,7 +214,9 @@ export function humanizeError(error: unknown): string {
 		// A refusal's exact remedy, when the daemon sent one (`data.fix`).
 		const fix = (error as { data?: { fix?: { text?: unknown } | null } }).data
 			?.fix?.text;
-		return typeof fix === "string" && fix ? `${base}. Fix: ${fix}` : base;
+		return typeof fix === "string" && fix
+			? `${base}. Fix: ${fix}${about}`
+			: `${base}${about}`;
 	}
 	return String(error);
 }

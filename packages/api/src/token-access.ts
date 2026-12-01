@@ -294,6 +294,7 @@ export const OWNER_ONLY_PROCEDURES: ReadonlySet<string> = new Set([
 	// It places the owner's own hold on the task; a token's Stop is `runs.stop`.
 	"runs.pause",
 	"review.bundle",
+	"review.page",
 	"review.verdicts",
 	"review.latestVerdicts",
 	"review.activeMerges",
@@ -316,6 +317,7 @@ export const OWNER_ONLY_PROCEDURES: ReadonlySet<string> = new Set([
 	"system.digest",
 	// Host paths and install layout: for the owner, never a token or a brain turn.
 	"system.doctor",
+	"system.notices",
 	"system.projects",
 	"system.refusedDesks",
 	"system.projectDirectory",
@@ -370,6 +372,7 @@ export const OWNER_ONLY_PROCEDURES: ReadonlySet<string> = new Set([
 	"resources.unregister",
 	"resources.forceRelease",
 	"runpod.get",
+	"runpod.held",
 	"runpod.refresh",
 	"runpod.updateSafety",
 	"runpod.updatePolicy",

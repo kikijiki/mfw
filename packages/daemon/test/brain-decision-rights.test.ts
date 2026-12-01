@@ -246,6 +246,7 @@ describe("host-executed paths", () => {
 			by: OWNER,
 			runId,
 			groupId: "G1",
+			shown: { commit: "a".repeat(40), unshown: [] },
 		});
 		expect(out.ok).toBe(true);
 		const [enqueued] = u.effects.filter((e) => e.tool === "enqueue");

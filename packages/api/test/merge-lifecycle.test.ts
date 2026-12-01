@@ -1,4 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { mkdir, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { PLAIN } from "../../daemon/src/lead/plain-errors.ts";
 import {
 	type LifecycleFixture,
 	lifecycleFixture,
@@ -39,6 +42,29 @@ describe("withdrawn work never lands", () => {
 		expect(await f.mainHead()).not.toBe(head);
 		expect(await f.onMain(run.tip)).toBe(true);
 		expect(await f.status(run.taskId)).toBe("done");
+	}, 60_000);
+
+	// A ref the repository cannot be asked about is not a ref that is gone:
+	// cancelling would throw away an approval for an outage.
+	test("a repository that cannot name the commit cancels nothing", async () => {
+		f = await lifecycleFixture();
+		const run = await f.seedReview();
+		await approve(run.taskId);
+		// The run's ref, for a while, names a damaged object: git exits 128, not
+		// the 1 of a name that is not there.
+		const bad = "ab".repeat(20);
+		const objects = join(f.root, ".git/objects", bad.slice(0, 2));
+		await mkdir(objects, { recursive: true });
+		await writeFile(join(objects, bad.slice(2)), "damaged");
+		const ref = join(f.root, ".git/refs/mfw/quarantine", run.runId);
+		await mkdir(dirname(ref), { recursive: true });
+		await writeFile(ref, `${bad}\n`);
+		await f.svc.mergeQueue.tick().catch(() => {});
+		await writeFile(ref, `${run.tip}\n`);
+		expect((await f.job(run.runId))?.state).not.toBe("cancelled");
+		await f.svc.mergeQueue.retryParked();
+		await f.drain();
+		expect(await f.onMain(run.tip)).toBe(true);
 	}, 60_000);
 
 	test("rejected at once", async () => {
@@ -223,8 +249,10 @@ describe("withdrawn work never lands", () => {
 		f = await lifecycleFixture();
 		const run = await f.seedBranchRun();
 		await approve(run.taskId);
-		// Nothing to archive or remove, and the branch is still there to merge.
-		expect(await f.ok("tasks.discard", { id: run.taskId })).toEqual([]);
+		// No workspace to remove: the work the host holds is saved to wip/.
+		expect(await f.ok("tasks.discard", { id: run.taskId })).toMatchObject([
+			{ removed: false, archive: { sha: run.tip } },
+		]);
 		expect((await f.job(run.runId))?.state).toBe("cancelled");
 		await expectNothingLands(run.tip);
 		expect(await f.status(run.taskId)).toBe("review");
@@ -262,7 +290,8 @@ describe("withdrawn work never lands", () => {
 		expect((await f.job(run.runId))?.state).toBe("cancelled");
 	}, 60_000);
 
-	test("a token withdraws only by a move it could already make", async () => {
+	// The owner's approval is the owner's to end (`owner-decision.ts`).
+	test("no move of a token's withdraws an approval", async () => {
 		f = await lifecycleFixture();
 		const run = await f.seedReview();
 		await approve(run.taskId);
@@ -276,22 +305,25 @@ describe("withdrawn work never lands", () => {
 				project: null,
 				projectRef: null,
 			});
-		// A move the token may not make is refused, and cancels nothing.
-		token(["board:write"]);
-		for (const to of ["backlog", "ready", "archived", "done", "blocked"]) {
-			expect((await f.api("tasks.move", { id: run.taskId, to })).status).toBe(
-				403,
-			);
+		for (const scopes of [
+			["board:write"],
+			["board:write", "runs:act"],
+		] as const) {
+			token([...scopes]);
+			for (const to of ["backlog", "ready", "archived", "done", "blocked"]) {
+				// 403 where the token could never make the move.
+				expect([403, 412]).toContain(
+					(await f.api("tasks.move", { id: run.taskId, to })).status,
+				);
+			}
 		}
+		const reply = await f.api("tasks.move", { id: run.taskId, to: "ready" });
+		expect([reply.status, reply.message]).toEqual([
+			412,
+			PLAIN.ownersDecisionToken,
+		]);
 		expect((await f.job(run.runId))?.state).toBe("queued");
 		expect(await f.status(run.taskId)).toBe("review");
-		token(["board:write", "runs:act"]);
-		const reply = await f.api("tasks.move", { id: run.taskId, to: "ready" });
-		expect(reply.message).toBeNull();
-		await expectNothingLands(run.tip);
-		expect((await f.job(run.runId))?.error).toBe(
-			"Landing is cancelled because the task was moved.",
-		);
 	}, 60_000);
 
 	test("a token cannot reject, abandon or discard", async () => {

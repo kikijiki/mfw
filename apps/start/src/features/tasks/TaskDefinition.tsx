@@ -575,6 +575,22 @@ export function TaskDefinition({
 						</Panel>
 
 						<Panel title="Goal">
+							{task?.templateUnreadable && draft.type === task.type ? (
+								<p
+									role="status"
+									className="mb-2 border p-2 break-words"
+									style={{
+										borderColor:
+											"color-mix(in oklch, var(--mfw-warn) 40%, transparent)",
+										background:
+											"color-mix(in oklch, var(--mfw-warn) 10%, transparent)",
+									}}
+								>
+									mfw will not read this task type’s template, so it will not
+									move this task to ready by itself. The notice at the top of
+									the page says why. You can still move it by hand.
+								</p>
+							) : null}
 							{templateMissing.length > 0 ? (
 								<div
 									className="mb-2 flex flex-wrap items-center gap-2 border p-2"

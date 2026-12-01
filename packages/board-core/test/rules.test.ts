@@ -6,6 +6,7 @@ import { collectIssues } from "../src/checks.ts";
 import { BoardConfigError, parseBoardConfig } from "../src/config.ts";
 import { evaluateRules, newViolations } from "../src/rules.ts";
 import { BoardStore, RuleViolationError } from "../src/store.ts";
+import { configSaid } from "./support/said.ts";
 
 const dirs: string[] = [];
 afterEach(async () => {
@@ -32,7 +33,7 @@ const RULES = [
 		field: "acceptance",
 		key: "text",
 		must_not_match: "\\b(2\\d|3\\d)B\\b",
-		strip: "POOT-\\d+",
+		strip: "DEMO-\\d+",
 		unless: "pod",
 		severity: "advisory",
 	},
@@ -129,7 +130,7 @@ describe("rule evaluation", () => {
 			}).filter((x) => x.rule === "local-big");
 		expect(v("runs 27B locally")).toHaveLength(1);
 		expect(v("runs 27B on a pod")).toHaveLength(0); // unless: pod
-		expect(v("see POOT-2300 for the plan")).toHaveLength(0); // stripped before matching
+		expect(v("see DEMO-2300 for the plan")).toHaveLength(0); // stripped before matching
 	});
 
 	test("string list items and checklist items are items too", () => {
@@ -176,54 +177,68 @@ describe("config validation", () => {
 		expect(bad({ field: "nope", must_match: "x", key: "text" })).toThrow(
 			BoardConfigError,
 		);
-		expect(() =>
-			parseBoardConfig(raw([{ id: "cycle", field: "owns", must_match: "x" }])),
-		).toThrow(/built-in rule id/);
-		expect(bad({})).toThrow(/exactly one/);
-		expect(bad({ forbid: { a: 1 }, must_match: "x", key: "text" })).toThrow(
-			/exactly one/,
-		);
+		expect(
+			configSaid(() =>
+				parseBoardConfig(
+					raw([{ id: "cycle", field: "owns", must_match: "x" }]),
+				),
+			),
+		).toMatch(/built-in rule id/);
+		expect(configSaid(bad({}))).toMatch(/exactly one/);
+		expect(
+			configSaid(bad({ forbid: { a: 1 }, must_match: "x", key: "text" })),
+		).toMatch(/exactly one/);
 	});
 
 	test("rejects: rows need a key, forbid on a plain list, bad regex, bad when field", () => {
-		expect(bad({ must_match: "x" })).toThrow(/need a 'key'/);
-		expect(() =>
-			parseBoardConfig(raw([{ id: "r", field: "owns", forbid: { a: 1 } }])),
-		).toThrow(/neither/);
-		expect(bad({ must_match: "(", key: "text" })).toThrow(/regular expression/);
-		expect(bad({ forbid: { a: 1 }, when: { nope: "x" } })).toThrow(
+		expect(configSaid(bad({ must_match: "x" }))).toMatch(/need a 'key'/);
+		expect(
+			configSaid(() =>
+				parseBoardConfig(raw([{ id: "r", field: "owns", forbid: { a: 1 } }])),
+			),
+		).toMatch(/neither/);
+		expect(configSaid(bad({ must_match: "(", key: "text" }))).toMatch(
+			/regular expression/,
+		);
+		expect(configSaid(bad({ forbid: { a: 1 }, when: { nope: "x" } }))).toMatch(
 			/not a declared field/,
 		);
 	});
 
 	test("rejects: strip/unless without a match, unless with must_match, duplicate ids across and within types", () => {
-		expect(bad({ forbid: { a: 1 }, strip: "x" })).toThrow(/only apply/);
-		expect(bad({ must_match: "x", key: "text", unless: "y" })).toThrow(
-			/unless only/,
+		expect(configSaid(bad({ forbid: { a: 1 }, strip: "x" }))).toMatch(
+			/only apply/,
 		);
-		expect(() =>
-			parseBoardConfig(
-				raw([
-					{ id: "r", field: "owns", must_match: "x" },
-					{ id: "r", field: "owns", must_match: "y" },
-				]),
+		expect(
+			configSaid(bad({ must_match: "x", key: "text", unless: "y" })),
+		).toMatch(/unless only/);
+		expect(
+			configSaid(() =>
+				parseBoardConfig(
+					raw([
+						{ id: "r", field: "owns", must_match: "x" },
+						{ id: "r", field: "owns", must_match: "y" },
+					]),
+				),
 			),
-		).toThrow(/declared twice/);
-		expect(() =>
-			parseBoardConfig({
-				...raw(),
-				types: {
-					...raw().types,
-					spec: {
-						layout: "flat",
-						dir: "specs",
-						id: { strategy: "own-sequence", key: "SP" },
-						fields: { title: {}, owns: { list: true, optional: true } },
-						rules: [{ id: "no-red", field: "owns", must_match: "x" }],
+		).toMatch(/declared twice/);
+		expect(
+			configSaid(() =>
+				parseBoardConfig({
+					...raw(),
+					types: {
+						...raw().types,
+						spec: {
+							layout: "flat",
+							dir: "specs",
+							id: { strategy: "own-sequence", key: "SP" },
+							fields: { title: {}, owns: { list: true, optional: true } },
+							rules: [{ id: "no-red", field: "owns", must_match: "x" }],
+						},
 					},
-				},
-			}),
-		).toThrow(/board-wide/);
+				}),
+			),
+		).toMatch(/board-wide/);
 	});
 });
 

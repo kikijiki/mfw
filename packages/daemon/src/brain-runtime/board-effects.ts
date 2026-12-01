@@ -1,4 +1,5 @@
 import {
+	errorText,
 	HierarchyError,
 	InvalidFieldsError,
 	RuleViolationError,
@@ -219,7 +220,8 @@ export function boardRefusal(e: unknown): BoardRefusal | null {
 	if (e instanceof StatusMapError) {
 		return {
 			code: "status_unavailable",
-			message: e.message,
+			// The lead reads which status: in quotes, as board.yaml's own words.
+			message: errorText(e),
 			fix: {
 				kind: "setting",
 				text: "This board has no column for that status; use one it declares.",

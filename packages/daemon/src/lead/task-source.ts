@@ -6,6 +6,7 @@ import { brainIntents } from "../brain-view.ts";
 import { HostEvidence } from "../claims.ts";
 import { loadHostEvidence } from "../claims-evidence.ts";
 import type { InboxItem } from "../inbox.ts";
+import { blockedLandings } from "../landing-block.ts";
 import { isCancelCause } from "../merge-approval.ts";
 import { FILED_BY } from "../new-check-task.ts";
 import type { RunListFilter } from "../run-registry.ts";
@@ -273,6 +274,7 @@ export async function collectTask(
 		if (!held.has(i.taskId)) held.set(i.taskId, i.id);
 	}
 	const waits = await reviewWaits(db);
+	const stuck = new Set((await blockedLandings(db)).map((b) => b.runId));
 	// Only a run at work waits: a held one's last step is history.
 	const atWork = new Set(liveAll.map((r) => r.id));
 	const waitOf = (r: { id: string; state: string }) =>
@@ -288,6 +290,7 @@ export async function collectTask(
 		model: r.model,
 		startedAt: +r.startedAt,
 		waits: waitOf(r),
+		stuck: stuck.has(r.id),
 	}));
 
 	const mine = liveAll
@@ -308,6 +311,7 @@ export async function collectTask(
 		costUsd: num(r.usageLive?.costUsd),
 		question: questionOf(r.activityDetail),
 		waits: waitOf(r)?.holder ?? null,
+		stuck: stuck.has(r.id),
 	}));
 	const rows: TaskRunInput[] = runRows.map((r) => ({
 		waits: waitOf(r)?.holder ?? null,

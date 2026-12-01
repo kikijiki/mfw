@@ -38,6 +38,9 @@ import {
 
 /** The whole gate with the real script action: canaries prove what did not run. */
 
+/** A bare repository by name: git takes none from the folder it is run in. */
+const inBare = (gitDir: string) => ({ env: { GIT_DIR: gitDir } });
+
 let base: string;
 let root: string;
 let home: string;
@@ -384,14 +387,26 @@ describe("merges", () => {
 		expect(card?.detail).toContain("core.sshcommand");
 		expect(card?.detail).toContain("Fix:");
 		expect(
-			(await git(["rev-parse", "--verify", "-q", "main"], remote)).exitCode,
-		).not.toBe(0);
+			(
+				await git(
+					["rev-parse", "--verify", "-q", "main"],
+					tmpdir(),
+					inBare(remote),
+				)
+			).exitCode,
+		).toBe(1);
 
 		await gitOk(["config", "--unset", "core.sshCommand"], root);
 		await landBranch(q, "mfw/two", "two.txt", "2\n");
 		expect((await box.list()).map((i) => i.kind)).not.toContain("push_refused");
 		expect(
-			(await git(["rev-parse", "--verify", "-q", "main"], remote)).exitCode,
+			(
+				await git(
+					["rev-parse", "--verify", "-q", "main"],
+					tmpdir(),
+					inBare(remote),
+				)
+			).exitCode,
 		).toBe(0);
 	});
 });

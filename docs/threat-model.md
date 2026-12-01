@@ -87,15 +87,120 @@ See [egress.md](egress.md) for the hosts and settings.
 
 ### 4. Agent results to the host
 
-The host never runs git in an agent-writable repository.
+The host never runs git in a run's clone. A run's files reach the primary's work
+tree, where the host does run git, only through a merge. What that git takes as
+its repository and config is the primary's own, which no merge writes: files that
+would make a folder of the tree another repository are not taken, whoever wrote
+them (boundary 4a). The owner's global config still applies there (R32).
+
+A run can make a repository inside its own clone. The host's git does not go
+there: the refusal for plain git covers every folder of the clone, a result that
+adds a gitlink is refused at import, `fsck` refuses a tree with an entry named
+`.git`, and a remote workspace carries no path that has a `.git` part, at any depth
+(`packages/daemon/test/run-workspace-clone.test.ts`,
+`packages/daemon/test/remote-workspace.test.ts`).
 
 | Control | Mechanism | Code |
 | --- | --- | --- |
 | Fetch-only import | the agent's work arrives as a bundle, is copied, validated in a throwaway bare repository, then enters a quarantine ref | `packages/daemon/src/host-git/fetch.ts`, `packages/daemon/src/run-workspace/clone-impl.ts` |
 | Hardened git runner | explicit gitdir, scrubbed environment, `fsck`, memory and CPU caps on every child | `packages/daemon/src/host-git/runner.ts` |
 | Refusal for plain git | ordinary host git refuses any path under a run workspace | `packages/daemon/src/host-git/legacy-guard.ts` |
-| Repository config allowlist | a repository config key outside the list refuses the host git call | `packages/daemon/src/host-git/repo-config.ts` |
+| Repository config allowlist | the server's runner for git in a repository it did not create refuses the call when the config of the repository git would take (4a), or of one inside it that git could go into (4b), has a key outside the list. It reads each one's `config` and `config.worktree`, not your global or system config. The hardened runner, the seed, the landing repository and the push do not use this audit: each names its repository and sets what it needs itself | `packages/daemon/src/host-git/repo-config.ts` |
+| No transport | every git the server runs on a repository gets `GIT_NO_LAZY_FETCH=1` and `GIT_ALLOW_PROTOCOL=none`, except the calls made for a transport: the rebase's two fetches and a bundle import (`file`), a submodule seed (its one allowlisted scheme), and the push (https and ssh, plus `file` for an approved local path, whose hooks inherit them). So a config that claims a partial clone cannot get the program it names for a fetch run, also where the allowlist does not stand: a seed reads the primary without it | `packages/board-core/src/quiet-git.ts`, `packages/daemon/src/git.ts`, `packages/daemon/src/host-git/runner.ts`, `packages/daemon/src/host-git/push.ts`, `packages/daemon/test/host-git-transport.test.ts` |
 | Minimal seed | a clone holds only objects reachable from its base commit, so other branches are not exposed | `packages/daemon/src/run-workspace/seed.ts` |
+
+#### 4a. Which repository git takes
+
+A `HEAD` beside a `commondir`, or beside `objects` and `refs`, makes any folder a
+repository to git, with a config that can name programs. A clone, a merge or a
+copy can bring those files.
+
+| Control | Mechanism | Code |
+| --- | --- | --- |
+| No repository from ordinary files | every git mfw starts outside a sandbox sets `safe.bareRepository=explicit`, and so does the git a remote mirror runs. Git then takes no such folder when it looks for its repository, from the folder or below it. Tested with git 2.54.0 and 2.56.0, also with symlinks and a `refs` that is a link. It still takes a linked worktree, a submodule, and a bare repository handed to it by name, which is how mfw uses its own bare repositories. A test fails when a git start in shipped code has neither this nor a listed reason | `packages/board-core/src/quiet-git.ts`, `packages/daemon/test/bun-start-scan.test.ts` |
+| The audited repository, by name | the server's runner asks git which repository it would take, with a `rev-parse` that runs nothing, reads that repository's config, and runs the command with `--git-dir` and `--work-tree` naming it. A caller may not name another, and variables that point git elsewhere (`GIT_DIR`, `GIT_COMMON_DIR` and the like) are dropped from the server's environment | `packages/board-core/src/repository.ts`, `packages/daemon/src/git.ts`, `packages/daemon/src/host-git/repository.ts` |
+| Refused repositories | a `.git` that is a symbolic link, wherever it leads, and a git directory kept inside a work tree other than under that tree's own `.git`, where ordinary files could change it. Attaching says why and how to fix it. Some tools make `.git` links (Android's `repo`, or a hand-moved `.git`); the way out is to move the folder back, or a bind mount to keep it on another disk | `packages/board-core/src/repository.ts`, `packages/daemon/test/repository-from-content.test.ts` |
+| Only a repository the folder owns | git takes a folder's repository from its `.git`, and a copy can bring a `.git` file that names any other: plain `git add` and `commit` then write that one's index and move its branch. So the `.git` that leads there must be the git directory itself, with no `commondir` naming another; or a file naming the part of a linked worktree that its repository holds under `worktrees/` and records as this folder's; or a file naming a git directory whose own config names this folder in `core.worktree`, as git writes for a submodule. Nothing else counts, also not that the directory lies outside every work tree: it may be another repository's bare one, or one kept apart. The folder git then works in must be that one. `core.worktree` is allowed by the config allowlist only where it is such a record. A git directory the server names itself (`GIT_DIR`, its landing repository) is not asked this | `packages/board-core/src/repository-pointer.ts`, `packages/daemon/test/repository-pointer.test.ts` |
+| No part of another repository | in that git directory, and in the common one of a linked worktree, a symbolic link that leads outside both, or nowhere yet, is refused: git writes through an `objects`, `logs` or `index` link, appends to a linked reflog and overwrites what a linked `COMMIT_EDITMSG` leads to. Links that stay inside work, and so do a `hooks` link and an `info/exclude` link. `objects/info/alternates` and `http-alternates` that name anything are refused: they borrow another repository's objects | `packages/board-core/src/repository-pointer.ts`, `packages/daemon/test/repository-pointer.test.ts` |
+| Which git asks | the server's runner, for every command that opens a repository (`config` and `init` included, without the key allowlist), the push, the merge's landing and `mfw doctor`; a run's seed, before it reads the primary; the board tool before `--commit` and `--push`; and the `mfw board check` listing and link check. The hardened runner, which takes only a plain clone or a bare repository, refuses a `commondir` naming another, such links and borrowed objects | `packages/daemon/src/git.ts`, `packages/daemon/src/host-git/runner.ts`, `packages/daemon/src/run-workspace/seed.ts`, `packages/board-core/src/scan.ts`, `packages/board-core/src/board-folder.ts`, `packages/board/test/commit-repository.test.ts` |
+| `mfw board --commit` and `--push` | they keep your own config and environment (without the variables above), run only in the repository the board is in, or a submodule of it, and go into no repository inside that one (4b) | `packages/board/src/git.ts`, `packages/board/test/commit-repository.test.ts` |
+| Merge gate | a change under a folder the merged tree makes a repository, or under the folder its `commondir` names, waits on an owner card (boundary 6), although mfw's git would not take it: your own tools might | `packages/daemon/src/merge-gate.ts`, `packages/daemon/test/merge-host-executed-gate.test.ts` |
+
+**What the setting does not cover:** a `.git` file, link or folder that a copy or
+an unpacked archive brought. Git tracks no path named `.git`, so a clone or a
+merge cannot bring one, but a copy can, and any git takes it, whatever it points
+at. For mfw's git the refusals above apply to it, and for the server's the config
+allowlist. In a document folder, `--commit` refuses one that is not the board's
+repository.
+
+**Layouts that behave differently** under the two rules about ownership and parts.
+Each refusal names the folders and says what to do:
+
+- A git directory kept apart with `git init` or `git clone --separate-git-dir` is
+  refused until it names its folder:
+  `git --git-dir=<git directory> config core.worktree <folder>`. Git writes no
+  such record itself, and without one a copied `.git` file naming the same
+  directory looks the same. Do this only for a directory you made for that folder.
+- A linked worktree or its repository moved by hand is refused until
+  `git worktree repair` has rewritten its record. A copy of a linked worktree's
+  folder stays refused: git there would use the original's index and branch.
+- A repository with `alternates` (`git clone --shared` or `--reference`) is
+  refused, at attach and by every git above; before, only its runs were. The way
+  out is `git repack -a -d`, then deleting the file.
+- A link in a git directory that leads out of it, such as `objects` or `lfs` on
+  another disk, or the links `git-new-workdir` makes, is refused. A bind mount
+  keeps a folder on another disk; `git worktree add` replaces the workdir script.
+- A submodule, a folder in one, and a worktree linked by relative paths are now
+  taken where they were refused for `core.worktree` or
+  `extensions.relativeworktrees`.
+
+**What the two rules do not cover:**
+
+- A hard link. A copy made with `cp -al` shares files with the original, and git
+  appends to a shared reflog in place. An archive cannot link to a file outside
+  itself.
+- What lies below `hooks`, `lfs` and `annex` in a git directory is not looked
+  through. The server's git runs no hook; a large-file filter your own global
+  config names writes below `lfs`. A submodule's repository under `modules` is
+  checked when git goes into it.
+- The folders are looked at, then git runs. A program on your machine that changes
+  them between the two is not stopped. A run cannot: it writes only its own clone.
+
+#### 4b. Repositories inside a repository
+
+Git also goes into a repository that lies inside the work tree and is recorded
+there (a gitlink: a submodule, or a repository added as a folder), and into the
+ones recorded in that. `status`, a diff of the work tree, `add` and `commit` do.
+That repository's own config then decides what runs, and a copy can bring it
+while the project's own config is clean.
+
+| Control | Mechanism | Code |
+| --- | --- | --- |
+| Audited as the project is | before the server's runner starts `add`, `commit`, `diff`, `merge`, `rebase` or `status`, each repository recorded as a gitlink in the index that command uses or in `HEAD`, and so on inward, passes the rules of 4a and the allowlist, and git must then work in the folder it went into. A repository git cannot open, a list of gitlinks it cannot give whole, or more than 200 of them refuses the command. Attaching, `mfw doctor` and the push make the same check. The refusal names the folder, the file and the keys, with the fix, and the Files and Repo pages show it instead of a project with no changes | `packages/daemon/src/host-git/repo-config.ts`, `packages/daemon/src/host-git/gitlinks.ts`, `packages/daemon/test/nested-repository.test.ts` |
+| Commands that stay out | the runner starts the others on its list (`log`, `show`, `rev-parse`, `ls-files`, `worktree` and the rest, named in the code) with only the project's own audit | `packages/daemon/src/git.ts` |
+| Any other command | one on neither list, or any with `--submodule` or `--autostash`, first has every folder of the work tree that holds a `.git` audited the same way, recorded or not: some of these, `checkout` without `-q` and `stash apply` among them, go into what they have only just recorded. `submodule` and `--recurse-submodules` are not run, since they can give a repository stored under `.git/modules` a work tree where that search finds nothing. The server gives this runner none of these in a project. `clone` and `version` are run without any audit; for `config` and `init` only the repository git would take is checked (4a), not its keys | `packages/daemon/src/git.ts` |
+| Your settings that would take git in | every git of this runner is started with `diff.submodule=short`, `merge.autoStash=false`, `rebase.autoStash=false` and `submodule.recurse=false`. With an autostash, a merge or a rebase went into what it had just recorded. So the server's merges and rebases do not stash your uncommitted changes, whatever your settings say: where git then cannot proceed, it refuses | `packages/daemon/src/host-git/environment.ts` |
+| The board tool goes into none | `mfw board --commit` asks git to commit only where the document differs from `HEAD`, and then with `--allow-empty`. Otherwise git says there is nothing to commit with a `status`, which ran a nested repository's filter, file monitor and hook. `--push` pushes no submodule: a push of one ran its `core.sshCommand`. It runs with `--recurse-submodules=no`, or with `check`, which ran nothing in one, where your `push.recurseSubmodules` or `submodule.recurse` ask for submodules. Where your setting is `only`, nothing is pushed. Your other settings apply, so no config is audited for this | `packages/board/src/git.ts`, `packages/board/test/commit-repository.test.ts` |
+
+**What this does not cover:**
+
+- Which commands go where was found by trying them with git 2.54.0 and 2.56.0.
+  The tests run each command on the two lists against a repository whose config
+  names a program, so a git that goes further from one of them fails them where
+  they run with that git. Another version, another option or a setting that was
+  not tried could still take git in.
+- Each config is read, then git runs. A program on your machine that changes a
+  repository inside the project between the two is not stopped. A run cannot: it
+  writes only its own clone.
+- A repository you ran `git submodule add`, `git submodule init`,
+  `git submodule update --init` or `git clone --recurse-submodules` in is refused
+  by the allowlist itself, whatever the submodule's own config holds: git writes
+  `submodule.*` keys into the repository's config.
+- `mfw board --commit` and `--push` use the repository they commit in, the
+  board's own or its submodule that holds the document, as your own git would:
+  its config and its hooks apply, none of it audited, and a copy of a folder can
+  bring both. A hook of yours that runs git there goes into the repositories
+  inside it.
 
 ### 5. Verification
 
@@ -112,7 +217,7 @@ See [verifier-sandbox.md](verifier-sandbox.md).
 | Control | Mechanism | Code |
 | --- | --- | --- |
 | Merge pinned to the verified commit | the queue lands the commit that passed, and a moved tip is refused | `packages/daemon/src/merge-queue.ts` |
-| Ask-first gate | a change to a host-executed path, or to an executing `package.json` field, waits on an owner card. The approval is bound to that content and used once | `packages/daemon/src/merge-gate.ts`, `packages/daemon/src/brain-runtime/decision-rights.ts` |
+| Ask-first gate | a change to a host-executed path, to an executing `package.json` field, or under a folder that the result makes a git repository (4a), waits on an owner card. The approval is bound to that content and used once | `packages/daemon/src/merge-gate.ts`, `packages/daemon/src/brain-runtime/decision-rights.ts` |
 | Host-owned landing repository | merges and pushes run from a repository with an empty config, so the primary's hooks and filters are not read | `packages/daemon/src/host-git/landing.ts` |
 | Approved push URL | the destination comes from `$MFW_HOME`, never from `remote.<name>.url` | `packages/daemon/src/host-git/push.ts` |
 
@@ -127,6 +232,14 @@ commit that was approved. A branch or ref that moved parks the job instead. The
 one other commit that can land is the queue's own rebase of that commit, after
 the checks passed on it; the pin and the approval move to it together. No edit
 of the task, by anyone, changes which commit lands.
+
+**An approval on the review screen names what it showed:** the commit, exactly
+the files it could not show, and the checks that would run. mfw reads the whole
+change again when the approval arrives. A change it cannot read, a commit that
+moved, another set of unshown files, checks that changed since, or no checks
+named makes no job. **A pick of an attempt group's winner** names the commit and
+the unshown files, and shows no checks: it is never taken as the owner having
+seen them, and it lands under the rule below for a landing nobody clicked.
 
 **Whether it lands at all** also depends on the task. The approval is withdrawn,
 and the job ends `cancelled`, when:
@@ -155,8 +268,12 @@ and the job ends `cancelled`, when:
 - what the task asks for no longer matches what was approved, which also covers
   a spec file edited by hand and a daemon write that crashed before it could say
   who made it;
-- the approval carries no record of its checks (it was given before mfw kept
-  them). Such a job never lands: the owner approves again.
+- the approval carries no record of its checks (it was recorded before mfw kept
+  them). Such a job never lands on it. A task's work, whoever or whatever had
+  approved it, goes to its review, which says why; approving there lands the
+  same finished commit, and no agent runs again. It is not landed unasked
+  because nothing records what the run was started under, so mfw cannot tell
+  whether the run lowered its own checks.
 
 **What this protects, in plain words.**
 
@@ -174,6 +291,70 @@ and the job ends `cancelled`, when:
   command as a project check, an unattended merge is not tested by anything you
   chose. The settings say so where the checks are edited, and the project gets
   one note about it that you can dismiss for good.
+
+**The commit that lands for a group is the picked one or nothing.** Once one
+attempt of a competing group is picked (by the owner, the lead, or an approval
+of it, which is a pick), no other attempt of that group is approved, queued or
+landed while the pick stands (`group-pick.ts`). The review screen shows the
+picked attempt and approves only it; the queue refuses any other, cancels
+another's job when a pick is made, and checks again as the last thing before it
+moves the branch. A pick ends only when its task is sent back (rejected, or
+moved to ready, backlog, draft, done or archived), the task is gone, the picked
+attempt is gone or newer work replaced it; the group then closes. A picked
+attempt that fails verification when it lands is never replaced by another
+attempt: the merge waits, or the task goes back. After one attempt has landed,
+no other attempt of that group lands.
+`packages/api/test/group-pick-lifecycle.test.ts` tries every lead tool, every
+route a token may write through, every step that finishes a run and the host's
+own passes against a pick; one added without a case fails there.
+
+**An owner's pending decision belongs to the owner** (`owner-decision.ts`).
+Whatever the owner answers that sends a run to land or picks an attempt is
+their decision, through whichever screen, card or route it came, and is kept in
+the project's database until the work lands or the owner ends it.
+
+- **What is their answer.** Their approval on the review screen (by click or by
+  key, also over a job the host had queued), their pick, their yes on a card that
+  names a run to land (the merge queue's card for files this machine runs; the
+  lead's pick held on a card) and their "try again" on a parked merge. Each calls
+  one function (`ownerAnswered`) in the transaction that gives the run that
+  authority. A table (`owner-authority.ts`) says, for every kind of card,
+  whether a yes lands a run, and a kind it does not name cannot be said yes to.
+  What the host lands with no answer of theirs is never one, and nor is the
+  host's own repair run: only the host makes one, for the task whose merge
+  turned the branch red, so it is not held by the decision and landing it
+  forgets nothing. A test reads the card kinds, the writes that give a run this
+  authority and the routes that reach the queue from the source, and fails on one
+  with no record (`packages/api/test/owner-answers-recorded.test.ts`).
+
+- **While it waits, only the owner ends it.** Every lead call that would change
+  what the task asks for, move it, split or merge it, file work under it or
+  away from it, start or pick an attempt of it, or ask for its merge is refused,
+  the owner's yes to a card holding such a call included; the lead is told to
+  use `notify_human`. An API token is refused the same way for a content edit, a
+  criteria operation, a move and a run start.
+- **The owner's own acts end it:** reject, move, discard, delete or wipe, giving
+  up or sending back its merge job, discarding its run, and a no to the merge
+  queue's card for it. Their edits of what the task asks for keep an approval, as
+  above.
+- **Anything else that ends it** (a merge that cannot be made, checks that
+  changed, newer work, a change nobody can attribute, an upgrade that cannot keep
+  it) leaves it recorded as ended, with why. Then nothing of the task lands by
+  itself: every later result waits for the owner in review, whether or not the
+  task asks for review. A note on the desk says it ended and why. It goes when
+  work of the task lands, or when the owner closes the task.
+- **Nor is the hold left behind.** While a decision is recorded, standing or
+  ended, the lead cannot split the task, merge it into another or file a task
+  under it: a task made that way would have no decision of its own to wait on.
+  It may still send the task back and run it again. As with its checks, the
+  hold does not follow the work into an unlinked task the lead creates.
+
+It is read from the database each time it is asked, so a restart keeps it. At
+boot mfw records the decisions an earlier version left waiting: their approvals
+(a job the card's yes sent to land was marked automatic, and is theirs all the
+same), their yes on those cards, their retries and their picks. Work the host
+queued with no answer of theirs is not adopted. Where one task has two (a pick,
+then the approval of another attempt), the later is the owner's.
 
 **One saved set, read when it is used.** The daemon is not handed the project's
 checks when a project attaches. Landing, a run's own verification, the
@@ -312,7 +493,11 @@ saved checks; what they are compared with (the owner's accepted ones, when
 approving would leave one out; otherwise what the run was verified under); who
 changed it and when ("an edit outside mfw" for a change the daemon did not
 make); and a hash of that plan and of the project policy. What will run is shown
-first, and Approve is disabled until its end has been on the screen. Characters
+first, every command whole and wrapped in the page's own flow. When the checks
+changed, a box stands after the last of them for the owner to tick that they
+have read them; Approve stays off until they do, and any change of the checks on
+screen clears the tick. mfw does not try to tell what they looked at: the tick
+is their word. Characters
 that are not plain ASCII are written with their code, and each command's
 expected exit code stands outside the command's quotes. `tasks.approve` takes
 the hash back and answers 409 "The checks changed while you were looking. Review
@@ -365,6 +550,25 @@ since a card that is missing there proves nothing.
 - **A process running as the owner** that can write the database or move refs
   is outside this boundary (R10).
 
+#### A landing that keeps failing
+
+git refuses to move the branch when a file of yours would be overwritten, a
+lock file is left behind, or the branch moved under mfw. From the second
+failure in a row (`landing-block.ts`), of that, of any other error while
+landing, or of a park that is to be retried (a conflict, a check that could not
+be run), one note on the desk says so, which no dismissal hides: git's own words
+where git refused, quoted, and the way out. Where mfw would not run git (its
+runner's check of the repositories git would go into), the words are the check's,
+quoted and said to be mfw's, never git's. The review screen, the desk's
+greeting, the plan and the run list say the landing keeps failing, never that
+the work is queued. A refused branch is tried again once the project folder has
+changed (no sooner than 15 seconds after the last try), and otherwise every 15
+minutes, so it neither repeats events on every tick nor keeps interrupting the
+regression sweep with another verification. The note goes once the work lands
+or its job ends. A park whose automatic retries ran out ends the note too: the
+merge is no longer tried, so the task goes back to the board, and a merge that
+stays parked has the parked merge's own note.
+
 #### What the landing reads
 
 Every input of the decision to move the branch. "Kept" means copied when the
@@ -382,8 +586,9 @@ the queue gains an input that is not classified.
 | The owner's acceptance of the project (`digest`, `checks`) against what the config file holds | kept | the accepted checks are run beside the saved ones; none accepted leaves the job queued and waiting. `changes` only says who changed it since |
 | The run's record (`started`, `verified`, `at`, `task`) | none | shown, never judged |
 | The task's `status` and claim (`claimedByGroupId`) | withdraws | the approval travels with review, or with the run's claim |
-| The commit and its decision (`commit`, `verified`, `runId`, `by`, `ownerReviewed`) | kept | `by` says how the approval was given; whether a person had to give it (change review mode, `require_review`, the review policy, the approval mode, the reviewer's verdict) is decided before the approval and not read again |
-| The run, a newer run, the job and approval rows (`handle`) | withdraws | a gone run, a newer one, another verified commit; the database is the daemon's own |
+| The commit and its decision (`commit`, `verified`, `runId`, `by`, `ownerReviewed`, `waitsInReview`) | kept | `by` says how the approval was given; whether a person had to give it (change review mode, `require_review`, the review policy, the approval mode, the reviewer's verdict) is decided before the approval and not read again. `waitsInReview` is set for a pick of an attempt whose task waits in review with no claim: it changes only where the task may wait. The pick is no review, since it shows no checks, so the rule for a landing the owner did not click applies |
+| The run, a newer run, the job and approval rows (`handle`) | withdraws | a gone run, a newer one, another verified commit, another attempt of its group picked or landed; the database is the daemon's own |
+| The owner's pending decision (`handle`) | waits for the owner | while it is recorded, nothing of the task lands unasked but the work the owner decided on, and after something else ended it, nothing at all: see "An owner's pending decision belongs to the owner". It can only make a landing wait |
 | The target branch | kept | in the job; changing the integration branch does not retarget it |
 | The merge strategy | fixed in code | a merge commit; on a conflict one rebase, re-checked, one retry |
 | The target's tip and the repository's objects (`projectRoot`, `rebaseClone`, `landingRoot`) | live | it is what the commit is merged into; the ref moves by compare-and-swap. The run's recorded base commit and workspace are the host's, written once |
@@ -396,6 +601,7 @@ the queue gains an input that is not classified.
 | The committer's name, and publishing (`push`) | live | neither decides what lands; publishing happens after, to the approved URL only |
 | A card that cannot be read | withdraws | the job is cancelled (`card_unreadable`); never read as no checks or as a deleted task |
 | Whose repository a job's run belongs to, and its run folder (`heldElsewhere`, `ownRunPath`) | live | this machine's own records. They can only hold a job (never settled, merged or pushed from a copy) or keep its rebase out of another repository's folder; neither lands anything |
+| Landings that keep failing, and the clock they are retried by (`landing_blocked`, `now`) | live | decide only when a job is tried again; the try reads everything above afresh |
 | `at`, `bus`, `log`, `ledger`, `onCancelled`, `onMerged`, `onParked`, `onLandedPaths`, `onStranded`, `ownerRequires`, `reclaimTask`, `sendTaskToReady` | none | a time stamp, plumbing and where results go. The board's own rules judge `done` after the landing |
 
 #### The regression sweep and a red branch
@@ -406,23 +612,48 @@ and every check the branch is red for, whoever holds it or nobody.
 
 **What ends a red branch.** Two things, and no other:
 
-1. **The sweep sees the failing check pass on the integration tip.** It runs it
-   with the check prefix the owner accepted (never accepted: the prefix it went
-   red under), so no other change of the settings file makes a check pass. A run
-   that crashed or timed out, one that also fails where it last passed, and one
-   the AI's second opinion calls flaky are not passes.
+1. **The sweep sees the failing check pass at the tip of the branch the red is
+   about**, the one it went red on. It runs it with the check prefix the owner
+   accepted (never accepted: the prefix it went red under), so no other change
+   of the settings file makes a check pass. A run that crashed or timed out, one
+   that also fails where it last passed, and one the AI's second opinion calls
+   flaky are not passes.
 2. **The owner's "Stop requiring this check"**, on the red branch's note
    (`tasks.stopRequiring`, owner only; no token, lead or run reaches it).
 
+**A pass is only as good as what the check runs.** Merged work let through a
+red branch, its repair, cannot change what the check enters through (the
+command's own script, the package's scripts, its Makefile:
+`containment/check-gate.ts`), but it can change what those reach: a script they
+call, a test, a module, or a file the check reads. Changed so that the check
+passes without the code being fixed, the sweep sees a real pass and lifts the
+red. The sweep itself pins nothing: it runs the check at the branch's tip,
+whatever is there. This follows from the design (a red ends when its check
+passes); mfw does not judge whether the code or the check was fixed.
+
 Nothing the lead, a token, a run, the repository or the settings file does ends
-it, and neither does archiving, deleting, splitting, merging, editing or
-retiring on tasks, an unreadable card or definition, a restart or an upgrade.
-Who holds a check decides what is shown, never whether the branch is red.
+it any other way, and neither does archiving, deleting, splitting, merging,
+editing or retiring on tasks, an unreadable card or definition, a restart, an
+upgrade or what is checked out. Who holds a check decides what is shown, never
+whether the branch is red. While it is red, its note is listed with the Stop button: no
+dismissal, of the note or of its escalation, old or new, hides it, and every
+other hold on merges keeps its note the same way.
 `packages/api/test/red-lifecycle.test.ts` tries every lead tool, every route a
 token may write through and every step that finishes a run; one added without a
 case fails there. The lead may put the failing check on new tasks while the
 branch is red without asking: those tasks must pass it like any, it changes
 nothing about what lifts the pause, and one stop of the check covers them all.
+
+**The branch is the host's record** (`merge-holds.ts`). A red records the
+branch it is about, and the sweep runs what it tracks there, so only a pass on
+that branch or the owner's Stop ends it, even after the project's saved branch
+changes. Work lands on the branch the project's config saves. With none saved
+(a project added in the app), mfw records one at the first start of this
+version: the one it last ran or merged work on, else the one checked out. It
+uses that at every later start. A start that finds another branch checked out
+moves nothing: every merge is held, with a note, until the recorded branch is
+checked out again, and only `integrationBranch` in mfw's `config.json` moves
+it. While mfw runs, what the owner checks out changes nothing, as before.
 
 - **What "Stop requiring" ends** (`stopped-checks.ts`). The exact command with
   its expected exit code, in every place that has it then: the project's saved
@@ -530,7 +761,7 @@ nothing about what lifts the pause, and one stop of the check covers them all.
 | A held run is never silent | finished work waiting to merge is held only when the host's own records give its run to another repository: a lease under a binding this database had not been through on its way to this one, or a run clone marked for another repository. A machine or clone merely out of reach, and anything the database says of itself, hold no merge. Every held run and held merge is a note on its desk with an action that ends the hold. Every way a merge job ends closes its run. A run still left merging with nothing to merge is closed by the server: as its merge ended, where one did; where none was queued, at the next server start or once it has been merging for five minutes, with a task it still claims handed to review. Where the board's rules refuse a closed run's card its move, the card goes to review, or stays with no claim: the run closes either way. Stop is refused for a run with a merge pending, also one that only looks foreign. A held run is not counted or listed as at work: not on the desk, in the lists of live runs, in the flow tree's live figures, in health (which counts it as held) or in what the lead is given as live. It still keeps its task claim and its place among the desk's runs, histories show the state last recorded, and the lead's reads of them mark it held. A hold ended this way contacts, stops and changes nothing outside the desk | `packages/daemon/src/ownership.ts` (`claimedByAnother`), `merge-queue.ts`, `host-remote-runs.ts`, `packages/daemon/test/held-runs.test.ts`, `packages/api/test/held-run-counts.test.ts`, `merge-job-ends.test.ts` |
 | Held runs and the one Codex login | the login is the machine's and a run is one binding's. A held run waits for no login: a step it left waiting puts no login note and is counted in no wait. A wait is not a hold, and nothing that waits is counted as at work. A held run of this desk that the host's record gives the login to says so on its note; closing it does not give the login back, which comes back only once no process of that run is left. A start refused after that raises a note that names the run and `mfw agents status codex`, and says the owner has to end it where this desk knows the run as its own and nothing watches it. A run id says nothing about whose a claim on the login is, since a copied database carries the original's: the host's record of a claim states the desk that made it, and no other desk renews it, takes it or gives it up, before or after the owner closes its own run of that id. A claim that states no desk (an earlier version's) is no desk's to take or give up while it lives. A refused start's note is mfw's own words over the host's record as it stands, and is labelled so; a run id goes into it only in the shape mfw makes. A launch that takes no stored login gives up no claim. A RunPod Pod's cleanup record is filed only against a host lease of the Pod's own project, never one found by run id alone. The login's own cleanup signals only processes that mount the folder this home lent, going by the host's record and nothing a project says, and adopting a database moves neither that record nor a lent login. A grant counts as bringing Codex's own key only where it states this project's id and path, as only such a grant is given to a run | `packages/daemon/src/containment/codex-checkout.ts`, `codex-lane.ts`, `containment/agent-launch.ts`, `resources/runpod-bridge.ts`, `refusal-fix.ts`, `host-remote-runs.ts`, `inbox.ts`, `packages/daemon/test/held-login.test.ts`, `codex-checkout.test.ts`, `agent-launch.test.ts`, `runpod-core-bridge.test.ts`, `codex-wait.test.ts` |
 | Host records named by ids from that database | a lease, waiter, Pod lease or SSH reference or folder is used only when the host's record shows it is this binding's. The lead's stored conversation, spend charges, project budget windows and budget holds are filed under the binding, so an id shared with another database reaches nothing of it. A raise also lifts the budget hold an earlier version filed under the desk's name. Left open: provider rate-limit reports are as before, and reopen-command approvals are still keyed by repository path, so a different repository put at that path inherits those whose task id and definition match | `project-dispatch-admission.ts`, `ssh-execution-target.ts`, `runpod-execution-target.ts`, `containment/brain-transcript.ts`, `resources/budget-windows.ts`, `packages/daemon/test/binding-lookups.test.ts` |
-| Some links in a repository | at attach, mfw refuses `.mfw` unless it is a real folder, a link in the folders it keeps its own files in there (`state`, `locks`, `backups`, `.board` at any depth; the direct entries of `runs`, `brain` and `set-aside`), a committed `config.yaml`, `AGENTS.md`, `lifetime` or `triggers` entry that links out of the repository, and a link out of the board folder at `board.yaml`, `tasks`, `adrs` or an entry directly in `tasks/`. The `.mfw` check runs again before a database is moved or adopted and before run folders or backups are pruned; the board check does not run again. **This does not keep the host inside the repository** (R31). A swap made between a check and the move by a program running as the owner outside the sandbox is not defended against | `packages/daemon/src/ownership.ts`, `packages/daemon/test/state-folder.test.ts` |
+| Some links in a repository | at attach, mfw refuses `.mfw` unless it is a real folder, a link in the folders it keeps its own files in there (`state`, `locks`, `backups`, `.board` at any depth; the direct entries of `runs`, `brain` and `set-aside`), a committed `config.yaml`, `AGENTS.md`, `lifetime` or `triggers` entry that links out of the repository, and a link out of the board folder at `board.yaml`, `tasks`, `adrs` or an entry directly in `tasks/`. The `.mfw` check runs again before a database is moved or adopted and before run folders or backups are pruned; the board check does not run again. After attach, every use of a path of the repository's is checked again by the guard (boundary 11); what that cannot do is R31. A swap made between a check and the move by a program running as the owner outside the sandbox is not defended against | `packages/daemon/src/ownership.ts`, `packages/daemon/test/state-folder.test.ts` |
 | New ways to act | a scan of the daemon, board, core, database and API sources lists, by file, signals, deletes and moves, writes and copies, tmux sessions by name, `ssh` command lines, pushes, reads of a run's stored folder past the registry, and the ownership checks themselves. A new call of those kinds, one aimed at something else, or a check that is gone fails until someone records whose it is. It reads text: it does not see a call under another name or through an object, anything inside a shell or remote script, file reads, `mkdir`, `chmod`, writes through an open handle, git commands other than a push, a target spelled the same whose value changed, or the web app, CLI and tools sources, and it cannot tell whether a recorded reason is true | `packages/daemon/test/ownership-guards.test.ts` |
 | Execution pin | an armed command is tied to its commit's whole tree and runs from a sealed checkout | `packages/daemon/src/containment/exec-pin.ts`, `packages/daemon/src/triggers/script-action.ts` |
 
@@ -929,6 +1160,35 @@ are **the one place mfw runs project code with network**. What limits them
 | Read-only in runs | the store closure and the environment's data are bound read-only, path by path; the rest of the store stays hidden | `packages/daemon/src/containment/compile-bwrap.ts` |
 | Changes are ask-first | a merge that changes an environment definition file, `flake.lock`, `devenv.lock`, or a file the approval covers (a sourced file) waits on a card, and then the approval no longer covers the base. Package lockfiles are notify-after | `packages/daemon/src/merge-gate.ts`, `packages/daemon/src/brain-runtime/decision-rights.ts` |
 
+### 11. Repository content and the host's file access
+
+What a repository carries (a commit, a pull, a copy) must not make the server or
+`mfw board` read, write or delete outside the folder that content belongs to. The
+roots are the project's repository, its `.mfw/`, and the board folder. The board
+folder may be anywhere the owner puts it with `boardRoot` in mfw's own config
+(or `--config` and `MFW_BOARD` for `mfw board`); nothing in a repository can name a
+place outside. These checks open files through `/proc`, so they need Linux.
+
+| Control | Mechanism | Code |
+| --- | --- | --- |
+| Checked where used | board documents, task specs and attachments, templates, ADRs, documentation folders, trigger and lifetime definitions, and mfw's state files are reached through one guard. It opens each folder from the one before it, so the kernel follows no link while a file is read or changed. A link is followed only after the place it leads is found to be inside the root, and the walk then starts again from the root. A pull that puts a link in place of a folder takes effect on the next use | `packages/board-core/src/confined.ts` |
+| Paths in `board.yaml` | `dir`, `primary`, `siblings`, `ownership.exemptions` and coverage tables must be relative, without `..`, and stay out of `.git` and `.mfw`; `id.sequence` and a document's `id:` must be plain file names. A board that breaks this does not load (a document with such an `id:` is reported as malformed) | `packages/board-core/src/paths.ts`, `packages/board-core/src/ids.ts` |
+| Links on a board | a link that ends inside the board folder works. One that leaves it, or reaches `.git` or `.mfw`, is refused with the fix. A task's `spec.md` and `files/` must stay inside the task's own folder, and a template inside `templates/`, because they reach prompts and are served over HTTP | `packages/daemon/src/tasks/extras.ts`, `packages/daemon/src/task-service.ts` |
+| mfw's state | no link at all under `.mfw/` (or, for `mfw board` alone, under the board's `.board/`, `locks/` and `state/`), lock files included. `.mfw/triggers`, `lifetime`, `AGENTS.md` and `config.yaml` are committed files: they may link within the repository, not into `.git` or the rest of `.mfw`. The database and its journals are checked before each new connection, and a run's folder each time it is named. The rule is for what a repository can shape: the host's own home (`MFW_HOME`) is the owner's, through their own links too, even when it is named `.mfw` | `packages/board-core/src/confined.ts`, `packages/db/src/client.ts`, `packages/daemon/src/run-registry.ts` |
+| Where the board folder is | judged at attach, or when `mfw board` is given `--config` or `MFW_BOARD`, and then held to. For the server, inside the code repository it must resolve inside it. Elsewhere, and for the CLI, a link that a git repository carries may not take it out of that repository, however the link is reached; your own uncommitted links may. A link git cannot vouch for, also when it reports an error and exits 0 (it does when a folded folder's tree is missing), may not lead out. At attach the server audits the repository git would take from a separate board folder as it does the project's (4a), and refuses with the reason. A repository further up that only holds a link on the way is not audited: the only git run in it is this check, with no transport and no fetch. Every later command in the board repository goes through the runner, which audits that repository each time and refuses it, so such a board is not committed (`packages/daemon/test/board-repo-config.test.ts`). A link that appears on the way later is refused. `mfw board` does not judge a board it finds by searching upward from where you are: after a `cd` through a committed link into another board's folder, every command, `delete` included, acts on that board. Accepted, because judging the path the shell took would also refuse a boards repository whose own committed link leads to its code | `packages/board-core/src/board-folder.ts`, `packages/daemon/src/project-boundaries.ts` |
+| `mfw board check` roots | a `roots` entry in `board.yaml` is read inside the git work tree the board is in (or the board folder). Elsewhere only where the owner recorded it, with `mfw board roots set`, for that board file's real path and that root name, in a file in their mfw home that is refused inside any repository, and only while `board.yaml` says what it said then. `--root` and `MFW_BOARD_ROOT_<NAME>` are for one run: neither is applied to a folder recorded for another board that this board does not use, and the variable only to a folder this board uses, or where `MFW_BOARD` names the board and nothing is recorded for the root. A scan follows no link. A listing that git could not give whole, because it failed, reported an error or said it could not open a folder, fails the check instead of passing it on fewer files. Its git listing, and the link check above, take no repository that ordinary files make and none the folder is not shown to own (4a), turn off the settings that run a program while git reads, and allow no transport and no lazy fetch. Tests show that a file watcher the config names does not run, nor, in a config that claims a partial clone with an object missing, the program it names for the fetch in each of four ways (`remote.origin.uploadpack`, `core.sshCommand`, an `ext::` address, `core.gitProxy`), where git left to itself runs it. That is what was tested, with git 2.56.0: it is not a sandbox for git, and a setting or version the tests do not cover could still run a program. Somebody who can write a repository's `.git/config` should be taken to be able to run code when you use git there yourself, `--commit` and `--push` in the repository they commit in included (4b). Committed files are enough too where a setting of your own names a program by a relative path (R32) | `packages/board-core/src/checks.ts`, `packages/board/src/owner-roots.ts`, `packages/board-core/src/scan.ts`, `packages/board-core/test/quiet-git.test.ts` |
+| Repository viewer | a worktree is shown only when its `.git` leads back to this repository and the repository's record names it, so a copied repository shows nothing of the original's | `packages/daemon/src/repo-view.ts` |
+| Branch names | an integration branch that git would read as an option is refused at attach | `packages/daemon/src/boot.ts` |
+| Never silent | every path the guard refuses in a running server is listed across the top of the app, on its own desk, with mfw's fix and what it does instead, until it is no longer refused: a template held back, a document or definition left out, an exclude rule not written | `packages/daemon/src/desk-notices.ts` |
+| What a refusal says | a fixed sentence chosen by two typed codes. The paths, link targets and branch names it is about are separate values, each shown inside a quote frame it cannot close, in the web app, the API and the CLI | `packages/board-core/src/refusal-text.ts`, `packages/daemon/src/refusal-view.ts` |
+
+A test fails when one of the files that handle these paths opens something with
+`node:fs`, a shell or an older helper more often than was reviewed, or when a new
+host file that names `.mfw` uses `node:fs`
+(`packages/daemon/test/path-containment-scan.test.ts`). It reads text, not what a
+path holds; the older host files it lists as not covered are not checked. What
+the path checks cannot do is R31.
+
 ## Attacker models
 
 ### A hostile agent, or prompt injection in repository content
@@ -936,8 +1196,10 @@ are **the one place mfw runs project code with network**. What limits them
 **Goal:** escape, steal credentials, persist, or land malicious code.
 
 - **Stopped:** reading the home directory or `$MFW_HOME`, writing to the primary
-  repository, reaching host sockets, planting git config or hooks that the host
-  runs, forging a passing check, and forging "verified" in the UI.
+  repository, reaching host sockets, planting git config or hooks that the host's
+  git reads (through the run's clone, or as files a merge makes into a repository,
+  4a), forging a passing check, and forging "verified" in the UI. Not covered:
+  what your own global git settings point into the work tree (R32).
 - **Limited:** sending data out (allowed hosts, within the budget), and misleading
   the brain (sensitive actions become cards once it is tainted).
 - **Still possible:** see R2, R3, R8 and R10. An injected brain can still dispatch
@@ -1104,14 +1366,85 @@ type-check, and one forced past the types is refused when it runs
 While `config.json` cannot be read, no start is allowed, and what is already
 live goes on being counted against the limits as the file last gave them.
 
+**A Pod is not deleted while a run's result may be only on it.** The RunPod
+account records this before the remote agent is started, and ends it only when
+the whole result has been downloaded to this machine, or the start is known to
+have failed there. A download counts, for a Pod as for an SSH host, only once it
+reads whole, its digests hold and it is the one the remote side named; until
+then the remote copy is kept. Every delete mfw makes goes through that record: a run's own
+teardown, stopped and orphaned Pods, runs and projects that are gone, the
+runtime, spend, price and Pod caps, and your own cleanup in mfw. Where the
+account has no record (a lease from before it kept one), the project's records
+are asked, and their yes is written down. A run that waits for you (another
+folder's, or one that ended unconfirmed) counts as holding a result. A Pod whose
+project cannot attach is not deleted by anything automatic; only your own
+confirmed cleanup removes it, and only where the account records no result.
+
+So **a limit no longer caps what a Pod can cost.** When a Pod that holds a
+result is past its runtime or spend limit, or a cap or a lowered price no longer
+allows it, mfw asks the run to stop, whatever it can see of the run, and asks
+again every minute. While it cannot reach a Pod it asks RunPod after it each
+second at first and then ever less often, at most every 15 s. A stop that
+arrives is followed by bringing the result back and deleting the Pod. A Pod mfw
+cannot reach cannot be stopped or collected this way: it stays, and **bills until
+you delete it at RunPod, past `maxRunSpend` too, and deleting it there destroys
+whatever has not come back**, with the hard caps not enforced against it. The old
+behaviour, deleting it at its limit, is gone with the only copy of the work it
+would have destroyed. Its note becomes critical, and asks you to act, once mfw
+has watched it past a limit for 15 minutes without the result coming back. That
+time is on record, so restarting the server does not start it over, and each look
+adds at most five minutes of the time since the one before, so a sleeping host or
+a stopped server adds little. The note says mfw got nowhere only after the server
+that is running has itself been asking the run to stop that long, counted between
+its own requests in the same way.
+
+A held Pod that a listing leaves out is not counted as free. Until it is taken as
+gone, it counts at its last listed price when mfw decides whether to rent another
+Pod, and in the hourly sums, and the pages mark that price as the last listed
+one. Every listing that shows a Pod on record saves its price, whatever is then
+done with the Pod, so it is what the latest listing to show it said. Where that
+listing gave no price, or with RunPod turned off, they say unknown. No other Pod
+is deleted on its account: where only it puts the account over a cap, dispatch
+closes and the desk says why.
+
+**What you are told** is worked out each time from what is true then: the latest
+listing of the account, what the run's project says at that moment, and the
+limits as they stand (`packages/daemon/src/runpod-held.ts`). No reason is stored,
+so none outlives what caused it. It is said on the project's desk, on Home and
+on the RunPod page, also when no desk can open, when RunPod is turned off in the
+configuration, and for a Pod of another RunPod account kept under the same mfw
+home. The RunPod page offers no delete for any Pod a result may be on, a healthy
+run's included. Advice to delete or remove a Pod, and a command that deletes one,
+say what that destroys: the judge's own sentences are checked over every case,
+and every other sentence that a test finds in the source, the scripts and these
+documents is listed and checked. It finds them by their words, such as delete,
+terminate, remove or destroy said of a Pod or its billing, so it does not catch
+one worded some other way
+(`apps/start/src/server/pod-delete-words.test.ts`). Text saved with a run says
+what happened and gives no advice. A listing that leaves a held Pod out
+concludes nothing: mfw takes it as gone only when listings that miss it, one
+after another, cover ten minutes, each adding at most five, so a sleeping host or
+a stopped server adds little; any listing that shows it, for whatever reason,
+starts the count over. Its SSH key is never removed while its result is held, and
+a Pod that is listed again is taken back. Only the result is covered: what the
+collection leaves out (ignored files, logs on the Pod) goes with the Pod, and a
+Pod RunPod stops has already lost what was not on a volume.
+
 **The RunPod account's hard caps can cost you a healthy Pod.** mfw deletes only
 Pods it may delete. If another owner's Pods (ones mfw leaves alone, for example
 because no attached project owns them or their price is not mfw's to act on) put
-the account over its Pod count or hourly price, mfw deletes its own newest Pod,
-even one that is working, until the account is within the caps or none of its own
-are left. The desk then says which Pod it deleted, when, and why, for seven days
-or until you dismiss the note. If the caps still cannot be met, the desk says
-they are not being enforced.
+the account over its Pod count or hourly price, mfw deletes its own newest Pod
+that holds no result, even one that is working, until the account is within the
+caps or none of those are left. The desk then says which Pod it deleted, when,
+and why, for seven days or until you dismiss the note; it does the same for
+every other delete mfw makes outside a run's own end and your own cleanup, which
+the run's record and your click already say. If the caps still cannot be met,
+the desk says they are not being enforced. Where Pods mfw keeps for a result hold
+the account over a cap, the desk also says how many Pods in RunPod's latest
+listing mfw has no record of renting, which count toward the caps too. It is a
+count and no more, worked out when the note is shown and left out after a failed
+listing. The desk never says that removing a Pod would bring the account within a
+cap: what a listing leaves out, and what a Pod costs, can be other than it shows.
 
 A machine-wide budget's figure counts every desk on the machine. Wherever one
 desk shows it (the spending screen, the plan's meter, the pause note), the words
@@ -1222,7 +1555,8 @@ is acceptable for your setup.
 | R28 | **A swapped Claude login can still reach runs.** A live run takes up the new token, and fetches that account's managed settings again every hour (whether it also does so at once is not established). The post-fetch filter that compares them with the pin lets them through when it cannot judge the token; the signature filter acts only on signed answers. A starting run fetches too, and starts `SessionStart` hooks just before its startup check ends | A live run's remaining prompts may go to another account. That account's hooks, environment or helpers could reach a run if the filters fail; whether an attacker can make them fail is unknown | Later runs are refused by the startup check. Both filters are on by default, and runs fetch no vendor feature flags that could turn them off; **whether a project's own settings can turn flags back on is unknown.** An API key leaves no login to swap. Run length is not a limit on this: the 45-minute default wall limit is not enforced for Claude logins (a project can raise it or turn it off, and time held at a spending pause is not counted). All of it read in the binary, none seen from the real CLI ([agent-config.md](agent-config.md#a-swapped-login)) |
 | R29 | **A swapped Codex login is not stopped without a workspace pin**, and whether the pin holds against a forged `auth.json` is unknown | A later Codex run could send its work under another account and load that workspace's managed config | `mfw agents pin codex`, or an API key, which shares no login at all. `status` and the doctor warn that there is no pin. `status` also shows a **hint**, not detection, when the lent file came back changed: a genuine refresh looks the same ([agent-config.md](agent-config.md#how-the-loan-is-kept-safe)) |
 | R30 | **The agent config layouts are only partly checked against the real CLIs**: sign-ins and one prompt each. Not a token refresh, the account pin or the lent Codex login | Runs may fail on a login refresh or on a read-only tree | Every unknown path is named; a login that cannot be used fails closed |
-| R31 | **A repository can lead the host's board and repository reads outside itself (open).** The paths `board.yaml` names are not checked (a type's folder may leave the repository); links deeper in a board (a task's `files/` folder, `spec.md`, `templates/`) are followed; a link that arrives after attach, as by `git pull`, is not looked for until one of the rechecks above, and never on the board; and the repository viewer of a copied repository can list and read the original's linked git worktrees | A repository you attach or pull can make the host read, write and delete board files outside it, put an outside file into a task's prompt, and show another checkout's uncommitted files | None in mfw yet. Attach and pull only repositories whose `board.yaml` and board folder you would trust with your files; after copying a repository that has linked worktrees, delete `.git/worktrees` in the copy, never in the original (`git worktree prune` keeps the entries) |
+| R31 | **The repository path checks have limits** (boundary 11). A program that can already write outside a root could move a folder mfw holds open out of it. Hard links and mounts are not detected. A path handed to another program (git, tmux, a sandbox bind, SQLite) is checked, then opened a moment later; so are the host's writes into a run folder, and a driver already running keeps its folder's path. | A program that can already write outside the repository can reach what these checks otherwise refuse | None of this needs less than local write access outside the repository |
+| R32 | **Your own git settings can run a file a repository brought.** Where your config names a program by a relative path (`core.hooksPath = .githooks`, a filter, `core.sshCommand` or a credential helper such as `./tool.sh`), git runs the file found there. Shown with `mfw board done --commit --push` on a clone for each of these four; with no such setting nothing from the clone ran. The server's git keeps your global config too: it sets hooks off, so of these a filter is what its work in the primary can reach, with `.gitattributes` choosing it (a run may not change that file). Your own git and tools (a shell prompt, an IDE) also take a folder that ordinary files make a repository unless you set `safe.bareRepository=explicit` yourself | A cloned or merged file runs with your rights | Use absolute paths in your git settings, and set `safe.bareRepository=explicit` in your global config. A run's change to a folder that makes a repository asks first (4a) |
 
 ## Not yet verified
 

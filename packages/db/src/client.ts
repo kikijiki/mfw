@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { lstatSync } from "node:fs";
 import { mkdir, readFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { type Client, createClient, type Transaction } from "@libsql/client";
 import { drizzle, type LibSQLDatabase } from "drizzle-orm/libsql";
 import { migrate } from "drizzle-orm/libsql/migrator";
@@ -30,24 +31,102 @@ export function migrationsDir(): string {
 }
 
 /**
+ * The same sentence `@mfw/board-core`'s refusals have for this case, which this
+ * package does not import: a host test holds the two together.
+ */
+const LINKED_DATABASE =
+	"mfw will not use this project's database: there is a link there, not a plain folder or file, and no link is allowed there. Fix: remove that link under .mfw; to keep mfw's state on another disk, use a bind mount.";
+
+/**
+ * A project's database lives in its repository's `.mfw/`, which a commit can
+ * replace with a link, and SQLite follows links. So for a path under a `.mfw/`
+ * nothing from `.mfw` down, journals included, may be a link: asked before
+ * anything opens the database by name. (SQLite opens it a moment later: what
+ * is checked here is checked then, not while it opens.) A database kept
+ * anywhere else is the host's own and is not judged.
+ */
+export function refuseLinkedProjectState(path: string): void {
+	const full = resolve(path);
+	const parts = full.split(sep);
+	const from = parts.lastIndexOf(".mfw");
+	if (from < 0) return;
+	const names = parts
+		.slice(from)
+		.map((_, i) => parts.slice(0, from + i + 1).join(sep));
+	for (const name of [
+		...names,
+		...["-wal", "-shm", "-journal"].map((suffix) => `${full}${suffix}`),
+	]) {
+		let linked = false;
+		try {
+			linked = lstatSync(name).isSymbolicLink();
+		} catch (e) {
+			const code = (e as NodeJS.ErrnoException).code;
+			if (code !== "ENOENT" && code !== "ENOTDIR") throw e;
+		}
+		if (linked) {
+			throw Object.assign(new Error(LINKED_DATABASE), {
+				name: "RefusedPathError",
+				code: "MFW_REFUSED_PATH",
+				facts: { path: name },
+			});
+		}
+	}
+}
+
+/**
  * Open (or create) a project's DB at `<mfwDir>/mfw.db`: WAL, NORMAL sync,
  * enforced FKs, busy timeout, migrations applied first. A failed migration
  * throws so the project never runs on a wrong schema.
  */
 export async function openProjectDb(mfwDir: string): Promise<ProjectDbHandle> {
+	const path = join(mfwDir, "mfw.db");
+	refuseLinkedProjectState(path);
 	await mkdir(mfwDir, { recursive: true });
-	return openDbAt(join(mfwDir, "mfw.db"));
+	return openDbAt(path);
 }
+
+/** How long a statement waits for another connection's lock before it fails. */
+const LOCK_WAIT_MS = 5_000;
+/** Sets that wait. A statement run before it on a connection waits for nothing. */
+export const BUSY_TIMEOUT_PRAGMA = `PRAGMA busy_timeout=${LOCK_WAIT_MS};`;
+/** How often a change of journal mode that was refused is asked for again. */
+const ASK_AGAIN_MS = 25;
 
 /**
  * Connection-level pragmas. `journal_mode=WAL` persists in the file; the rest
  * belong to the connection and must be on every connection the client opens.
  */
 const CONNECTION_PRAGMAS = [
+	BUSY_TIMEOUT_PRAGMA,
 	"PRAGMA synchronous=NORMAL;",
 	"PRAGMA foreign_keys=ON;",
-	"PRAGMA busy_timeout=5000;",
 ].join("\n");
+
+/**
+ * Give the main connection its pragmas and put the database in write-ahead
+ * mode. The pragmas go first: another connection may have the file for a
+ * moment, and nothing run before the busy timeout waits for it. One step the
+ * timeout does not cover: while another connection writes to a database not
+ * yet in that mode, SQLite refuses the change at once. So a change is asked
+ * for again, for no longer than the same wait.
+ */
+async function openWriteAhead(client: Client): Promise<void> {
+	await client.executeMultiple(CONNECTION_PRAGMAS);
+	const mode = await client.execute("PRAGMA journal_mode");
+	if (mode.rows[0]?.journal_mode === "wal") return;
+	const until = performance.now() + LOCK_WAIT_MS;
+	for (;;) {
+		try {
+			await client.execute("PRAGMA journal_mode=WAL");
+			return;
+		} catch (error) {
+			const busy = (error as { code?: unknown }).code === "SQLITE_BUSY";
+			if (!busy || performance.now() >= until) throw error;
+			await new Promise((resolve) => setTimeout(resolve, ASK_AGAIN_MS));
+		}
+	}
+}
 
 /**
  * Split a schema script into statements at the semicolons outside single
@@ -106,10 +185,12 @@ const IDLE_TX_CONNECTIONS = 2;
  * connection is never taken, so its pragmas hold without re-applying them.
  * `reconnect()` still replaces the connection and gets the pragmas again.
  */
-function withConnectionPragmas(raw: Client, url: string): Client {
+function withConnectionPragmas(raw: Client, dbPath: string): Client {
 	return pooledTransactions(raw, {
-		open: () => createClient({ url }),
+		open: () => createClient({ url: `file:${dbPath}` }),
 		pragmas: CONNECTION_PRAGMAS,
+		// Every new connection opens the file by name again.
+		beforeConnect: () => refuseLinkedProjectState(dbPath),
 	});
 }
 
@@ -118,6 +199,8 @@ export interface PooledTransactionsOptions {
 	open: () => Client;
 	/** Connection-level pragmas, applied to each dedicated client and on `reconnect()`. */
 	pragmas: string;
+	/** Runs before any new connection is opened; throwing refuses it. */
+	beforeConnect?: () => void;
 }
 
 /**
@@ -138,6 +221,7 @@ export function pooledTransactions(
 	const dedicated = async (): Promise<Client> => {
 		const reused = idle.pop();
 		if (reused) return reused;
+		options.beforeConnect?.();
 		const c = options.open();
 		open.add(c);
 		try {
@@ -235,6 +319,7 @@ export function pooledTransactions(
 			}
 			if (prop === "reconnect") {
 				return async () => {
+					options.beforeConnect?.();
 					await target.reconnect();
 					await target.executeMultiple(pragmas);
 				};
@@ -424,18 +509,17 @@ async function refuseOtherVersion(
 
 /** Test/backup entry: open a specific db file with the same setup. */
 export async function openDbAt(dbPath: string): Promise<ProjectDbHandle> {
+	refuseLinkedProjectState(dbPath);
 	await mkdir(dirname(dbPath), { recursive: true });
 	const url = `file:${dbPath}`;
 	const writer = singleWriter(
-		withConnectionPragmas(createClient({ url }), url),
+		withConnectionPragmas(createClient({ url }), dbPath),
 	);
 	const { client } = writer;
-	await client.executeMultiple(
-		`PRAGMA journal_mode=WAL;\n${CONNECTION_PRAGMAS}`,
-	);
 	const db = drizzle(client, { schema });
 	guardTransactions(db, writer.marked);
 	try {
+		await openWriteAhead(client);
 		await withVerifiedMigrations(import.meta.url, async (migrationsFolder) => {
 			await refuseOtherVersion(client, migrationsFolder, dbPath);
 			await migrate(db, { migrationsFolder });

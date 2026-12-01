@@ -111,7 +111,8 @@ in {
       ExecStart =
         if compiled
         then "${cfg.package}/bin/mfw server"
-        else "${pkgs.bun}/bin/bun run ${out}";
+        # The flags keep bun from reading a .env or bunfig.toml in the checkout.
+        else "${pkgs.bun}/bin/bun --config=/dev/null --no-env-file run ${out}";
       Restart = "on-failure";
       RestartSec = 5;
 

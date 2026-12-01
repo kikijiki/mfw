@@ -568,7 +568,9 @@ export function planActions(): Record<string, Action> {
 			const motion = await b.eval<boolean>(
 				"!window.matchMedia('(prefers-reduced-motion: reduce)').matches",
 			);
-			await approveAsShown(ctx.base, ctx.project, before[0]);
+			if (!(await approveAsShown(ctx.base, ctx.project, before[0]))) {
+				return { skip: "the Delivery log change cannot be read" };
+			}
 			let ring = false;
 			let landed = false;
 			let shot = false;

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { type BoardConfig, parseBoardConfig } from "../src/config.ts";
 import { renderDocument } from "../src/document.ts";
 import { BoardStore, HierarchyError } from "../src/store.ts";
+import { configSaid } from "./support/said.ts";
 
 const dirs: string[] = [];
 async function freshRoot(): Promise<string> {
@@ -565,16 +566,24 @@ describe("hierarchy: rules matched on a field's value", () => {
 	test("config: where fields must be single-valued enum/string fields with valid values", () => {
 		const bad = (rules: unknown[]) => () => kindConfig(rules);
 		expect(
-			bad([{ child: { type: "task", where: { nope: "x" } }, parents: [] }]),
-		).toThrow(/'where' field 'nope'/);
+			configSaid(
+				bad([{ child: { type: "task", where: { nope: "x" } }, parents: [] }]),
+			),
+		).toMatch(/'where' field 'nope'/);
 		expect(
-			bad([{ child: { type: "task", where: { kind: "saga" } }, parents: [] }]),
-		).toThrow(/'saga' is not a value of 'kind'/);
+			configSaid(
+				bad([
+					{ child: { type: "task", where: { kind: "saga" } }, parents: [] },
+				]),
+			),
+		).toMatch(/'saga' is not a value of 'kind'/);
 		expect(
-			bad([
-				{ child: { type: "task", where: { kind: "epic" } }, parents: [] },
-				{ child: { type: "task", where: { kind: "epic" } }, parents: [] },
-			]),
-		).toThrow(/more than one rule/);
+			configSaid(
+				bad([
+					{ child: { type: "task", where: { kind: "epic" } }, parents: [] },
+					{ child: { type: "task", where: { kind: "epic" } }, parents: [] },
+				]),
+			),
+		).toMatch(/more than one rule/);
 	});
 });

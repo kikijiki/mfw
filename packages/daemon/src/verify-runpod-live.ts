@@ -2,12 +2,15 @@ import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { BUN_NO_AUTOLOAD } from "../../core/src/bun-start.ts";
+import { mfwHome } from "./config.ts";
 import { ExecutionEnvironmentBuilder } from "./execution-environment.ts";
 import { silentLogger } from "./log.ts";
 import { runProc } from "./proc.ts";
 import { RunPodSshTransport } from "./remote-agent-host.ts";
 import { RunPodAccountService } from "./runpod-account-service.ts";
 import { MFW_RUNPOD_CPU_IMAGE, RunPodClient } from "./runpod-client.ts";
+import { liveNamespace, sweepNamespace } from "./runpod-live-sweep.ts";
 import { decodeRunPodOwnership } from "./runpod-ownership.ts";
 import type { EnabledRunPodMachinePolicy } from "./runpod-policy.ts";
 import {
@@ -73,17 +76,21 @@ function ownedByNamespace(
 	);
 }
 
+/**
+ * The homes whose account records are asked before any delete here: this
+ * machine's own, and the throwaway one the first process ran in.
+ */
+const recordHomes = (): string[] => {
+	const run = argument("--mfw-home");
+	return [mfwHome(), ...(run ? [run] : [])];
+};
+
 async function proveAbsent(
 	provider: RunPodClient,
 	namespace: string,
 ): Promise<void> {
 	for (let attempt = 1; attempt <= 12; attempt++) {
-		const owned = ownedByNamespace(await provider.listPods(), namespace);
-		if (owned.length === 0) return;
-		if (owned.length > 1) {
-			throw new Error("live namespace exceeded the hard one-Pod invariant");
-		}
-		await provider.deletePod(owned[0]?.id ?? "");
+		if (!(await sweepNamespace(provider, namespace, recordHomes()))) return;
 		await Bun.sleep(Math.min(5_000, attempt * 500));
 	}
 	throw new Error(
@@ -92,13 +99,7 @@ async function proveAbsent(
 }
 
 async function sweepOnly(namespace: string): Promise<void> {
-	const provider = client();
-	const owned = ownedByNamespace(await provider.listPods(), namespace);
-	if (owned.length > 1) {
-		throw new Error("second-process sweeper found more than one owned Pod");
-	}
-	for (const pod of owned) await provider.deletePod(pod.id);
-	await proveAbsent(provider, namespace);
+	await proveAbsent(client(), liveNamespace(namespace));
 	console.log(
 		JSON.stringify({
 			phase: "second-process-absence-proof",
@@ -203,9 +204,9 @@ async function runDirectSshProof(input: {
 
 async function main(): Promise<void> {
 	requireLiveGate();
-	const sweepNamespace = argument("--sweep-only");
-	if (sweepNamespace) {
-		await sweepOnly(sweepNamespace);
+	const toSweep = argument("--sweep-only");
+	if (toSweep !== null) {
+		await sweepOnly(toSweep);
 		return;
 	}
 	const runtimeSeconds = Number(argument("--max-runtime-seconds"));
@@ -356,9 +357,12 @@ async function main(): Promise<void> {
 		const child = Bun.spawn(
 			[
 				process.execPath,
+				...BUN_NO_AUTOLOAD,
 				import.meta.path,
 				"--sweep-only",
 				namespace,
+				"--mfw-home",
+				home,
 				"--max-pods",
 				"1",
 				"--max-runtime-seconds",

@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { BoardConfigError, parseBoardConfig } from "../src/config.ts";
+import { configSaid } from "./support/said.ts";
 
 /** A tk-shaped config: no mfw vocabulary anywhere, matching board-tool-design.md's draft. */
 const TK_CONFIG = {
@@ -95,7 +96,9 @@ describe("parseBoardConfig: generic, tk-shaped config", () => {
 	test("rejects a ref field pointing at an undeclared type", () => {
 		const bad = structuredClone(TK_CONFIG);
 		bad.types.task.fields.parent = { ref: "nonexistent", optional: true };
-		expect(() => parseBoardConfig(bad)).toThrow(/not a declared type/);
+		expect(configSaid(() => parseBoardConfig(bad))).toMatch(
+			/not a declared type/,
+		);
 	});
 
 	test("rejects acyclic on a field that is not a self-referential list", () => {
@@ -106,14 +109,18 @@ describe("parseBoardConfig: generic, tk-shaped config", () => {
 			acyclic: true,
 			optional: true,
 		};
-		expect(() => parseBoardConfig(bad)).toThrow(/self-referential list ref/);
+		expect(configSaid(() => parseBoardConfig(bad))).toMatch(
+			/self-referential list ref/,
+		);
 	});
 
 	test("rejects an inherit strategy whose source type does not exist", () => {
 		const bad = structuredClone(TK_CONFIG);
 		// biome-ignore lint/suspicious/noExplicitAny: test fixture mutation
 		(bad.types.spec as any).id = { strategy: "inherit", from: "ghost" };
-		expect(() => parseBoardConfig(bad)).toThrow(/not a declared type/);
+		expect(configSaid(() => parseBoardConfig(bad))).toMatch(
+			/not a declared type/,
+		);
 	});
 
 	test("rejects directory layout without a primary file", () => {
@@ -122,7 +129,9 @@ describe("parseBoardConfig: generic, tk-shaped config", () => {
 			...TK_CONFIG.types.task,
 			layout: "directory",
 		};
-		expect(() => parseBoardConfig(bad)).toThrow(/requires 'primary'/);
+		expect(configSaid(() => parseBoardConfig(bad))).toMatch(
+			/requires 'primary'/,
+		);
 	});
 
 	test("rejects an unsupported mfw config version", () => {
@@ -185,18 +194,22 @@ describe("parseBoardConfig: ref unions", () => {
 	});
 
 	test("every named type must exist, and any cannot join a list", () => {
-		expect(() =>
-			parseBoardConfig({
-				mfw: 1,
-				types: { a: typeOf({ r: { ref: ["a", "ghost"], optional: true } }) },
-			}),
-		).toThrow(/'ghost' is not a declared type/);
-		expect(() =>
-			parseBoardConfig({
-				mfw: 1,
-				types: { a: typeOf({ r: { ref: ["a", "any"], optional: true } }) },
-			}),
-		).toThrow(/"any" cannot be mixed/);
+		expect(
+			configSaid(() =>
+				parseBoardConfig({
+					mfw: 1,
+					types: { a: typeOf({ r: { ref: ["a", "ghost"], optional: true } }) },
+				}),
+			),
+		).toMatch(/'ghost' is not a declared type/);
+		expect(
+			configSaid(() =>
+				parseBoardConfig({
+					mfw: 1,
+					types: { a: typeOf({ r: { ref: ["a", "any"], optional: true } }) },
+				}),
+			),
+		).toMatch(/"any" cannot be mixed/);
 	});
 
 	test("acyclic still needs a self-referential list ref", () => {
@@ -207,15 +220,17 @@ describe("parseBoardConfig: ref unions", () => {
 			},
 		};
 		expect(() => parseBoardConfig(ok)).not.toThrow();
-		expect(() =>
-			parseBoardConfig({
-				mfw: 1,
-				types: {
-					a: typeOf({ d: { ref: ["a", "b"], list: true, acyclic: true } }),
-					b: typeOf({}),
-				},
-			}),
-		).toThrow(/self-referential list ref/);
+		expect(
+			configSaid(() =>
+				parseBoardConfig({
+					mfw: 1,
+					types: {
+						a: typeOf({ d: { ref: ["a", "b"], list: true, acyclic: true } }),
+						b: typeOf({}),
+					},
+				}),
+			),
+		).toMatch(/self-referential list ref/);
 	});
 });
 
@@ -285,7 +300,7 @@ describe("parseBoardConfig: hierarchy", () => {
 		const t1 = types({
 			task: typeOf({ parent: {}, children: { ref: "task", list: true } }),
 		});
-		expect(() => parseBoardConfig(cfg(base, t1))).toThrow(
+		expect(configSaid(() => parseBoardConfig(cfg(base, t1)))).toMatch(
 			/single \(non-list\) ref/,
 		);
 		const t2 = types({
@@ -294,7 +309,7 @@ describe("parseBoardConfig: hierarchy", () => {
 				children: { ref: "task", list: true },
 			}),
 		});
-		expect(() => parseBoardConfig(cfg(base, t2))).toThrow(
+		expect(configSaid(() => parseBoardConfig(cfg(base, t2)))).toMatch(
 			/single \(non-list\) ref/,
 		);
 		const t3 = types({
@@ -303,38 +318,44 @@ describe("parseBoardConfig: hierarchy", () => {
 				children: { ref: "task" },
 			}),
 		});
-		expect(() => parseBoardConfig(cfg(base, t3))).toThrow(/must be a list ref/);
+		expect(configSaid(() => parseBoardConfig(cfg(base, t3)))).toMatch(
+			/must be a list ref/,
+		);
 	});
 
 	test("a type declaring only one of the two fields is rejected", () => {
 		const t = types({
 			task: typeOf({ parent: { ref: "task", optional: true } }),
 		});
-		expect(() => parseBoardConfig(cfg(base, t))).toThrow(
+		expect(configSaid(() => parseBoardConfig(cfg(base, t)))).toMatch(
 			/declares 'parent' but not 'children'/,
 		);
 	});
 
 	test("no participating type, unknown rule types, and duplicate rules are rejected", () => {
-		expect(() => parseBoardConfig(cfg({ parent: "p", children: "c" }))).toThrow(
-			/no type declares/,
-		);
-		expect(() =>
-			parseBoardConfig(
-				cfg({ ...base, rules: [{ child: "ghost", parents: ["epic"] }] }),
+		expect(
+			configSaid(() => parseBoardConfig(cfg({ parent: "p", children: "c" }))),
+		).toMatch(/no type declares/);
+		expect(
+			configSaid(() =>
+				parseBoardConfig(
+					cfg({ ...base, rules: [{ child: "ghost", parents: ["epic"] }] }),
+				),
 			),
-		).toThrow(/'ghost' is not a declared type/);
-		expect(() =>
-			parseBoardConfig(
-				cfg({
-					...base,
-					rules: [
-						{ child: "task", parents: ["epic"] },
-						{ child: "task", parents: ["task"] },
-					],
-				}),
+		).toMatch(/'ghost' is not a declared type/);
+		expect(
+			configSaid(() =>
+				parseBoardConfig(
+					cfg({
+						...base,
+						rules: [
+							{ child: "task", parents: ["epic"] },
+							{ child: "task", parents: ["task"] },
+						],
+					}),
+				),
 			),
-		).toThrow(/more than one rule/);
+		).toMatch(/more than one rule/);
 		expect(() => parseBoardConfig(cfg({ ...base, maxDepth: 0 }))).toThrow();
 	});
 
@@ -345,22 +366,32 @@ describe("parseBoardConfig: hierarchy", () => {
 				children: { ref: ["task"], list: true },
 			}),
 		});
-		expect(() =>
-			parseBoardConfig(
-				cfg({ ...base, rules: [{ child: "task", parents: ["epic"] }] }, narrow),
+		expect(
+			configSaid(() =>
+				parseBoardConfig(
+					cfg(
+						{ ...base, rules: [{ child: "task", parents: ["epic"] }] },
+						narrow,
+					),
+				),
 			),
-		).toThrow(/field 'parent' does not accept 'epic'/);
+		).toMatch(/field 'parent' does not accept 'epic'/);
 		const noKids = types({
 			epic: typeOf({
 				parent: { ref: ["epic"], optional: true },
 				children: { ref: ["epic"], list: true },
 			}),
 		});
-		expect(() =>
-			parseBoardConfig(
-				cfg({ ...base, rules: [{ child: "task", parents: ["epic"] }] }, noKids),
+		expect(
+			configSaid(() =>
+				parseBoardConfig(
+					cfg(
+						{ ...base, rules: [{ child: "task", parents: ["epic"] }] },
+						noKids,
+					),
+				),
 			),
-		).toThrow(/field 'children' does not accept 'task'/);
+		).toMatch(/field 'children' does not accept 'task'/);
 	});
 });
 
@@ -382,29 +413,35 @@ describe("parseBoardConfig: required_when and rows", () => {
 		expect(parsed.types.a?.fields.who).toMatchObject({
 			requiredWhen: { status: ["x", "y"] },
 		});
-		expect(() =>
-			parseBoardConfig({
-				mfw: 1,
-				types: { a: typeOf({ why: { required_when: { nope: "y" } } }) },
-			}),
-		).toThrow(/'nope', which is not another declared field/);
-		expect(() =>
-			parseBoardConfig({
-				mfw: 1,
-				types: { a: typeOf({ why: { required_when: { why: "y" } } }) },
-			}),
-		).toThrow(/not another declared field/);
-		expect(() =>
-			parseBoardConfig({
-				mfw: 1,
-				types: {
-					a: typeOf({
-						status: { values: ["x", "y"], default: "x" },
-						why: { required_when: { status: "y" }, default: "d" },
-					}),
-				},
-			}),
-		).toThrow(/cannot be combined with a default/);
+		expect(
+			configSaid(() =>
+				parseBoardConfig({
+					mfw: 1,
+					types: { a: typeOf({ why: { required_when: { nope: "y" } } }) },
+				}),
+			),
+		).toMatch(/'nope', which is not another declared field/);
+		expect(
+			configSaid(() =>
+				parseBoardConfig({
+					mfw: 1,
+					types: { a: typeOf({ why: { required_when: { why: "y" } } }) },
+				}),
+			),
+		).toMatch(/not another declared field/);
+		expect(
+			configSaid(() =>
+				parseBoardConfig({
+					mfw: 1,
+					types: {
+						a: typeOf({
+							status: { values: ["x", "y"], default: "x" },
+							why: { required_when: { status: "y" }, default: "d" },
+						}),
+					},
+				}),
+			),
+		).toMatch(/cannot be combined with a default/);
 	});
 
 	test("rows only applies to a type: json list", () => {
@@ -418,19 +455,25 @@ describe("parseBoardConfig: required_when and rows", () => {
 				},
 			}),
 		).not.toThrow();
-		expect(() =>
-			parseBoardConfig({
-				mfw: 1,
-				types: {
-					a: typeOf({ r: { type: "json", rows: { required: ["id"] } } }),
-				},
-			}),
-		).toThrow(/'rows' only applies/);
-		expect(() =>
-			parseBoardConfig({
-				mfw: 1,
-				types: { a: typeOf({ r: { list: true, rows: { required: ["id"] } } }) },
-			}),
-		).toThrow(/'rows' only applies/);
+		expect(
+			configSaid(() =>
+				parseBoardConfig({
+					mfw: 1,
+					types: {
+						a: typeOf({ r: { type: "json", rows: { required: ["id"] } } }),
+					},
+				}),
+			),
+		).toMatch(/'rows' only applies/);
+		expect(
+			configSaid(() =>
+				parseBoardConfig({
+					mfw: 1,
+					types: {
+						a: typeOf({ r: { list: true, rows: { required: ["id"] } } }),
+					},
+				}),
+			),
+		).toMatch(/'rows' only applies/);
 	});
 });

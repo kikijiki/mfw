@@ -31,7 +31,7 @@ const SAY = {
 	filed: "I filed one task to make it pass.",
 	noTask: "I have no open task for it.",
 	remove: "If the check is wrong, remove it in the project’s settings.",
-	red: "I have marked the branch red for checks that failed on it at my last sweep.",
+	red: "I hold the branch as red: I have not seen what it is red for pass on it since that was found failing.",
 	run: "While it is red, the one thing I will merge is the repair run I recorded: if that run does not merge, nothing does.",
 	traced:
 		"While it is red, I will merge only work on the one task I traced it to.",

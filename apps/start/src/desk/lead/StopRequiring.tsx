@@ -26,7 +26,7 @@ type Status = Places["tasks"][number]["status"];
 
 export const STOP_LABEL = "Stop requiring this check";
 export const STOP_CONFIRM = "Confirm: stop requiring it";
-export const STOP_KEEP = "Keep requiring it";
+const STOP_KEEP = "Keep requiring it";
 export const STOP_LOOKING = "Looking up everywhere it is required…";
 export const STOP_EARLIER =
 	"An earlier version of mfw marked the branch red for this, and I cannot find the check it names any more, so I cannot run it. Stopping ends only that mark.";
@@ -58,12 +58,12 @@ export const placeCount = (places: Places): number =>
 	places.unreadable.length +
 	places.definitions.length;
 
-export const countLine = (n: number) =>
+const countLine = (n: number) =>
 	n === 0
 		? "Nothing requires it any more."
 		: `Stopping it ends it in ${count(n, "place", "places")}:`;
 
-export const othersLine = (n: number) =>
+const othersLine = (n: number) =>
 	n === 0
 		? "The branch is red for nothing else, so the pause ends at once."
 		: `The branch stays red for ${count(n, "other thing", "other things")} it is red for.`;
@@ -161,7 +161,7 @@ function PlaceList({ places }: { places: Places }) {
 	);
 }
 
-export interface StopRequiringViewProps {
+interface StopRequiringViewProps {
 	items: readonly RedFor[];
 	/** The one whose confirmation is open. */
 	open: string | null;

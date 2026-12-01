@@ -34,6 +34,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
+import { stateFiles } from "@mfw/board-core";
 import { openProjectDb } from "@mfw/db/client";
 import { ingestRunEgress } from "../egress-ledger.ts";
 import { VerifierClones } from "../run-workspace/verifier-clone.ts";
@@ -127,11 +128,14 @@ setup)
 	shift
 	if [ "$scripts" != on ]; then
 		# Lifecycle scripts off: bun reads a global bunfig, npm, pnpm and yarn
-		# classic npm_config_ignore_scripts, yarn berry YARN_ENABLE_SCRIPTS.
+		# classic npm_config_ignore_scripts, yarn berry YARN_ENABLE_SCRIPTS. The
+		# project's own bunfig.toml wins over the global one, so every bun the
+		# commands start also gets the flag itself, through BUN_OPTIONS.
 		mkdir -p "$XDG_CONFIG_HOME"
 		printf '[install]\nignoreScripts = true\n' >"$HOME/.bunfig.toml"
 		cp "$HOME/.bunfig.toml" "$XDG_CONFIG_HOME/.bunfig.toml"
 		export npm_config_ignore_scripts=true YARN_ENABLE_SCRIPTS=false
+		export BUN_OPTIONS=--ignore-scripts
 	fi
 	for cmd in "$@"; do
 		echo "mfw: setup: $cmd" >>"$log"
@@ -334,6 +338,9 @@ export async function runEnvStep(req: EnvRunRequest): Promise<EnvRunResult> {
 	};
 	const runId = `env-${randomUUID()}`;
 	const mfwHome = realpathSync(req.mfwHome);
+	// Before it is resolved: resolving would follow a linked `.mfw` or `runs`,
+	// and the run folder below is bound into the sandbox.
+	stateFiles(req.stateDir).checkSync(join(req.stateDir, "runs"));
 	const stateDir = realpathSync(req.stateDir);
 	const projectRoot = realpathSync(req.projectRoot);
 	mkdirSync(join(stateDir, "runs"), { recursive: true, mode: 0o700 });

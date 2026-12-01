@@ -49,12 +49,18 @@ export interface HeadlineAttention {
 	debt: ReviewDebt;
 }
 
+/** What a headline reads of a note. */
+type HeadlineNote = Pick<
+	InboxItem,
+	"kind" | "attention" | "deferred" | "onBranch"
+>;
+
 export interface HeadlineInputs {
 	project: string;
 	/** The branch the project's work lands on. */
 	branch?: string;
 	landedToday: number;
-	inboxItems: readonly Pick<InboxItem, "kind" | "attention" | "deferred">[];
+	inboxItems: readonly HeadlineNote[];
 	/** The budgets in force, as `BudgetService.list()` returns them. */
 	budgets: readonly {
 		unit: "usd" | "tokens" | "slot_hours";
@@ -87,7 +93,8 @@ export function buildHeadline(input: HeadlineInputs): Headline {
 	const needsYou = input.inboxItems.filter(
 		(i) => i.attention === "act" && isWaiting(i),
 	).length;
-	const mainRed = input.inboxItems.some((i) => i.kind === "main_red");
+	const redNote = input.inboxItems.find((i) => i.kind === "main_red");
+	const mainRed = redNote !== undefined;
 	const spendFraction = spendFractionOf(input.budgets);
 
 	const parts: HeadlinePart[] = [
@@ -105,7 +112,8 @@ export function buildHeadline(input: HeadlineInputs): Headline {
 		},
 		{
 			key: "main",
-			text: `${branchPhrase(input.branch)} ${mainRed ? "red" : "green"}`,
+			// While red, the branch named is the one the red is about.
+			text: `${branchPhrase(redNote?.onBranch ?? input.branch)} ${mainRed ? "red" : "green"}`,
 			link: "main",
 			// "green" is only the absence of a red record, not a passing sweep.
 			claimClass: mainRed ? "host-observed" : "inference",
@@ -164,9 +172,7 @@ export interface HeadlineSource {
 	name: string;
 	integrationBranch?: string;
 	inbox: {
-		list(): Promise<
-			readonly Pick<InboxItem, "kind" | "attention" | "deferred">[]
-		>;
+		list(): Promise<readonly HeadlineNote[]>;
 	};
 	budgets: { list(): Promise<HeadlineInputs["budgets"]> };
 	/** `merge.completed` events at or after `since`. */

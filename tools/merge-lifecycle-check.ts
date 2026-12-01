@@ -62,6 +62,9 @@ export async function mergeLifecycleChecks(opts: {
 		const tip = must(tree, "rev-parse", "HEAD");
 		must(root, "worktree", "remove", "--force", tree);
 		const runId = ulid();
+		// The host holds a run's work as its quarantine ref: it is what the
+		// review shows, and what the queue merges.
+		must(root, "update-ref", `refs/mfw/quarantine/${runId}`, tip);
 		await handle.withTx(async (tx) => {
 			await tx.insert(runs).values({
 				id: runId,
@@ -102,16 +105,17 @@ export async function mergeLifecycleChecks(opts: {
 		}
 		return false;
 	};
-	/** As the review screen approves: naming the checks it showed. */
+	/** As the review screen approves: naming the commit and checks it showed. */
 	const approve = async (taskId: string) => {
-		const shown = await opts.query<{ checkPlan: { hash: string } | null }>(
-			"review.bundle",
-			{ project: "smoke", taskId },
-		);
+		const shown = await opts.query<{
+			change: { commit?: string };
+			checkPlan: { hash: string } | null;
+		}>("review.bundle", { project: "smoke", taskId });
 		await mutate("tasks.approve", {
 			project: "smoke",
 			id: taskId,
-			...(shown.checkPlan ? { checksHash: shown.checkPlan.hash } : {}),
+			commit: shown.change.commit,
+			checksHash: shown.checkPlan?.hash,
 		});
 	};
 	const refusal = (procedure: string, json: unknown) =>

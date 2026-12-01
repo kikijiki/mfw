@@ -36,6 +36,9 @@ import {
 	ONE_CHECK,
 } from "./fixtures/merge-approval.ts";
 
+/** A bare repository by name: git takes none from the folder it is run in. */
+const inBare = (gitDir: string) => ({ env: { GIT_DIR: gitDir } });
+
 interface Fixture {
 	root: string;
 	handle: ProjectDbHandle;
@@ -214,7 +217,7 @@ describe("MergeQueue v2, real git matrix", () => {
 		});
 		expect(await f.queue.tick()).toBe("merged");
 
-		expect(await gitOk(["rev-parse", "main"], remote)).toBe(
+		expect(await gitOk(["rev-parse", "main"], tmpdir(), inBare(remote))).toBe(
 			f.merged[0]?.sha ?? "",
 		);
 		await rm(remote, { recursive: true, force: true });
@@ -244,7 +247,7 @@ describe("MergeQueue v2, real git matrix", () => {
 		expect(await f.queue.tick()).toBe("merged");
 
 		expect(existsSync(canary)).toBe(false);
-		expect(await gitOk(["rev-parse", "main"], remote)).toBe(
+		expect(await gitOk(["rev-parse", "main"], tmpdir(), inBare(remote))).toBe(
 			f.merged[0]?.sha ?? "",
 		);
 		await rm(canary, { force: true });
@@ -377,7 +380,15 @@ describe("MergeQueue v2, real git matrix", () => {
 		expect(await f.queue.tick()).toBe("merged");
 
 		// Nothing published: the remote has no `main`.
-		expect((await git(["rev-parse", "main"], remote)).exitCode).not.toBe(0);
+		expect(
+			(
+				await git(
+					["rev-parse", "--verify", "-q", "main"],
+					tmpdir(),
+					inBare(remote),
+				)
+			).exitCode,
+		).toBe(1);
 		await rm(remote, { recursive: true, force: true });
 		await f.cleanup();
 	});
@@ -472,7 +483,9 @@ describe("MergeQueue v2, real git matrix", () => {
 		// The remote carries the primary's current head (merge plus board commit).
 		const primaryHead = await gitOk(["rev-parse", "main"], f.root);
 		expect(await gitOk(["show", "main:board.txt"], f.root)).toBe("done");
-		expect(await gitOk(["rev-parse", "main"], remote)).toBe(primaryHead);
+		expect(await gitOk(["rev-parse", "main"], tmpdir(), inBare(remote))).toBe(
+			primaryHead,
+		);
 		await rm(remote, { recursive: true, force: true });
 		await f.cleanup();
 	});
@@ -526,7 +539,7 @@ describe("MergeQueue v2, real git matrix", () => {
 
 		await f.queue.publishBranch("main");
 
-		expect(await gitOk(["rev-parse", "main"], remote)).toBe(
+		expect(await gitOk(["rev-parse", "main"], tmpdir(), inBare(remote))).toBe(
 			await gitOk(["rev-parse", "main"], f.root),
 		);
 		await rm(remote, { recursive: true, force: true });
@@ -542,7 +555,15 @@ describe("MergeQueue v2, real git matrix", () => {
 
 		await f.queue.publishBranch("main");
 
-		expect((await git(["rev-parse", "main"], remote)).exitCode).not.toBe(0);
+		expect(
+			(
+				await git(
+					["rev-parse", "--verify", "-q", "main"],
+					tmpdir(),
+					inBare(remote),
+				)
+			).exitCode,
+		).toBe(1);
 		await rm(remote, { recursive: true, force: true });
 		await f.cleanup();
 	});

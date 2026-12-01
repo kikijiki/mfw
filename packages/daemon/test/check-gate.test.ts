@@ -17,6 +17,7 @@ import {
 import { gitOk } from "../src/git.ts";
 import type { VerificationPlan } from "../src/tasks/types.ts";
 import { verify } from "../src/verifier.ts";
+import { LOCAL_TRANSPORT } from "./support/local-transport.ts";
 
 let base: string;
 let root: string;
@@ -52,7 +53,7 @@ beforeEach(async () => {
 	await gitOk(["add", "-A"], root);
 	await gitOk(["commit", "-q", "-m", "base"], root);
 	baseSha = await gitOk(["rev-parse", "HEAD"], root);
-	await gitOk(["clone", "-q", root, candidate], base);
+	await gitOk(["clone", "-q", root, candidate], base, LOCAL_TRANSPORT);
 });
 
 afterEach(async () => {
@@ -193,7 +194,7 @@ describe("the check gate", () => {
 		await gitOk(["add", "-A"], root);
 		await gitOk(["commit", "-q", "-m", "pkg"], root);
 		baseSha = await gitOk(["rev-parse", "HEAD"], root);
-		await gitOk(["pull", "-q", "origin", "main"], candidate);
+		await gitOk(["pull", "-q", "origin", "main"], candidate, LOCAL_TRANSPORT);
 		const run = "cd pkg && bun run t";
 		expect(
 			await checkGateRefusal(candidate, run, undefined, gate()),
@@ -305,7 +306,7 @@ describe("the check gate", () => {
 		await gitOk(["add", "-A"], root);
 		await gitOk(["commit", "-q", "-m", "make"], root);
 		baseSha = await gitOk(["rev-parse", "HEAD"], root);
-		await gitOk(["pull", "-q", "origin", "main"], candidate);
+		await gitOk(["pull", "-q", "origin", "main"], candidate, LOCAL_TRANSPORT);
 		expect(await refusedPath("make check")).toBeUndefined();
 		await writeFile(join(candidate, "extra.mk"), "A=2\n");
 		expect(await refusedPath("make check")).toBe("extra.mk");
@@ -331,7 +332,7 @@ describe("the check gate", () => {
 		await gitOk(["add", "-A"], root);
 		await gitOk(["commit", "-q", "-m", "make"], root);
 		baseSha = await gitOk(["rev-parse", "HEAD"], root);
-		await gitOk(["pull", "-q", "origin", "main"], candidate);
+		await gitOk(["pull", "-q", "origin", "main"], candidate, LOCAL_TRANSPORT);
 		expect(await refusedPath("make check")).toBe("Makefile");
 	});
 

@@ -114,6 +114,7 @@ function withClients(
 	body: () => React.ReactNode,
 	inbox?: InboxItem[],
 	refused?: RouterOutputs["system"]["refusedDesks"],
+	held?: RouterOutputs["runpod"]["held"],
 ): string {
 	const client = createTRPCClient<AppRouter>({
 		links: [
@@ -133,6 +134,7 @@ function withClients(
 			);
 	if (refused)
 		queryClient.setQueryData(trpc.system.refusedDesks.queryKey(), refused);
+	if (held) queryClient.setQueryData(trpc.runpod.held.queryKey(), held);
 	if (inbox)
 		queryClient.setQueryData(trpc.inbox.list.queryKey(), {
 			items: inbox,
@@ -606,6 +608,57 @@ describe("HomeSide", () => {
 	test("no desks: a blank room, no invented counts", () => {
 		const html = home(none(), {});
 		expect(html).toContain("No desks yet");
+		expect(html).toContain("A blank room");
+	});
+
+	// A held Pod is told of with or without a desk: here there is none.
+	test("no desks, and a Pod held: Home says so, and what to do", () => {
+		const html = withClients(
+			{},
+			"connected",
+			() => <HomeSide view={none()} navigate={() => {}} />,
+			undefined,
+			undefined,
+			[
+				{
+					podId: "pod-held",
+					projectId: "binding",
+					projectName: "ledger",
+					runId: "run-1",
+					since: 0,
+					facts: {
+						owner: "not_attached",
+						pod: "running",
+						unchecked: null,
+						keyMismatch: false,
+						limits: [],
+						overForMs: 0,
+						watchedForMs: 0,
+						askedForMs: 0,
+						collectFailed: false,
+						gaveUp: false,
+					},
+					verdict: {
+						state: "act",
+						now: "THE FACTS",
+						todo: "What to do: THE STEP",
+						why: [],
+						dismissable: false,
+					},
+					hourlyUsd: 0.5,
+					spentUsd: 1,
+					spendLimitUsd: 1,
+					runtimeLimitMinutes: 30,
+					overSpend: true,
+					overRuntime: false,
+				},
+			],
+		);
+		expect(html).toContain("RunPod Pods held for a run");
+		expect(html).toContain("THE FACTS");
+		expect(html).toContain("What to do: THE STEP");
+		expect(html).toContain("pod-held");
+		expect(html).toContain("The RunPod page");
 		expect(html).toContain("A blank room");
 	});
 

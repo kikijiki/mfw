@@ -1,8 +1,10 @@
 import { access, mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { NO_IMPLICIT_BARE, NO_TRANSPORT_ENV } from "@mfw/board-core";
 import { writeFileAtomic } from "@mfw/core/fsatomic";
 import { openProjectDb } from "@mfw/db/client";
+import { BUN_NO_AUTOLOAD } from "../../core/src/bun-start.ts";
 import { saveConfig } from "./config.ts";
 import {
 	auditProbeRecorder,
@@ -41,6 +43,7 @@ async function initProject(root: string, name: string): Promise<string> {
 	const project = join(root, name);
 	await mkdir(project, { recursive: true });
 	const env = {
+		...NO_TRANSPORT_ENV,
 		CI: "1",
 		GIT_TERMINAL_PROMPT: "0",
 		HOME: join(root, "operator-home"),
@@ -49,11 +52,14 @@ async function initProject(root: string, name: string): Promise<string> {
 		PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
 	};
 	const git = async (args: string[]) => {
-		const result = await runProc(["git", "-C", project, ...args], {
-			env,
-			timeoutMs: 15_000,
-			maxOutputBytes: 32 * 1024,
-		});
+		const result = await runProc(
+			["git", ...NO_IMPLICIT_BARE, "-C", project, ...args],
+			{
+				env,
+				timeoutMs: 15_000,
+				maxOutputBytes: 32 * 1024,
+			},
+		);
 		if (result.exitCode !== 0) throw new Error(`git ${args[0]} failed`);
 	};
 	await git(["init", "-b", "main"]);
@@ -98,7 +104,12 @@ async function startServer(input: {
 }) {
 	const logs = { value: "" };
 	const child = Bun.spawn(
-		[process.execPath, "run", "apps/start/.output/server/index.mjs"],
+		[
+			process.execPath,
+			...BUN_NO_AUTOLOAD,
+			"run",
+			"apps/start/.output/server/index.mjs",
+		],
 		{
 			cwd: input.repoRoot,
 			env: {
@@ -244,9 +255,10 @@ async function assertCleanProject(project: string): Promise<void> {
 	let last = "git status did not run";
 	for (let attempt = 0; attempt < 40; attempt++) {
 		const result = await runProc(
-			["git", "-C", project, "status", "--porcelain"],
+			["git", ...NO_IMPLICIT_BARE, "-C", project, "status", "--porcelain"],
 			{
 				env: {
+					...NO_TRANSPORT_ENV,
 					CI: "1",
 					GIT_TERMINAL_PROMPT: "0",
 					HOME: dirname(project),

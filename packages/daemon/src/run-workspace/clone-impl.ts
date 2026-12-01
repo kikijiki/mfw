@@ -27,6 +27,7 @@ import { HostGit, HostGitError } from "../host-git/runner.ts";
 import { WORKSPACE_MARKER as MARKER } from "../ownership.ts";
 import { isBookkeeping, MAX_SCOPE_PATHS } from "../scope-watchdog.ts";
 import type { CacheDeclaration } from "./caches.ts";
+import { type CloneWork, writeMarkerFile } from "./clone-record.ts";
 import { preRebasePrefix } from "./rebase-clone.ts";
 import type {
 	OwnedRunWorkspace,
@@ -78,6 +79,10 @@ interface Marker {
 	importedTip?: string;
 	/** Why the end-of-run import was refused. Final: the clone is kept for the owner. */
 	importFailure?: string;
+	/** Whether the clone holds work the project does not: see `clone-record.ts`. */
+	work?: CloneWork;
+	/** When a removal of this clone was first refused for the work it holds. */
+	keptAt?: number;
 }
 
 /**
@@ -181,6 +186,26 @@ function isProtectedName(name: string): boolean {
 function isDotGit(name: string): boolean {
 	const n = normalizedName(name);
 	return n === ".git" || /^git~\d+$/.test(n);
+}
+
+/**
+ * The run's clone holds work the host does not: its import was refused or never
+ * happened. The clone is then the only copy, so nothing may treat the run as
+ * having no work and remove it.
+ */
+export class RunWorkUnsavedError extends Error {
+	constructor(
+		readonly runId: string,
+		/** The importer's failure class, or null when no import has happened. */
+		readonly failure: string | null,
+	) {
+		super(
+			`the work of run ${runId} cannot be saved: mfw holds none of it (${
+				failure ? `its import was refused: ${failure}` : "it was never imported"
+			}), so its clone is kept`,
+		);
+		this.name = "RunWorkUnsavedError";
+	}
 }
 
 /** A result changing more paths than this is refused rather than half-read. */
@@ -449,9 +474,7 @@ export class CloneRunWorkspace implements RunWorkspace {
 	}
 
 	private async writeMarker(m: Marker): Promise<void> {
-		await writeFile(join(this.dirOf(m.runId), MARKER), JSON.stringify(m), {
-			mode: 0o600,
-		});
+		writeMarkerFile(join(this.dirOf(m.runId), MARKER), m);
 	}
 
 	async seed(runId: string, base?: string): Promise<RunWorkspaceHandle> {
@@ -484,6 +507,7 @@ export class CloneRunWorkspace implements RunWorkspace {
 				baseSha,
 				branch: `mfw/${runId}`,
 				createdAt: new Date().toISOString(),
+				work: "none",
 			});
 			await this.opts.prepareTree?.(seeded.treeDir, baseSha);
 		} catch (e) {
@@ -497,13 +521,64 @@ export class CloneRunWorkspace implements RunWorkspace {
 		return { root: this.root, workPath: join(this.dirOf(runId), "tree") };
 	}
 
-	/** The quarantine tip in the trusted primary, or null. */
+	/**
+	 * The quarantine tip in the trusted primary, or null when there is none. Any
+	 * other answer from git throws: "I could not look" is not "nothing there".
+	 */
 	private async quarantineTip(runId: string): Promise<string | null> {
 		const r = await git(
 			["rev-parse", "--verify", "-q", `${quarantineRef(runId)}^{commit}`],
 			this.primaryRoot,
 		);
-		return r.exitCode === 0 ? r.stdout.trim() : null;
+		if (r.exitCode === 0) return r.stdout.trim();
+		// `-q` exits 1 for a name that does not exist.
+		if (r.exitCode === 1) return null;
+		throw new Error(
+			`could not read ${quarantineRef(runId)}: ${r.stderr.slice(-300)}`,
+		);
+	}
+
+	/**
+	 * Throws unless the project holds the clone's work, or the clone's record
+	 * says there is none, or there is no clone. Every path that would delete a
+	 * clone, drop what its import needs, or leave it behind asks this. A record
+	 * that cannot be read answers "it holds work".
+	 */
+	private async assertWorkHeld(runId: string): Promise<void> {
+		const marker = await this.readMarker(runId);
+		if (!marker) {
+			const there = await lstat(this.dirOf(runId)).then(
+				() => true,
+				(e: NodeJS.ErrnoException) => {
+					if (e.code === "ENOENT") return false;
+					throw e;
+				},
+			);
+			if (!there) return;
+			throw new RunWorkUnsavedError(runId, "unreadable_record");
+		}
+		if (marker.work === "none" && !marker.importFailure) return;
+		if (marker.work !== "untaken" && marker.importedTip) {
+			if (await this.quarantineTip(runId)) return;
+		}
+		throw new RunWorkUnsavedError(runId, marker.importFailure ?? null);
+	}
+
+	/**
+	 * Why the run's clone holds work the project does not (the importer's
+	 * failure class, or `not_imported`), or null when it holds none.
+	 */
+	async untakenWork(
+		handle: Pick<RunWorkspaceHandle, "path">,
+	): Promise<string | null> {
+		const runId = this.runIdOf(handle.path);
+		try {
+			await this.assertWorkHeld(runId);
+			return null;
+		} catch (e) {
+			if (!(e instanceof RunWorkUnsavedError)) throw e;
+			return e.failure ?? "not_imported";
+		}
 	}
 
 	/** Where the helper's files are: the root is host-only, `outbox/` is the sandbox's. */
@@ -587,7 +662,13 @@ export class CloneRunWorkspace implements RunWorkspace {
 					? { maxBundleBytes: this.opts.maxBundleBytes }
 					: {}),
 			});
-			await this.writeMarker({ ...marker, importedTip: out.tip });
+			await this.writeMarker({
+				...marker,
+				importedTip: out.tip,
+				work: "taken",
+				// Whatever kept this clone before, the project holds its work now.
+				keptAt: undefined,
+			});
 			await this.opts.onResultImport?.(runId, {
 				outcome: "imported",
 				tip: out.tip,
@@ -662,7 +743,11 @@ export class CloneRunWorkspace implements RunWorkspace {
 	}
 
 	private async refuseImport(marker: Marker, failure: string): Promise<void> {
-		await this.writeMarker({ ...marker, importFailure: failure });
+		await this.writeMarker({
+			...marker,
+			importFailure: failure,
+			work: "untaken",
+		});
 		this.opts.log?.(`run ${marker.runId}: result refused (${failure})`);
 		await this.opts.onResultImport?.(marker.runId, {
 			outcome: "refused",
@@ -872,8 +957,22 @@ export class CloneRunWorkspace implements RunWorkspace {
 				`workspace ${handle.path} is dirty: its result was never imported (pass force to discard it)`,
 			);
 		}
+		// `force` drops files the import already left behind. It never drops the
+		// only copy of a run's work.
+		await this.assertWorkHeld(owned.runId).catch(async (e) => {
+			if (e instanceof RunWorkUnsavedError) await this.noteKept(owned.runId);
+			throw e;
+		});
 		await rm(this.dirOf(owned.runId), { recursive: true, force: true });
 		if (opts?.deleteBranch) await this.deleteQuarantine(owned.runId);
+	}
+
+	/** Note in a clone's record that it was to be removed and was kept. */
+	private async noteKept(runId: string): Promise<void> {
+		const marker = await this.readMarker(runId);
+		if (marker && marker.keptAt === undefined) {
+			await this.writeMarker({ ...marker, keptAt: Date.now() });
+		}
 	}
 
 	/** Delete the run's quarantine refs in the trusted primary. */
@@ -904,6 +1003,21 @@ export class CloneRunWorkspace implements RunWorkspace {
 		return this.newestWork(this.runIdOf(handle.path));
 	}
 
+	/**
+	 * What a continuation of the run starts from: its newest work, or null when
+	 * it has none. A result not yet taken is imported here first, as `archive`
+	 * does. Throws when the clone holds work the host cannot take, which a
+	 * continuation would silently drop.
+	 */
+	async continuationSource(
+		handle: Pick<RunWorkspaceHandle, "path">,
+	): Promise<string | null> {
+		const runId = this.runIdOf(handle.path);
+		await serialized(this.dirOf(runId), () => this.importFinal(runId));
+		await this.assertWorkHeld(runId);
+		return this.newestWork(runId);
+	}
+
 	private async newestWork(runId: string): Promise<string | null> {
 		const tip = await this.quarantineTip(runId);
 		return tip ? this.newestOn(tip, quarantineWipPrefix(runId)) : null;
@@ -930,6 +1044,12 @@ export class CloneRunWorkspace implements RunWorkspace {
 				this.primaryRoot,
 			);
 			if (desc.exitCode === 0) return w.sha;
+			// 1 says "not built on the tip". Anything else could hide newer work.
+			if (desc.exitCode !== 1) {
+				throw new Error(
+					`could not compare a snapshot with the run's tip: ${desc.stderr.slice(-300)}`,
+				);
+			}
 		}
 		return tip;
 	}
@@ -942,6 +1062,9 @@ export class CloneRunWorkspace implements RunWorkspace {
 		// A run that ended without a finalize read (killed, discarded) is
 		// imported here first, so its work is what gets saved.
 		await serialized(this.dirOf(runId), () => this.importFinal(runId));
+		// Null below means "nothing to save", and what follows may remove the
+		// clone: it must not also mean "none of it reached the host".
+		await this.assertWorkHeld(runId);
 		const sha = await this.newestWork(runId);
 		if (!sha || sha === handle.baseSha) return null;
 		const base = `refs/heads/wip/${name.taskId ? `${name.taskId}-` : ""}${name.runId}`;
@@ -966,8 +1089,22 @@ export class CloneRunWorkspace implements RunWorkspace {
 	async discard(
 		handle: RunWorkspaceHandle,
 		name: WorkspaceName,
-	): Promise<{ archive: WipArchive | null; removed: boolean }> {
-		const archive = await this.archive(handle, name);
+	): Promise<{
+		archive: WipArchive | null;
+		removed: boolean;
+		/** The clone is kept: it holds work that could not be saved. */
+		unsaved?: true;
+	}> {
+		let archive: WipArchive | null;
+		try {
+			archive = await this.archive(handle, name);
+		} catch (e) {
+			if (e instanceof RunWorkUnsavedError) {
+				await this.noteKept(this.runIdOf(handle.path));
+				return { archive: null, removed: false, unsaved: true };
+			}
+			throw e;
+		}
 		const owned = await this.ownership(handle.path);
 		if (owned) {
 			await this.remove(handle, { force: true, deleteBranch: true });

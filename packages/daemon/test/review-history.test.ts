@@ -64,8 +64,35 @@ async function fixture(): Promise<F> {
 	};
 }
 
+/**
+ * A finished run as the host leaves it: its work is in the project repository as
+ * the quarantine ref alone, and the run's `mfw/<id>` branch is not there. The
+ * test builds the commits on a scratch branch and drops it again.
+ */
+async function finishedRun(
+	f: F,
+	scratch: string,
+	spec: { taskId: string; baseSha: string },
+) {
+	const run = await f.registry.create({
+		kind: "task",
+		taskId: spec.taskId,
+		label: spec.taskId,
+		model: "sonnet",
+		cwd: f.root,
+		branch: "mfw/never-in-the-primary",
+		baseSha: spec.baseSha,
+	});
+	await git(
+		["update-ref", `refs/mfw/quarantine/${run.id}`, `refs/heads/${scratch}`],
+		f.root,
+	);
+	await git(["branch", "-q", "-D", scratch], f.root);
+	return run;
+}
+
 describe("ReviewService bundle", () => {
-	test("scope includes rename sources and raw paths beyond the displayed file limit", async () => {
+	test("scope includes rename sources and raw paths of every file in a large change", async () => {
 		const f = await fixture();
 		try {
 			const task = await f.tasks.create({ title: "scope", owns: ["owned/**"] });
@@ -88,26 +115,35 @@ describe("ReviewService bundle", () => {
 			);
 			await git(["add", "-A"], f.root);
 			await git(["commit", "-q", "-m", "scope paths"], f.root);
-			const facts = await new GitDiffSource().collect({
-				workspacePath: f.root,
-				baseSha,
+			// A finished run's work is read from its imported ref.
+			await git(["update-ref", "refs/mfw/quarantine/paths", "HEAD"], f.root);
+			const facts = await new GitDiffSource(f.root).collect({
+				runId: "paths",
+				workspacePath: "/nonexistent/paths/tree",
+				baseSha: baseSha.trim(),
 			} as Parameters<GitDiffSource["collect"]>[0]);
 			expect(facts.files).toContain("keep.txt");
 			expect(facts.files).toContain("owned/moved.txt");
 			for (const name of rawNames) expect(facts.files).toContain(name);
 			await git(["checkout", "-q", "main"], f.root);
-			await f.registry.create({
-				kind: "task",
+			await finishedRun(f, "mfw/paths", {
 				taskId: task.id,
-				label: task.id,
-				model: "sonnet",
-				cwd: f.root,
-				branch: "mfw/paths",
 				baseSha,
 			});
 			const bundle = await f.review.bundle(task.id);
-			expect(bundle.truncated).toBe(true);
-			expect(bundle.files).toHaveLength(200);
+			expect(bundle.change.state).toBe("read");
+			// Every one of them is listed, each its own entry with an unusual
+			// character written out.
+			expect(bundle.files).toHaveLength(207);
+			expect(new Set(bundle.files.map((x) => x.key)).size).toBe(207);
+			for (const shown of [
+				"owned/é.ts",
+				"owned/tab⟨U+0009⟩name.ts",
+				"owned/line⟨U+000A⟩name.ts",
+				"z-outside.txt",
+			]) {
+				expect(bundle.files.map((x) => x.path)).toContain(shown);
+			}
 			expect(bundle.scope?.outside.sort()).toEqual([
 				"keep.txt",
 				"z-outside.txt",
@@ -131,13 +167,8 @@ describe("ReviewService bundle", () => {
 		await git(["commit", "-q", "-m", "work"], f.root);
 		await git(["checkout", "-q", "main"], f.root);
 
-		const run = await f.registry.create({
-			kind: "task",
+		const run = await finishedRun(f, "mfw/work", {
 			taskId: t.id,
-			label: t.id,
-			model: "sonnet",
-			cwd: f.root,
-			branch: "mfw/work",
 			baseSha,
 		});
 		await f.handle.db.insert(runSteps).values({
@@ -175,7 +206,7 @@ describe("ReviewService bundle", () => {
 		);
 
 		const b = await f.review.bundle(t.id);
-		expect(b.branch).toBe("mfw/work");
+		expect(b.change).toMatchObject({ state: "read", moved: false });
 		const byPath = Object.fromEntries(b.files.map((x) => [x.path, x]));
 		expect(Object.keys(byPath).sort()).toEqual([
 			"added.txt",
@@ -306,13 +337,8 @@ describe("ReviewService bundle", () => {
 		await git(["commit", "-q", "-m", "work"], f.root);
 		await git(["checkout", "-q", "main"], f.root);
 
-		const run = await f.registry.create({
-			kind: "task",
+		const run = await finishedRun(f, "mfw/scoped", {
 			taskId: t.id,
-			label: t.id,
-			model: "sonnet",
-			cwd: f.root,
-			branch: "mfw/scoped",
 			baseSha,
 		});
 		await f.handle.db.insert(decisions).values({
@@ -369,13 +395,8 @@ describe("ReviewService bundle", () => {
 		await git(["add", "-A"], f.root);
 		await git(["commit", "-q", "-m", "work"], f.root);
 		await git(["checkout", "-q", "main"], f.root);
-		const run = await f.registry.create({
-			kind: "task",
+		const run = await finishedRun(f, "mfw/unscoped", {
 			taskId: t.id,
-			label: t.id,
-			model: "sonnet",
-			cwd: f.root,
-			branch: "mfw/unscoped",
 			baseSha,
 		});
 		await f.handle.db.insert(decisions).values({
@@ -407,13 +428,8 @@ describe("ReviewService bundle", () => {
 		await git(["commit", "-q", "-m", "work"], f.root);
 		await git(["checkout", "-q", "main"], f.root);
 
-		const run = await f.registry.create({
-			kind: "task",
+		const run = await finishedRun(f, "mfw/no-review-work", {
 			taskId: t.id,
-			label: t.id,
-			model: "sonnet",
-			cwd: f.root,
-			branch: "mfw/no-review-work",
 			baseSha,
 		});
 
@@ -421,7 +437,7 @@ describe("ReviewService bundle", () => {
 		await f.tasks.release(t.id, null, "done", "scheduler", "merged");
 
 		const b = await f.review.bundle(t.id);
-		expect(b.branch).toBe("mfw/no-review-work");
+		expect(b.change.state).toBe("read");
 		expect(b.run?.runId).toBe(run.id);
 		expect(b.files.map((x) => x.path)).toEqual(["added.txt"]);
 		await f.cleanup();
@@ -441,13 +457,8 @@ describe("ReviewService bundle, mergeJob (MFW-50)", () => {
 		await git(["commit", "-q", "-m", "work"], f.root);
 		await git(["checkout", "-q", "main"], f.root);
 
-		await f.registry.create({
-			kind: "task",
+		await finishedRun(f, "mfw/work", {
 			taskId: t.id,
-			label: t.id,
-			model: "sonnet",
-			cwd: f.root,
-			branch: "mfw/work",
 			baseSha,
 		});
 
@@ -460,14 +471,14 @@ describe("ReviewService bundle, mergeJob (MFW-50)", () => {
 			projectRoot: f.root,
 			mergeQueue: {
 				byRun: async () => ({ state, error: null, targetBranch: "main" }),
-				paused: async () => paused,
+				paused: async () => (paused ? { by: "red", branch: "main" } : null),
 			},
 		});
 
 		expect(await review.bundle(t.id)).toMatchObject({
 			mergeJob: {
 				state: "queued",
-				paused: true,
+				paused: { by: "red", branch: "main" },
 				cancelCause: null,
 				target: "main",
 			},
@@ -479,7 +490,7 @@ describe("ReviewService bundle, mergeJob (MFW-50)", () => {
 		expect(await review.bundle(t.id)).toMatchObject({
 			mergeJob: {
 				state: "merging",
-				paused: false,
+				paused: null,
 				cancelCause: null,
 				target: "main",
 			},
@@ -498,13 +509,8 @@ describe("ReviewService bundle, mergeJob (MFW-50)", () => {
 		await git(["commit", "-q", "-m", "work"], f.root);
 		await git(["checkout", "-q", "main"], f.root);
 
-		await f.registry.create({
-			kind: "task",
+		await finishedRun(f, "mfw/work", {
 			taskId: t.id,
-			label: t.id,
-			model: "sonnet",
-			cwd: f.root,
-			branch: "mfw/work",
 			baseSha,
 		});
 
@@ -520,15 +526,17 @@ describe("ReviewService bundle, mergeJob (MFW-50)", () => {
 					error: "merge conflict",
 					targetBranch: "main",
 				}),
-				paused: async () => false,
+				paused: async () => null,
 			},
 		});
 
 		expect((await review.bundle(t.id)).mergeJob).toEqual({
 			state: "parked",
-			paused: false,
+			paused: null,
 			cancelCause: null,
 			target: "main",
+			blocked: null,
+			waits: null,
 		});
 		state = "abandoned";
 		expect((await review.bundle(t.id)).mergeJob).toBeNull();
@@ -546,13 +554,8 @@ describe("ReviewService bundle, mergeJob (MFW-50)", () => {
 		await git(["commit", "-q", "-m", "work"], f.root);
 		await git(["checkout", "-q", "main"], f.root);
 
-		await f.registry.create({
-			kind: "task",
+		await finishedRun(f, "mfw/work", {
 			taskId: t.id,
-			label: t.id,
-			model: "sonnet",
-			cwd: f.root,
-			branch: "mfw/work",
 			baseSha,
 		});
 
