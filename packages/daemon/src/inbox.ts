@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { basename } from "node:path";
+import { quoted } from "@mfw/board-core";
 import type { CodexLoginHolder } from "@mfw/core/events";
 import type { ProjectDbHandle } from "@mfw/db/client";
 import {
@@ -8,7 +9,9 @@ import {
 	brainTurns,
 	clarifications,
 	engineKv,
+	groupIdOf,
 	inboxDismissals,
+	type MergeJobState,
 	mergeJobs,
 	runSteps,
 	runs,
@@ -31,15 +34,18 @@ import {
 } from "./containment/codex-checkout.ts";
 import { describeEnvCard, ENV_ALLOW_TOOL } from "./containment/dev-env-card.ts";
 import { EGRESS_BREACH_KEY_PREFIX } from "./egress-ledger.ts";
+import { type FailingChoice, failingChoices } from "./failing-choice.ts";
 import {
 	type HostNote,
 	type HostNoteKind,
 	type HostTarget,
 	hostNoteText,
 } from "./host-notes.ts";
+import { refusalOf } from "./landing-block.ts";
 import { revealHidden } from "./landing-checks.ts";
 import {
 	type CardFacts,
+	type ChoiceWait,
 	DEFERRABLE_KINDS,
 	type DecisionCard,
 	describeCard,
@@ -60,20 +66,28 @@ import { LOGIN_WAIT_NOTE_MS, lastTried } from "./lead/run-phase.ts";
 import { spendPauseDetail } from "./lead/spend-pause-card.ts";
 import { offeredCommands } from "./lead-commands.ts";
 import { ESCALATE_AFTER_SWEEPS } from "./maintenance.ts";
-import { type CancelCause, returnedSentence } from "./merge-approval.ts";
+import {
+	type CancelCause,
+	claimGivenBackAs,
+	returnedSentence,
+} from "./merge-approval.ts";
 import {
 	DEPENDENCY_CHANGES_KEY,
 	HOST_MERGE_TOOL,
 	readDependencyChanges,
+	TOO_MANY_LINKS,
+	UNFOLLOWED_LINKS,
 } from "./merge-gate.ts";
 import { type RedRow, redHold } from "./merge-holds.ts";
 import {
 	CHECKS_KEPT_KEY,
+	type NotNow,
 	type ProjectChecksView,
 	PUSH_REFUSED_KEY,
 } from "./merge-queue.ts";
 import { idleRepairTask, repairState } from "./new-check-task.ts";
 import { introduced, leadMessage, said } from "./outward.ts";
+import { ownerDecision, ownerDecisions } from "./owner-decision.ts";
 import {
 	type CheckLine,
 	checkLines,
@@ -87,6 +101,14 @@ import type { Unmet } from "./unmet-checks.ts";
  * notifications and list agree; lives in the daemon so the API layer has no
  * business logic or direct DB access.
  */
+
+/** The waits of a failing choice that move on by themselves in a short while. */
+const UNDER_WAY: ReadonlySet<ChoiceWait["at"]> = new Set([
+	"line",
+	"merging",
+	"rebasing",
+	"reverifying",
+]);
 
 export type InboxKind =
 	| "main_red"
@@ -274,6 +296,7 @@ export const HOST_NOTE_TITLES: Record<HostNoteKind, string> = {
 	leases: "older resource leases still hold capacity",
 	pods: "RunPod Pods are left running that no project owns",
 	runpod_cap: "the RunPod account's hard caps need you",
+	runpod_lock: "mfw lost its lock on the RunPod account",
 	tokens: "older API tokens reach nothing now",
 	set_aside_database: "a database that is not this project's was set aside",
 	pod_deleted: "mfw deleted a RunPod Pod",
@@ -291,6 +314,7 @@ export const HOST_NOTE_TITLES: Record<HostNoteKind, string> = {
 const CRITICAL_NOTES: ReadonlySet<HostNoteKind> = new Set([
 	"pods",
 	"runpod_cap",
+	"runpod_lock",
 	"remote_run",
 	"checkout_elsewhere",
 	"landing_blocked",
@@ -388,6 +412,53 @@ function deferKey(item: InboxItem): string {
 	return `later:${item.id}:${createHash("sha256").update(asked).digest("hex").slice(0, 16)}`;
 }
 
+/** How long a note must have been seen missing, pass after pass, before its
+ *  dismissal is dropped: one that could not be read for a while keeps it. */
+export const NOTE_GONE_MS = 24 * 60 * 60_000;
+
+/**
+ * The most that the time between two passes adds to that. A server that was
+ * stopped, a host that slept or a clock that jumped saw nothing meanwhile.
+ */
+export const GONE_STEP_MS = 15 * 60_000;
+
+/** The dismissals whose note the passes found missing, and for how long. */
+const GONE_KEY = "inbox_gone";
+
+interface Missing {
+	/** The latest pass that found it missing. */
+	lastAt: number;
+	/** The time those passes, one after another, cover. */
+	coveredMs: number;
+}
+
+/** The passes so far and one at `now`, which adds the time since the last. */
+function missedAgain(before: Missing | undefined, now: number): Missing {
+	if (!Number.isFinite(before?.lastAt) || !Number.isFinite(before?.coveredMs))
+		return { lastAt: now, coveredMs: 0 };
+	const { lastAt, coveredMs } = before as Missing;
+	return {
+		lastAt: now,
+		coveredMs: coveredMs + Math.min(Math.max(0, now - lastAt), GONE_STEP_MS),
+	};
+}
+
+/** Merge jobs the queue still has. */
+const OPEN_MERGE_STATES: MergeJobState[] = [
+	"queued",
+	"merging",
+	"rebasing",
+	"reverifying",
+	"parked",
+	"held",
+];
+
+/** The note a stored row is about: a "Not now" row also names what was asked. */
+const noteOf = (key: string) =>
+	key.startsWith("later:")
+		? key.slice("later:".length, key.lastIndexOf(":"))
+		: key;
+
 /** How long an un-dismissed `notify_human` stays in the queue. */
 const BRAIN_NOTICE_DAYS = 7;
 
@@ -427,6 +498,8 @@ export class InboxService {
 			};
 			/** Whether this project's `main_red` breaker admits its own cause task. Read live so settings changes show on the next render. */
 			selfRepairMainRed?: () => boolean;
+			/** Whether a lead route is set up, by the scheduler's own test. Read live. */
+			leadRoute?: () => boolean;
 			/** Tasks already queued or mid-merge; not re-offered for review. Scan-free like `triggers`. */
 			mergeQueue?: {
 				activeByTask(): Promise<{ taskId: string }[]>;
@@ -438,13 +511,16 @@ export class InboxService {
 				projectChecks?(): Promise<ProjectChecksView>;
 				/** What an ordinary merge faces now, by what the queue admits by. */
 				landingNow?(): Promise<LandingNow>;
+				/** What stops the queue taking a run's queued job now. */
+				notRunning?(runId: string): Promise<NotNow | null>;
 			};
 			/** Spending pauses that wait for the owner, one item each (`budgets.ts`). */
 			budgets?: {
 				pausesForInbox(): Promise<SpendPause[]>;
 			};
-			/** Host records naming this project that grant or own nothing here. */
-			hostNotes?: () => Promise<HostNote[]>;
+			/** Host records naming this project that grant or own nothing here.
+			 *  `spokenFor`: runs whose landing has a note of its own here. */
+			hostNotes?: (spokenFor: ReadonlySet<string>) => Promise<HostNote[]>;
 			/** The runs held for the owner: whatever a step of theirs recorded, they wait for nothing. */
 			heldRuns?: () => Promise<{ id: string }[]>;
 			/** The lead's own wait for the Codex login, while it is waiting. */
@@ -550,21 +626,83 @@ export class InboxService {
 		return removed.length > 0;
 	}
 
-	/** Drop dismissals for items that cleared, so a recurrence surfaces again. */
-	async prune(): Promise<number> {
-		const live = new Set(
-			(await this.collect()).flatMap((i) => [i.id, deferKey(i)]),
-		);
-		const rows = await this.deps.handle.db.select().from(inboxDismissals);
+	/**
+	 * Drop dismissals for items that cleared, so a recurrence surfaces again.
+	 * Kept: that of a note that is there, of one that names what a hold or the
+	 * owner's decision still names, and of the note said once for a project.
+	 * With `goneForMs`, a note must have been missing at every such pass over
+	 * that much watched time. Notes that cannot be read drop nothing: the error
+	 * is the caller's.
+	 */
+	async prune(opts: { goneForMs?: number } = {}): Promise<number> {
+		const db = this.deps.handle.db;
+		// Read first: what is dismissed while the notes are collected is not judged.
+		const rows = await db.select().from(inboxDismissals);
+		const [kept] = await db
+			.select()
+			.from(engineKv)
+			.where(eq(engineKv.key, GONE_KEY));
+		const before = (kept?.value ?? {}) as Record<string, Missing>;
+		const gone: Record<string, Missing> = {};
 		let pruned = 0;
-		for (const row of rows) {
-			if (live.has(row.itemId)) continue;
-			await this.deps.handle.db
-				.delete(inboxDismissals)
-				.where(eq(inboxDismissals.itemId, row.itemId));
-			pruned++;
+		if (rows.length > 0) {
+			const live = new Set(
+				(await this.collect()).flatMap((i) => [i.id, deferKey(i)]),
+			);
+			const named = await this.stillNamed();
+			const now = this.deps.now?.() ?? Date.now();
+			for (const { itemId } of rows) {
+				const note = noteOf(itemId);
+				if (
+					live.has(itemId) ||
+					note.startsWith("default_check:") ||
+					[note, ...note.split(":")].some((part) => named.has(part))
+				)
+					continue;
+				const missing = missedAgain(before[itemId], now);
+				if (missing.coveredMs < (opts.goneForMs ?? 0)) {
+					gone[itemId] = missing;
+					continue;
+				}
+				await db
+					.delete(inboxDismissals)
+					.where(eq(inboxDismissals.itemId, itemId));
+				pruned++;
+			}
 		}
+		if (JSON.stringify(gone) !== JSON.stringify(before))
+			await db
+				.insert(engineKv)
+				.values({ key: GONE_KEY, value: gone, updatedAt: new Date() })
+				.onConflictDoUpdate({
+					target: engineKv.key,
+					set: { value: gone, updatedAt: new Date() },
+				});
 		return pruned;
+	}
+
+	/**
+	 * The runs, tasks and merge notes that a hold or an owner's decision names
+	 * now. A note about one may be left out meanwhile and come back.
+	 */
+	private async stillNamed(): Promise<Set<string>> {
+		const db = this.deps.handle.db;
+		const jobs = await db
+			.select()
+			.from(mergeJobs)
+			.where(inArray(mergeJobs.state, OPEN_MERGE_STATES));
+		const questions = await db
+			.select({ runId: clarifications.runId })
+			.from(clarifications)
+			.where(isNull(clarifications.resolvedAt));
+		return new Set(
+			[
+				...((await this.deps.heldRuns?.()) ?? []).map((run) => run.id),
+				...jobs.flatMap((j) => [`merge_parked:${j.id}`, j.runId, j.taskId]),
+				...questions.map((q) => q.runId),
+				...(await ownerDecisions(db)).flatMap((d) => [d.taskId, d.runId]),
+			].filter((name): name is string => !!name),
+		);
 	}
 
 	private async collect(): Promise<InboxItem[]> {
@@ -583,7 +721,10 @@ export class InboxService {
 		const db = this.deps.handle.db;
 		const project = this.deps.project;
 		const items: Collected[] = [];
-		const hostNotes = (await this.deps.hostNotes?.()) ?? [];
+		const choices = await failingChoices(db);
+		const hostNotes =
+			(await this.deps.hostNotes?.(new Set(choices.map((c) => c.job.runId)))) ??
+			[];
 		/** Jobs the held note speaks for: retrying one would do nothing. */
 		const heldJobs = new Set(
 			hostNotes.flatMap((n) => (n.mergeJobId ? [n.mergeJobId] : [])),
@@ -1077,7 +1218,7 @@ export class InboxService {
 			.from(mergeJobs)
 			.where(eq(mergeJobs.state, "parked"));
 		for (const j of parked) {
-			if (j.parkRetries < ESCALATE_AFTER_SWEEPS || heldJobs.has(j.id)) continue;
+			if (heldJobs.has(j.id) || j.parkRetries < ESCALATE_AFTER_SWEEPS) continue;
 			items.push({
 				id: `merge_parked:${j.id}`,
 				project,
@@ -1089,9 +1230,22 @@ export class InboxService {
 				runId: j.runId,
 				mergeJobId: j.id,
 				onBranch: j.targetBranch,
+				cardFacts: {
+					kind: "parked",
+					after: await this.afterGivingUp(j.taskId, j.runId),
+				},
 				ts: j.updatedAt.getTime(),
 			});
 		}
+
+		// And the owner's own pick or approval that has failed to land: told at
+		// once, since the lead is refused over it meanwhile
+		// (`owner-decision.ts`). A job held on a card, or by another repository,
+		// has that note instead.
+		const spoken = choices.filter(
+			(c) => c.job.state !== "held" && !heldJobs.has(c.job.id),
+		);
+		for (const choice of spoken) items.push(await this.choiceNote(choice));
 
 		// One note for every trigger left unarmed because its saved arming is not
 		// trusted. Arming each takes it off the note; dismissing hides the note.
@@ -1140,7 +1294,12 @@ export class InboxService {
 		}
 
 		const activeMerges = (await this.deps.mergeQueue?.activeByTask()) ?? [];
-		const activeMergeTasks = new Set(activeMerges.map((r) => r.taskId));
+		// A task whose failing choice has its note is not also "ready for your
+		// eyes": they have looked, and chosen.
+		const activeMergeTasks = new Set([
+			...activeMerges.map((r) => r.taskId),
+			...spoken.map((c) => c.job.taskId),
+		]);
 		const attention = (await this.deps.tasks.list()).filter(
 			(t) => t.status === "review" || t.status === "blocked",
 		);
@@ -1528,6 +1687,101 @@ export class InboxService {
 		return out;
 	}
 
+	/** Where giving a parked job up leaves its task: only a task its claim still
+	 *  holds is moved. Null: that cannot be read. */
+	private async afterStopping(
+		taskId: string | null,
+		runId: string,
+	): Promise<"ready" | "review" | "unmoved" | null> {
+		if (!taskId) return "unmoved";
+		const task = await Promise.resolve()
+			.then(() => this.deps.tasks.approvalTask(taskId))
+			.catch(() => null);
+		if (!task) return null;
+		const [run] = await this.deps.handle.db
+			.select({ id: runs.id, groupId: runs.groupId })
+			.from(runs)
+			.where(eq(runs.id, runId));
+		const held = !!run && task.claimedByGroupId === groupIdOf(run);
+		const status = held ? claimGivenBackAs(task.status, false) : task.status;
+		return status === "ready" || status === "review" ? status : "unmoved";
+	}
+
+	/** The one note of the owner's failing pick or approval
+	 *  (`failing-choice.ts`), saying what its job does now. */
+	private async choiceNote({
+		decision,
+		job,
+		failure,
+	}: FailingChoice): Promise<Collected> {
+		const parked = job.state === "parked";
+		const wait = await this.choiceWait(job);
+		// A parked job's own row says why. Back in the queue it says nothing of
+		// the try that failed: the record of that try does.
+		const refusal = !parked && failure ? refusalOf(failure) : null;
+		const why = parked ? job.error : refusal ? failure?.said : failure?.why;
+		return {
+			id: `merge_parked:${job.id}`,
+			project: this.deps.project,
+			kind: "merge_parked",
+			// In its turn or being tried, with nothing refused: nothing says it
+			// waits for the owner.
+			severity: !refusal && UNDER_WAY.has(wait.at) ? "info" : "attention",
+			title: `merge ${parked ? "parked" : "waiting"}: ${job.branch}`,
+			detail: why ?? "",
+			taskId: job.taskId ?? undefined,
+			runId: job.runId,
+			mergeJobId: job.id,
+			onBranch: job.targetBranch,
+			cardFacts: {
+				kind: "decision_parked",
+				decision: decision.kind,
+				wait,
+				...(refusal ? { refusal } : {}),
+				after: await this.afterGivingUp(job.taskId, job.runId),
+			},
+			ts: job.updatedAt.getTime(),
+		};
+	}
+
+	/** What a failing choice's job does now. Why a queued one is not running
+	 *  is the queue's own answer, never worked out here. */
+	private async choiceWait({
+		state,
+		runId,
+	}: FailingChoice["job"]): Promise<ChoiceWait> {
+		if (
+			state === "parked" ||
+			state === "merging" ||
+			state === "rebasing" ||
+			state === "reverifying"
+		)
+			return { at: state };
+		const stops = await this.deps.mergeQueue?.notRunning?.(runId);
+		return stops && stops.at !== "elsewhere" ? stops : { at: "line" };
+	}
+
+	/** The owner's standing decision on the run a merge card holds, for the card
+	 *  to say what a "no" does to it. */
+	private async choiceOn(
+		args: Record<string, unknown>,
+	): Promise<{ choice?: "pick" | "approval" }> {
+		const { taskId, runId } = args;
+		if (typeof taskId !== "string") return {};
+		const decision = await ownerDecision(this.deps.handle.db, taskId);
+		return decision && decision.runId === runId && !decision.ended
+			? { choice: decision.kind }
+			: {};
+	}
+
+	/** What giving a parked job up leaves behind, for its note to say. */
+	private async afterGivingUp(taskId: string | null, runId: string) {
+		return {
+			task: await this.afterStopping(taskId, runId),
+			lead: this.deps.leadRoute?.() ?? true,
+		};
+	}
+
 	/**
 	 * What the brain needs from a person: an open circuit, and its
 	 * `notify_human` calls (not `fyi`: those live in the audit trail). A
@@ -1624,7 +1878,11 @@ export class InboxService {
 			const card = describeHeld(h);
 			const call: HeldCall =
 				h.tool === HOST_MERGE_TOOL
-					? { flavour: "host_merge", args: h.args }
+					? {
+							flavour: "host_merge",
+							args: h.args,
+							...(await this.choiceOn(h.args)),
+						}
 					: h.tool === ENV_ALLOW_TOOL
 						? { flavour: "env_allow", args: h.args }
 						: {
@@ -1796,6 +2054,8 @@ export function disarmedDetail(d: {
 			return `a file it executes has changed since ${d.armedBy} armed it (${found}); nothing was run. Review the change and arm it again`;
 		case "re-arm-needed":
 			return `a merge or upgrade touched what it executes (${found}); it will not fire until it is reviewed and armed again`;
+		case "pin-covers-less":
+			return `${d.armedBy} armed it before mfw followed links as its command does, so what was pinned covers less than the command runs (${found}); it will not fire until it is reviewed and armed again`;
 		default:
 			return `disarmed automatically (${d.reason})`;
 	}
@@ -1863,10 +2123,27 @@ function describeHostMerge(args: Record<string, unknown>): {
 		typeof args.pathCount === "number" ? args.pathCount : paths.length;
 	const more = count > paths.length ? ` and ${count - paths.length} more` : "";
 	const commit = String(args.commit ?? "").slice(0, 12);
+	const named = Array.isArray(args.unfollowed)
+		? args.unfollowed.map((p) => quoted(String(p))).join(", ")
+		: "";
+	const unnamed =
+		typeof args.unfollowedCount === "number" && Array.isArray(args.unfollowed)
+			? args.unfollowedCount - args.unfollowed.length
+			: 0;
+	const unfollowed = unnamed > 0 ? `${named} and ${unnamed} more` : named;
+	const several =
+		unnamed > 0 ||
+		(Array.isArray(args.unfollowed) && args.unfollowed.length > 1);
 	return {
 		title: `your call: merge of host-executed files: ${String(args.branch)}`,
 		detail:
 			`Merging into ${String(args.target)} (commit ${commit}) changes files this machine later runs or loads: ${paths.join(", ")}${more}. ` +
+			(unfollowed
+				? `Every file it changes is listed, because mfw cannot tell what ${unfollowed} ${several ? "lead" : "leads"} to (${UNFOLLOWED_LINKS.why}). ${UNFOLLOWED_LINKS.wayOut} `
+				: "") +
+			(args.tooManyLinks === true
+				? `Every file it changes is listed, because the tree has ${TOO_MANY_LINKS.has}. ${TOO_MANY_LINKS.wayOut} `
+				: "") +
 			`Nothing has landed. A yes lands exactly this content${
 				args.pushes === true ? " and pushes it to the remote" : ""
 			}; if it changes, you are asked again. Declining hands the task back.`,

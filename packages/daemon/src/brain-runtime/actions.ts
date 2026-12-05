@@ -48,7 +48,6 @@ import {
 import { isCardKind, landsOnYes } from "../owner-authority.ts";
 import {
 	decisionStands,
-	endedByOwner,
 	ownerAnswered,
 	ownerDecision,
 } from "../owner-decision.ts";
@@ -1351,17 +1350,11 @@ export class BrainActionService {
 						await latestEventSeq(this.deps.handle.db),
 					)
 				: {};
-		const take = () => this.transitionHeld(row, next, input.approve, reason);
-		// A no to the merge queue's card gives up the work it was about.
-		const gaveUp =
-			row.tool === HOST_MERGE_TOOL && !input.approve ? subject.taskId : null;
 		let moved: boolean;
 		try {
-			moved = await (gaveUp
-				? endedByOwner(this.deps.handle, [gaveUp], take, {
-						keeps: (decision, won) => !won || decision.runId !== subject.runId,
-					})
-				: take());
+			// A no to the merge queue's card gives the merge up, which ends a
+			// decision on its work as any other ending does: the desk says why.
+			moved = await this.transitionHeld(row, next, input.approve, reason);
 		} catch (error) {
 			if (error instanceof HostMergeGoneError)
 				throw new HeldCardError("stale", PLAIN.cardStale);

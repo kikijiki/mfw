@@ -18,12 +18,13 @@ import { ulid } from "@mfw/db/ids";
 import { brainActions } from "@mfw/db/schema";
 import type { EnvConfig } from "./dev-env-config.ts";
 import { type ApprovalPlan, planLines } from "./dev-env-plan.ts";
-import type { DevEnvResolution } from "./dev-env-resolve.ts";
+import { type DevEnvResolution, narrowerWords } from "./dev-env-resolve.ts";
 import {
 	allowEnv,
 	denyEnv,
 	EnvTrustStore,
 	envConfigHash,
+	type Narrower,
 	proposeApproval,
 } from "./dev-env-trust.ts";
 
@@ -40,6 +41,9 @@ export function envReachStatement(source: string): string {
 	return `${proxied} A nix-based source also uses the host's nix daemon, which fetches and builds with this host's network OUTSIDE the proxy, can reach this machine's loopback services, and can read the whole Nix store.`;
 }
 
+/** How many of the files an approval missed a card keeps. */
+const NARROWER_LISTED = 50;
+
 /** `brain_actions.tool` of the card. Not an act tool: the brain cannot call it. */
 export const ENV_ALLOW_TOOL = "env_allow";
 
@@ -51,6 +55,8 @@ export interface EnvCardArgs {
 	/** For a drift: what changed since the approved commit. */
 	changed?: string[];
 	previousCommit?: string;
+	/** The approval of `previousCommit` covers less than is evaluated at it. */
+	narrower?: Narrower;
 	setup?: string[];
 	configHash: string;
 	/** `env.trustedDependencies`: lifecycle scripts run when not empty. */
@@ -59,13 +65,18 @@ export interface EnvCardArgs {
 	plan?: ApprovalPlan;
 }
 
-const digest = (args: Pick<EnvCardArgs, "commit" | "files" | "configHash">) =>
+const digest = (
+	args: Pick<EnvCardArgs, "commit" | "files" | "configHash" | "narrower">,
+) =>
 	createHash("sha256")
 		.update(
 			[
 				args.commit,
 				args.configHash,
 				...args.files.map((f) => `${f.path}\0${f.sha256}`),
+				// A question of its own: the card that gave the narrower approval
+				// showed the same files.
+				...(args.narrower ? [JSON.stringify(args.narrower)] : []),
 			].join("\n"),
 		)
 		.digest("hex")
@@ -88,7 +99,18 @@ export function envCardArgs(
 			kind === "none" ? "setup" : kind === "unsupported" ? "unsupported" : kind,
 		files: s.detection.files.map((f) => ({ path: f.path, sha256: f.sha256 })),
 		...(s.state === "drifted"
-			? { changed: s.changed, previousCommit: s.record.commit }
+			? {
+					changed: s.changed,
+					previousCommit: s.record.commit,
+					...(s.narrower
+						? {
+								narrower: {
+									...s.narrower,
+									paths: s.narrower.paths.slice(0, NARROWER_LISTED),
+								},
+							}
+						: {}),
+				}
 			: {}),
 		...(config?.setup?.length ? { setup: [...config.setup] } : {}),
 		configHash: envConfigHash(config),
@@ -161,6 +183,9 @@ export function describeEnvCard(raw: Record<string, unknown>): {
 		Array.isArray(a.changed) && a.changed.length
 			? ` Changed since the approved commit ${String(a.previousCommit ?? "").slice(0, 12)}: ${a.changed.join(", ")}.`
 			: "";
+	const narrower = a.narrower
+		? ` The approval of ${String(a.previousCommit ?? "").slice(0, 12)} ${narrowerWords(a.narrower, String(a.previousCommit ?? "").slice(0, 12))}.`
+		: "";
 	const trusted =
 		Array.isArray(a.trustedDependencies) && a.trustedDependencies.length
 			? ` LIFECYCLE SCRIPTS ON for the install (trustedDependencies: ${a.trustedDependencies.join(", ")}).`
@@ -174,7 +199,7 @@ export function describeEnvCard(raw: Record<string, unknown>): {
 	const plan = a.plan ? ` ${planLines(a.plan).join("\n").slice(0, 6000)}` : "";
 	return {
 		title: `decide: dev environment of ${a.project} at ${String(a.commit).slice(0, 12)}`,
-		detail: `A yes lets mfw evaluate this ${a.source} environment, once, at commit ${a.commit}, and give the result to every run. ${envReachStatement(String(a.source))} It records these files: ${files}.${changed}${setup} ${trusted} Declining refuses the project's runs until \`mfw env allow\`.${plan}`,
+		detail: `A yes lets mfw evaluate this ${a.source} environment, once, at commit ${a.commit}, and give the result to every run. ${envReachStatement(String(a.source))} It records these files: ${files}.${changed}${narrower}${setup} ${trusted} Declining refuses the project's runs until \`mfw env allow\`.${plan}`,
 	};
 }
 
@@ -214,6 +239,9 @@ export async function applyEnvCard(
 	});
 	const now = detection.files.map((f) => `${f.path}\0${f.sha256}`).join("\n");
 	const shown = (a.files ?? []).map((f) => `${f.path}\0${f.sha256}`).join("\n");
+	if (detection.kind === "unsupported") {
+		return { ok: false, message: `${detection.reason}. Fix: ${detection.fix}` };
+	}
 	if (now !== shown || configHash !== a.configHash) {
 		return {
 			ok: false,

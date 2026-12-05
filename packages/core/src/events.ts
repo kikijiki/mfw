@@ -885,6 +885,7 @@ export const EventSchema = z.discriminatedUnion("type", [
 				"unloadable",
 				"exec-pin-drift",
 				"re-arm-needed",
+				"pin-covers-less",
 			]),
 			armedHash: z.string(),
 			foundHash: z.string().optional(),
@@ -1041,6 +1042,8 @@ export const EventSchema = z.discriminatedUnion("type", [
 			kind: z.enum(["agent", "resource", "brain"]),
 			unit: z.enum(["usd", "tokens", "slot_hours"]),
 			used: z.number().nonnegative(),
+			/** Of `used`, mfw's estimate: RunPod listed no price. */
+			estimated: z.number().nonnegative().optional(),
 			limit: z.number().nonnegative(),
 			fraction: z.number().nonnegative(),
 			windowResetsAt: z.number().int().nullable().optional(),
@@ -1053,6 +1056,8 @@ export const EventSchema = z.discriminatedUnion("type", [
 			kind: z.enum(["agent", "resource", "brain"]),
 			unit: z.enum(["usd", "tokens", "slot_hours"]),
 			used: z.number().nonnegative(),
+			/** Of `used`, mfw's estimate: RunPod listed no price. */
+			estimated: z.number().nonnegative().optional(),
 			limit: z.number().nonnegative(),
 			windowResetsAt: z.number().int().nullable().optional(),
 		}),
@@ -1077,6 +1082,8 @@ export const EventSchema = z.discriminatedUnion("type", [
 			target: z.enum(["run", "shared"]),
 			cap: z.number().nonnegative(),
 			used: z.number().nonnegative(),
+			/** Of `used`, mfw's estimate: RunPod listed no price. */
+			estimated: z.number().nonnegative().optional(),
 			beyond: z.number().nonnegative(),
 		}),
 	}),

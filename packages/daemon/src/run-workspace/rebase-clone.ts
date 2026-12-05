@@ -69,6 +69,9 @@ export async function rebaseQuarantineInScratch(
 		 * side, which is what the firewall would land; any other conflict stops.
 		 */
 		isFirewalled?: (path: string) => boolean;
+		/** Told the rebased tip before the quarantine ref moves to it: what a
+		 *  stop right after must still find recorded. */
+		publishing?: (tip: string) => Promise<void>;
 	},
 ): Promise<RebaseCloneResult> {
 	assertRunId(args.runId);
@@ -257,6 +260,7 @@ export async function rebaseQuarantineInScratch(
 				};
 			}
 		}
+		await args.publishing?.(tip);
 		// Back into the primary's quarantine namespace, fscked, from a host-owned repo.
 		const back = await run(
 			[

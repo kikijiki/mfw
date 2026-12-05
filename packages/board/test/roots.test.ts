@@ -7,7 +7,14 @@
 
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import {
+	chmod,
+	mkdir,
+	readFile,
+	rm,
+	symlink,
+	writeFile,
+} from "node:fs/promises";
 import { join } from "node:path";
 import {
 	put,
@@ -586,5 +593,132 @@ describe("layouts that need no record", () => {
 		await board(tree, worktree, printedCommand(first.stderr));
 		const again = await board(tree, worktree, ["check"]);
 		expect([again.code, again.stdout.split("\n").at(-1)]).toEqual([0, "ok"]);
+	});
+});
+
+describe("recording a folder by a path that means something else to others", () => {
+	test("through /proc is refused, and nothing is recorded", async () => {
+		const tree = await boardsRepo();
+		await symlink("/proc/self/cwd", join(tree.appa, "here"));
+		const r = await board(tree, tree.appa, ["roots", "set", "code", "here"]);
+		expect(r.code).toBe(1);
+		expect(r.stderr).toContain("/proc or /dev/fd");
+		expect(r.stderr).toContain("that check root");
+		expect(existsSync(join(tree.home, "board-roots.json"))).toBe(false);
+	});
+
+	test("an ordinary link is recorded as the folder it leads to", async () => {
+		const tree = await boardsRepo();
+		const r = await board(tree, tree.appa, ["roots", "set", "code", "_repo"]);
+		expect(r.code).toBe(0);
+		expect(
+			await readFile(join(tree.home, "board-roots.json"), "utf8"),
+		).toContain(JSON.stringify(tree.codeA));
+	});
+});
+
+describe("a .git at the board that cannot be looked at", () => {
+	test("does not widen what a root may reach to the repository above", async () => {
+		const holder = await temp("mfw-roots-");
+		const at = join(holder, "boards", "a");
+		await put(holder, {
+			"code/src/main.ts": "// held for AA-1\n",
+			"boards/a/board.yaml": boardYaml("AA", "../../code"),
+			"boards/a/tasks/AA-1-x/task.md": doc("AA-1"),
+		});
+		git(holder, "init", "-q", "-b", "main", ".");
+		git(holder, "add", "-A");
+		git(holder, "commit", "-qm", "all");
+		const home = await temp("mfw-owner-home-");
+		const inside = await board({ home }, at, ["check"]);
+		expect(inside.stderr).toBe("");
+		// A link that goes round: `existsSync` has no `.git` there.
+		await symlink(".git", join(at, ".git"));
+		const said = await board({ home }, at, ["check"]);
+		expect(said.code).not.toBe(0);
+		expect(`${said.stdout}${said.stderr}`).toContain(
+			"outside the board's repository",
+		);
+	});
+});
+
+describe("a declared root that cannot be looked at", () => {
+	/** A board whose declared root `lib/inner` is in the state `lay` leaves. */
+	async function broken(lay: (at: string) => Promise<unknown>) {
+		const holder = await temp("mfw-roots-");
+		const at = join(holder, "project");
+		await put(at, {
+			"board.yaml": boardYaml("AA", "lib/inner"),
+			"tasks/AA-1-x/task.md": doc("AA-1"),
+		});
+		await put(holder, { "other/src/main.ts": "// held for AA-1\n" });
+		await lay(at);
+		git(at, "init", "-q", "-b", "main", ".");
+		git(at, "add", "-A");
+		git(at, "commit", "-qm", "board");
+		const home = await temp("mfw-owner-home-");
+		return { home, at, other: join(holder, "other") };
+	}
+
+	const locked: string[] = [];
+	afterEach(async () => {
+		for (const dir of locked.splice(0)) await chmod(dir, 0o700);
+	});
+
+	for (const [state, lay] of [
+		["below a plain file", (at: string) => writeFile(join(at, "lib"), "f\n")],
+		["a link that goes round", (at: string) => symlink("lib", join(at, "lib"))],
+		[
+			"in a folder that may not be searched",
+			async (at: string) => {
+				await mkdir(join(at, "lib", "inner"), { recursive: true });
+				await writeFile(join(at, "lib", "inner", "keep"), "k\n");
+			},
+		],
+	] as const) {
+		test(`is named, and both ways out work: ${state}`, async () => {
+			const tree = await broken(lay);
+			if (state.startsWith("in a folder")) {
+				await chmod(join(tree.at, "lib"), 0);
+				locked.push(join(tree.at, "lib"));
+			}
+			const said = await board(tree, tree.at, ["check"]);
+			expect(said.code).toBe(3);
+			expect(said.stderr).toContain("root 'code'");
+			expect(said.stderr).toContain("--root code=<path>");
+			expect(said.stderr).not.toContain("git directory");
+
+			const once = await board(tree, tree.at, [
+				"check",
+				"--root",
+				`code=${tree.other}`,
+			]);
+			expect([once.code, once.stderr.includes("mfw will not use")]).toEqual([
+				0,
+				false,
+			]);
+			expect(once.stdout).toContain("1 ref(s) in 1 file(s)");
+
+			const record = await board(tree, tree.at, [
+				"roots",
+				"set",
+				"code",
+				tree.other,
+			]);
+			expect(record.code, record.stderr).toBe(0);
+			const kept = await board(tree, tree.at, ["check"]);
+			expect(kept.code, kept.stderr).toBe(0);
+			expect(kept.stdout).toContain("1 ref(s) in 1 file(s)");
+		});
+	}
+
+	test("a home below a plain file changes nothing", async () => {
+		const tree = await broken((at) =>
+			put(at, { "lib/inner/src/main.ts": "// held for AA-1\n" }),
+		);
+		const said = await board(tree, tree.at, ["check"], {
+			HOME: "/dev/null/home",
+		});
+		expect(said.code, said.stderr).toBe(0);
 	});
 });

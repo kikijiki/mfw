@@ -49,6 +49,9 @@ export const Route = createFileRoute("/api/docs/$project/$sourceId/$")({
 					const name = err instanceof Error ? err.name : "";
 					if (name === "PathEscapeError")
 						return text(403, "outside the source");
+					// A refusal's message is one of mfw's own sentences, true as it is.
+					if (name === "RefusedPathError")
+						return text(403, (err as Error).message);
 					if (name === "NotFoundError") return text(404, "not found");
 					console.error("[mfw] doc asset read failed:", err);
 					return text(500, "could not read the file");

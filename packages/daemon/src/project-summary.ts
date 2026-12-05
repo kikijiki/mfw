@@ -34,6 +34,8 @@ export interface ProjectSummary {
 	};
 	/** Spend since local midnight, USD. */
 	spendTodayUsd: number;
+	/** Of `spendTodayUsd`, mfw's estimate: RunPod listed no price. */
+	spendTodayEstimatedUsd?: number;
 	/** Epoch ms of the newest audit event; null for a project with no events. */
 	lastActivityAt: number | null;
 }
@@ -59,6 +61,7 @@ export interface SummaryInputs {
 	inboxItems: readonly { runId?: string; deferred?: boolean }[];
 	brain: { enabled: boolean; state: ProjectSummary["brain"]["state"] };
 	spendTodayUsd: number;
+	spendTodayEstimatedUsd?: number;
 	lastActivityAt: number | null;
 }
 
@@ -92,6 +95,9 @@ export function buildProjectSummary(input: SummaryInputs): ProjectSummary {
 		needsYou: waiting.length,
 		brain: input.brain,
 		spendTodayUsd: input.spendTodayUsd,
+		...(input.spendTodayEstimatedUsd
+			? { spendTodayEstimatedUsd: input.spendTodayEstimatedUsd }
+			: {}),
 		lastActivityAt: input.lastActivityAt,
 	};
 }
@@ -111,7 +117,7 @@ export interface SummarySource {
 	};
 	inbox: { list(): Promise<readonly { runId?: string; deferred?: boolean }[]> };
 	brainState(): Promise<ProjectSummary["brain"]>;
-	spendSince(since: Date): Promise<number>;
+	spendSince(since: Date): Promise<{ usd: number; estimatedUsd: number }>;
 	lastEventAt(): Promise<number | null>;
 }
 
@@ -140,7 +146,9 @@ export async function collectProjectSummary(
 				enabled: false,
 				state: "off",
 			})),
-			src.spendSince(startOfLocalDay(now)).catch(() => 0),
+			src
+				.spendSince(startOfLocalDay(now))
+				.catch(() => ({ usd: 0, estimatedUsd: 0 })),
 			src.lastEventAt().catch(() => null),
 		]);
 	return buildProjectSummary({
@@ -150,7 +158,8 @@ export async function collectProjectSummary(
 		workspaces,
 		inboxItems: inbox,
 		brain,
-		spendTodayUsd: spend,
+		spendTodayUsd: spend.usd,
+		spendTodayEstimatedUsd: spend.estimatedUsd,
 		lastActivityAt: last,
 	});
 }

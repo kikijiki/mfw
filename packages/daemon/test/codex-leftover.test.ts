@@ -6,6 +6,7 @@
  */
 import "./support/tmux-test-socket.ts";
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { randomUUID } from "node:crypto";
 import {
 	existsSync,
 	mkdirSync,
@@ -221,7 +222,7 @@ process.exit(0);
 	// inside it, nor one whose name only starts like it.
 	test("ends what has this loan's lent dir, and nothing that has any other", async () => {
 		const root = releasedLoan(home);
-		const another = "33333333-3333-4333-8333-333333333333";
+		const another = randomUUID();
 		const lentBy = (h: string) =>
 			join(h, "agents/codex/checkout", another, "root");
 		const others: Record<string, string> = {
@@ -231,6 +232,10 @@ process.exit(0);
 			"a folder inside this one": join(root, "sub"),
 			"a name that starts like this one": `${root}-old`,
 			"the whole home": home,
+			// Another test file or run beside this one makes its dirs this way.
+			"a lent dir the tests made for another home": newRoot(
+				join(base, "beside-mfw"),
+			),
 		};
 		for (const dir of Object.values(others))
 			mkdirSync(dir, { recursive: true, mode: 0o700 });

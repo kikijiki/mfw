@@ -221,6 +221,16 @@ export function scan(): Hit[] {
 /** [file, expression, why it is safe]. The file is matched as a prefix, the expression exactly or by pattern. */
 const REVIEWED: [string, string | RegExp, string][] = [
 	[
+		"packages/daemon/src/lead/cards.ts",
+		"shown.slice(0, NAME_LINE)",
+		"a prefix of what `quoted` made of a name, escaped already and closed again on the same line",
+	],
+	[
+		"packages/daemon/src/lead/cards.ts",
+		/^narrower \? "The new approval covers /,
+		"two fixed sentences of mfw's own, chosen by whether the card is that question",
+	],
+	[
 		"packages/daemon/src/landing-block.ts",
 		"target",
 		"a ref name given to git as one argument and a path of git's lock file to look for; neither is ever shown",
@@ -424,13 +434,18 @@ const REVIEWED: [string, string | RegExp, string][] = [
 	],
 	[
 		"packages/daemon/src/lead/cards.ts",
-		/^(branchPhrase\(item\.onBranch\)|capital\(branch\))$/,
+		/^(branchPhrase\((item\.onBranch|wait\.branch)\)|capital\(branch\))$/,
 		"branchPhrase(): the branch sanitised, claim-guarded as repository data and set in quotation marks, or the host's own words",
 	],
 	[
 		"packages/daemon/src/lead/cards.ts",
 		"branch",
 		"the stuck-landing card's `branch`: branchPhrase() of the note's branch, or the words “the branch”",
+	],
+	[
+		"packages/daemon/src/lead/cards.ts",
+		"choiceWaits(wait, branch)",
+		"the host's own sentence for what a failing choice's job waits on, chosen by codes; the one datum in it is `branch`, a branchPhrase()",
 	],
 	[
 		"apps/start/src/features/review/DecisionBar.tsx",
@@ -1038,6 +1053,10 @@ describe("what a path refusal is about reaches a screen only through a quote fra
 	const READERS = new Map([
 		["packages/board-core/src/confined.ts", "builds them"],
 		["packages/board-core/src/refusal-text.ts", "`quoted` frames each"],
+		[
+			"packages/board-core/src/repository-path.ts",
+			"copies them whole into the same refusal, reworded for what it was found on (a check root, a recorded folder, the file it is written in); shows none",
+		],
 		["packages/daemon/src/refusal-view.ts", "`quoteData` on each"],
 		[
 			"packages/daemon/src/desk-notices.ts",
@@ -1046,6 +1065,8 @@ describe("what a path refusal is about reaches a screen only through a quote fra
 	]);
 	const READS =
 		/\.facts(\?)?\.(root|path|link|target|branch|said)\b|\.facts\b(?!\s*[:=(])/;
+
+	const CARD_WORDS = ["packages/daemon/src/inbox.ts"];
 
 	test("no other source file reads them", () => {
 		const trees = [
@@ -1062,7 +1083,8 @@ describe("what a path refusal is about reaches a screen only through a quote fra
 			const text = readFileSync(file, "utf8");
 			const framed =
 				/MFW_REFUSED_PATH|RefusedPathError|isRefusedPath|MFW_BOARD_CONFIG|BoardConfigError|StatusMapError|FRAMED_ERRORS/;
-			if (!framed.test(text)) {
+			// Where a card's words are built, a read counts whatever the file names.
+			if (!framed.test(text) && !CARD_WORDS.includes(name)) {
 				continue;
 			}
 			if (!READS.test(text)) continue;

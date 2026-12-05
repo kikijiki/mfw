@@ -531,6 +531,9 @@ export async function collectGlance(
 		folded,
 		spend: {
 			todayUsd: today.usd,
+			...(today.estimatedUsd > 0
+				? { todayEstimatedUsd: today.estimatedUsd }
+				: {}),
 			agentUsd: agent.usd,
 			brainUsd: brainSpend.usd,
 			budget: fullest
@@ -539,6 +542,9 @@ export async function collectGlance(
 						// Everything counted against the cap: the host's measurement plus the agents' booked figures.
 						usedUsd: fullest.totalUsd,
 						hostUsd: fullest.hostUsd,
+						...(fullest.estimatedUsd
+							? { estimatedUsd: fullest.estimatedUsd }
+							: {}),
 						reportedUsd: fullest.reportedUsd,
 						runningUsd: fullest.runningUsd,
 						beyondUsd: fullest.beyondUsd,

@@ -7,35 +7,29 @@
  * only where the repository it leads to records this very folder.
  */
 import { spawnSync } from "node:child_process";
-import {
-	type Dirent,
-	existsSync,
-	lstatSync,
-	readdirSync,
-	readFileSync,
-	readlinkSync,
-	realpathSync,
-	statSync,
-} from "node:fs";
-import { dirname, join, resolve, sep } from "node:path";
+import { lstatSync, readFileSync, readlinkSync, statSync } from "node:fs";
+import { dirname, join, sep } from "node:path";
 import { RefusedPathError } from "./confined.ts";
+import { entryAt, targetAt, unlessAbsent } from "./presence.ts";
 import { NO_IMPLICIT_BARE, NO_TRANSPORT_ENV } from "./quiet-git.ts";
+import type { RefusalArea, RefusalCode } from "./refusal-text.ts";
+import { linkedOut } from "./repository-links.ts";
 import {
-	errorText,
-	type RefusalArea,
-	type RefusalCode,
-} from "./refusal-text.ts";
+	fromFolder,
+	pathText,
+	realPath,
+	shownBytes,
+	unlooked,
+	whereThere,
+	writtenIn,
+} from "./repository-path.ts";
 
 export const isAtOrUnder = (path: string, folder: string): boolean =>
 	path === folder || path.startsWith(`${folder}${sep}`);
 
-const real = (path: string): string | null => {
-	try {
-		return realpathSync(path);
-	} catch {
-		return null;
-	}
-};
+/** The bytes of a link's own target, for a message. */
+const targetOf = (link: string): string =>
+	shownBytes(readlinkSync(link, { encoding: "buffer" }));
 
 const refused = (
 	code: RefusalCode,
@@ -46,48 +40,113 @@ const refused = (
 /** Longer than anything git writes in one of these files. */
 const MAX_SMALL_FILE = 64 * 1024;
 
-/** What one of git's small files holds, without its last line end, or null. */
-function smallFile(file: string): string | null {
-	try {
-		const st = statSync(file);
-		if (!st.isFile() || st.size > MAX_SMALL_FILE) return null;
-		return readFileSync(file, "utf8").replace(/[\r\n]+$/, "");
-	} catch {
-		return null;
+/** All git takes off the end of a path in one of its files: no other space. */
+function withoutLineEnds<T extends Uint8Array>(bytes: T): T {
+	let end = bytes.length;
+	while (end > 0 && (bytes[end - 1] === 10 || bytes[end - 1] === 13)) end--;
+	return bytes.subarray(0, end) as T;
+}
+
+/**
+ * What one of git's small files holds, without its last line end; undefined
+ * where it is proven that there is none, null where what is there is no small
+ * file. Throws where mfw cannot tell.
+ */
+function smallFile(file: string): Buffer | null | undefined {
+	const st = targetAt(file);
+	if (!st) return undefined;
+	if (!st.isFile() || st.size > MAX_SMALL_FILE) return null;
+	const bytes = unlessAbsent(file, () => readFileSync(file));
+	return bytes === null ? undefined : withoutLineEnds(bytes);
+}
+
+/** The path one of git's small files holds, or null where it cannot be read. */
+export function namedIn(file: string): string | null {
+	const held = smallFile(file);
+	return held ? pathText(held) : null;
+}
+
+/**
+ * The path the `commondir` file of `gitDir` names, as git reads it: its bytes
+ * without the line ends at their end. Null where there is none; throws for one
+ * that cannot be read, or names a path mfw does not use.
+ */
+export function namedCommonDir(gitDir: string): string | null {
+	const file = join(gitDir, "commondir");
+	if (!entryAt(file)) return null;
+	const held = smallFile(file);
+	if (!held) {
+		throw refused("git-part-unread", "git-unread", {
+			path: file,
+			said: "it is no small file that can be read",
+		});
 	}
+	return commonDirText(held);
+}
+
+/**
+ * What the bytes of a `commondir` file name, in git's order: the line ends come
+ * off the end of the file, and what is left is read up to a NUL.
+ */
+export function commonDirText(bytes: Uint8Array): string {
+	const held = withoutLineEnds(bytes);
+	const nul = held.indexOf(0);
+	return pathText(nul < 0 ? held : held.subarray(0, nul));
+}
+
+/** How a `.git` file begins; the path git is led to follows. */
+const GIT_FILE = Buffer.from("gitdir: ");
+
+/** The path a `.git` file names, or null where it is none. Throws for an odd one. */
+export function namedByGitFile(dot: string): string | null {
+	const held = smallFile(dot);
+	if (!held?.subarray(0, GIT_FILE.length).equals(GIT_FILE)) return null;
+	const path = held.subarray(GIT_FILE.length);
+	return path.length === 0 || path.includes(10) ? null : pathText(path);
 }
 
 /** The git directory the `.git` in `folder` leads to, as git reads it. */
 function leadsTo(folder: string): string | null {
 	const dot = join(folder, ".git");
-	try {
-		if (statSync(dot).isDirectory()) return real(dot);
-	} catch {
-		return null;
-	}
-	const named = /^gitdir: (.+)$/.exec(smallFile(dot) ?? "")?.[1];
-	return named ? real(resolve(folder, named)) : null;
+	// Followed first: `statSync` would follow a link as mfw's own process.
+	const real = whereThere(dot);
+	if (real === null) return null;
+	if (targetAt(real)?.isDirectory()) return real;
+	const named = namedByGitFile(dot);
+	return named === null
+		? null
+		: writtenIn(dot, () => whereThere(fromFolder(folder, named)));
 }
 
 /** The nearest folder at or above `cwd` whose `.git` leads to `gitDir`. */
 function pointingFolder(cwd: string, gitDir: string): string | null {
-	for (let at = realpathSync(cwd); ; at = dirname(at)) {
+	for (let at = realPath(cwd) ?? cwd; ; at = dirname(at)) {
 		if (leadsTo(at) === gitDir) return at;
 		if (at === dirname(at)) return null;
 	}
 }
+
+/** A work tree, and the config file that names it. */
+interface Recorded {
+	file: string;
+	path: string;
+}
+
+const isAt = ({ file, path }: Recorded, folder: string): boolean =>
+	writtenIn(file, () => realPath(path)) === folder;
 
 /**
  * Every folder the git directory's own config files name as its work tree, or
  * null where git cannot read them. `git config --file` follows no include and
  * runs nothing.
  */
-function recordedWorkTrees(gitDir: string, git: string): string[] | null {
-	const trees: string[] = [];
+function recordedWorkTrees(gitDir: string, git: string): Recorded[] | null {
+	const trees: Recorded[] = [];
 	for (const name of ["config", "config.worktree"]) {
 		const file = join(gitDir, name);
-		if (!existsSync(file)) continue;
-		if (smallFile(file) === null) return null;
+		const held = smallFile(file);
+		if (held === undefined) continue;
+		if (held === null) return null;
 		const r = spawnSync(
 			git,
 			[...NO_IMPLICIT_BARE, "config", "--file", file, "-z", "--get-all"].concat(
@@ -102,14 +161,16 @@ function recordedWorkTrees(gitDir: string, git: string): string[] | null {
 					GIT_CONFIG_NOSYSTEM: "1",
 					...NO_TRANSPORT_ENV,
 				},
-				encoding: "utf8",
 				timeout: 10_000,
 			},
 		);
 		if (r.status === 1) continue; // not set
 		if (r.status !== 0) return null;
-		for (const value of r.stdout.split("\0").slice(0, -1)) {
-			trees.push(resolve(gitDir, value));
+		for (let start = 0, end: number; ; start = end + 1) {
+			end = r.stdout.indexOf(0, start);
+			if (end === -1) break;
+			const named = pathText(r.stdout.subarray(start, end));
+			trees.push({ file, path: fromFolder(gitDir, named) });
 		}
 	}
 	return trees;
@@ -142,8 +203,16 @@ export function judgePointer(
 	found: Pointed,
 	git: string,
 ): PointerJudgement {
-	const gitDir = realpathSync(found.gitDir);
-	const commonDir = realpathSync(found.commonDir);
+	const gitDir = realPath(found.gitDir);
+	const commonDir = realPath(found.commonDir);
+	if (gitDir === null || commonDir === null) {
+		return {
+			refusal: refused("git-unproven", "git-pointer", {
+				root: cwd,
+				target: found.gitDir,
+			}),
+		};
+	}
 	const folder = pointingFolder(cwd, gitDir);
 	const unproven = () => ({
 		refusal: refused("git-unproven", "git-pointer", {
@@ -165,11 +234,11 @@ export function judgePointer(
 		return {
 			refusal: refused("git-linked", "git-link", {
 				link: dot,
-				target: readlinkSync(dot),
+				target: targetOf(dot),
 			}),
 		};
 	}
-	if (found.workTree && realpathSync(found.workTree) !== folder) {
+	if (found.workTree && realPath(found.workTree) !== folder) {
 		return another(found.workTree);
 	}
 	if (statSync(dot).isDirectory()) {
@@ -182,107 +251,123 @@ export function judgePointer(
 			};
 		}
 		// Git answers with no work tree where its config puts one elsewhere.
-		if (!found.workTree && !isAtOrUnder(realpathSync(cwd), gitDir)) {
+		if (!found.workTree && !isAtOrUnder(realPath(cwd) ?? cwd, gitDir)) {
 			const trees = recordedWorkTrees(gitDir, git);
-			const wrong = trees?.find((tree) => real(tree) !== folder);
-			if (!trees || wrong !== undefined) return another(wrong);
+			const wrong = trees?.find((tree) => !isAt(tree, folder));
+			if (!trees || wrong !== undefined) return another(wrong?.path);
 		}
 		return { byGitFile: false };
 	}
 	if (commonDir !== gitDir) {
 		// A linked worktree: the repository's record of it names this `.git`.
-		const record = smallFile(join(gitDir, "gitdir"));
+		const record = namedIn(join(gitDir, "gitdir"));
 		if (dirname(gitDir) !== join(commonDir, "worktrees") || record === null) {
 			return unproven();
 		}
-		const named = resolve(gitDir, record);
-		return real(named) === dot ? { byGitFile: true } : another(named);
+		const named = fromFolder(gitDir, record);
+		const led = writtenIn(join(gitDir, "gitdir"), () => realPath(named));
+		return led === dot ? { byGitFile: true } : another(named);
 	}
 	const trees = recordedWorkTrees(gitDir, git);
 	if (!trees?.length) return unproven();
-	const wrong = trees.find((tree) => real(tree) !== folder);
-	return wrong === undefined ? { byGitFile: true } : another(wrong);
+	const wrong = trees.find((tree) => !isAt(tree, folder));
+	return wrong === undefined ? { byGitFile: true } : another(wrong.path);
 }
 
 /**
- * Folders of a git directory not looked through: mfw's git runs no hook, writes
- * no large-file or annex store, and goes into a submodule's repository only as
- * a repository checked by itself.
+ * A `hooks` that is a link leading out of the git directory. mfw's git runs no
+ * hook, but `git init` writes the sample hooks through such a link: asked
+ * before a command that does.
  */
-const NOT_WALKED: ReadonlySet<string> = new Set([
-	"hooks",
-	"lfs",
-	"modules",
-	"annex",
-]);
+export function hooksLeadOut(
+	gitDir: string,
+	commonDir: string,
+): RefusedPathError | null {
+	const own = [gitDir, commonDir].map((dir) => realPath(dir) ?? dir);
+	for (const dir of new Set(own)) {
+		const hooks = join(dir, "hooks");
+		if (!entryAt(hooks)?.isSymbolicLink()) continue;
+		const leads = realPath(hooks);
+		if (leads === null || !own.some((one) => isAtOrUnder(leads, one))) {
+			return refused("git-part-linked", "git-part", {
+				path: hooks,
+				target: targetOf(hooks),
+			});
+		}
+	}
+	return null;
+}
 
-/** Links that may lead elsewhere: the hooks, and a file git only reads. */
-const MAY_LEAD_OUT: readonly string[] = ["hooks", join("info", "exclude")];
+/**
+ * Why `git init` must not run in `cwd`, where git took `found`: it writes
+ * through a `hooks` link and through a `.git` link. A `.git` folder there, a
+ * repository yet or not, must be its own throughout: git init follows its
+ * links, and a `commondir` in it to another folder. Another folder named to the
+ * command is not looked at.
+ */
+export function initRefusal(
+	cwd: string,
+	found: Pointed | null,
+): RefusedPathError | null {
+	const dot = join(cwd, ".git");
+	try {
+		const taken = found && hooksLeadOut(found.gitDir, found.commonDir);
+		if (taken) return taken;
+		const st = entryAt(dot);
+		if (st?.isSymbolicLink()) {
+			return refused("git-linked", "git-link", {
+				link: dot,
+				target: targetOf(dot),
+			});
+		}
+		return st?.isDirectory()
+			? (borrowedPart(dot, dot) ?? hooksLeadOut(dot, dot))
+			: null;
+	} catch (e) {
+		return unlooked(dot, e);
+	}
+}
 
 /**
  * A part of the git directory that is another's: a link that leads out of it,
- * which git writes through, or objects borrowed from elsewhere.
+ * which git writes through, a `commondir` that does not lead to `commonDir`, or
+ * objects borrowed from elsewhere. What lies below the stores is
+ * `storeRefusal`'s. Throws for a path on the way that mfw does not use.
  */
 export function borrowedPart(
 	gitDir: string,
 	commonDir: string,
 ): RefusedPathError | null {
-	const own = [...new Set([realpathSync(gitDir), realpathSync(commonDir)])];
-	const inside = (path: string) => own.some((dir) => isAtOrUnder(path, dir));
-	const queue = [...own];
-	const seen = new Set(queue);
-	const walk = (folder: string) => {
-		if (seen.has(folder)) return;
-		seen.add(folder);
-		queue.push(folder);
-	};
-	for (const folder of queue) {
-		let entries: Dirent[];
-		try {
-			entries = readdirSync(folder, { withFileTypes: true });
-		} catch (e) {
-			// Gone since it was listed: git removes its own as it works.
-			if ((e as NodeJS.ErrnoException).code === "ENOENT") continue;
-			return refused("git-unopened", "git-repository", {
-				root: folder,
-				said: errorText(e),
+	const linked = linkedOut(gitDir, commonDir);
+	if (linked) return linked;
+	// Git's answer shows where this file led git, not what it will lead to.
+	const common = namedCommonDir(gitDir);
+	if (common !== null) {
+		const file = join(gitDir, "commondir");
+		const named = fromFolder(gitDir, common);
+		const led = writtenIn(file, () => realPath(named));
+		if (led === null || led !== realPath(commonDir)) {
+			return refused("git-commondir", "git-part", {
+				path: file,
+				target: named,
 			});
-		}
-		for (const entry of entries) {
-			const path = join(folder, entry.name);
-			if (entry.isSymbolicLink()) {
-				if (
-					own.some((dir) =>
-						MAY_LEAD_OUT.some((name) => path === join(dir, name)),
-					)
-				) {
-					continue;
-				}
-				const leads = real(path);
-				if (!leads || !inside(leads)) {
-					return refused("git-part-linked", "git-part", {
-						path,
-						target: leads ?? readlinkSync(path),
-					});
-				}
-				if (statSync(leads).isDirectory()) walk(leads);
-			} else if (
-				entry.isDirectory() &&
-				!(own.includes(folder) && NOT_WALKED.has(entry.name))
-			) {
-				walk(path);
-			}
 		}
 	}
 	for (const name of ["alternates", "http-alternates"]) {
 		const file = join(commonDir, "objects", "info", name);
-		if (!existsSync(file)) continue;
-		const text = smallFile(file);
-		const line = text?.split("\n").find((l) => l !== "" && !l.startsWith("#"));
-		if (text === null || line !== undefined) {
+		const held = smallFile(file);
+		if (held === undefined) continue;
+		// Any line that names something borrows; what it names is only shown.
+		const line = held
+			?.toString("latin1")
+			.split("\n")
+			.find((l) => l !== "" && !l.startsWith("#"));
+		if (held === null || line !== undefined) {
 			return refused("git-borrowed-objects", "git-objects", {
 				path: file,
-				...(line === undefined ? {} : { target: line }),
+				...(line === undefined
+					? {}
+					: { target: shownBytes(Buffer.from(line, "latin1")) }),
 			});
 		}
 	}

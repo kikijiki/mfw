@@ -78,12 +78,13 @@ export const PLAIN = {
 		"The owner’s pick or approval of this task waits, and only they can change or end it.",
 	/** A result nobody asked the owner about, held for them. */
 	waitsOnYourDecision:
-		"You picked or approved work of this task before, so nothing else of it lands until you look at it.",
+		"You picked or approved work of this task before, so nothing else of it lands until you approve it.",
 	approvalOutdated:
 		"The task changed after you approved it, so that approval is withdrawn. Check the task, then approve again.",
 	awaitingLandingClaimed:
 		"This is already approved and waiting to land. Move the task to stop it.",
-	branchMoved: "The branch moved since I looked. I’ve refreshed the note.",
+	branchMoved:
+		"Not tried: its branch no longer holds the commit that was checked, so I will not merge it. Redo the task, or stop merging it.",
 	taskClaimed: "A run on that task is still open, so I left it alone.",
 	taskUnlanded:
 		"That task has work that has not landed yet, so I left it alone.",
@@ -107,6 +108,14 @@ export const PLAIN = {
 	budgetGone: "That budget is not set any more.",
 	notRedFor:
 		"The branch is not red for that check any more, so I left it alone.",
+} as const;
+
+/** The owner's pick or approval that something else ended, as its note on the
+ *  desk and the review of each later result both say it. */
+export const ENDED_DECISION = {
+	pick: "Your pick of an attempt no longer stands",
+	approval: "The run you chose to merge no longer stands",
+	why: "It was ended without you closing or sending back the task, so mfw now waits for you before it lands anything of it.",
 } as const;
 
 export const PLAIN_SENTENCES: ReadonlySet<string> = new Set(

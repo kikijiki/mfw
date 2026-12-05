@@ -15,7 +15,7 @@ import { checkRequest, requestContext } from "./request-guard";
 import { UNIX_PEER } from "./trusted-proxy";
 
 const PASSWORD = "correct horse battery";
-/** Well above two argon2 checks, so timing shows the pacing and not the hash. */
+/** The proxied pacing's interval. */
 const PACE_MS = 1200;
 const EXTERNAL = "box.tail1234.ts.net:8443";
 const ENV = {
@@ -198,10 +198,25 @@ describe("throttle behind a trusted proxy", () => {
 	let dir: string;
 	let auth: AuthService;
 
+	// The queues' own time: it moves only by what they ask to wait, so the
+	// pauses are read exactly, however long the hashing takes on this machine.
+	let time = 0;
+	const pauses: number[] = [];
+	const queueClock = {
+		now: () => time,
+		sleep: async (ms: number) => {
+			pauses.push(ms);
+			time += ms;
+		},
+	};
+
 	beforeEach(async () => {
 		dir = mkdtempSync(join(tmpdir(), "mfw-proxy-"));
+		time = 10 * PACE_MS;
+		pauses.length = 0;
 		auth = await AuthService.open(join(dir, "auth.db"), {
-			passwordCheckIntervalMs: 1,
+			queueClock,
+			passwordCheckIntervalMs: 0,
 			proxiedCheckIntervalMs: PACE_MS,
 		});
 		await auth.setup((await auth.beginFirstRun()) as string, PASSWORD);
@@ -272,24 +287,26 @@ describe("throttle behind a trusted proxy", () => {
 				(await login("127.0.0.1", viaProxy(`203.0.113.${i}`), "wrong guess!!"))
 					.status,
 			).toBe(401);
-		const started = performance.now();
+		expect(pauses).toEqual([]);
 		await login("127.0.0.1", viaProxy("198.51.100.1"), "wrong guess!!");
 		await login("127.0.0.1", viaProxy("198.51.100.2"), "wrong guess!!");
-		expect(performance.now() - started).toBeGreaterThanOrEqual(PACE_MS - 50);
+		// The second waits a whole interval behind the first.
+		expect(pauses).toEqual([PACE_MS]);
 		expect(
 			(await login("127.0.0.1", viaProxy("198.51.100.3"), PASSWORD)).status,
 		).toBe(200);
-	});
+		expect(pauses).toEqual([PACE_MS, PACE_MS]);
+		// Over twenty real password hashes: the limit only ends a hung one.
+	}, 30_000);
 
 	test("mfw auth unlock clears the shared budget", async () => {
 		for (let i = 0; i < PROXIED_FREE_FAILURES; i++)
 			await login("127.0.0.1", viaProxy(`203.0.113.${i}`), "wrong guess!!");
 		await auth.unlock();
-		const started = performance.now();
 		await login("127.0.0.1", viaProxy("198.51.100.1"), "wrong guess!!");
 		await login("127.0.0.1", viaProxy("198.51.100.2"), "wrong guess!!");
-		expect(performance.now() - started).toBeLessThan(PACE_MS - 50);
-	});
+		expect(pauses).toEqual([]);
+	}, 30_000);
 
 	test("direct attempts do not draw on the proxied budget", async () => {
 		for (let i = 0; i < FREE_ATTEMPTS; i++)

@@ -44,6 +44,8 @@ function budget(over: Partial<BudgetStatus>): BudgetStatus {
 		runShare: null,
 		used: 4,
 		measured: 4,
+		estimated: 0,
+		estimateCovers: null,
 		running: 0,
 		beyond: 0,
 		pauses: 0,

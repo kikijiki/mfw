@@ -10,8 +10,8 @@
  *
  *  - they count toward a cap only up to the unit's share of it (its ceiling):
  *    a forging agent can fill its own share and no more;
- *  - they never lower what the host measured: a unit counts the larger of the
- *    host's figure and its capped reported one;
+ *  - they never lower what the host measured or estimated: a unit counts the
+ *    larger of the host's figures and its capped reported one;
  *  - what a unit reported past what is counted is kept and shown as "beyond
  *    this run's share", and the unit's own cap still sees all of it.
  */
@@ -56,6 +56,8 @@ export interface UnitSpend {
 	taskId: string | null;
 	/** Measured by the host. */
 	measured: number;
+	/** Charged by the host at its own estimate, where nothing could be measured. */
+	estimated?: number;
 	/** Reported by the agent's tool and booked in the ledger. */
 	booked: number;
 	/** Reported so far by the run's tool: it may be ahead of what is booked. */
@@ -65,13 +67,14 @@ export interface UnitSpend {
 }
 
 export interface CountedUnit extends UnitSpend {
+	estimated: number;
 	/** Everything the tool reported: the larger of booked and so-far. */
 	reported: number;
 	/** What this unit may add to the cap from reported figures. */
 	ceiling: number;
 	/** What counts against the cap. */
 	counted: number;
-	/** The part of `counted` above the host's own figure. */
+	/** The part of `counted` above the host's own figures, measured and estimated. */
 	told: number;
 	/** The part of `told` that is only a so-far figure, not booked. */
 	running: number;
@@ -97,19 +100,23 @@ export function total(amounts: Iterable<number>): number {
 
 export function countUnit(u: UnitSpend, ceiling: number): CountedUnit {
 	const measured = micro(u.measured);
+	const estimated = micro(u.estimated ?? 0);
+	// Both are the host's own, and neither is ever lowered by a report.
+	const host = measured + estimated;
 	const booked = micro(u.booked);
 	const reported = Math.max(booked, micro(u.live));
 	const top = micro(ceiling);
-	const counted = Math.max(measured, Math.min(reported, top));
-	const countedBooked = Math.max(measured, Math.min(booked, top));
+	const counted = Math.max(host, Math.min(reported, top));
+	const countedBooked = Math.max(host, Math.min(booked, top));
 	return {
 		...u,
 		measured: measured / 1e6,
+		estimated: estimated / 1e6,
 		booked: booked / 1e6,
 		reported: reported / 1e6,
 		ceiling: top / 1e6,
 		counted: counted / 1e6,
-		told: (counted - measured) / 1e6,
+		told: (counted - host) / 1e6,
 		running: (counted - countedBooked) / 1e6,
 		beyond: Math.max(0, reported - counted) / 1e6,
 	};
@@ -120,6 +127,8 @@ export interface CountedSpend {
 	used: number;
 	/** Of `used`, what the host measured. */
 	measured: number;
+	/** Of `used`, what the host estimated: never part of `measured`. */
+	estimated: number;
 	/** Of `used`, what is reported by runs and not booked yet. */
 	running: number;
 	/** Reported past the units' shares: shown, not counted against this cap. */
@@ -133,6 +142,7 @@ export function sumUnits(units: readonly CountedUnit[]): CountedSpend {
 		reportedTotal: total(units.map((u) => u.reported)),
 		used: total(units.map((u) => u.counted)),
 		measured: total(units.map((u) => u.measured)),
+		estimated: total(units.map((u) => u.estimated)),
 		running: total(units.map((u) => u.running)),
 		beyond: total(units.map((u) => u.beyond)),
 	};

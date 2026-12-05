@@ -7,6 +7,7 @@ import { branchPhrase } from "../lead/plain-errors.ts";
 import { quoteData, sanitizeData } from "../lead/quote-data.ts";
 import { startOfLocalDay } from "../project-summary.ts";
 import type { RunRegistry, RunRow } from "../run-registry.ts";
+import { isEstimate, ofItEstimated } from "../spend-estimate.ts";
 import type { ChatFallbackReason } from "./chat-thread.ts";
 import type { ChatCitation } from "./chat-tools.ts";
 import type { Provenance } from "./decision-rights.ts";
@@ -62,6 +63,8 @@ export interface FallbackSources {
 			key: string;
 			unit: string;
 			used: number;
+			/** Of `used`, mfw's estimate. */
+			estimated?: number;
 			limit: number;
 		}[];
 		spendLast24h: {
@@ -280,7 +283,12 @@ async function spend(s: FallbackSources): Promise<Body> {
 			...c.budgets
 				.slice(0, LIST)
 				.map(
-					(b) => `- budget ${quoted(b.key)}: ${b.used} of ${b.limit} ${b.unit}`,
+					(b) =>
+						`- budget ${quoted(b.key)}: ${b.used} of ${b.limit} ${b.unit}${
+							isEstimate(b.estimated)
+								? ` (${ofItEstimated(`${b.estimated} ${b.unit}`)})`
+								: ""
+						}`,
 				),
 			...(chat
 				? [

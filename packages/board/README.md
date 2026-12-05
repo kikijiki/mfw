@@ -68,6 +68,9 @@ compiled install, only steps 4 and 6 are for you.
    moves, or you use another clone or worktree of the board. A script that sets
    only `MFW_BOARD_ROOT_<NAME>` for such a root, unrecorded, now exits 3:
    record the root, pass `--root <name>=<folder>`, or set `MFW_BOARD` too.
+   A root that `board.yaml` reaches through `/proc` or `/dev/fd`, or by a name
+   with a backslash or that is no text, is not read either: name the real folder
+   there, or give it the same two ways.
 
 ## Concepts
 
@@ -361,9 +364,19 @@ pushes no submodule: where your git settings ask for submodules it only checks
 that their commits are pushed, and with `push.recurseSubmodules=only` it pushes
 nothing. Both refuse a repository the folder is not shown to own: a `.git` file
 that no worktree record or `core.worktree` ties back to that folder, a
-`commondir` in a `.git` folder, a link in it that leads out of it, or borrowed
-objects (alternates). A git directory made with `--separate-git-dir` must name
+`commondir` in a `.git` folder, a link in it that leads out of it, a link or
+pointer that goes through `/proc` or `/dev/fd`, one that cannot be looked up
+(only a missing one, or one with a file in its way, counts as missing), or
+borrowed objects (alternates). A git directory made with `--separate-git-dir` must name
 its folder: `git --git-dir=<git directory> config core.worktree <folder>`.
+A document folder that is a submodule with its `.git` folder still in place
+counts as another repository: `git submodule absorbgitdirs` in the board's
+repository moves it where `--commit` takes it. `--commit` also looks through the
+repository's `lfs` and `annex` stores for a link that leads out, since your own
+large-file filter writes there; on a large store that takes a few seconds. A
+repository, a link in its `.git` or a recorded folder whose name holds a line
+break, a backslash or bytes that are not valid Unicode is refused
+too.
 Dates are never read out of the text. A wrong current status exits 1
 with the file untouched. A parent cannot finish while a child is open.
 

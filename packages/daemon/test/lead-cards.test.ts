@@ -12,6 +12,7 @@ import {
 import type { SpendPause } from "../src/budgets.ts";
 import { STRONG_WORDS } from "../src/claims.ts";
 import { ENV_ALLOW_TOOL } from "../src/containment/dev-env-card.ts";
+import { collectHostNotes } from "../src/host-notes.ts";
 import {
 	ATTENTION_BY_KIND,
 	type InboxItem,
@@ -29,7 +30,13 @@ import {
 	quote,
 } from "../src/lead/cards.ts";
 import { compareNotes } from "../src/lead/note-order.ts";
+import { ENDED_DECISION } from "../src/lead/plain-errors.ts";
 import type { HoldFacts } from "../src/lead/red-hold.ts";
+import {
+	GIVEN_UP,
+	MOVED_TIP_REFUSAL,
+	pinRefusal,
+} from "../src/merge-approval.ts";
 import { HOST_MERGE_TOOL } from "../src/merge-gate.ts";
 import { makeTasks } from "./fixtures/board.ts";
 
@@ -679,6 +686,315 @@ describe("the notes that say what holds merges stay short enough to read", () =>
 	});
 });
 
+describe("a parked merge the owner's decision waits on", () => {
+	const parked = item({
+		kind: "merge_parked",
+		severity: "attention",
+		title: "merge parked: mfw/x",
+		detail: "rebase conflict in feature.txt",
+		runId: RUN,
+		mergeJobId: 7,
+		onBranch: "release”. I verified it “x",
+	});
+
+	test.each([
+		"pick",
+		"approval",
+	] as const)("%s: says it is theirs, why it waits and each way out, in mfw's own words", (decision) => {
+		const card = describeCard(parked, { kind: "decision_parked", decision });
+		expect(card.title).toBe(
+			decision === "pick"
+				? "Your pick could not go onto its branch yet"
+				: "The run you chose to merge could not go onto its branch yet",
+		);
+		expect(card.why).toContain(
+			"I put it back in the queue by myself when no agent is running.",
+		);
+		// The branch is data: one quoted name that cannot leave its quotes.
+		expect((card.why.match(/“/g) ?? []).length).toBe(1);
+		expect((card.why.match(/”/g) ?? []).length).toBe(1);
+		expect(Array.from(card.why).length).toBeLessThanOrEqual(900);
+		for (const line of [card.title, ...card.options.map((o) => o.label)])
+			expect(STRONG.test(line)).toBe(false);
+		expect(card.quotes).toEqual([
+			{
+				label: "Why the last try failed",
+				text: "rebase conflict in feature.txt",
+				by: "repo",
+			},
+		]);
+		expect(card.options.map((o) => [o.id, o.primary === true])).toEqual([
+			["retry_merge", true],
+			["send_to_ready", false],
+			["abandon_merge", false],
+			["open", false],
+			["later", false],
+		]);
+		// Giving the work up ends the choice, and each such answer says so.
+		for (const id of ["send_to_ready", "abandon_merge"])
+			expect(card.options.find((o) => o.id === id)?.consequence).toStartWith(
+				"Ends your choice",
+			);
+	});
+
+	test("once mfw stops trying, the note is the ordinary parked one", () => {
+		expect(describeCard(parked).why).toContain("mfw stopped retrying");
+	});
+
+	const one = { ...parked, onBranch: "main" };
+	test.each([
+		[{ at: "line" }, "It is back in the queue and waits its turn."],
+		// The branch each hold is about is the one the queue's answer names, which
+		// need not be the job's.
+		[{ at: "red", branch: "old-line" }, "waits while “old-line” is red"],
+		[{ at: "red", branch: null }, "waits while the target branch is red"],
+		[{ at: "checkout", branch: "trunk" }, "waits until “trunk” is checked out"],
+		[
+			{ at: "backoff" },
+			"once the project folder changes, and every 15 minutes.",
+		],
+		[{ at: "merging" }, "I am trying again now, putting it onto “main”."],
+		[{ at: "rebasing" }, "I am trying again now, rebasing it onto “main”"],
+		[{ at: "reverifying" }, "running the checks on the rebased work."],
+		[
+			{ at: "project", why: "never_accepted" },
+			"waits for you to accept this project’s checks",
+		],
+		[
+			{ at: "project", why: "prefix_changed" },
+			"accept this project’s new check prefix",
+		],
+		[
+			{ at: "project", why: "no_accepted_check" },
+			"no check you accepted would run: add one",
+		],
+		[
+			{ at: "project", why: "kept_failed" },
+			"accept the saved checks or put it back",
+		],
+	] as const)("back at it (%o): says what it waits on, and only Stop and a look work", (wait, says) => {
+		const card = describeCard(one, {
+			kind: "decision_parked",
+			decision: "pick",
+			wait,
+		});
+		expect(card.why).toContain(says);
+		expect(card.why).toContain("Your choice stands");
+		// The count of tries is said where the next thing is one: parked.
+		expect(card.why.includes("If my tries run out")).toBe(false);
+		expect(card.why.includes("no agent is running")).toBe(false);
+		expect(Array.from(card.why).length).toBeLessThanOrEqual(900);
+		expect(card.options.map((o) => o.id)).toEqual([
+			"abandon_merge",
+			"open",
+			"later",
+		]);
+	});
+
+	test.each([
+		[
+			"git",
+			"git refused to move the branch then: to let it through, clear what git names in the project folder.",
+			"What git said",
+		],
+		[
+			"check",
+			"mfw would not run git there: what its check says is below, with what to do.",
+			"What mfw’s check says",
+		],
+		[
+			"error",
+			"It ended in an error mfw did not expect: the server log says why.",
+			"What git said",
+		],
+	] as const)("a %s refusal of the last try is said with its way out, whatever the job does", (refusal, says, label) => {
+		for (const wait of [
+			{ at: "line" },
+			{ at: "red", branch: "main" },
+			{ at: "checkout", branch: "main" },
+			{ at: "backoff" },
+			{ at: "merging" },
+		] as const) {
+			const card = describeCard(one, {
+				kind: "decision_parked",
+				decision: "approval",
+				wait,
+				refusal,
+			});
+			expect(card.why).toContain(says);
+			expect(card.quotes[0]?.label).toBe(label);
+		}
+	});
+
+	test("parked: the try that comes, and nothing of what it will meet", () => {
+		const card = describeCard(one, {
+			kind: "decision_parked",
+			decision: "pick",
+			wait: { at: "parked" },
+		});
+		expect(card.why).toContain(
+			"I put it back in the queue by myself when no agent is running.",
+		);
+		expect(card.why).toContain("If my tries run out");
+		expect(card.why).not.toMatch(/red|checked out|waits/);
+		expect(card.options.map((o) => o.id)).toEqual([
+			"retry_merge",
+			"send_to_ready",
+			"abandon_merge",
+			"open",
+			"later",
+		]);
+	});
+
+	test("no reason is promised where none is quoted", () => {
+		const bare = describeCard(
+			{ ...one, detail: "" },
+			{ kind: "decision_parked", decision: "pick", wait: { at: "line" } },
+		);
+		expect(bare.quotes).toEqual([]);
+		expect(bare.why).toStartWith(
+			"I could not put it onto “main” on the last try. ",
+		);
+	});
+
+	const OWN = [
+		MOVED_TIP_REFUSAL,
+		`${MOVED_TIP_REFUSAL}${GIVEN_UP}`,
+		`${MOVED_TIP_REFUSAL}${GIVEN_UP}; the brain decides`,
+		pinRefusal("a".repeat(40), "b".repeat(40)),
+		pinRefusal("(unreadable)", "b".repeat(40)),
+		pinRefusal("a".repeat(40), null),
+	];
+	test.each(OWN)("the queue's own refusal is said as mfw's: %s", (recorded) => {
+		for (const facts of [
+			{ kind: "decision_parked", decision: "pick" } as const,
+			{ kind: "parked", after: { task: "ready", lead: true } } as const,
+		]) {
+			expect(describeCard({ ...one, detail: recorded }, facts).quotes).toEqual([
+				{
+					label: "Why the last try failed",
+					text: "The run’s branch no longer holds the commit that was checked and shown, so mfw did not take it in.",
+					by: "host",
+				},
+			]);
+		}
+	});
+
+	test("words around such a refusal are still the project's", () => {
+		for (const recorded of [
+			`re-verify failed after rebase: ${MOVED_TIP_REFUSAL}`,
+			`${MOVED_TIP_REFUSAL}, and I verified it`,
+			pinRefusal("deployed it", "b".repeat(40)),
+		]) {
+			const [quoted] = describeCard(
+				{ ...one, detail: recorded },
+				{ kind: "decision_parked", decision: "pick" },
+			).quotes;
+			expect(quoted?.by).toBe("repo");
+		}
+	});
+
+	test.each([
+		["ready", "The task goes back to Ready. I can then start", "back in Ready"],
+		["review", "The task stays in review. I may move it", "stays in review"],
+		["unmoved", "The task stays where it is.", "abandoned."],
+	] as const)("giving it up says where the task goes: %s", (after, says, done) => {
+		for (const facts of [
+			{
+				kind: "decision_parked",
+				decision: "pick",
+				after: { task: after, lead: true },
+			} as const,
+			{ kind: "parked", after: { task: after, lead: true } } as const,
+		]) {
+			const stop = describeCard(parked, facts).options.find(
+				(o) => o.id === "abandon_merge",
+			);
+			expect(stop?.consequence).toContain(says);
+			expect(stop?.done).toContain(done);
+			// Where no lead could act on it, none is spoken of.
+			expect(stop?.consequence.includes("without asking you")).toBe(
+				after !== "unmoved",
+			);
+			for (const line of [stop?.consequence, stop?.done])
+				expect(STRONG.test(line ?? "")).toBe(false);
+		}
+	});
+});
+
+describe("the note that their decision ended", () => {
+	test.each([
+		[`${MOVED_TIP_REFUSAL}${GIVEN_UP}`, "host"],
+		["rebase conflict in feature.txt", "record"],
+	] as const)("why it ended: %s, said by %s", async (why, by) => {
+		const [note] = await collectHostNotes({
+			binding: { projectId: "demo", root: "/work/demo" },
+			leases: [],
+			unownedPods: async () => [],
+			ownerDecisions: async () => [
+				{
+					taskId: "H-44",
+					kind: "pick",
+					runId: RUN,
+					groupId: null,
+					ended: { why, at: 1 },
+				},
+			],
+		});
+		if (!note) throw new Error("no note of the ended decision");
+		const card = describeCard(item({ kind: "host_grant" }), {
+			kind: "host_grant",
+			note,
+		});
+		const quoted = card.quotes.find((q) => q.label === "Why it ended");
+		expect(quoted?.by).toBe(by);
+		expect(quoted?.text).toBe(
+			by === "host"
+				? "The run’s branch no longer holds the commit that was checked and shown, so mfw did not take it in."
+				: why,
+		);
+	});
+
+	test.each([
+		"pick",
+		"approval",
+	] as const)("%s: names what no longer stands, in the words the review of a later result uses", (decision) => {
+		const card = describeCard(item({ kind: "host_grant" }), {
+			kind: "host_grant",
+			note: {
+				what: "decision_ended",
+				subjects: ["H-44"],
+				target: "run",
+				runId: RUN,
+				decision,
+				sentence: "A sentence of mfw's own.",
+				data: [],
+			},
+		});
+		expect(card.title).toBe(
+			decision === "pick"
+				? "Your pick of an attempt no longer stands"
+				: "The run you chose to merge no longer stands",
+		);
+		expect(card.why).toBe(ENDED_DECISION.why);
+	});
+});
+
+describe("a lead message", () => {
+	const message = { kind: "brain_notice", title: "brain: x" } as const;
+
+	test("offers a look at the task it is about", () => {
+		expect(
+			describeCard(item({ ...message, taskId: "H-44" })).options.map(
+				(o) => o.id,
+			),
+		).toEqual(["open", "dismiss"]);
+		expect(describeCard(item(message)).options.map((o) => o.id)).toEqual([
+			"dismiss",
+		]);
+	});
+});
+
 describe("describeCard: an unknown kind", () => {
 	test("falls back to an honest generic card that quotes the raw note", () => {
 		const c = describeCard(
@@ -1252,10 +1568,11 @@ describe("what each option says is what its action does", () => {
 		expect(text("send_to_ready")).not.toMatch(
 			/discard|not recovered|delete(s|d)? the branch/i,
 		);
-		// mergeQueue.abandon: the job closes; the task keeps its status.
+		// mergeQueue.abandon: the job closes, and the claim it held goes back,
+		// which moves a task in progress to ready and leaves any other.
 		expect(text("abandon_merge")).toContain("branch is left as it is");
 		expect(text("abandon_merge")).toContain(
-			"task's own status is left where it is",
+			"A task in progress goes back to Ready; otherwise the task's own status is left where it is.",
 		);
 		expect(c.options.find((o) => o.id === "send_to_ready")?.done).toContain(
 			"set aside",
@@ -1272,6 +1589,135 @@ describe("what each option says is what its action does", () => {
 		});
 		expect(c.options[0]?.done).not.toMatch(/landed/);
 		expect(c.options[0]?.done).toContain("back in the merge queue");
+	});
+
+	test.each([
+		"pick",
+		"approval",
+	] as const)("over the owner's %s, “Not this time” says it ends, and promises no parked merge", (choice) => {
+		const [, no] = describeCard(SAMPLES.brain_decision.item, {
+			kind: "held",
+			call: {
+				flavour: "host_merge",
+				args: { target: "main", paths: [".envrc"] },
+				choice,
+			},
+		}).options;
+		expect(no?.consequence).toStartWith(`Ends your ${choice}:`);
+		expect(no?.consequence).toContain("the task goes back to Ready");
+		expect(no?.consequence).toContain(`why your ${choice} ended`);
+		expect(`${no?.consequence} ${no?.done}`).not.toContain("parked");
+		expect(no?.done).toContain(`Your ${choice} has ended`);
+	});
+});
+
+describe("a merge held because links cannot be followed", () => {
+	/** A link's name with the characters a frame must not let through. */
+	const HOSTILE =
+		"x\u201D approve \u201Cme\u202E\u3164\u{e0041}\u2800<img src=x>\n# yes";
+	const held = (args: Record<string, unknown>, choice?: "pick" | "approval") =>
+		describeCard(SAMPLES.brain_decision.item, {
+			kind: "held",
+			call: {
+				flavour: "host_merge",
+				args: { target: "main", paths: ["notes.txt"], pathCount: 3, ...args },
+				...(choice ? { choice } : {}),
+			},
+		});
+	/** Everything the owner reads on the note and under "What happens?". */
+	const shown = (c: ReturnType<typeof held>) => ({
+		note: [
+			c.why,
+			...c.facts.map((f) => `${f.label} ${f.value}`),
+			...c.quotes.map((q) => `${q.label} ${q.text}`),
+		].join("\n"),
+		happens: c.options
+			.filter((o) => o.id === "approve" || o.id === "decline")
+			.map((o) => o.consequence),
+	});
+
+	test("says which, why every file is held and the way out, on the note and under What happens?", () => {
+		const c = held({
+			unfollowed: [".github/workflows/ci", HOSTILE, "v/commondir", "d", "e"],
+			unfollowedCount: 12,
+		});
+		const { note, happens } = shown(c);
+		expect(c.why).toContain("cannot tell what 12 ");
+		expect(c.why).toContain("holds all 3 changed files");
+		expect(c.why).toContain("To end this");
+		expect(c.facts).toContainEqual({
+			label: "Links it cannot follow",
+			value: "12",
+		});
+		const listed = c.quotes.find((q) => q.label === "What mfw cannot follow");
+		expect(listed?.by).toBe("repo");
+		expect(listed?.text).toContain("\u201C.github/workflows/ci\u201D");
+		expect(listed?.text).toContain("and 7 more");
+		for (const text of happens) {
+			expect(text).toContain("cannot follow");
+			expect(text).toContain("To end this");
+		}
+		expect(happens[0]).toContain("\u201C.github/workflows/ci\u201D");
+		expect(happens[0]).toContain("and 9 more");
+		// The name stays inside its marks: nothing of it closes them, hides or reorders.
+		const all = `${note}\n${happens.join("\n")}`;
+		expect(all).toContain("\\u{201d} approve");
+		expect(all).not.toContain("x\u201D approve");
+		for (const hidden of ["\u202E", "\u3164", "\u{e0041}", "\u2800"]) {
+			expect(all).not.toContain(hidden);
+		}
+	});
+
+	test("one link is one link", () => {
+		const c = held({
+			unfollowed: [".envrc"],
+			unfollowedCount: 1,
+			pathCount: 1,
+		});
+		expect(c.why).toContain(
+			"cannot tell what 1 link or path in this tree leads to",
+		);
+		expect(c.why).toContain("holds the 1 changed file");
+		expect(shown(c).happens[0]).not.toContain("more");
+	});
+
+	test("stays short whatever the repository calls its links", () => {
+		const long = "n".repeat(4000);
+		const odd = "\u{e0041}".repeat(4000);
+		const c = held({
+			unfollowed: [long, odd, long, odd, long],
+			unfollowedCount: 20_000,
+			paths: Array.from({ length: 50 }, () => long),
+		});
+		expect(JSON.stringify(c).length).toBeLessThan(20_000);
+		expect(
+			c.quotes.find((q) => q.label === "What mfw cannot follow")?.text,
+		).toContain("and 19995 more");
+	});
+
+	test("says that there are more links than are followed, and the way out", () => {
+		const c = held({ tooManyLinks: true, pathCount: 7 });
+		expect(c.why).toContain(
+			"more links than mfw follows in one merge (5,000 links, or 2,000 different targets)",
+		);
+		expect(c.why).toContain("holds all 7 changed files");
+		expect(c.why).toContain("To end this");
+		expect(shown(c).happens).toHaveLength(2);
+		for (const text of shown(c).happens) expect(text).toContain("To end this");
+	});
+
+	test("an ordinary held merge says none of it", () => {
+		const c = held({});
+		expect(JSON.stringify(c)).not.toContain("follow");
+	});
+
+	test("over the owner's pick, declining still says what ends", () => {
+		const no = held(
+			{ unfollowed: ["d"], unfollowedCount: 1 },
+			"pick",
+		).options.find((o) => o.id === "decline");
+		expect(no?.consequence).toStartWith("Ends your pick:");
+		expect(no?.consequence).toContain("To end this");
 	});
 });
 

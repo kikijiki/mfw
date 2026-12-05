@@ -1,3 +1,4 @@
+import { quoted } from "@mfw/board-core";
 import type { CodexLoginHolder } from "@mfw/core/events";
 import type { ActionClass, Right } from "../brain-runtime/decision-rights.ts";
 import type { SpendPause } from "../budgets.ts";
@@ -8,9 +9,13 @@ import {
 	WHOLE_DATUM,
 } from "../host-notes.ts";
 import type { InboxItem, InboxKind } from "../inbox.ts";
+import type { BlockedBy } from "../landing-block.ts";
 import { heldRuns, shownCommand } from "../landing-checks.ts";
+import { ownRefusalSaid } from "../merge-approval.ts";
+import { TOO_MANY_LINKS, UNFOLLOWED_LINKS } from "../merge-gate.ts";
+import type { JobWait, NotNow } from "../merge-queue.ts";
 import type { RepairState } from "../new-check-task.ts";
-import { branchPhrase } from "./plain-errors.ts";
+import { branchPhrase, ENDED_DECISION } from "./plain-errors.ts";
 import { knownProviderName } from "./provider-names.ts";
 import { quoteBlock, quoteData, sliceCodePoints } from "./quote-data.ts";
 import {
@@ -170,7 +175,12 @@ export interface DecisionCard {
 
 /** The held call behind a `brain_decision` item. */
 export type HeldCall =
-	| { flavour: "host_merge"; args: Record<string, unknown> }
+	| {
+			flavour: "host_merge";
+			args: Record<string, unknown>;
+			/** The owner's decision on the run it holds: a no here ends it. */
+			choice?: "pick" | "approval";
+	  }
 	| { flavour: "env_allow"; args: Record<string, unknown> }
 	| {
 			flavour: "tool";
@@ -216,6 +226,18 @@ export type CardFacts =
 	| { kind: "held"; call: HeldCall }
 	/** A review the merge queue handed back; `why` is mfw's own words. */
 	| { kind: "returned"; why: string }
+	/** The owner's pick or approval that failed to land and is not over
+	 *  (`failing-choice.ts`). `wait`: what its job does now, parked where not
+	 *  given. `refusal`: what refused the last try (`refusalOf`). */
+	| {
+			kind: "decision_parked";
+			decision: "pick" | "approval";
+			wait?: ChoiceWait;
+			refusal?: BlockedBy;
+			after?: AfterStopping;
+	  }
+	/** Any other parked merge: where giving it up leaves its task. */
+	| { kind: "parked"; after: AfterStopping }
 	| { kind: "spend_pause"; pause: SpendPause; taskTitle: string | null }
 	| { kind: "auth_hold"; provider: string; until: number }
 	| {
@@ -501,11 +523,8 @@ const HOST_NOTE_CARDS: Record<
 		};
 	},
 	decision_ended: (note) => ({
-		title:
-			note.decision === "pick"
-				? "Your pick of an attempt no longer stands"
-				: "The run you chose to merge no longer stands",
-		why: "It was ended without you closing or sending back the task, so mfw now waits for you before it lands anything of it.",
+		title: ENDED_DECISION[note.decision === "pick" ? "pick" : "approval"],
+		why: ENDED_DECISION.why,
 		options: [OPEN("the run", "See the run")],
 	}),
 	held_merge: () => ({
@@ -555,6 +574,12 @@ const HOST_NOTE_CARDS: Record<
 					why: "mfw cannot bring the account within its caps by itself, so it may be spending more than you allowed.",
 					options: [OPEN("the Pods", "Look at the Pods")],
 				},
+	runpod_lock: () => ({
+		title: "mfw lost its lock on the RunPod account",
+		why: "Until it has it again, two mfw processes could change the account at once, and its caps could be passed.",
+		// The note is critical: it is not put away, and goes when a lease renews.
+		options: [OPEN("the Pods", "Look at the Pods")],
+	}),
 	leases: () => ({
 		title: "Old resource leases still hold capacity",
 		why: "mfw cannot tell whose they are, so it counts each one against every limit it could belong to.",
@@ -914,7 +939,8 @@ type HeldBody = Omit<DecisionCard, "critical" | "generic" | "from" | "look"> &
 	Partial<Pick<DecisionCard, "look">>;
 
 function heldCard(call: HeldCall): HeldBody {
-	if (call.flavour === "host_merge") return hostMergeCard(call.args);
+	if (call.flavour === "host_merge")
+		return hostMergeCard(call.args, call.choice);
 	if (call.flavour === "env_allow") return envCard(call.args);
 	const rights = call.effects?.rights as
 		| { actionClass?: string; cause?: string; right?: string }
@@ -982,21 +1008,27 @@ function isClass(v: unknown): v is ActionClass {
 	return typeof v === "string" && v in CLASS_TEMPLATES;
 }
 
-function hostMergeCard(args: Record<string, unknown>): HeldBody {
+function hostMergeCard(
+	args: Record<string, unknown>,
+	choice?: "pick" | "approval",
+): HeldBody {
 	const paths = strings(args.paths);
 	const count = num(args.pathCount) ?? paths.length;
 	const pushes = args.pushes === true;
 	const target = str(args.target);
+	const held = heldForLinks(args, count);
 	return {
 		title: CLASS_TEMPLATES.host_executed_merge.question,
-		why: `Landing this work changes ${plural(count, "file", "files")} that this machine later runs or loads. Nothing has landed yet.`,
+		why: held
+			? `${held.cause} Nothing has landed yet. ${held.wayOut}`
+			: `Landing this work changes ${plural(count, "file", "files")} that this machine later runs or loads. Nothing has landed yet.`,
 		right: "ask_first",
 		actionClass: "host_executed_merge",
 		options: [
 			{
 				id: "approve",
 				label: "Yes, go ahead",
-				consequence: `Lets the merge queue land exactly this content${target ? ` on ${branchPhrase(target)}` : ""}${pushes ? " and push it to the remote" : ""}. If the content changes before then, you are asked again.`,
+				consequence: `Lets the merge queue land exactly this content${target ? ` on ${branchPhrase(target)}` : ""}${pushes ? " and push it to the remote" : ""}. If the content changes before then, you are asked again.${held ? ` It does not mend what mfw cannot follow${held.named}. ${held.wayOut}` : ""}`,
 				done: `Done. It is approved and back in the merge queue${pushes ? ", and will be pushed once it lands" : ""}.`,
 				queued: "Approved. It is back in the merge queue.",
 				primary: true,
@@ -1005,22 +1037,90 @@ function hostMergeCard(args: Record<string, unknown>): HeldBody {
 			{
 				id: "decline",
 				label: "Not this time",
-				consequence:
-					"Nothing lands. The merge is parked and the task is handed back; it comes back as a parked merge you can retry, redo or stop.",
-				done: "You declined. Nothing landed. The merge is parked and the task is handed back.",
+				consequence: `${
+					choice
+						? `Ends your ${choice}: nothing of it lands, its branch is kept, and the task goes back to Ready. The desk keeps a note saying why your ${choice} ended; until work of the task lands or you close it, no later result of it lands by itself.`
+						: "Nothing lands. The merge is parked and the task is handed back; it comes back as a parked merge you can retry, redo or stop."
+				}${held ? ` What mfw cannot follow stays as it is. ${held.wayOut}` : ""}`,
+				done: choice
+					? `You declined. Nothing landed. Your ${choice} has ended, and the task goes back to Ready.`
+					: "You declined. Nothing landed. The merge is parked and the task is handed back.",
 			},
 		],
 		facts: [
 			{ label: "Files that change", value: String(count) },
+			...(held && held.count > 0
+				? [{ label: "Links it cannot follow", value: String(held.count) }]
+				: []),
 			...(pushes
 				? [{ label: "After landing", value: "pushed to the remote" }]
 				: []),
 		],
 		quotes: compact([
+			held?.listed
+				? quote("What mfw cannot follow", held.listed, "repo", 1_200)
+				: null,
 			quote("Files", paths.join("\n"), "repo", 900),
 			target ? quote("Target branch", target, "repo", 120) : null,
 		]),
 		leadReason: null,
+	};
+}
+
+/** How many of the links a merge card lists, and names under "What happens?". */
+const LINKS_LISTED = 5;
+const LINKS_NAMED = 3;
+
+/** The longest line a card gives one name of the repository, escapes and all. */
+const NAME_LINE = 150;
+
+/**
+ * A repository's name as a line of a list: what is not plainly readable shown
+ * as an escape, inside marks it cannot close, and cut so that a few lines and
+ * the count after them always fit.
+ */
+function listedName(name: string): string {
+	const shown = quoted(name, 80);
+	return shown.length > NAME_LINE
+		? `${shown.slice(0, NAME_LINE)}…\u201D`
+		: shown;
+}
+
+/**
+ * Why a merge holds every file it changes when mfw could not follow its tree's
+ * links, which links those are, and how it ends; null for an ordinary hold. A
+ * name is the repository's, so it stands inside marks it cannot close, and
+ * only so many are shown.
+ */
+function heldForLinks(args: Record<string, unknown>, changed: number) {
+	const links = strings(args.unfollowed);
+	const count = num(args.unfollowedCount) ?? links.length;
+	const every = `holds ${changed === 1 ? "the 1 changed file" : `all ${changed} changed files`} for you`;
+	if (args.tooManyLinks === true) {
+		return {
+			cause: `This tree has ${TOO_MANY_LINKS.has}, so mfw cannot tell what this machine would run from it, and ${every}.`,
+			wayOut: TOO_MANY_LINKS.wayOut,
+			count: 0,
+			listed: "",
+			named: "",
+		};
+	}
+	if (count === 0) return null;
+	const lines = links.slice(0, LINKS_LISTED).map(listedName);
+	// In a sentence of mfw's own, a name is claim-guarded as well: nothing of a
+	// quote block does that there.
+	const named = links.slice(0, LINKS_NAMED).map((link) => {
+		const escaped = quoted(link, 80).slice(1, -1);
+		return `\u201C${quoteData(escaped, 60, "repo")}\u201D`;
+	});
+	const rest = (of: readonly string[]) =>
+		count > of.length ? [`and ${count - of.length} more`] : [];
+	return {
+		cause: `mfw cannot tell what ${plural(count, "link or path", "links or paths")} in this tree ${count === 1 ? "leads" : "lead"} to (${UNFOLLOWED_LINKS.why}), so it cannot tell what this machine would run from it, and ${every}.`,
+		wayOut: UNFOLLOWED_LINKS.wayOut,
+		count,
+		listed: [...lines, ...rest(lines)].join("\n"),
+		named: ` (${[...named, ...rest(named)].join(", ")})`,
 	};
 }
 
@@ -1041,6 +1141,10 @@ function envCard(args: Record<string, unknown>): HeldBody {
 		? rawSource
 		: "unknown";
 	const drifted = changed.length > 0;
+	const narrower = args.narrower as
+		| { paths?: unknown; why?: unknown }
+		| undefined;
+	const missed = strings(narrower?.paths);
 	const facts: CardFact[] = [
 		{ label: "Commit", value: commit.slice(0, 8) || "unknown", data: true },
 		{ label: "Files it records", value: String(files.length) },
@@ -1057,16 +1161,18 @@ function envCard(args: Record<string, unknown>): HeldBody {
 	return {
 		look: "env",
 		title: "Allow this project's environment?",
-		why: drifted
-			? "The files that build the environment changed since you last allowed it, so runs here are refused until you decide."
-			: "This environment was never allowed, so runs here are refused until you decide.",
+		why: narrower
+			? "You allowed this environment before mfw followed its links the way the sandbox does, and that approval covers less than is evaluated, so runs here are refused until you decide once more."
+			: drifted
+				? "The files that build the environment changed since you last allowed it, so runs here are refused until you decide."
+				: "This environment was never allowed, so runs here are refused until you decide.",
 		right: "ask_first",
 		actionClass: "host_executed_merge",
 		options: [
 			{
 				id: "approve",
 				label: "Allow this environment",
-				consequence: `Lets mfw build this ${source} environment once, in a sandbox, at this commit, and gives the result to every run. It records exactly the files listed here; if any of them change before you answer, you are asked again. ${envReachStatement(source)}`,
+				consequence: `Lets mfw build this ${source} environment once, in a sandbox, at this commit, and gives the result to every run. It records exactly the files listed here; if any of them change before you answer, you are asked again. ${narrower ? "The new approval covers the files the earlier one did not, so this is not asked again for them. " : ""}${envReachStatement(source)}`,
 				done: "Done. The environment is allowed, and runs here can start again.",
 				primary: true,
 				hold: true,
@@ -1100,6 +1206,20 @@ function envCard(args: Record<string, unknown>): HeldBody {
 						600,
 					)
 				: null,
+			narrower
+				? quote(
+						"What the earlier approval did not cover",
+						[
+							...missed.slice(0, LINKS_LISTED).map(listedName),
+							...(missed.length > LINKS_LISTED
+								? [`and ${missed.length - LINKS_LISTED} more`]
+								: []),
+							...(typeof narrower.why === "string" ? [narrower.why] : []),
+						].join("\n"),
+						"repo",
+						1_200,
+					)
+				: null,
 			setup.length
 				? quote("Setup commands", setup.join("\n"), "repo", 600)
 				: null,
@@ -1119,7 +1239,10 @@ type Body = Omit<
 	DecisionCard,
 	"critical" | "generic" | "right" | "actionClass" | "from" | "look"
 > &
-	Partial<Pick<DecisionCard, "right" | "actionClass" | "look">>;
+	Partial<Pick<DecisionCard, "right" | "actionClass" | "look">> & {
+		/** This note's own words for "Not now", where the usual ones are not true of it. */
+		later?: CardOption;
+	};
 
 const base = (b: Partial<Body> & Pick<Body, "title" | "why">): Body => ({
 	options: [],
@@ -1162,6 +1285,200 @@ function askedTitle(f: CardFacts | undefined): string {
 		? `${who2} has a question about \u201C${short}\u201D`
 		: `${who2} has a question for you`;
 }
+
+/** What an answer that gives a parked job up leaves behind. */
+interface AfterStopping {
+	/** Where Stop leaves its task (`claimGivenBackAs`). Null: not read. */
+	task: "ready" | "review" | "unmoved" | null;
+	/** Whether a lead is set up on this desk: without one nothing starts a task. */
+	lead: boolean;
+}
+
+const UNREAD: AfterStopping = { task: null, lead: true };
+
+/** What the lead may do once nothing of the owner's holds the task: the
+ *  scheduler starts nothing by itself, and the lead's rights let it spawn. */
+const AGAIN =
+	"start it again without asking you, and unless the task asks for your review, that new work can merge by itself.";
+
+const NO_LEAD =
+	"No lead is set up on this desk, so nothing starts it again by itself.";
+
+const taskAfterStopping = ({ task, lead }: AfterStopping): string =>
+	task === "ready"
+		? `The task goes back to Ready. ${lead ? `I can then ${AGAIN}` : NO_LEAD}`
+		: task === "review"
+			? `The task stays in review. ${lead ? `I may move it back to Ready and ${AGAIN}` : NO_LEAD}`
+			: task === "unmoved"
+				? "The task stays where it is."
+				: `A task in progress goes back to Ready; otherwise the task's own status is left where it is. ${lead ? `From Ready I can ${AGAIN}` : NO_LEAD}`;
+
+const stoppedSaid = ({ task }: AfterStopping): string =>
+	task === "ready"
+		? "The merge job was abandoned. The task is back in Ready."
+		: task === "review"
+			? "The merge job was abandoned. The task stays in review."
+			: "The merge job was abandoned.";
+
+/** The three answers a parked job takes, and a look at what it is about: its
+ *  task where it has one, which is where "open" goes (`refOf`). */
+const parkedOptions = (
+	item: CardSource,
+	after: AfterStopping,
+	said: { retry: string; redo: string; stop: string },
+): CardOption[] => [
+	{
+		id: "retry_merge",
+		label: "Try the merge again",
+		consequence: said.retry,
+		done: "Back in the queue.",
+		primary: true,
+	},
+	{
+		id: "send_to_ready",
+		label: "Redo the task",
+		consequence: said.redo,
+		done: "The old attempt was set aside and the task went back to ready.",
+		confirm: true,
+	},
+	{
+		id: "abandon_merge",
+		label: "Stop merging it",
+		consequence: `${said.stop} ${taskAfterStopping(after)}`,
+		done: stoppedSaid(after),
+		confirm: true,
+	},
+	item.taskId
+		? OPEN("the task", "See the task")
+		: OPEN("the branch", "See the branch"),
+];
+
+/** Why a job failed, as recorded: the project's words, except where the record
+ *  is the queue's own refusal. */
+const whyFailed = (label: string, recorded: string) => {
+	const own = ownRefusalSaid(recorded);
+	return own
+		? quote("Why the last try failed", own, "host")
+		: quote(label, recorded, "repo", 500);
+};
+
+const parkedCard = (item: CardSource, after: AfterStopping): Body =>
+	base({
+		title: `A finished task could not be brought onto ${branchPhrase(item.onBranch)}`,
+		why: "It conflicted with that branch more than once, and mfw stopped retrying.",
+		options: parkedOptions(item, after, {
+			retry:
+				"Puts the job back in the queue on the same branch. If the branch changed since it was checked, it is refused and says so; a repeat conflict parks it again.",
+			redo: "Sets this attempt aside, with its branch left where it is, and moves the task back to ready so it can be done again. Nothing is deleted and nothing lands.",
+			stop: "Closes the merge job: the branch is left as it is, will not merge, and the job will not retry.",
+		}),
+		quotes: compact([whyFailed("What git said", item.detail)]),
+	});
+
+/** What the job of the owner's failing pick or approval does now: parked, in
+ *  its turn or being tried, else what stops the queue taking it, as the queue
+ *  itself answers (`MergeQueue.notRunning`). */
+export type ChoiceWait =
+	| { at: "parked" | "line" | "merging" | "rebasing" | "reverifying" }
+	| Exclude<NotNow, { at: "elsewhere" }>;
+
+const PROJECT_WAIT: Record<Exclude<JobWait, "held_elsewhere">, string> = {
+	never_accepted:
+		"for you to accept this project’s checks, in the project’s settings.",
+	prefix_changed:
+		"for you to accept this project’s new check prefix, in the project’s settings.",
+	no_accepted_check:
+		"because no check you accepted would run: add one in the project’s settings.",
+	kept_failed:
+		"because a project check you accepted, which is no longer saved, failed on this work: in the project’s settings, accept the saved checks or put it back.",
+};
+
+function choiceWaits(wait: ChoiceWait, branch: string): string {
+	switch (wait.at) {
+		case "parked":
+			return "I put it back in the queue by myself when no agent is running.";
+		case "line":
+			return "It is back in the queue and waits its turn.";
+		case "backoff":
+			return "It is back in the queue: I try it again once the project folder changes, and every 15 minutes.";
+		case "red":
+			return `It is back in the queue and waits while ${branchPhrase(wait.branch)} is red: the note about that says what lifts it.`;
+		case "checkout":
+			return `It is back in the queue and waits until ${branchPhrase(wait.branch)} is checked out in the project folder again.`;
+		case "project":
+			return `It is back in the queue and waits ${PROJECT_WAIT[wait.why]}`;
+		case "merging":
+			return `I am trying again now, putting it onto ${branch}.`;
+		case "rebasing":
+			return `I am trying again now, rebasing it onto ${branch} as it is now.`;
+		case "reverifying":
+			return "I am trying again now, running the checks on the rebased work.";
+	}
+}
+
+/** What refused the last try, and the way out of it. */
+const REFUSED: Record<BlockedBy, string> = {
+	git: "git refused to move the branch then: to let it through, clear what git names in the project folder.",
+	check:
+		"mfw would not run git there: what its check says is below, with what to do.",
+	error: "It ended in an error mfw did not expect: the server log says why.",
+};
+
+const QUOTED_BY: Record<BlockedBy, string> = {
+	git: "What git said",
+	check: "What mfw’s check says",
+	error: "What git said",
+};
+
+/** The owner's own pick or approval while it has failed to land and is not
+ *  over: what refused the last try, what the job does now, and the answers
+ *  that work then. Only a parked job can be tried again or redone; any can be
+ *  stopped. A "Not now" lasts until the job changes: a hold that comes or goes
+ *  has a note of its own. */
+const decisionParkedCard = (
+	item: CardSource,
+	f: Extract<CardFacts, { kind: "decision_parked" }>,
+): Body => {
+	const wait = f.wait ?? { at: "parked" };
+	const after = f.after ?? UNREAD;
+	const branch = branchPhrase(item.onBranch);
+	const reason = whyFailed(
+		f.refusal ? QUOTED_BY[f.refusal] : "Why the last try failed",
+		item.detail,
+	);
+	const below = reason ? "; what stopped it is below" : "";
+	const refused = f.refusal ? ` ${REFUSED[f.refusal]}` : "";
+	const tries =
+		wait.at === "parked"
+			? " If my tries run out, your choice ends, the task goes back to Ready, and nothing more of it merges until you approve it."
+			: "";
+	const options = parkedOptions(item, after, {
+		retry:
+			"Puts it back in the queue now instead of waiting for my next try, and uses none of my own tries. Your choice stands. If its branch no longer holds the commit that was checked, it is refused and says so.",
+		redo: `Ends your choice: this attempt is set aside, with its branch left where it is, and the task goes back to Ready. ${after.lead ? `I can then ${AGAIN}` : NO_LEAD} Nothing is deleted.`,
+		stop: "Ends your choice and the merge job: the branch is left as it is and does not merge.",
+	});
+	return {
+		...base({
+			title:
+				f.decision === "pick"
+					? "Your pick could not go onto its branch yet"
+					: "The run you chose to merge could not go onto its branch yet",
+			why: `I could not put it onto ${branch} on the last try${below}.${refused} ${choiceWaits(wait, branch)} Your choice stands meanwhile, and I may not end or change it on my own.${tries}`,
+			options:
+				wait.at === "parked"
+					? options
+					: options.filter((o) => o.id === "abandon_merge" || o.id === "open"),
+			quotes: compact([reason]),
+		}),
+		later: {
+			...NOT_NOW,
+			consequence:
+				"Sets this note aside until this merge job changes, such as at my next try; then it comes back. Nothing is approved or declined, and your choice keeps waiting.",
+			done: "Set aside until this merge job changes. Nothing was approved or declined.",
+		},
+	};
+};
 
 const BUILDERS: Record<InboxKind, Builder> = {
 	main_red: (item, f) => {
@@ -1260,39 +1577,10 @@ const BUILDERS: Record<InboxKind, Builder> = {
 			]),
 		});
 	},
-	merge_parked: (item) =>
-		base({
-			title: `A finished task could not be brought onto ${branchPhrase(item.onBranch)}`,
-			why: "It conflicted with that branch more than once, and mfw stopped retrying.",
-			options: [
-				{
-					id: "retry_merge",
-					label: "Try the merge again",
-					consequence:
-						"Puts the job back in the queue on the same branch. If the branch changed since it was checked, it is refused and says so; a repeat conflict parks it again.",
-					done: "Back in the queue.",
-					primary: true,
-				},
-				{
-					id: "send_to_ready",
-					label: "Redo the task",
-					consequence:
-						"Sets this attempt aside, with its branch left where it is, and moves the task back to ready so it can be done again. Nothing is deleted and nothing lands.",
-					done: "The old attempt was set aside and the task went back to ready.",
-					confirm: true,
-				},
-				{
-					id: "abandon_merge",
-					label: "Stop merging it",
-					consequence:
-						"Closes the merge job: the branch is left as it is, will not merge, and the job will not retry. The task's own status is left where it is.",
-					done: "The merge job was abandoned.",
-					confirm: true,
-				},
-				OPEN("the branch", "See the branch"),
-			],
-			quotes: compact([quote("What git said", item.detail, "repo", 500)]),
-		}),
+	merge_parked: (item, f) =>
+		f?.kind === "decision_parked"
+			? decisionParkedCard(item, f)
+			: parkedCard(item, f?.kind === "parked" ? f.after : UNREAD),
 	host_grant: (item, f) => {
 		const note = f?.kind === "host_grant" ? f.note : null;
 		if (!note) return genericCard(item);
@@ -1649,7 +1937,9 @@ const BUILDERS: Record<InboxKind, Builder> = {
 		base({
 			title: "The lead asked for you",
 			why: "It reached the end of what it may decide alone.",
-			options: [DISMISS()],
+			// While the owner's decision on its task waits, the task is not moved
+			// to blocked, so this note is the only way to it.
+			options: [...(item.taskId ? [OPEN("the task")] : []), DISMISS()],
 			quotes: compact([
 				quote("The lead says", item.title.replace(/^brain: /, ""), "lead", 300),
 				quote("Details", item.detail, "lead", 700),
@@ -1915,7 +2205,7 @@ export function describeCard(
 				o.id !== "dismiss" ||
 				(!critical && !item.holds && !NO_DISMISS.has(item.kind)),
 		),
-		...(DEFERRABLE_KINDS.has(item.kind) ? [NOT_NOW] : []),
+		...(DEFERRABLE_KINDS.has(item.kind) ? [body.later ?? NOT_NOW] : []),
 	];
 	// Exactly one primary, and at most one.
 	let seen = false;

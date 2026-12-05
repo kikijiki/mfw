@@ -25,9 +25,9 @@
  * non-zero when a check fails. Foreground only; it starts and stops its own
  * browser and leaves nothing running.
  */
-import { spawn } from "node:child_process";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { spawnBrowser } from "./browser-process.ts";
 import { judgeMotionCpu, MIN_WINDOWS } from "./motion-cpu-budget.ts";
 
 const root = resolve(import.meta.dir, "..");
@@ -109,9 +109,9 @@ const profile = join(out, "profile");
 rmSync(profile, { recursive: true, force: true });
 mkdirSync(profile, { recursive: true });
 const port = 9300 + (process.pid % 500);
-const chrome = spawn(
-	chromePath,
+const chrome = spawnBrowser(
 	[
+		chromePath,
 		"--headless=new",
 		"--no-sandbox",
 		"--disable-gpu",
@@ -129,19 +129,9 @@ const chrome = spawn(
 		"--window-size=1200,900",
 		"about:blank",
 	],
-	{
-		stdio: "ignore",
-		detached: true,
-		env: { ...process.env, DBUS_SESSION_BUS_ADDRESS: "disabled:" },
-	},
+	{ ...process.env, DBUS_SESSION_BUS_ADDRESS: "disabled:" },
 );
-const stop = () => {
-	try {
-		if (chrome.pid) process.kill(-chrome.pid, "SIGKILL");
-	} catch {
-		// already gone
-	}
-};
+const stop = () => void chrome.stop();
 const guard = setTimeout(() => {
 	console.error("timed out");
 	stop();

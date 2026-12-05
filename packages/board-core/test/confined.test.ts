@@ -433,3 +433,28 @@ describe("repository files and working trees", () => {
 		expect(await refusal(() => board.readText("file/under"))).toBe("ENOTDIR");
 	});
 });
+
+describe("a link that goes through a place each process has its own", () => {
+	test("is refused by every call, though it leads inside for mfw itself", async () => {
+		const root = await temp();
+		await put(root, { "tasks/real.md": "in\n" });
+		await symlink("tasks/real.md", join(root, "plain"));
+		await symlink(`/proc/self/root${root}/tasks`, join(root, "by-proc"));
+		await symlink(`/dev/fd/../root${root}/tasks`, join(root, "by-fd"));
+		await symlink("by-proc", join(root, "by-link"));
+		const board = boardFiles(root);
+		expect(await board.readText("plain")).toBe("in\n");
+		for (const link of ["by-proc", "by-fd", "by-link"]) {
+			const file = `${link}/real.md`;
+			expect([link, await refusal(() => board.readText(file))]).toEqual([
+				link,
+				"link-process",
+			]);
+			expect(await refusal(() => board.writeAtomic(file, "x"))).toBe(
+				"link-process",
+			);
+			expect(await refusal(() => board.checkSync(file))).toBe("link-process");
+		}
+		expect(await board.readText("tasks/real.md")).toBe("in\n");
+	});
+});

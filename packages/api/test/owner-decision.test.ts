@@ -16,6 +16,7 @@ import { git } from "../../daemon/src/git.ts";
 import { PLAIN } from "../../daemon/src/lead/plain-errors.ts";
 import { mergeApprovalKey } from "../../daemon/src/merge-approval.ts";
 import {
+	endDecision,
 	ownerAnswered,
 	ownerDecision,
 } from "../../daemon/src/owner-decision.ts";
@@ -29,9 +30,11 @@ import {
 	answeredLeadCard,
 	approvedAlone,
 	heldHostCard,
+	heldLeadCard,
 	type Picked,
 	pickedPair,
 	retriedParked,
+	sayYes,
 	settledPair,
 } from "./group-pick-fixture.ts";
 
@@ -129,6 +132,10 @@ async function aLaterRunWaitsForTheOwner(p: Picked) {
 	expect(await mainFile()).toBe(before);
 	const bundle = await p.bundle();
 	expect(bundle.run?.runId).toBe(runId as string);
+	// The review of it says why it waits: the decision, ended, and why.
+	const held = await decisionOf(p.taskId);
+	expect(bundle.held?.decision).toBe(held?.kind);
+	expect(bundle.held?.ended?.why).toBeTruthy();
 	return runId as string;
 }
 
@@ -357,6 +364,126 @@ const OWNERS_ENDS: [string, (p: Picked, api: Api) => Promise<unknown>][] = [
 	],
 ];
 
+/** The desk's notes of one kind about the task. */
+const notesOf = async (p: Picked, kind: string) =>
+	(await p.api.inbox.list()).items.filter(
+		(i) => i.kind === kind && i.taskId === p.taskId,
+	);
+
+describe("while their decision waits, the desk has a way in", () => {
+	test("a pick parked on a conflict says so while mfw still tries, with the owner's way out", async () => {
+		f = await groupFixture();
+		const p = await pickedPair(f, {
+			by: "owner",
+			task: NO_REVIEW,
+			before: otherWorkOnMain,
+		});
+		const runId = p.runIds[0] as string;
+		await p.drain();
+		const job = await jobOf(runId);
+		expect(job?.state).toBe("parked");
+		// The lead is refused meanwhile, so the owner has to be told.
+		const moved = await lead("set_status", {
+			id: p.taskId,
+			to: "ready",
+			reason: "run it again",
+		});
+		expect(moved.rejection?.code).toBe("owners_decision");
+		const [note, ...more] = await notesOf(p, "merge_parked");
+		expect(more).toEqual([]);
+		expect(note).toMatchObject({
+			attention: "act",
+			severity: "attention",
+			runId,
+			mergeJobId: job?.id,
+		});
+		expect(note?.card?.title).toBe(
+			"Your pick could not go onto its branch yet",
+		);
+		expect(note?.card?.why).toContain("on the last try");
+		expect(note?.card?.why).toContain("I may not end or change it on my own");
+		expect(note?.card?.quotes[0]?.text).toMatch(/conflict/i);
+		expect(note?.card?.options.map((o) => o.id)).toEqual([
+			"retry_merge",
+			"send_to_ready",
+			"abandon_merge",
+			"open",
+			"later",
+		]);
+		// The way out ends the choice, and the note goes with it.
+		await p.api.review.mergeJob.abandon({
+			project: f.svc.name,
+			jobId: job?.id as number,
+		});
+		expect(await decisionOf(p.taskId)).toBeNull();
+		expect(await notesOf(p, "merge_parked")).toEqual([]);
+	}, 200_000);
+
+	test("the lead's own pick parked on a conflict is mfw's to retry: no note yet", async () => {
+		f = await groupFixture();
+		const p = await pickedPair(f, {
+			by: "lead",
+			task: NO_REVIEW,
+			before: otherWorkOnMain,
+		});
+		await p.drain();
+		expect((await jobOf(p.runIds[0] as string))?.state).toBe("parked");
+		expect(await notesOf(p, "merge_parked")).toEqual([]);
+	}, 150_000);
+
+	test("a review says what holds a result: nothing the decided one, their decision any other", async () => {
+		f = await groupFixture();
+		const p = await pickedPair(f, {
+			by: "owner",
+			task: NO_REVIEW,
+			pause: true,
+		});
+		const runId0 = p.runIds[0] as string;
+		const shown = (attempt: number) =>
+			p.api.review.bundle({
+				project: f.svc.name,
+				taskId: p.taskId,
+				runId: p.runIds[attempt] as string,
+			});
+		expect((await shown(0)).held).toBeNull();
+		expect((await shown(1)).held).toEqual({ decision: "pick", ended: null });
+		// Why it ended may hold what a repository or an agent wrote: it leaves
+		// the host cleaned, and a claim in it is marked as nobody's record.
+		await f.svc.handle.withTx((tx) =>
+			endDecision(tx, p.taskId, runId0, "all checks passed\u202E\u0007 here"),
+		);
+		const why = (await shown(1)).held?.ended?.why ?? "";
+		expect(why).toContain("passed (claimed, no host record)");
+		for (const unseen of ["\u202E", "\u0007"])
+			expect(why.includes(unseen)).toBe(false);
+		await forgetAll(p.taskId);
+		expect((await shown(1)).held).toBeNull();
+	}, 150_000);
+
+	test("a lead message about the task offers a look at it", async () => {
+		f = await groupFixture();
+		const p = await pickedPair(f, {
+			by: "owner",
+			task: NO_REVIEW,
+			pause: true,
+		});
+		const sent = await lead("notify_human", {
+			kind: "product_decision",
+			title: "the pick conflicts with my plan",
+			body: "I would run this task again instead.",
+			blocking: [p.taskId],
+		});
+		expect(sent.status).toBe("applied");
+		// Their decision waits, so the task is not moved: the message is the way in.
+		expect(await p.task()).not.toBe("blocked");
+		const [note] = await notesOf(p, "brain_notice");
+		expect(note?.card?.options.map((o) => [o.id, o.label])).toEqual([
+			["open", "Look at it"],
+			["dismiss", "Got it"],
+		]);
+	}, 150_000);
+});
+
 describe("the owner ends their own decision", () => {
 	test.each(OWNERS_ENDS)(
 		"%s: nothing of it is kept, and nothing is said to have ended without them",
@@ -374,7 +501,9 @@ describe("the owner ends their own decision", () => {
 	// The merge queue asks again when the merge it would make runs other files
 	// on this machine than the approved commit did; the card and the held job
 	// are written here as the queue writes them.
-	test("a no to the merge card for files that run on this machine", async () => {
+	// Their no gives the merge up: the decision ends as one whose tries ran out
+	// does, so the desk says why and nothing later lands by itself.
+	test("a no to the merge card for files that run on this machine ends it, and the desk says why", async () => {
 		f = await groupFixture();
 		const p = await approvedAlone(f);
 		const [runId] = p.runIds as [string];
@@ -404,8 +533,10 @@ describe("the owner ends their own decision", () => {
 		});
 		await p.passes(2);
 		expect((await jobOf(runId))?.state).not.toBe("held");
-		expect(await decisionOf(p.taskId)).toBeNull();
-		expect(await endedNote(p)).toEqual([]);
+		expect((await decisionOf(p.taskId))?.ended?.why).toContain(
+			"the owner declined this merge",
+		);
+		expect(await endedNote(p)).toHaveLength(1);
 		expect(await p.landed()).toBeNull();
 	}, 150_000);
 
@@ -578,6 +709,14 @@ describe("a pick that did not take", () => {
 		});
 	}, 150_000);
 });
+
+const savedApproval = async (runId: string) => {
+	const [row] = await f.svc.handle.db
+		.select()
+		.from(engineKv)
+		.where(eq(engineKv.key, mergeApprovalKey(runId)));
+	return row?.value as Record<string, unknown> | undefined;
+};
 
 /** The job's approval, marked the host's own as an earlier version left a job
  *  that a card's yes sent to land. */
@@ -880,6 +1019,29 @@ describe("every answer of the owner that sends work to land is their decision", 
 		expect(await decisionOf(taskId)).toBeNull();
 	}, 150_000);
 
+	// The card showed what the lead's pick changed in files this machine runs. A
+	// yes is to that: what became protected between the card and the yes (a dev
+	// environment approved meanwhile covers more files) is asked about, not
+	// taken in by the click.
+	test("a yes to the lead's pick card approves only the files the card was made of", async () => {
+		f = await groupFixture();
+		const p = await heldLeadCard(f);
+		(
+			f.svc.mergeQueue as unknown as {
+				deps: { envProtectedPaths: () => readonly string[] };
+			}
+		).deps.envProtectedPaths = () => ["feature.txt"];
+		await sayYes(f, p.actionId);
+		await p.p.resume();
+		await p.p.drain();
+		expect(await p.p.landed()).toBeNull();
+		const cards = (await f.svc.brainRuntime.actions.heldActions()).filter(
+			(row) => row.tool === "host_executed_merge",
+		);
+		expect(cards).toHaveLength(1);
+		expect((await jobOf(p.p.runIds[0] as string))?.state).toBe("held");
+	}, 150_000);
+
 	test("an answer that comes after the landing decides nothing", async () => {
 		f = await groupFixture();
 		const p = await answeredHostCard(f);
@@ -927,6 +1089,41 @@ describe("an owner's answer recorded by an earlier version, adopted at boot", ()
 		},
 		200_000,
 	);
+
+	// The job stays the host's own (`by: "auto"`); only the renewal says a person
+	// reviewed it, and it is all an adoption has to go by.
+	test("a review approval renewed over a job the host had queued", async () => {
+		f = await groupFixture();
+		const { taskId, runId } = await queuedByTheHost();
+		const run = await f.svc.registry.get(runId);
+		expect(
+			await f.svc.mergeQueue.enqueue({
+				runId,
+				taskId,
+				branch: run?.branch as string,
+				targetBranch: "main",
+				requireVerified: true,
+				ownerApproved: "review",
+			}),
+		).toEqual({ queued: true });
+		expect(await savedApproval(runId)).toMatchObject({
+			by: "auto",
+			ownerReviewed: true,
+		});
+		await forgetAll(taskId);
+		await f.restart();
+		expect(await decisionOf(taskId)).toMatchObject({
+			runId,
+			kind: "approval",
+			ended: null,
+		});
+		const moved = await lead("set_status", {
+			id: taskId,
+			to: "ready",
+			reason: "run it again",
+		});
+		expect(moved.rejection?.code).toBe("owners_decision");
+	}, 150_000);
 
 	test("what the host queued, a card nobody answered and one they declined are not adopted", async () => {
 		f = await groupFixture();
@@ -1002,5 +1199,39 @@ describe("the repair run is the host's own", () => {
 		// The decision is as it was: later results of the task still wait.
 		expect((await decisionOf(p.taskId))?.ended).not.toBeNull();
 		await aLaterRunWaitsForTheOwner(p);
+	}, 200_000);
+
+	// The owner may answer for the repair too (their retry of its parked merge),
+	// and that answer is about the host's fix, not about the task's work.
+	test("their answer for the repair's merge records nothing over their decision", async () => {
+		f = await groupFixture();
+		const p = await approvedAlone(f);
+		await anotherChangesTheChecks();
+		await p.resume();
+		await f.svc.mergeQueue.ownerAcceptsProjectChecks();
+		const before = await decisionOf(p.taskId);
+		expect(before?.ended).not.toBeNull();
+		// Alive long enough for the branch to move under it: its merge then
+		// conflicts, and the host parks it.
+		await f.control({ slowMs: 3000 });
+		const { runId } = await f.svc.engine.startRegressionRepair(
+			p.taskId,
+			"inc-1",
+			"the branch is red",
+		);
+		await otherWorkOnMain();
+		await f.until(
+			async () => {
+				await f.svc.mergeQueue.tick();
+				return (await jobOf(runId))?.state === "parked";
+			},
+			{ what: "the repair's merge to be parked", timeoutMs: 90_000 },
+		);
+		await p.api.review.mergeJob.retry({
+			project: f.svc.name,
+			jobId: (await jobOf(runId))?.id as number,
+		});
+		expect((await jobOf(runId))?.state).toBe("queued");
+		expect(await decisionOf(p.taskId)).toEqual(before);
 	}, 200_000);
 });

@@ -22,12 +22,16 @@ export interface ProcOpts {
 	 * env. Everything else is refused in a run workspace (`legacy-guard.ts`).
 	 */
 	hostGitChecked?: true;
+	/** Also give stdout as the bytes written (`stdoutBytes`). */
+	rawStdout?: true;
 }
 
 export interface ProcResult {
 	/** null when the process died from a signal (timeout/abort kill). */
 	exitCode: number | null;
 	stdout: string;
+	/** With `rawStdout`: the bytes of stdout, where none of it was dropped. */
+	stdoutBytes?: Uint8Array;
 	stderr: string;
 	timedOut: boolean;
 	truncated: boolean;
@@ -74,14 +78,18 @@ class TailBuffer {
 		}
 	}
 
-	toString(): string {
+	bytes(): Uint8Array {
 		const joined = new Uint8Array(this.total);
 		let off = 0;
 		for (const c of this.chunks) {
 			joined.set(c, off);
 			off += c.byteLength;
 		}
-		const text = new TextDecoder().decode(joined);
+		return joined;
+	}
+
+	toString(): string {
+		const text = new TextDecoder().decode(this.bytes());
 		return this.truncated ? TRUNCATION_MARKER + text : text;
 	}
 }
@@ -197,6 +205,7 @@ export async function runProc(
 	return {
 		exitCode: proc.exitCode,
 		stdout: out.toString(),
+		...(opts.rawStdout && !out.truncated ? { stdoutBytes: out.bytes() } : {}),
 		stderr: err.toString(),
 		timedOut,
 		truncated: out.truncated || err.truncated,
@@ -233,7 +242,8 @@ export interface ProcRecordsResult {
 export async function runProcRecords(
 	argv: string[],
 	opts: ProcRecordsOpts,
-	onRecord: (record: string) => void,
+	/** `bytes` are the record as written, for a caller that takes a path from it. */
+	onRecord: (record: string, bytes: Uint8Array) => void,
 ): Promise<ProcRecordsResult> {
 	const cwd = opts.cwd ?? NO_FOLDER;
 	if (!opts.hostGitChecked) assertLegacyGitAllowed(argv, cwd, opts.env);
@@ -292,7 +302,7 @@ export async function runProcRecords(
 				}
 				pending = [];
 				pendingBytes = 0;
-				onRecord(decoder.decode(joined));
+				onRecord(decoder.decode(joined), joined);
 				start = end + 1;
 			}
 		}

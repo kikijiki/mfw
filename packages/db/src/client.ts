@@ -94,6 +94,15 @@ export const BUSY_TIMEOUT_PRAGMA = `PRAGMA busy_timeout=${LOCK_WAIT_MS};`;
 const ASK_AGAIN_MS = 25;
 
 /**
+ * The first and the longest pause between two asks for a write lock that stays
+ * held. Short: a writer that holds the file nearly all the time is met only in
+ * the moments it lets go, and the more asks, the likelier one lands in such a
+ * moment.
+ */
+const LOCK_FIRST_PAUSE_MS = 2;
+const LOCK_LONGEST_PAUSE_MS = 5;
+
+/**
  * Connection-level pragmas. `journal_mode=WAL` persists in the file; the rest
  * belong to the connection and must be on every connection the client opens.
  */
@@ -102,6 +111,54 @@ const CONNECTION_PRAGMAS = [
 	"PRAGMA synchronous=NORMAL;",
 	"PRAGMA foreign_keys=ON;",
 ].join("\n");
+
+const isBusy = (error: unknown): boolean =>
+	(error as { code?: unknown }).code === "SQLITE_BUSY";
+
+/**
+ * Run a write on `conn` so that another connection's lock holds up the caller
+ * and nothing else. SQLite's own wait blocks the thread, and with it every
+ * timer, request and write of the server, for as long as the other holds the
+ * file. So the connection is told not to wait, and the write is asked for again
+ * after a short pause of uneven length (so the asks fall into step with no
+ * other writer's rhythm), for no longer than `waitMs`: the same bound as its
+ * own wait, and then the error is the real one (`SQLITE_BUSY`). The caller must be the
+ * only user of `conn` for the time, which is what the writer's turn is.
+ *
+ * A statement that failed busy is left unfinished by the library, and every
+ * COMMIT on that connection fails after it ("SQL statements in progress"). So
+ * after each such failure the connection is replaced by a new one (`renew`,
+ * which also gives it its pragmas), and the write that finally goes through
+ * runs on a clean one.
+ */
+async function waitingOffThread<T>(
+	conn: Client,
+	waitMs: number,
+	renew: () => Promise<void>,
+	attempt: () => Promise<T>,
+): Promise<T> {
+	await conn.execute("PRAGMA busy_timeout=0");
+	const until = performance.now() + waitMs;
+	let pause = LOCK_FIRST_PAUSE_MS;
+	for (;;) {
+		try {
+			const out = await attempt();
+			await conn.execute(`PRAGMA busy_timeout=${waitMs}`);
+			return out;
+		} catch (error) {
+			if (!isBusy(error)) {
+				await conn.execute(`PRAGMA busy_timeout=${waitMs}`).catch(() => {});
+				throw error;
+			}
+			await renew();
+			if (performance.now() >= until) throw error;
+			const uneven = pause * (0.5 + Math.random() / 2);
+			await new Promise((resolve) => setTimeout(resolve, uneven));
+			pause = Math.min(pause * 2, LOCK_LONGEST_PAUSE_MS);
+			await conn.execute("PRAGMA busy_timeout=0");
+		}
+	}
+}
 
 /**
  * Give the main connection its pragmas and put the database in write-ahead
@@ -121,8 +178,7 @@ async function openWriteAhead(client: Client): Promise<void> {
 			await client.execute("PRAGMA journal_mode=WAL");
 			return;
 		} catch (error) {
-			const busy = (error as { code?: unknown }).code === "SQLITE_BUSY";
-			if (!busy || performance.now() >= until) throw error;
+			if (!isBusy(error) || performance.now() >= until) throw error;
 			await new Promise((resolve) => setTimeout(resolve, ASK_AGAIN_MS));
 		}
 	}
@@ -189,6 +245,7 @@ function withConnectionPragmas(raw: Client, dbPath: string): Client {
 	return pooledTransactions(raw, {
 		open: () => createClient({ url: `file:${dbPath}` }),
 		pragmas: CONNECTION_PRAGMAS,
+		lockWaitMs: LOCK_WAIT_MS,
 		// Every new connection opens the file by name again.
 		beforeConnect: () => refuseLinkedProjectState(dbPath),
 	});
@@ -201,6 +258,21 @@ export interface PooledTransactionsOptions {
 	pragmas: string;
 	/** Runs before any new connection is opened; throwing refuses it. */
 	beforeConnect?: () => void;
+	/**
+	 * When set, a write transaction that finds the file locked by another
+	 * connection waits for it without blocking the thread, for this long, and
+	 * then fails with SQLITE_BUSY. Left out, SQLite's own wait (the connection's
+	 * `busy_timeout`) blocks the thread.
+	 */
+	lockWaitMs?: number;
+	/**
+	 * Replace the main connection after any statement, batch or script on it
+	 * fails busy. For a store whose writes go through that connection: the
+	 * library leaves the failed statement unfinished, and every COMMIT on the
+	 * connection fails after it. A caller that holds its own writer turn on the
+	 * main client replaces it itself.
+	 */
+	replaceAfterBusy?: boolean;
 }
 
 /**
@@ -245,10 +317,24 @@ export function pooledTransactions(
 	const begin = async (mode: TxMode = "write"): Promise<Transaction> => {
 		if (closed) throw new Error("The client is closed");
 		const conn = await dedicated();
+		const wait = options.lockWaitMs;
 		try {
-			await conn.execute(BEGIN[mode]);
+			if (mode === "write" && wait)
+				await waitingOffThread(
+					conn,
+					wait,
+					async () => {
+						options.beforeConnect?.();
+						await conn.reconnect();
+						await conn.executeMultiple(pragmas);
+					},
+					() => conn.execute(BEGIN[mode]),
+				);
+			else await conn.execute(BEGIN[mode]);
 		} catch (e) {
-			release(conn, false);
+			// A begin that met a lock started nothing, and the longer wait has put
+			// a new connection in place. One without that wait is left unfinished.
+			release(conn, mode === "write" && !!wait && isBusy(e));
 			throw e;
 		}
 		let done = false;
@@ -305,9 +391,33 @@ export function pooledTransactions(
 		};
 	};
 
+	// Both calls act before either is awaited, so nothing runs on the new
+	// connection ahead of its pragmas.
+	const replaceMain = async () => {
+		options.beforeConnect?.();
+		await Promise.all([raw.reconnect(), raw.executeMultiple(pragmas)]);
+	};
+	const replacing =
+		(run: (...args: unknown[]) => Promise<unknown>) =>
+		(...args: unknown[]) =>
+			run.apply(raw, args).catch(async (error: unknown) => {
+				// The caller is told why its write failed, not why this did.
+				if (isBusy(error)) await replaceMain().catch(() => {});
+				throw error;
+			});
+
 	return new Proxy(raw, {
 		get(target, prop) {
 			if (prop === "transaction") return begin;
+			if (
+				options.replaceAfterBusy &&
+				(prop === "execute" || prop === "batch" || prop === "executeMultiple")
+			)
+				return replacing(
+					Reflect.get(target, prop, target) as (
+						...args: unknown[]
+					) => Promise<unknown>,
+				);
 			if (prop === "close") {
 				return () => {
 					closed = true;
@@ -317,13 +427,7 @@ export function pooledTransactions(
 					target.close();
 				};
 			}
-			if (prop === "reconnect") {
-				return async () => {
-					options.beforeConnect?.();
-					await target.reconnect();
-					await target.executeMultiple(pragmas);
-				};
-			}
+			if (prop === "reconnect") return replaceMain;
 			const value = Reflect.get(target, prop, target);
 			return typeof value === "function" ? value.bind(target) : value;
 		},
@@ -457,7 +561,16 @@ function singleWriter(raw: Client) {
 				return (...args: unknown[]) =>
 					isRead(sqlOf(args[0]))
 						? value.apply(target, args)
-						: turn(() => value.apply(target, args));
+						: turn(() =>
+								waitingOffThread(
+									target,
+									LOCK_WAIT_MS,
+									async () => {
+										await target.reconnect();
+									},
+									() => value.apply(target, args),
+								),
+							);
 			if (prop === "batch" || prop === "migrate" || prop === "executeMultiple")
 				return (...args: unknown[]) => turn(() => value.apply(target, args));
 			return value.bind(target);

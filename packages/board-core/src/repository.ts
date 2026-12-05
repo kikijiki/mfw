@@ -11,10 +11,20 @@
  * or a part that nothing shows to be that folder's (`repository-pointer.ts`).
  */
 import { spawnSync } from "node:child_process";
-import { existsSync, lstatSync, readlinkSync, realpathSync } from "node:fs";
+import { readlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { RefusedPathError } from "./confined.ts";
+import { entryAt } from "./presence.ts";
 import { QUIET_GIT, quietGitEnv } from "./quiet-git.ts";
+import { errorText } from "./refusal-text.ts";
+import {
+	heldPath,
+	oddPath,
+	pathText,
+	realPath,
+	shownBytes,
+	whereThere,
+} from "./repository-path.ts";
 import {
 	borrowedPart,
 	isAtOrUnder,
@@ -61,7 +71,9 @@ export const REPOSITORY_QUESTION: readonly string[] = [
 /** The nearest folder above `path` that has a `.git`: the work tree it lies in. */
 function workTreeHolding(path: string): string | null {
 	for (let at = dirname(path); ; at = dirname(at)) {
-		if (existsSync(join(at, ".git"))) return at;
+		const dot = join(at, ".git");
+		// Followed as git would: `existsSync` follows a link as mfw's own.
+		if (entryAt(dot) && whereThere(dot)) return at;
 		if (at === dirname(at)) return null;
 	}
 }
@@ -70,20 +82,20 @@ function workTreeHolding(path: string): string | null {
 function misplaced(found: FoundRepository): RefusedPathError | null {
 	if (found.workTree) {
 		const dot = join(found.workTree, ".git");
-		if (lstatSync(dot, { throwIfNoEntry: false })?.isSymbolicLink()) {
+		if (entryAt(dot)?.isSymbolicLink()) {
 			return new RefusedPathError("git-linked", "git-link", {
 				link: dot,
-				target: readlinkSync(dot),
+				target: shownBytes(readlinkSync(dot, { encoding: "buffer" })),
 			});
 		}
 	}
 	for (const dir of new Set([found.gitDir, found.commonDir])) {
-		const real = realpathSync(dir);
+		const real = realPath(dir) ?? dir;
 		const holder = workTreeHolding(real);
 		if (!holder) continue;
 		const own = join(holder, ".git");
 		// Its `.git` may be a link of the owner's to where the store is kept.
-		const store = existsSync(own) ? realpathSync(own) : own;
+		const store = realPath(own) ?? own;
 		if (!isAtOrUnder(real, store)) {
 			return new RefusedPathError("git-in-tree", "git-store", {
 				root: holder,
@@ -94,8 +106,27 @@ function misplaced(found: FoundRepository): RefusedPathError | null {
 	return null;
 }
 
-/** The repository git named in `cwd`, held to every rule here, or why not. */
+/** Every rule here, as a refusal also where one is thrown along the way. */
 function judged(
+	cwd: string,
+	found: FoundRepository,
+	options: JudgeOptions,
+): FoundOrRefused {
+	try {
+		return heldToRules(cwd, found, options);
+	} catch (e) {
+		if (e instanceof RefusedPathError) return { refusal: e };
+		return {
+			refusal: new RefusedPathError("git-part-unread", "git-unread", {
+				path: found.gitDir,
+				said: errorText(e),
+			}),
+		};
+	}
+}
+
+/** The repository git named in `cwd`, held to every rule here, or why not. */
+function heldToRules(
 	cwd: string,
 	found: FoundRepository,
 	options: JudgeOptions,
@@ -120,7 +151,6 @@ export function readRefusal(cwd: string, git = "git"): RefusedPathError | null {
 	const asked = spawnSync(git, [...QUIET_GIT, ...REPOSITORY_QUESTION], {
 		cwd,
 		env: quietGitEnv() as NodeJS.ProcessEnv,
-		encoding: "utf8",
 		timeout: 10_000,
 	});
 	// No git here, or no such folder: the read itself says so.
@@ -131,32 +161,76 @@ export function readRefusal(cwd: string, git = "git"): RefusedPathError | null {
 		cwd,
 		{
 			exitCode: asked.status,
-			stdout: asked.stdout ?? "",
-			stderr: asked.stderr ?? "",
+			stdout: asked.stdout ?? Buffer.alloc(0),
+			stderr: asked.stderr?.toString() ?? "",
 		},
 		{ git },
 	);
 	return "refusal" in found ? found.refusal : null;
 }
 
+/** The lines of git's answer, as bytes. */
+function linesOf(bytes: Uint8Array): Uint8Array[] {
+	const lines: Uint8Array[] = [];
+	let from = 0;
+	for (;;) {
+		const end = bytes.indexOf(10, from);
+		if (end === -1) return [...lines, bytes.subarray(from)];
+		lines.push(bytes.subarray(from, end));
+		from = end + 1;
+	}
+}
+
 /**
- * What git's answer to `REPOSITORY_QUESTION`, asked in `cwd`, means. Anything
- * git does not clearly answer is a refusal: no command runs unchecked.
+ * What git answered, as paths mfw uses, or why one of them is not
+ * (`repository-path.ts`).
+ */
+function answered(
+	cwd: string,
+	exitCode: number | null,
+	lines: Uint8Array[],
+): { repository: FoundRepository } | { refusal: RefusedPathError } {
+	const [inside = new Uint8Array(), gitDir, commonDir, top] = lines;
+	try {
+		// Four answers and the end of the last line, or three where git has no
+		// work tree to name: more means a path that holds a line break.
+		if (lines.length > (exitCode === 0 ? 5 : 4))
+			throw oddPath(Buffer.from(cwd));
+		heldPath(cwd);
+		const tree = Buffer.from(inside).toString() === "true" && top?.length;
+		return {
+			repository: {
+				gitDir: pathText(gitDir as Uint8Array),
+				commonDir: pathText(commonDir as Uint8Array),
+				workTree: tree ? pathText(top as Uint8Array) : null,
+			},
+		};
+	} catch (e) {
+		if (e instanceof RefusedPathError) return { refusal: e };
+		throw e;
+	}
+}
+
+/**
+ * What git's answer to `REPOSITORY_QUESTION`, asked in `cwd`, means. Its
+ * output is taken as the bytes it wrote. Anything git does not clearly answer is
+ * a refusal: no command runs unchecked.
  */
 export function judgeRepository(
 	cwd: string,
-	answer: { exitCode: number | null; stdout: string; stderr: string },
+	answer: { exitCode: number | null; stdout: Uint8Array; stderr: string },
 	options: JudgeOptions = {},
 ): FoundOrRefused {
-	const [inside, gitDir, commonDir, top] = answer.stdout.split("\n");
+	const lines = linesOf(answer.stdout);
 	const said = answer.stderr.trim();
 	const outsideTree = /this operation must be run in a work tree/.test(said);
-	if ((answer.exitCode === 0 || outsideTree) && gitDir && commonDir) {
-		return judged(
-			cwd,
-			{ gitDir, commonDir, workTree: inside === "true" && top ? top : null },
-			options,
-		);
+	if (
+		(answer.exitCode === 0 || outsideTree) &&
+		lines[1]?.length &&
+		lines[2]?.length
+	) {
+		const named = answered(cwd, answer.exitCode, lines);
+		return "refusal" in named ? named : judged(cwd, named.repository, options);
 	}
 	if (/^fatal: not a git repository/m.test(said)) return { repository: null };
 	const made = /cannot use bare repository '(.*)' \(safe\.bareRepository/.exec(

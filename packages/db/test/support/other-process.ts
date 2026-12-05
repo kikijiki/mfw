@@ -50,6 +50,16 @@ const HOLDS = {
 		],
 		end: [],
 	},
+	/** A write under way on a database in write-ahead mode: others read, none writes. */
+	writing: {
+		take: [
+			"PRAGMA synchronous=OFF",
+			"BEGIN IMMEDIATE",
+			"CREATE TABLE IF NOT EXISTS held (n integer)",
+			"INSERT INTO held VALUES (1)",
+		],
+		end: ["COMMIT"],
+	},
 	/** A write under way on a database never put in write-ahead mode. Others may still read it. */
 	"writing-before-wal": {
 		take: [

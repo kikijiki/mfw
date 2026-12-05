@@ -9,6 +9,7 @@ import {
 	DAY_MS,
 	localDays,
 	PROJECTION_MIN_DAYS,
+	type SpendView,
 	spendViewSchema,
 	type TzInput,
 } from "../src/lead/spend.ts";
@@ -623,7 +624,9 @@ describe("hostile labels", () => {
 });
 
 describe("performance", () => {
-	test("a 100,000-row ledger is read in under 100 ms", async () => {
+	// Counted and compared, not timed against a clock: a busy machine runs the
+	// whole of a read slower and says nothing about the reader.
+	test("a 100,000-row ledger is read in two scans that return aggregates, not rows", async () => {
 		const h = await ledger();
 		const rows = 100_000;
 		const base = NOW - 6 * DAY_MS;
@@ -654,17 +657,67 @@ describe("performance", () => {
 				tz: { tzOffsetMinutes: 540 },
 				days: 7,
 			});
-		let v = await run(); // warm: the statement cache, not the data
-		// The best of three: a busy machine slows a run, it never speeds one up.
-		let ms = Number.POSITIVE_INFINITY;
-		for (let i = 0; i < 3; i++) {
-			const t0 = performance.now();
+
+		// What one read asks the database, and how much comes back.
+		const asked: { sql: string; rows: number }[] = [];
+		const execute = h.client.execute.bind(h.client) as (
+			statement: string | { sql: string; args: number[] },
+		) => ReturnType<ProjectDbHandle["client"]["execute"]>;
+		h.client.execute = (async (statement: Parameters<typeof execute>[0]) => {
+			const result = await execute(statement);
+			const sql = typeof statement === "string" ? statement : statement.sql;
+			asked.push({ sql, rows: result.rows.length });
+			return result;
+		}) as ProjectDbHandle["client"]["execute"];
+		let v: SpendView;
+		try {
 			v = await run();
-			ms = Math.min(ms, performance.now() - t0);
+		} finally {
+			h.client.execute = execute as ProjectDbHandle["client"]["execute"];
 		}
-		console.log(`lead.spend over ${rows} rows: ${ms.toFixed(1)} ms`);
 		expect(v.totals.rows).toBeGreaterThan(90_000);
-		expect(ms).toBeLessThan(100);
+		// Two reads of the ledger, whatever it holds: by day, source and account
+		// (8 days x 2 sources x 12 accounts at most) and by card (1,300).
+		expect(asked).toHaveLength(2);
+		expect(asked[0]?.rows).toBeLessThanOrEqual(8 * 2 * 12);
+		expect(asked[1]?.rows).toBe(1300);
+		for (const { sql } of asked) {
+			const plan = await execute({
+				sql: `EXPLAIN QUERY PLAN ${sql}`,
+				args: Array(sql.split("?").length - 1).fill(0),
+			});
+			// One pass over the ledger and the sort for its groups: no second
+			// look at the table for each row or group of the first.
+			expect(plan.rows.map((r) => r.detail)).toEqual([
+				"SCAN spend_ledger",
+				"USE TEMP B-TREE FOR GROUP BY",
+			]);
+		}
+
+		// What the two scans and the work on their answers cost, against one
+		// plain grouped scan of the same rows: this process's CPU time, the best
+		// of nine of each in turn. About 3.5 as written.
+		const cpu = async (work: () => Promise<unknown>) => {
+			const before = process.cpuUsage();
+			await work();
+			const used = process.cpuUsage(before);
+			return (used.user + used.system) / 1000;
+		};
+		const scan = () =>
+			h.client.execute(
+				"SELECT task_id, SUM(usd) FROM spend_ledger GROUP BY task_id",
+			);
+		await scan();
+		let reader = Number.POSITIVE_INFINITY;
+		let one = Number.POSITIVE_INFINITY;
+		for (let i = 0; i < 9; i++) {
+			reader = Math.min(reader, await cpu(run));
+			one = Math.min(one, await cpu(scan));
+		}
+		console.log(
+			`lead.spend over ${rows} rows: ${reader.toFixed(1)} ms of CPU, ${(reader / one).toFixed(1)} plain scans`,
+		);
+		expect(reader / one).toBeLessThan(5);
 	}, 120_000);
 });
 

@@ -9,10 +9,10 @@
  * behave as in a window the owner is looking at.
  */
 
-import { type ChildProcess, spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { type BrowserProcess, spawnBrowser } from "../browser-process.ts";
 import type { BrowserOptions, Issue } from "./browser.ts";
 import { fullPageBands, partFileName } from "./plan.ts";
 
@@ -37,7 +37,7 @@ const KEYS: Record<string, { key: string; code: string; vk: number }> = {
 const MODS: Record<string, number> = { Alt: 1, Control: 2, Meta: 4, Shift: 8 };
 
 export class ChromeBrowser {
-	private proc: ChildProcess | null = null;
+	private proc: BrowserProcess | null = null;
 	private ws!: WebSocket;
 	private nextId = 0;
 	private pending = new Map<
@@ -56,9 +56,9 @@ export class ChromeBrowser {
 
 	async launch(opts: BrowserOptions): Promise<void> {
 		this.profile = mkdtempSync(join(tmpdir(), "mfw-screenshots-cr-"));
-		this.proc = spawn(
-			opts.binary,
+		this.proc = spawnBrowser(
 			[
+				opts.binary,
 				"--headless=new",
 				// A free port, told by Chrome in its profile: a run starts a browser per section, and a guessed port could be another run's browser.
 				"--remote-debugging-port=0",
@@ -73,13 +73,8 @@ export class ChromeBrowser {
 				"--disable-dev-shm-usage",
 				"about:blank",
 			],
-			{
-				stdio: "ignore",
-				detached: true,
-				env: { ...process.env, ...opts.env },
-			},
+			{ ...process.env, ...opts.env },
 		);
-		this.proc.on("error", () => {});
 		const wsUrl = await this.pageSocket();
 		this.ws = new WebSocket(wsUrl);
 		await new Promise<void>((ok, fail) => {
@@ -597,20 +592,7 @@ export class ChromeBrowser {
 		} catch {
 			// already closed
 		}
-		const pid = this.proc?.pid;
-		if (pid) {
-			try {
-				process.kill(-pid, "SIGTERM");
-			} catch {
-				// gone
-			}
-			await Bun.sleep(300);
-			try {
-				process.kill(-pid, "SIGKILL");
-			} catch {
-				// gone
-			}
-		}
+		await this.proc?.stop();
 		if (this.profile) rmSync(this.profile, { recursive: true, force: true });
 	}
 }

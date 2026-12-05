@@ -154,6 +154,7 @@ export class Health {
 		const ledgerRows = await this.deps.handle.db
 			.select({
 				runId: spendLedger.runId,
+				source: spendLedger.source,
 				usd: spendLedger.usd,
 				tokensIn: spendLedger.tokensIn,
 				tokensOut: spendLedger.tokensOut,
@@ -171,8 +172,10 @@ export class Health {
 			string,
 			{ usd: number; tokensIn: number; tokensOut: number }
 		>();
+		let estimatedUsd = 0;
 		for (const l of ledgerRows) {
 			if (!l.runId) continue;
+			if (l.source === "runpod_estimate") estimatedUsd += l.usd ?? 0;
 			const sum = ledger.get(l.runId) ?? { usd: 0, tokensIn: 0, tokensOut: 0 };
 			sum.usd += l.usd ?? 0;
 			sum.tokensIn += l.tokensIn ?? 0;
@@ -219,7 +222,12 @@ export class Health {
 			byOutcome,
 			failureRate: decided > 0 ? terminalFail / decided : 0,
 			durationMs: percentiles(durations),
-			spend: { costUsd, inputTokens, outputTokens },
+			spend: {
+				costUsd,
+				...(estimatedUsd > 0 ? { estimatedUsd } : {}),
+				inputTokens,
+				outputTokens,
+			},
 		};
 	}
 
@@ -281,7 +289,13 @@ export interface RunMetrics {
 	byOutcome: Record<string, number>;
 	failureRate: number;
 	durationMs: { p50: number; p95: number; max: number };
-	spend: { costUsd: number; inputTokens: number; outputTokens: number };
+	spend: {
+		costUsd: number;
+		/** Of `costUsd`, mfw's estimate: RunPod listed no price. */
+		estimatedUsd?: number;
+		inputTokens: number;
+		outputTokens: number;
+	};
 }
 
 export interface TaskTrace {

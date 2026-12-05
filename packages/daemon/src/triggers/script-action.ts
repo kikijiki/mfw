@@ -214,6 +214,7 @@ async function runScript(
 		}
 		const cwd = checkout?.path ?? dispatch.projectRoot;
 		const verified = await verifyExecPin(gate.pin, {
+			run: action.run,
 			root: cwd,
 			gitCwd: dispatch.projectRoot,
 			rev: sha || "HEAD",

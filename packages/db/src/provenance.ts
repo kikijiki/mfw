@@ -50,8 +50,11 @@ export const SPEND_SOURCE_PROVENANCE = {
 	run_usage: "sandbox-reported",
 	brain_usage: "sandbox-reported",
 	runpod_billing: "host-observed",
+	// Neither seen nor told: mfw works it out where no price is listed. It
+	// counts as the host's own figure, and is never shown as measured.
+	runpod_estimate: "host-estimate",
 	host_slot_time: "host-observed",
-} as const satisfies Record<string, FactProvenance>;
+} as const satisfies Record<string, FactProvenance | "host-estimate">;
 
 export const REPORTED_SPEND_SOURCES = (
 	Object.keys(

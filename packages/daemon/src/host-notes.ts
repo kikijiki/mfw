@@ -7,6 +7,7 @@ import {
 	type LandingBlock,
 } from "./landing-block.ts";
 import { quoteData } from "./lead/quote-data.ts";
+import { ownRefusalSaid } from "./merge-approval.ts";
 import type { CheckoutHold } from "./merge-holds.ts";
 import type { OwnerDecision } from "./owner-decision.ts";
 import type { ProjectBinding } from "./project-binding.ts";
@@ -35,6 +36,7 @@ export type HostNoteKind =
 	| "leases"
 	| "pods"
 	| "runpod_cap"
+	| "runpod_lock"
 	| "tokens"
 	| "set_aside_database"
 	| "pod_deleted"
@@ -167,6 +169,10 @@ const deletionWhy = (why: string): string =>
 		),
 	].join(", and ");
 
+/** An instant to the minute, as a note says one: "2027-01-20 12:00 UTC". */
+const minuteUtc = (ms: number): string =>
+	`${new Date(ms).toISOString().slice(0, 16).replace("T", " ")} UTC`;
+
 const record = (label: string, text: string): HostDatum => ({
 	label,
 	text,
@@ -193,6 +199,8 @@ export interface HostNoteSources {
 	unownedPods: () => Promise<readonly UnownedPod[]>;
 	/** Why the account's hard caps are not being enforced, on the desk that says it. */
 	capProblem?: () => string | null;
+	/** Since when the account's mutation lease has been lost, or null. */
+	lockTrouble?: () => { since: number } | null;
 	/** Pods in the latest listing that mfw has no record of renting. */
 	unrentedPods?: () => Promise<number>;
 	/** API tokens that no longer reach anything, told on this desk. */
@@ -273,6 +281,15 @@ const inFull = (label: string, text: string): HostDatum => ({
 	...record(label, text),
 	whole: true,
 });
+
+/** The record's words for why a choice ended, said as mfw's where they are the
+ *  queue's own refusal of a commit it may not land. */
+const whyEnded = (why: string): HostDatum => {
+	const own = ownRefusalSaid(why);
+	return own
+		? { ...composed("Why it ended", own), whole: true }
+		: inFull("Why it ended", why);
+};
 
 /** How many grants a note spells out; `mfw grants regrant` lists every one. */
 const SPELLED_GRANTS = 5;
@@ -459,7 +476,7 @@ export async function collectHostNotes(
 				holds: true,
 				decision: kind,
 				sentence: DECISION_ENDED,
-				data: [record("Task", taskId), inFull("Why it ended", ended.why)],
+				data: [record("Task", taskId), whyEnded(ended.why)],
 			});
 
 	for (const held of (await source.heldMerges?.()) ?? [])
@@ -543,7 +560,7 @@ export async function collectHostNotes(
 				.map((p) =>
 					composed(
 						"Deleted Pod and why",
-						`${p.podId}, ${new Date(p.at).toISOString().slice(0, 16).replace("T", " ")} UTC: ${deletionWhy(p.why)}`,
+						`${p.podId}, ${minuteUtc(p.at)}: ${deletionWhy(p.why)}`,
 					),
 				),
 		});
@@ -572,6 +589,18 @@ export async function collectHostNotes(
 			data: [],
 		});
 	}
+
+	const lost = source.lockTrouble?.() ?? null;
+	if (lost)
+		notes.push({
+			what: "runpod_lock",
+			// One note for as long as it lasts.
+			subjects: [String(lost.since)],
+			target: "runpod",
+			sentence:
+				"mfw's lock on the RunPod account ran out, or was taken, while mfw was changing the account, and has not been renewed since. Another mfw process may change the account at the same time. mfw goes on trying; the server log has the error.",
+			data: [record("Lost since", minuteUtc(lost.since))],
+		});
 
 	const problem = await source.grants?.problem();
 	if (problem)

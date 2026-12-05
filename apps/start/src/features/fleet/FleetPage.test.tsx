@@ -8,6 +8,7 @@ import {
 	chipLook,
 	chipTarget,
 	slotMeter,
+	spendLine,
 	unavailableLabel,
 } from "./fleetModel";
 
@@ -221,6 +222,7 @@ describe("FleetView", () => {
 				row("left-out", "last_listed", 1),
 				row("gone", "gone", 2),
 				row("never-priced", "last_listed", null),
+				row("listed-at-0", "listing", null),
 			],
 			occupants: [],
 			budgets: [],
@@ -248,6 +250,7 @@ describe("FleetView", () => {
 		expect(text).toMatch(/left-out executing \$1\.00 last listed price/);
 		expect(text).toMatch(/gone executing \$2\.00 when last listed/);
 		expect(text).toMatch(/never-priced executing price unknown/);
+		expect(text).toMatch(/listed-at-0 executing price unknown/);
 		expect(text).toMatch(/now executing \$0\.50 (?!last|when)/);
 		expect(
 			draw({ hourlyBurn: null, lastListedPods: 0 }).replace(/\s+/g, " "),
@@ -301,5 +304,14 @@ describe("fleetModel", () => {
 			budgetMeter({ ...base, used: 15, fraction: 1.5, phase: "exhausted" }),
 		).toMatchObject({ pct: 100, tone: "critical" });
 		expect(slotMeter(2, 2)).toEqual({ pct: 100, label: "2/2", tone: "warn" });
+	});
+
+	test("what of the day's spend is an estimate is said right after the dollars", () => {
+		expect(spendLine({ usd: 48.03, estimatedUsd: 45.03, tokens: 1200 })).toBe(
+			"$48.03 today · $45.03 of it is mfw’s estimate: RunPod listed no price · 1.2k tokens",
+		);
+		expect(spendLine({ usd: 48.03, tokens: 1200 })).toBe(
+			"$48.03 today · 1.2k tokens",
+		);
 	});
 });

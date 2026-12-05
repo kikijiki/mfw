@@ -28,7 +28,13 @@ import {
 	reached,
 	type ShareRule,
 } from "./spend-count.ts";
+import {
+	type EstimateCover,
+	isEstimate,
+	ofItEstimated,
+} from "./spend-estimate.ts";
 import type { AdmitOptions, SpendBlock, StartSubject } from "./spend-gate.ts";
+import { coverOfAll } from "./spend-rentals.ts";
 
 /**
  * Budgets over the spend ledger (design §7, invariant I7).
@@ -167,6 +173,10 @@ export interface BudgetStatus extends ResolvedBudget {
 	used: number;
 	/** Of `used`, what the host measured itself. */
 	measured: number;
+	/** Of `used`, mfw's own estimate: apart from `measured` (`spend-estimate.ts`). */
+	estimated: number;
+	/** The rental time `estimated` was charged for; null: not all of it is recorded. */
+	estimateCovers: EstimateCover | null;
 	/** Of `used`, what runs' tools reported (booked, or still running). */
 	reported: { value: number; provenance: "sandbox-reported" };
 	/** Of `reported.value`, what is not booked yet: runs still going. */
@@ -206,12 +216,18 @@ interface PauseFigures {
 	/** What counted against the cap that was crossed. */
 	used: number;
 	measured: number;
-	/** `used - measured`: from the agents' tools. */
+	/** mfw's own estimate. Absent in a pause saved before there was one. */
+	estimated?: number;
+	/** The rental time `estimated` was charged for, where all of it is recorded. */
+	estimateCovers?: EstimateCover | null;
+	/** `used - measured - estimated`: from the agents' tools. */
 	told: number;
 	/** Reported past the share: the run's own cap sees it, the budget does not. */
 	beyond: number;
 	/** The whole budget at the same moment. */
 	budgetUsed: number;
+	/** Of `budgetUsed`, mfw's estimate. Absent as `estimated` is. */
+	budgetEstimated?: number;
 	budgetLimit: number;
 	/** Everything the tools reported on this budget, past runs' shares included. */
 	reportedTotal: number;
@@ -460,6 +476,7 @@ export class BudgetService {
 			key: string;
 			until: number;
 			used: number;
+			estimated: number;
 			limit: number;
 			unit: BudgetUnit;
 		}
@@ -695,8 +712,13 @@ export class BudgetService {
 				...b,
 				used,
 				measured: m.measured,
+				estimated: m.estimated,
+				estimateCovers: m.estimateCovers,
 				reported: {
-					value: Math.max(0, Math.round((used - m.measured) * 1e6) / 1e6),
+					value: Math.max(
+						0,
+						Math.round((used - m.measured - m.estimated) * 1e6) / 1e6,
+					),
 					provenance: "sandbox-reported",
 				},
 				running: m.running,
@@ -743,11 +765,7 @@ export class BudgetService {
 		const keys = resourceKeysOfTask(task);
 		for (const h of this.exhaustedResources.values()) {
 			if (!keys.some((k) => keyMatches(h.key, k))) continue;
-			return {
-				key: h.key,
-				until: h.until,
-				reason: `budget exhausted: ${fmt(h.used, h.unit)} of ${fmt(h.limit, h.unit)}`,
-			};
+			return { key: h.key, until: h.until, reason: exhaustedReason(h) };
 		}
 		return null;
 	}
@@ -815,7 +833,7 @@ export class BudgetService {
 				why: b.kind === "agent" ? "agent" : "resource",
 				key: b.key,
 				until: w.end,
-				reason: `budget exhausted: ${fmt(m.used, b.unit)} of ${fmt(b.limit, b.unit)}`,
+				reason: exhaustedReason({ ...m, limit: b.limit, unit: b.unit }),
 			});
 		}
 
@@ -927,6 +945,7 @@ export class BudgetService {
 			let phase: BudgetPhase = rolled ? "ok" : (prev?.phase ?? "ok");
 			let announce: Parameters<typeof appendEvent>[1] | null = null;
 			const meta = { key: b.key, kind: b.kind, unit: b.unit };
+			const counted = { used, ...estimatedFact(m.estimated) };
 
 			if (prev?.phase === "exhausted" && (rolled || !over)) {
 				announce = {
@@ -943,7 +962,12 @@ export class BudgetService {
 				phase = "exhausted";
 				announce = {
 					type: "budget.exhausted",
-					payload: { ...meta, used, limit: b.limit, windowResetsAt: w.end },
+					payload: {
+						...meta,
+						...counted,
+						limit: b.limit,
+						windowResetsAt: w.end,
+					},
 				};
 			} else if (!over && phase !== "exhausted") {
 				const warn = b.warnAt !== null && fraction >= b.warnAt;
@@ -953,7 +977,7 @@ export class BudgetService {
 						type: "budget.threshold",
 						payload: {
 							...meta,
-							used,
+							...counted,
 							limit: b.limit,
 							fraction,
 							windowResetsAt: w.end,
@@ -1110,9 +1134,12 @@ export class BudgetService {
 					{
 						used: m.used,
 						measured: m.measured,
-						told: Math.max(0, m.used - m.measured),
+						estimated: m.estimated,
+						estimateCovers: m.estimateCovers,
+						told: Math.max(0, m.used - m.measured - m.estimated),
 						beyond: m.beyond,
 						budgetUsed: m.used,
+						budgetEstimated: m.estimated,
 						budgetLimit: b.limit,
 						reportedTotal: m.reportedTotal,
 						budgetBeyond: m.beyond,
@@ -1186,6 +1213,7 @@ export class BudgetService {
 					target: p.target,
 					cap: p.cap,
 					used: p.figures.used,
+					...estimatedFact(p.figures.estimated),
 					beyond: p.figures.beyond,
 				},
 			})),
@@ -1273,6 +1301,7 @@ export class BudgetService {
 					key: b.key,
 					until: w.end,
 					used: m.used,
+					estimated: m.estimated,
 					limit: b.limit,
 					unit: b.unit,
 				});
@@ -1583,11 +1612,14 @@ function unitFigures(
 	b: ResolvedBudget,
 ): PauseFigures {
 	return {
-		used: Math.max(u.measured, u.reported),
+		used: Math.max(u.measured + u.estimated, u.reported),
 		measured: u.measured,
+		estimated: u.estimated,
+		estimateCovers: coverOfAll([u]),
 		told: u.reported,
 		beyond: u.beyond,
 		budgetUsed: m.used,
+		budgetEstimated: m.estimated,
 		budgetLimit: b.limit,
 		reportedTotal: m.reportedTotal,
 		budgetBeyond: m.beyond,
@@ -1609,6 +1641,23 @@ async function readGrants(
 	handle: ProjectDbHandle,
 ): Promise<Record<string, number>> {
 	return { ...(await readKv<Record<string, number>>(handle, GRANTS_KEY)) };
+}
+
+/** An event's fact of the estimate in its `used`, where there is one. */
+const estimatedFact = (estimated: number | undefined) =>
+	isEstimate(estimated) ? { estimated } : {};
+
+/** Why new work is refused at a full budget. An estimate in the figure is named. */
+function exhaustedReason(b: {
+	used: number;
+	estimated: number;
+	limit: number;
+	unit: BudgetUnit;
+}): string {
+	const note = isEstimate(b.estimated)
+		? ` (${ofItEstimated(fmt(b.estimated, b.unit))})`
+		: "";
+	return `budget exhausted: ${fmt(b.used, b.unit)} of ${fmt(b.limit, b.unit)}${note}`;
 }
 
 function fmt(n: number, unit: BudgetUnit): string {

@@ -33,6 +33,26 @@ describe("`.mfw` among a repository's files", () => {
 	});
 });
 
+describe("a link with nothing behind it", () => {
+	test("ends the check made without waiting there too", async () => {
+		const root = await temp();
+		await put(root, { file: "f\n", "real/a": "a\n" });
+		// Nothing gets past either, so what the rest would name is not judged.
+		await symlink("nowhere/../.git", join(root, "gone"));
+		await symlink("file/../.git", join(root, "through"));
+		const files = boardFiles(root);
+		for (const path of ["gone/config", "through/config"]) {
+			files.checkSync(path);
+			expect(
+				await files.readText(path).then(
+					() => "(read)",
+					(e: NodeJS.ErrnoException) => e.code ?? "(other)",
+				),
+			).toMatch(/^ENO(ENT|TDIR)$/);
+		}
+	});
+});
+
 describe("removing a tree", () => {
 	test("a folder swapped for a link while it runs is unlinked, never entered", async () => {
 		const other = await victim({ "keep/precious": "still here\n" });

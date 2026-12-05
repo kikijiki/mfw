@@ -10,26 +10,35 @@
 import { lstatSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import {
+	exactText,
 	type FoundRepository,
 	gitReportedError,
 	NO_TRANSPORT_ENV,
+	oddPath,
 	RefusedPathError,
+	unlessAbsent,
+	unlooked,
 } from "@mfw/board-core";
 import { runProc, runProcRecords } from "../proc.ts";
 import { requireHostTool } from "../sandbox.ts";
 import { HOST_GIT_OVERRIDES } from "./environment.ts";
 
-/** What a file was when read: a later read finding the same is the same file. */
+/**
+ * What a file was when read: a later read finding the same is the same file.
+ * "absent" only where it is proven to be; throws where mfw cannot tell.
+ */
 export function stampOf(path: string): string {
-	try {
-		const st = lstatSync(path, { bigint: true });
-		return `${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}:${st.mode}`;
-	} catch {
-		return "absent";
-	}
+	const st = unlessAbsent(path, () => lstatSync(path, { bigint: true }));
+	return st === null
+		? "absent"
+		: `${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}:${st.mode}`;
 }
 
 type Gitlinks = { paths: string[] } | { refusal: RefusedPathError };
+
+/** Why a gitlink of the repository at `root` is not used, and the way out. */
+export const oddRecorded = (root: string, path: Uint8Array): RefusedPathError =>
+	oddPath(Buffer.concat([Buffer.from(`${root}/`), path]), "git-recorded");
 
 const MAX_ENTRIES = 5_000_000;
 const MAX_ENTRY_BYTES = 64 * 1024;
@@ -53,6 +62,7 @@ async function listed(
 	env: Record<string, string>,
 ): Promise<Gitlinks> {
 	const paths: string[] = [];
+	let odd: RefusedPathError | null = null;
 	const r = await runProcRecords(
 		[requireHostTool("git"), ...HOST_GIT_OVERRIDES, ...args],
 		{
@@ -61,16 +71,21 @@ async function listed(
 			maxRecords: MAX_ENTRIES,
 			maxRecordBytes: MAX_ENTRY_BYTES,
 		},
-		(record) => {
+		(record, bytes) => {
 			if (!record.startsWith("160000 ")) return;
-			paths.push(record.slice(record.indexOf("\t") + 1));
+			// The path as git holds it: one a string would read as another is
+			// refused, never looked for under that other name.
+			const path = bytes.subarray(bytes.indexOf(9) + 1);
+			const text = exactText(path);
+			if (text !== null) paths.push(text);
+			else odd ??= oddRecorded(root, path);
 		},
 	);
 	if (r.overflow) return unlisted(root, "the listing is past mfw's bound");
 	if (r.exitCode !== 0 || gitReportedError(r.stderr)) {
 		return unlisted(root, r.stderr.trim() || `git ended with ${r.exitCode}`);
 	}
-	return { paths };
+	return odd ? { refusal: odd } : { paths };
 }
 
 function keep<T>(cache: Map<string, T>, key: string, value: T): void {
@@ -99,7 +114,12 @@ export async function gitlinksOf(
 	if (!isAbsolute(index)) {
 		return unlisted(root, "GIT_INDEX_FILE is not an absolute path");
 	}
-	const stamp = stampOf(index);
+	let stamp: string;
+	try {
+		stamp = stampOf(index);
+	} catch (e) {
+		return { refusal: unlooked(index, e) };
+	}
 	let staged = byIndex.get(index);
 	if (staged?.stamp !== stamp) {
 		const read: Gitlinks =

@@ -1,5 +1,6 @@
 import type { ProjectDb } from "@mfw/db/client";
 import { spendLedger } from "@mfw/db/schema";
+import { estimatedUsdSql } from "@mfw/db/spend";
 import { and, gte, lt, sql } from "drizzle-orm";
 import type { RunListFilter } from "../run-registry.ts";
 import {
@@ -140,6 +141,7 @@ export async function readLedger(
 		.select({
 			taskId: spendLedger.taskId,
 			usd: sql<number>`COALESCE(SUM(${spendLedger.usd}), 0)`,
+			estimatedUsd: estimatedUsdSql,
 		})
 		.from(spendLedger)
 		.where(and(where, sql`${spendLedger.taskId} IS NOT NULL`))
@@ -166,7 +168,9 @@ export async function readLedger(
 				rows: num(r.rows),
 				unpriced: num(r.unpriced),
 			});
-		const ak = `${kind}\0${r.accountKey}`;
+		// What was estimated of an account is listed apart from the rest of it.
+		const estimate = r.source === "runpod_estimate";
+		const ak = `${kind}\0${r.accountKey}\0${estimate}`;
 		const acc = byAccount.get(ak) ?? {
 			kind,
 			accountKey: r.accountKey,
@@ -175,13 +179,23 @@ export async function readLedger(
 		};
 		acc.usd += usd;
 		if (HOST_SOURCES.includes(r.source)) acc.hostUsd += usd;
+		if (estimate) acc.estimatedUsd = (acc.estimatedUsd ?? 0) + usd;
 		byAccount.set(ak, acc);
 	}
 	return {
 		byDay: [...byDay.values()],
 		byAccount: [...byAccount.values()],
 		byTask: tasks.flatMap((r) =>
-			r.taskId ? [{ project, taskId: r.taskId, usd: num(r.usd) }] : [],
+			r.taskId
+				? [
+						{
+							project,
+							taskId: r.taskId,
+							usd: num(r.usd),
+							estimatedUsd: num(r.estimatedUsd),
+						},
+					]
+				: [],
 		),
 	};
 }
@@ -250,6 +264,7 @@ export async function collectSpend(
 				...(({ totalUsd, ...parts }) => ({ ...parts, usedUsd: totalUsd }))(
 					countedUsd(b),
 				),
+				...(b.estimateCovers ? { estimateCovers: b.estimateCovers } : {}),
 				pauses: b.pauses ?? 0,
 				windowStart: b.windowStart,
 				resetsAt: b.windowResetsAt,
@@ -294,6 +309,9 @@ export async function collectSpend(
 				? parts.map((p) => ({
 						project: p.src.name,
 						usd: p.ledger.byDay.reduce((n, r) => n + r.usd, 0),
+						estimatedUsd: p.ledger.byDay
+							.filter((r) => r.source === "runpod_estimate")
+							.reduce((n, r) => n + r.usd, 0),
 					}))
 				: null,
 	});

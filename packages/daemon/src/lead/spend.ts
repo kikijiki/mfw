@@ -1,6 +1,7 @@
 import { parseNodeRef } from "@mfw/core/node-ref";
 import { z } from "zod";
 import type { BudgetWaits } from "../budgets.ts";
+import type { EstimateCover } from "../spend-estimate.ts";
 import { knownProviderName } from "./provider-names.ts";
 import { quoteData, sanitizeData } from "./quote-data.ts";
 
@@ -15,7 +16,9 @@ import { quoteData, sanitizeData } from "./quote-data.ts";
  *    dollars on a `run_usage` / `brain_usage` row are what the agent's tool
  *    reported about itself (`SPEND_SOURCE_PROVENANCE`), so every total also
  *    carries `hostUsd`, the part that came from the host's own measurement
- *    (resource charges), and the screen says so.
+ *    (resource charges), and the screen says so. What the host charged at its
+ *    own estimate (`runpod_estimate`) is never in `hostUsd`: every figure
+ *    that holds some carries it as `estimatedUsd` (`spend-estimate.ts`).
  *  - `running` is what live runs report so far (`usageLive`): agent-reported,
  *    never added to a booked figure without being named.
  *  - the projection is arithmetic over booked days: `inference`, never a
@@ -116,6 +119,9 @@ export function localDays(now: number, days: number, tz: TzInput): LocalDay[] {
 const usd = z.number().nonnegative();
 const label = z.string().max(SPEND_TITLE_MAX * 2);
 
+/** Of the figure beside it, mfw's own estimate. Absent: none of it is. */
+const estimated = usd.optional();
+
 export const spendDaySchema = z.object({
 	/** `YYYY-MM-DD` on the owner's clock. */
 	date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
@@ -125,6 +131,7 @@ export const spendDaySchema = z.object({
 	bookedUsd: usd,
 	/** The part of it the host measured itself (resource charges), not an agent's own figure. */
 	hostUsd: usd,
+	estimatedUsd: estimated,
 	agentUsd: usd,
 	brainUsd: usd,
 	resourceUsd: usd,
@@ -139,10 +146,16 @@ export const budgetLineSchema = z.object({
 	scope: z.enum(["project", "machine"]),
 	window: z.string().max(40),
 	limitUsd: z.number(),
-	/** What counts against the cap so far, the figure enforcement acts on: hostUsd + reportedUsd + runningUsd. */
+	/** What counts against the cap so far, the figure enforcement acts on: hostUsd + estimatedUsd + reportedUsd + runningUsd. */
 	usedUsd: z.number(),
 	/** Of usedUsd, the part the host measured itself (seen). */
 	hostUsd: z.number(),
+	/** Of usedUsd, what mfw estimated where no price was listed: not seen. */
+	estimatedUsd: z.number().optional(),
+	/** The rental time the estimate was charged for, where all of it is recorded. */
+	estimateCovers: z
+		.object({ from: z.number(), to: z.number(), earlier: z.boolean() })
+		.optional(),
 	/** Of usedUsd, what the agents' tools reported and the ledger booked (told). */
 	reportedUsd: z.number(),
 	/** Of usedUsd, what runs still going report (told). */
@@ -168,6 +181,7 @@ const rollupItem = z.object({
 	kind: z.enum(["agent", "brain", "resource"]),
 	usd,
 	hostUsd: usd,
+	estimatedUsd: estimated,
 });
 
 /** What open spending pauses hold, over every budget, for the meters' words. */
@@ -190,11 +204,14 @@ export const spendViewSchema = z.object({
 		/** The window's total in the ledger. */
 		bookedUsd: usd,
 		hostUsd: usd,
+		/** Of bookedUsd, mfw's estimate: not part of hostUsd. */
+		estimatedUsd: estimated,
 		rows: z.number().int().nonnegative(),
 		/** Rows that reported tokens but no dollars: not a zero, not counted. */
 		unpricedRows: z.number().int().nonnegative(),
 		/** Booked since the owner's midnight. */
 		todayBookedUsd: usd,
+		todayEstimatedUsd: estimated,
 	}),
 	/** What agents still at work report so far. Not in any booked figure. */
 	running: z.object({
@@ -226,6 +243,7 @@ export const spendViewSchema = z.object({
 		items: z.array(rollupItem).max(SPEND_TOP_DEFAULT),
 		othersCount: z.number().int().nonnegative(),
 		othersUsd: usd,
+		othersEstimatedUsd: estimated,
 	}),
 	byTask: z.object({
 		items: z
@@ -239,18 +257,28 @@ export const spendViewSchema = z.object({
 						.max(SPEND_TITLE_MAX * 2)
 						.nullable(),
 					usd,
+					estimatedUsd: estimated,
 					runningUsd: usd,
 				}),
 			)
 			.max(SPEND_TOP_DEFAULT),
 		othersCount: z.number().int().nonnegative(),
 		othersUsd: usd,
+		othersEstimatedUsd: estimated,
 		/** Booked with no card behind it (the lead's own thinking, a resource charge). */
 		untaggedUsd: usd,
+		untaggedEstimatedUsd: estimated,
 	}),
 	/** Room scope only: the desks, biggest first. */
 	byProject: z
-		.array(z.object({ project: z.string().max(200), usd, runningUsd: usd }))
+		.array(
+			z.object({
+				project: z.string().max(200),
+				usd,
+				estimatedUsd: estimated,
+				runningUsd: usd,
+			}),
+		)
 		.max(200)
 		.nullable(),
 	projection: z
@@ -295,11 +323,14 @@ export interface AccountAgg {
 	accountKey: string;
 	usd: number;
 	hostUsd: number;
+	/** Of `usd`, mfw's estimate. An account's estimate is an entry of its own. */
+	estimatedUsd?: number;
 }
 export interface TaskAgg {
 	project: string;
 	taskId: string;
 	usd: number;
+	estimatedUsd?: number;
 }
 export interface RunningRun {
 	project: string;
@@ -330,15 +361,24 @@ export interface SpendFacts {
 	holds?: SpendHolds;
 	top?: number;
 	/** Per desk booked totals for the room view; null for one desk. */
-	projects: readonly { project: string; usd: number }[] | null;
+	projects:
+		| readonly { project: string; usd: number; estimatedUsd?: number }[]
+		| null;
 }
 
-/** The sources whose dollars the host measured itself; the rest an agent's tool reported. */
+/** The sources whose dollars the host measured itself. */
 const HOST_SOURCES = new Set(["runpod_billing", "host_slot_time"]);
+/** The host's estimates; everything else an agent's tool reported. */
+const ESTIMATE_SOURCE = "runpod_estimate";
 
 /** Float noise from adding many small costs must not reach a screen. */
 const r6 = (n: number) => Math.round(n * 1e6) / 1e6;
 const finite = (n: number) => (Number.isFinite(n) && n > 0 ? n : 0);
+/** `{ [name]: sum }` where there is anything of it. */
+const some = <K extends string>(name: K, sum: number) =>
+	(r6(sum) > 0 ? { [name]: r6(sum) } : {}) as { [name in K]?: number };
+const summed = (items: readonly { estimatedUsd?: number | undefined }[]) =>
+	items.reduce((n, i) => n + finite(i.estimatedUsd ?? 0), 0);
 
 /**
  * What counts against a dollar budget, split the way the owner reads it. `used`
@@ -352,6 +392,8 @@ export interface CountedBudget {
 	used: number;
 	limit: number;
 	measured?: number | undefined;
+	estimated?: number | undefined;
+	estimateCovers?: EstimateCover | null | undefined;
 	running?: number | undefined;
 	beyond?: number | undefined;
 	reportedTotal?: number | undefined;
@@ -373,6 +415,7 @@ export function holdsOf(budgets: readonly CountedBudget[]): SpendHolds {
 
 export function countedUsd(b: CountedBudget): {
 	hostUsd: number;
+	estimatedUsd?: number;
 	reportedUsd: number;
 	runningUsd: number;
 	beyondUsd: number;
@@ -382,10 +425,15 @@ export function countedUsd(b: CountedBudget): {
 } {
 	const totalUsd = r6(finite(b.used));
 	const hostUsd = r6(Math.min(totalUsd, finite(b.measured ?? 0)));
-	const runningUsd = r6(Math.min(totalUsd - hostUsd, finite(b.running ?? 0)));
+	const estimatedUsd = r6(
+		Math.min(finite(totalUsd - hostUsd), finite(b.estimated ?? 0)),
+	);
+	const rest = finite(totalUsd - hostUsd - estimatedUsd);
+	const runningUsd = r6(Math.min(rest, finite(b.running ?? 0)));
 	return {
 		hostUsd,
-		reportedUsd: r6(finite(totalUsd - hostUsd - runningUsd)),
+		...some("estimatedUsd", estimatedUsd),
+		reportedUsd: r6(finite(rest - runningUsd)),
 		runningUsd,
 		beyondUsd: r6(finite(b.beyond ?? 0)),
 		reportedTotalUsd: r6(finite(b.reportedTotal ?? 0)),
@@ -417,10 +465,15 @@ export function fullestUsdBudget<T extends CountedBudget & { unit: string }>(
 /** A card or run id the API sends: the node id charset (`@mfw/core/node-ref`). */
 const isId = (id: string) => parseNodeRef(`run:${id}`) !== null;
 
-function accountName(kind: string, key: string): string | null {
+function accountName(
+	kind: string,
+	key: string,
+	estimate: boolean,
+): string | null {
 	const known = knownProviderName(key);
 	if (known) return known;
-	if (kind === "resource" && key.startsWith("runpod:")) return "RunPod";
+	if (kind === "resource" && key.startsWith("runpod:"))
+		return estimate ? "RunPod, my estimate: no price listed" : "RunPod";
 	if (kind === "resource" && key.startsWith("host:")) return "A remote machine";
 	return null;
 }
@@ -451,6 +504,8 @@ export function buildSpend(f: SpendFacts): SpendView {
 		const v = finite(a.usd);
 		day.bookedUsd += v;
 		if (HOST_SOURCES.has(a.source)) day.hostUsd += v;
+		if (a.source === ESTIMATE_SOURCE)
+			day.estimatedUsd = (day.estimatedUsd ?? 0) + v;
 		if (a.kind === "agent") day.agentUsd += v;
 		else if (a.kind === "brain") day.brainUsd += v;
 		else day.resourceUsd += v;
@@ -463,6 +518,7 @@ export function buildSpend(f: SpendFacts): SpendView {
 			...d,
 			bookedUsd: r6(d.bookedUsd),
 			hostUsd: r6(d.hostUsd),
+			...some("estimatedUsd", d.estimatedUsd ?? 0),
 			agentUsd: r6(d.agentUsd),
 			brainUsd: r6(d.brainUsd),
 			resourceUsd: r6(d.resourceUsd),
@@ -470,6 +526,7 @@ export function buildSpend(f: SpendFacts): SpendView {
 	});
 	const bookedUsd = r6(days.reduce((n, d) => n + d.bookedUsd, 0));
 	const hostUsd = r6(days.reduce((n, d) => n + d.hostUsd, 0));
+	const estimatedUsd = r6(summed(days));
 	const rows = days.reduce((n, d) => n + d.rows, 0);
 	const todayBookedUsd = days[days.length - 1]?.bookedUsd ?? 0;
 
@@ -493,11 +550,14 @@ export function buildSpend(f: SpendFacts): SpendView {
 	// --- by agent / harness ---
 	const accounts = new Map<string, AccountAgg>();
 	for (const a of f.byAccount) {
-		const k = `${a.kind}\0${a.accountKey}`;
+		const estimate = finite(a.estimatedUsd ?? 0) > 0;
+		const k = `${a.kind}\0${a.accountKey}\0${estimate}`;
 		const cur = accounts.get(k);
 		if (cur) {
 			cur.usd += finite(a.usd);
 			cur.hostUsd += finite(a.hostUsd);
+			if (estimate)
+				cur.estimatedUsd = (cur.estimatedUsd ?? 0) + (a.estimatedUsd ?? 0);
 		} else
 			accounts.set(k, {
 				...a,
@@ -521,8 +581,10 @@ export function buildSpend(f: SpendFacts): SpendView {
 	for (const t of f.byTask) {
 		const k = `${t.project}\0${t.taskId}`;
 		const cur = tasks.get(k);
-		if (cur) cur.usd += finite(t.usd);
-		else tasks.set(k, { ...t, usd: finite(t.usd) });
+		if (cur) {
+			cur.usd += finite(t.usd);
+			cur.estimatedUsd = summed([cur, t]);
+		} else tasks.set(k, { ...t, usd: finite(t.usd) });
 	}
 	// A card that is only running now still belongs in the list.
 	for (const k of runningByTask.keys())
@@ -546,6 +608,7 @@ export function buildSpend(f: SpendFacts): SpendView {
 	const listedTasks = new Set(taskTop);
 	const taskRest = taskList.filter((t) => !listedTasks.has(t));
 	const taggedUsd = taskList.reduce((n, t) => n + t.usd, 0);
+	const untaggedEstimated = finite(estimatedUsd - summed(taskList));
 
 	// --- budgets ---
 	const usdBudgets = f.budgets
@@ -596,7 +659,15 @@ export function buildSpend(f: SpendFacts): SpendView {
 		asOf: f.now,
 		tzOffsetMinutes: f.tz.tzOffsetMinutes,
 		days,
-		totals: { bookedUsd, hostUsd, rows, unpricedRows, todayBookedUsd },
+		totals: {
+			bookedUsd,
+			hostUsd,
+			...some("estimatedUsd", estimatedUsd),
+			rows,
+			unpricedRows,
+			todayBookedUsd,
+			...some("todayEstimatedUsd", days[days.length - 1]?.estimatedUsd ?? 0),
+		},
 		running: {
 			usd: runningUsd,
 			runs: runs.length,
@@ -617,13 +688,15 @@ export function buildSpend(f: SpendFacts): SpendView {
 		byAgent: {
 			items: agentTop.map((a) => ({
 				key: quoteData(a.accountKey, SPEND_LABEL_MAX, "agent"),
-				name: accountName(a.kind, a.accountKey),
+				name: accountName(a.kind, a.accountKey, (a.estimatedUsd ?? 0) > 0),
 				kind: a.kind,
 				usd: r6(a.usd),
 				hostUsd: r6(a.hostUsd),
+				...some("estimatedUsd", a.estimatedUsd ?? 0),
 			})),
 			othersCount: agentRest.length,
 			othersUsd: r6(agentRest.reduce((n, a) => n + a.usd, 0)),
+			...some("othersEstimatedUsd", summed(agentRest)),
 		},
 		byTask: {
 			items: taskTop.map((t) => {
@@ -637,18 +710,22 @@ export function buildSpend(f: SpendFacts): SpendView {
 					taskId: t.taskId,
 					title: title === "" ? null : title,
 					usd: r6(t.usd),
+					...some("estimatedUsd", t.estimatedUsd ?? 0),
 					runningUsd: r6(runningByTask.get(`${t.project}\0${t.taskId}`) ?? 0),
 				};
 			}),
 			othersCount: taskRest.length,
 			othersUsd: r6(taskRest.reduce((n, t) => n + t.usd, 0)),
+			...some("othersEstimatedUsd", summed(taskRest)),
 			untaggedUsd: r6(Math.max(0, bookedUsd - taggedUsd)),
+			...some("untaggedEstimatedUsd", untaggedEstimated),
 		},
 		byProject: f.projects
 			? [...f.projects]
 					.map((p) => ({
 						project: label(p.project),
 						usd: r6(finite(p.usd)),
+						...some("estimatedUsd", p.estimatedUsd ?? 0),
 						runningUsd: r6(
 							runs
 								.filter((r) => r.project === p.project)

@@ -25,8 +25,7 @@ export const projectsRouter = createTRPCRouter({
 						const b = summarizeBrain(await svc.brainRuntime.view());
 						return { enabled: b.enabled, state: b.state };
 					},
-					spendSince: async (since) =>
-						(await spendTotals(svc.handle.db, { since })).usd,
+					spendSince: (since) => spendTotals(svc.handle.db, { since }),
 					lastEventAt: async () => {
 						const page = await svc.events.list({ limit: 1 });
 						return page.events[0]?.ts ?? null;

@@ -34,7 +34,7 @@ const source = (over: Partial<SummarySource> = {}): SummarySource => ({
 	},
 	inbox: { list: async () => [{ runId: "r2" }, {}] },
 	brainState: async () => ({ enabled: true, state: "idle" }),
-	spendSince: async () => 1.25,
+	spendSince: async () => ({ usd: 1.25, estimatedUsd: 0 }),
 	lastEventAt: async () => 1_700_000_000_000,
 	...over,
 });

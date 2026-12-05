@@ -12,6 +12,7 @@
 
 import { realpathSync } from "node:fs";
 import { join } from "node:path";
+import { quoted } from "@mfw/board-core";
 import {
 	type BuildDevEnvInput,
 	buildDevEnv,
@@ -28,6 +29,7 @@ import {
 	envStatusAt,
 	hasSetup,
 	lockfileKey,
+	type Narrower,
 } from "./dev-env-trust.ts";
 
 export type DevEnvRefusalCode =
@@ -76,6 +78,22 @@ export interface ResolveDevEnvInput {
 }
 
 const shortSha = (s: string) => s.slice(0, 12);
+
+/** How many files a sentence names before it counts the rest. */
+const NAMED = 5;
+
+/** Why an approval no longer stands though nothing changed since it was given. */
+export function narrowerWords(narrower: Narrower, commit: string): string {
+	const { paths, why } = narrower;
+	const more = paths.length - NAMED;
+	return `was approved at ${commit} before mfw followed links as the sandbox does, and that approval covers less than is evaluated: ${
+		why ??
+		`${paths
+			.slice(0, NAMED)
+			.map((p) => quoted(p, 120))
+			.join(", ")}${more > 0 ? ` and ${more} more` : ""}`
+	}`;
+}
 
 export async function resolveDevEnv(
 	input: ResolveDevEnvInput,
@@ -160,11 +178,13 @@ export async function resolveDevEnv(
 			return {
 				kind: "refused",
 				code: "env_drifted",
-				reason: `the environment of ${input.project} changed since the approved commit ${shortSha(status.record.commit)}: ${[
-					...status.changed,
-					...(status.configChanged ? ["the project's env config"] : []),
-				].join(", ")}`,
-				fix: `review the change, then run \`${allow}\` or approve the card in the inbox`,
+				reason: status.narrower
+					? `the environment of ${input.project} ${narrowerWords(status.narrower, shortSha(status.record.commit))}`
+					: `the environment of ${input.project} changed since the approved commit ${shortSha(status.record.commit)}: ${[
+							...status.changed,
+							...(status.configChanged ? ["the project's env config"] : []),
+						].join(", ")}`,
+				fix: `review ${status.narrower ? "the files" : "the change"}, then run \`${allow}\` or approve the card in the inbox`,
 				commit,
 				status,
 			};

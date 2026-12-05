@@ -89,6 +89,7 @@ const HOST_NOTE_KINDS = Object.keys({
 	leases: 0,
 	pods: 0,
 	runpod_cap: 0,
+	runpod_lock: 0,
 	tokens: 0,
 	remote_run: 0,
 	set_aside_database: 0,
@@ -111,6 +112,7 @@ const LATER_NOTE_KINDS: ReadonlySet<HostNoteKind> = new Set([
 	"pod_lost",
 	"landing_blocked",
 	"decision_ended",
+	"runpod_lock",
 ]);
 /**
  * The label of every row a host note is built with, read from the builder: a
@@ -238,6 +240,10 @@ describe(`hostile fuzz, ${ROUNDS} seeded rounds`, () => {
 		const later = () => hostileString(second);
 		const third = mulberry32(20261130);
 		const inRow = () => hostileString(third);
+		const fourth = mulberry32(20261203);
+		const onto = () => hostileString(fourth);
+		const fifth = mulberry32(20261204);
+		const name = () => hostileString(fifth);
 		expect(NOTE_ROW_LABELS).toEqual(
 			expect.arrayContaining([
 				"Pod",
@@ -386,13 +392,45 @@ describe(`hostile fuzz, ${ROUNDS} seeded rounds`, () => {
 					error: `${TOKEN} ${later()}`,
 				},
 				{ kind: "lead_paused", reason: `${TOKEN} ${later()}` },
+				{
+					kind: "decision_parked",
+					decision: round % 2 ? "pick" : "approval",
+					wait: (
+						[
+							{ at: "parked" },
+							{ at: "line" },
+							// The branch a hold names is data of its own.
+							{ at: "red", branch: `${TOKEN} ${onto()}` },
+							{ at: "checkout", branch: `${TOKEN} ${onto()}` },
+							{ at: "reverifying" },
+							{ at: "project", why: "kept_failed" },
+							{ at: "backoff" },
+						] as const
+					)[round % 7],
+					...(round % 2
+						? { refusal: (["git", "check", "error"] as const)[round % 3] }
+						: {}),
+					after: {
+						task: (["ready", "review", "unmoved", null] as const)[
+							round % 4
+						] as null,
+						lead: round % 3 > 0,
+					},
+				},
 			];
 			for (const f of facts) {
 				// A host note's detail is built from its own record, data and all.
 				const card = describeCard(
 					f?.kind === "host_grant" || f?.kind === "trigger_rearm"
 						? { ...base, detail: `${TOKEN} ${base.detail}` }
-						: base,
+						: f?.kind === "decision_parked"
+							? // Its card names the branch in its own text.
+								{
+									...base,
+									detail: `${TOKEN} ${base.detail}`,
+									onBranch: `${TOKEN} ${onto()}`,
+								}
+							: base,
 					f,
 				);
 				checkCard(card, `${kind} round ${round}`);
@@ -476,11 +514,35 @@ describe(`hostile fuzz, ${ROUNDS} seeded rounds`, () => {
 							pathCount: round,
 							pushes: round % 2 === 0,
 							branch: h(),
+							...(round % 2
+								? { unfollowed: [name(), name()], unfollowedCount: 2 + round }
+								: round % 4
+									? { tooManyLinks: true }
+									: {}),
 						},
 					},
 				}),
 				`merge round ${round}`,
 			);
+			if (round % 3 === 0) {
+				checkCard(
+					describeCard(item("brain_decision", name), {
+						kind: "held",
+						call: {
+							flavour: "env_allow",
+							args: {
+								commit: name(),
+								source: name(),
+								files: [{ path: name(), sha256: name() }],
+								changed: [],
+								narrower: { paths: [name(), name()], why: name() },
+								configHash: "h",
+							},
+						},
+					}),
+					`narrow env round ${round}`,
+				);
+			}
 		}
 		// Millions of assertions: about 5 s alone, and more in a busy shard. The
 		// default limit is 5 s; the rounds are seeded, so none are dropped.

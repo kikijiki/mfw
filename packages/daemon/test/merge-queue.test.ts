@@ -21,6 +21,7 @@ import {
 } from "@mfw/db/schema";
 import { eq } from "drizzle-orm";
 import { git, gitOk } from "../src/git.ts";
+import { landingFailures, noteLandingFailure } from "../src/landing-block.ts";
 import { silentLogger } from "../src/log.ts";
 import {
 	type MergeJobView,
@@ -677,7 +678,7 @@ describe("MergeQueue v2, real git matrix", () => {
 		await f.cleanup();
 	});
 
-	test("MFW-52: a park that never resolves escalates exactly once, with the retry count in the message", async () => {
+	test("MFW-52: a park that never resolves escalates exactly once, and says mfw will not try again", async () => {
 		const f = await fixture();
 		const r1 = await f.makeBranchRun("mfw/t1", "base.txt", "from t1\n");
 		const r2 = await f.makeBranchRun("mfw/t2", "base.txt", "base\nfrom t2\n");
@@ -703,8 +704,10 @@ describe("MergeQueue v2, real git matrix", () => {
 
 		expect(f.parked.length).toBe(1);
 		expect(f.parked[0]?.kind).toBe("conflict");
-		expect(f.parked[0]?.reason).toContain("retried this automatically");
-		expect(f.parked[0]?.reason).toContain("3 times");
+		expect(f.parked[0]?.reason).toContain(
+			"mfw will not try this again by itself",
+		);
+		expect(f.parked[0]?.reason).not.toMatch(/retried|\d+ times?/);
 
 		// Once escalated, `retryParked()` must not touch it again.
 		expect(await f.queue.retryParked()).toBe(0);
@@ -714,6 +717,40 @@ describe("MergeQueue v2, real git matrix", () => {
 			.where(eq(mergeJobs.runId, r2));
 		expect(job?.state).toBe("parked");
 		expect(job?.parkRetries).toBe(3);
+		await f.cleanup();
+	});
+
+	test("a park that spends the last try leaves its own reason on record, not an earlier refusal", async () => {
+		const f = await fixture();
+		const r1 = await f.makeBranchRun("mfw/t1", "base.txt", "from t1\n");
+		const r2 = await f.makeBranchRun("mfw/t2", "base.txt", "base\nfrom t2\n");
+		for (const [runId, branch] of [
+			[r1, "mfw/t1"],
+			[r2, "mfw/t2"],
+		] as const)
+			await f.queue.enqueue({ runId, branch, targetBranch: "main" });
+		expect(await f.queue.tick()).toBe("merged");
+		expect(await f.queue.tick()).toBe("parked");
+		await f.queue.retryParked();
+		expect(await f.queue.tick()).toBe("parked");
+		await f.queue.retryParked();
+		const [job] = await f.handle.db
+			.select()
+			.from(mergeJobs)
+			.where(eq(mergeJobs.runId, r2));
+		if (!job) throw new Error("no job");
+		await noteLandingFailure(f.handle, job, {
+			said: "an older refusal",
+			seen: "as the folder was",
+			at: 1,
+		});
+
+		expect(await f.queue.tick()).toBe("parked");
+
+		expect(f.parked).toHaveLength(1);
+		const [record] = await landingFailures(f.handle.db);
+		expect(record).toMatchObject({ jobId: job.id, said: null, seen: null });
+		expect(record?.why).toContain("base.txt");
 		await f.cleanup();
 	});
 
@@ -741,7 +778,10 @@ describe("MergeQueue v2, real git matrix", () => {
 		}
 
 		expect(f.parked.length).toBe(1);
-		expect(f.parked[0]?.reason).toContain("the brain decides");
+		// Nothing about a brain: the desk quotes this, with or without one.
+		expect(f.parked[0]?.reason).toEndWith(
+			"; mfw will not try this again by itself",
+		);
 		const [job] = await f.handle.db
 			.select()
 			.from(mergeJobs)
@@ -1564,9 +1604,11 @@ describe("operator actions on a parked job", () => {
 		const jobId = await f.jobIdFor(r2);
 		expect((await f.queue.byRun(r2))?.state).toBe("parked");
 
-		// The queue's aborted rebase left mfw/t2 on the original main; as an operator
-		// would, rebase by hand and resolve so it applies cleanly before retrying.
+		// The queue's aborted rebase left mfw/t2 on the original main. A conflict
+		// resolved by hand on that branch is a commit nobody was shown: "try
+		// again" refuses it.
 		const wt = join(f.root, "workspaces", "mfw/t2");
+		const checked = await gitOk(["rev-parse", "HEAD"], wt);
 		const rebase = await git(["rebase", "main"], wt);
 		expect(rebase.exitCode).not.toBe(0); // same conflict the queue hit
 		await writeFile(join(wt, "base.txt"), "from t1\nfrom t2\n");
@@ -1588,6 +1630,14 @@ describe("operator actions on a parked job", () => {
 			wt,
 		);
 		expect((await gitOk(["status", "--porcelain"], wt)).trim()).toBe("");
+		await expect(f.queue.retry(jobId)).rejects.toThrow(/the tip moved/);
+		expect(f.reclaimed).toEqual([]);
+
+		// What was checked is back on the branch, and what it conflicted with is
+		// taken off the target: now it can be taken in.
+		await gitOk(["reset", "-q", "--hard", checked.trim()], wt);
+		await writeFile(join(f.root, "base.txt"), "base\n");
+		await gitOk(["commit", "-qam", "take t1 back"], f.root);
 
 		await f.queue.retry(jobId);
 		expect(f.reclaimed.map((j) => j.id)).toEqual([jobId]);
@@ -1845,6 +1895,59 @@ describe("a clone run is merged from its quarantine ref", () => {
 			(await git(["log", "--format=%s", "-1", seen[0] as string], f.root))
 				.stdout,
 		).toBe("rebased");
+		await f.cleanup();
+	});
+
+	test("a stop right after the scratch rebase moved the ref leaves a tip the queue still knows as its own", async () => {
+		let stop = true;
+		let moved = "";
+		const verified: string[] = [];
+		let f: Fixture | undefined;
+		f = await fixture(
+			async (job) => {
+				verified.push(
+					await gitOk(
+						["rev-parse", `refs/mfw/quarantine/${job.runId}`],
+						f?.root as string,
+					),
+				);
+				return { passed: true };
+			},
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			async (job, onto, publishing) => {
+				const root = f?.root as string;
+				const tree = await gitOk(["rev-parse", `${onto}^{tree}`], root);
+				moved = await gitOk(
+					["commit-tree", tree, "-p", onto, "-m", "rebased"],
+					root,
+				);
+				await publishing(moved);
+				await gitOk(
+					["update-ref", `refs/mfw/quarantine/${job.runId}`, moved],
+					root,
+				);
+				if (stop) throw new Error("stopped here");
+				return { ok: true };
+			},
+		);
+		const r1 = await f.makeBranchRun("mfw/t1", "base.txt", "from t1\n");
+		const r2 = await f.makeBranchRun("mfw/cl2", "base.txt", "base\nfrom cl2\n");
+		const tip = await gitOk(["rev-parse", "mfw/cl2"], f.root);
+		await gitOk(["update-ref", `refs/mfw/quarantine/${r2}`, tip], f.root);
+		for (const [runId, branch] of [
+			[r1, "mfw/t1"],
+			[r2, "mfw/cl2"],
+		] as const)
+			await f.queue.enqueue({ runId, branch, targetBranch: "main" });
+		expect(await f.queue.tick()).toBe("merged");
+		expect(await f.queue.tick()).toBe("deferred");
+		stop = false;
+
+		expect(await f.queue.tick()).toBe("merged");
+		expect(verified).toEqual([moved]);
 		await f.cleanup();
 	});
 

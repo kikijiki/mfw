@@ -65,9 +65,12 @@ export function screenOfNote(item: InboxItem): Screen {
 		case "new_check_failing":
 		case "default_check":
 			return { kind: "desk-settings" };
+		// A lead's message about a task is read beside the task.
+		case "brain_notice":
+			if (item.taskId) return { kind: "task", id: item.taskId };
+			return { kind: "notebook" };
 		case "brain_stuck":
 		case "brain_breaker":
-		case "brain_notice":
 		case "brain_decision":
 			return { kind: "notebook" };
 		default:

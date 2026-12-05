@@ -737,9 +737,15 @@ export class StepRunner {
 	/**
 	 * Steps that threw here and have not succeeded or parked since. The journal's
 	 * `failed` row says the same across restarts, but it is lost when the write
-	 * that records it fails too, and then nothing would ever park.
+	 * that records it fails too, and then nothing would ever park. `unsaved`:
+	 * that write failed, so the journal still calls the step running. `unsaid`:
+	 * the feed's entry of why failed too. The next pass writes both
+	 * (`saveFailure`).
 	 */
-	private readonly threw = new Map<string, { times: number; reason: string }>();
+	private readonly threw = new Map<
+		string,
+		{ times: number; reason: string; unsaved?: boolean; unsaid?: boolean }
+	>();
 	/** Runs that could not be read: how often, and when to ask again. */
 	private readonly unread = new Map<string, { times: number; at: number }>();
 	/**
@@ -819,6 +825,7 @@ export class StepRunner {
 				}
 				return null;
 			}
+			await this.saveFailure(runId, d.step, log);
 			log.debug({ step: d.step, row: d.row }, "finalize step");
 			let ok: boolean | FinalizeWait;
 			if (d.step === "critic") {
@@ -1028,6 +1035,10 @@ export class StepRunner {
 			(d.step === "critic" && (await this.reviewFailedBefore(run.id)));
 		const waited = built.statuses.get(d.step) === "waiting";
 		const begin = await this.deps.registry.beginStep(run.id, d.step);
+		// The database takes writes again: why the last try failed is read before
+		// the step is tried once more.
+		if (here?.unsaid)
+			here.unsaid = !(await this.audit(run.id, d.step, false, here.reason));
 		if (begin.resumed === "done") {
 			// Side effect already completed, fold the stored result on rebuild.
 			this.threw.delete(key);
@@ -1057,18 +1068,48 @@ export class StepRunner {
 			const msg = e instanceof Error ? e.message : String(e);
 			log.warn({ step: d.step, err: msg }, "finalize step failed");
 			const reason = failureReason(d.step, e);
-			this.threw.set(key, { times: priorFailed ? 2 : 1, reason });
+			const failure = {
+				times: priorFailed ? 2 : 1,
+				reason,
+				unsaved: false,
+				unsaid: false,
+			};
+			this.threw.set(key, failure);
 			await this.deps.registry.failStep(run.id, d.step, msg).catch(() => {
-				// best-effort: `threw` above counts this failure when the journal
-				// cannot
+				// `threw` counts this failure, and keeps it to be recorded.
+				failure.unsaved = true;
 			});
-			await this.audit(run.id, d.step, false, reason);
+			failure.unsaid = !(await this.audit(run.id, d.step, false, reason));
 			if (priorFailed) {
 				await this.park(run, d.step, reason);
 				this.threw.delete(key);
 			}
 			return false;
 		}
+	}
+
+	/**
+	 * Record a failure the journal could not take when it happened, so that the
+	 * step reads as failed, with why, before it is tried again or the run is
+	 * parked. Never in the way of either: a run whose journal cannot be written
+	 * still gets its second try and is then parked.
+	 */
+	private async saveFailure(
+		runId: string,
+		step: string,
+		log: Logger,
+	): Promise<void> {
+		const failure = this.threw.get(`${runId}\0${step}`);
+		if (!failure?.unsaved) return;
+		try {
+			await this.deps.registry.failStep(runId, step, failure.reason);
+		} catch (e) {
+			log.warn({ step, err: e }, "a failed step could not be recorded yet");
+			return;
+		}
+		failure.unsaved = false;
+		if (failure.unsaid)
+			failure.unsaid = !(await this.audit(runId, step, false, failure.reason));
 	}
 
 	/**
@@ -1342,7 +1383,7 @@ export class StepRunner {
 		step: string,
 		ok: boolean,
 		detail?: string,
-	): Promise<void> {
+	): Promise<boolean> {
 		try {
 			const stored = await this.deps.handle.withTx(async (tx) => {
 				// Task-indexed so a task's activity feed finds its run steps.
@@ -1362,8 +1403,10 @@ export class StepRunner {
 				});
 			});
 			this.deps.bus.publish([stored]);
+			return true;
 		} catch (e) {
 			this.log.warn({ runId, step, err: e }, "finalize_step audit failed");
+			return false;
 		}
 	}
 

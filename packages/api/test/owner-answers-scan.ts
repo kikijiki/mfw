@@ -7,6 +7,19 @@ import ts from "typescript";
  * is attached to a merge or a pick, so that a test can hold each to a record
  * (`owner-answers-recorded.test.ts`). Nothing here is listed by hand: a site is found
  * by what it writes.
+ *
+ * It reads the syntax of one file at a time. A table or a method held in a
+ * simple alias is followed (`aliased`), a value held to a type (`as const`,
+ * `satisfies`) is read as the value, and a quoted key as the key. It still does
+ * not see one that reaches a write any other way: as an argument or a
+ * parameter, inside an object or an array, returned by a function, assigned
+ * after its declaration, chosen by a condition, kept in a field of a class,
+ * exported again under another name, or looked up by a computed key; nor a
+ * write whose values are built elsewhere (`.set(patch)`) or spread into the
+ * object (`.set({ ...patch })`, which hides `state` and `winnerRunId`); nor the
+ * `.set` of a half-built write held in a name of its own, nor a table or a
+ * recorder reached through `.call` or `.apply`; nor SQL written as text. It
+ * guards against a path added by accident, not one hidden on purpose.
  */
 
 const PACKAGES = join(import.meta.dir, "../..");
@@ -39,8 +52,146 @@ export function each(node: ts.Node, visit: (node: ts.Node) => void): void {
 
 const textOf = (node: ts.Node) => node.getText();
 
-/** `a.b.c(...)`'s `a.b.c`, or the name of a bare call. */
-export const calleeOf = (call: ts.CallExpression) => textOf(call.expression);
+/** Without the brackets and type assertions round it. */
+function bare(node: ts.Expression): ts.Expression {
+	return ts.isParenthesizedExpression(node) ||
+		ts.isAsExpression(node) ||
+		ts.isTypeAssertionExpression(node) ||
+		ts.isNonNullExpression(node) ||
+		ts.isSatisfiesExpression(node)
+		? bare(node.expression)
+		: node;
+}
+
+/** What declares a name where it is used: the nearest scope that has it. */
+function declarationOf(use: ts.Identifier): ts.Node | null {
+	const named = (name: ts.BindingName): ts.Node | null => {
+		if (ts.isIdentifier(name))
+			return name.text === use.text ? name.parent : null;
+		for (const element of name.elements) {
+			if (!ts.isBindingElement(element)) continue;
+			const found = named(element.name);
+			if (found) return found;
+		}
+		return null;
+	};
+	const among = (list: ts.VariableDeclarationList) => {
+		for (const d of list.declarations) {
+			const found = named(d.name);
+			if (found) return found;
+		}
+		return null;
+	};
+	const inStatement = (s: ts.Statement): ts.Node | null => {
+		if (ts.isVariableStatement(s)) return among(s.declarationList);
+		if (
+			(ts.isFunctionDeclaration(s) || ts.isClassDeclaration(s)) &&
+			s.name?.text === use.text
+		)
+			return s;
+		if (!ts.isImportDeclaration(s)) return null;
+		const bindings = s.importClause?.namedBindings;
+		if (!bindings || !ts.isNamedImports(bindings)) return null;
+		return bindings.elements.find((e) => e.name.text === use.text) ?? null;
+	};
+	for (let n: ts.Node | undefined = use.parent; n; n = n.parent) {
+		let found: ts.Node | null = null;
+		if (ts.isSourceFile(n) || ts.isBlock(n) || ts.isModuleBlock(n))
+			for (const s of n.statements) found ??= inStatement(s);
+		else if (ts.isCaseClause(n) || ts.isDefaultClause(n))
+			for (const s of n.statements) found ??= inStatement(s);
+		else if (ts.isFunctionLike(n))
+			for (const p of n.parameters) found ??= named(p.name);
+		else if (
+			(ts.isForStatement(n) ||
+				ts.isForOfStatement(n) ||
+				ts.isForInStatement(n)) &&
+			n.initializer &&
+			ts.isVariableDeclarationList(n.initializer)
+		)
+			found = among(n.initializer);
+		else if (ts.isCatchClause(n) && n.variableDeclaration)
+			found = named(n.variableDeclaration.name);
+		if (found) return found;
+	}
+	return null;
+}
+
+/** What an initializer names, if it only names something: `x`, `a.b`, `f.bind(a)`. */
+function namedBy(init: ts.Expression): ts.Expression | null {
+	const node = bare(init);
+	if (
+		ts.isIdentifier(node) ||
+		ts.isPropertyAccessExpression(node) ||
+		(ts.isElementAccessExpression(node) &&
+			ts.isStringLiteral(node.argumentExpression))
+	)
+		return node;
+	return ts.isCallExpression(node) &&
+		ts.isPropertyAccessExpression(node.expression) &&
+		node.expression.name.text === "bind"
+		? node.expression.expression
+		: null;
+}
+
+/**
+ * `node` as text, with simple aliases put back: a name declared only as
+ * another name or member reads as what it names, through any number of steps
+ * (`const jobs = mergeJobs`, `const go = queue.retry.bind(queue)`,
+ * `const { mergeQueue: q } = svc`, `import { writeApproval as w }`).
+ */
+export function aliased(
+	node: ts.Expression,
+	seen = new Set<ts.Node>(),
+): string {
+	const e = bare(node);
+	if (ts.isPropertyAccessExpression(e))
+		return `${aliased(e.expression, seen)}.${e.name.text}`;
+	if (
+		ts.isElementAccessExpression(e) &&
+		ts.isStringLiteral(e.argumentExpression)
+	)
+		return `${aliased(e.expression, seen)}.${e.argumentExpression.text}`;
+	if (!ts.isIdentifier(e)) return textOf(e);
+	const decl = declarationOf(e);
+	if (!decl || seen.has(decl)) return e.text;
+	const next = new Set(seen).add(decl);
+	if (ts.isImportSpecifier(decl)) return decl.propertyName?.text ?? e.text;
+	if (ts.isVariableDeclaration(decl)) {
+		const target = decl.initializer ? namedBy(decl.initializer) : null;
+		return target ? aliased(target, next) : e.text;
+	}
+	if (ts.isBindingElement(decl) && ts.isObjectBindingPattern(decl.parent)) {
+		const key = decl.propertyName ? textOf(decl.propertyName) : e.text;
+		const from = decl.parent.parent;
+		return ts.isVariableDeclaration(from) && from.initializer
+			? `${aliased(from.initializer, next)}.${key}`
+			: key;
+	}
+	return e.text;
+}
+
+/** The last name of what a call is aimed at: `schema.mergeJobs` is `mergeJobs`. */
+export const tableOf = (node: ts.Node | undefined): string =>
+	node
+		? (aliased(node as ts.Expression)
+				.split(".")
+				.pop() as string)
+		: "";
+
+/** `a.b.c(...)`'s `a.b.c`, or the name of a bare call, aliases put back. */
+export const calleeOf = (call: ts.CallExpression) => aliased(call.expression);
+
+/** The call `node` is, or the one a name was declared to hold. */
+function callBehind(node: ts.Expression): ts.CallExpression | null {
+	const e = bare(node);
+	if (ts.isCallExpression(e)) return e;
+	if (!ts.isIdentifier(e)) return null;
+	const decl = declarationOf(e);
+	return decl && ts.isVariableDeclaration(decl) && decl.initializer
+		? callBehind(decl.initializer)
+		: null;
+}
 
 /** The method or function a node is in: the innermost one that has a name. */
 export function enclosingName(node: ts.Node): string {
@@ -125,15 +276,28 @@ export interface Site {
 	node: ts.Node;
 }
 
-const isCall = (node: ts.Node, name: RegExp): node is ts.CallExpression =>
-	ts.isCallExpression(node) && name.test(calleeOf(node));
+/** A property's key as written: `state`, `"state"` or `["state"]`. */
+const keyOf = (name: ts.PropertyName | undefined): string | null => {
+	if (!name) return null;
+	if (ts.isIdentifier(name) || ts.isStringLiteralLike(name)) return name.text;
+	return ts.isComputedPropertyName(name) &&
+		ts.isStringLiteralLike(name.expression)
+		? name.expression.text
+		: null;
+};
 
 /** An object literal argument's property, by name. */
 const property = (arg: ts.Expression | undefined, name: string) => {
 	if (!arg || !ts.isObjectLiteralExpression(arg)) return undefined;
-	return arg.properties.find(
-		(p) => p.name && ts.isIdentifier(p.name) && p.name.text === name,
-	);
+	return arg.properties.find((p) => keyOf(p.name) === name);
+};
+
+/** The value written there, when it is a literal or `null`; null: anything else. */
+const literal = (p: ts.ObjectLiteralElementLike): string | null => {
+	if (!ts.isPropertyAssignment(p)) return null;
+	const value = bare(p.initializer);
+	if (ts.isStringLiteralLike(value)) return value.text;
+	return value.kind === ts.SyntaxKind.NullKeyword ? "null" : null;
 };
 
 /** Every write of the kinds above. */
@@ -151,33 +315,30 @@ export function sites(parsed: Parsed[]): Site[] {
 					node,
 				});
 			const callee = calleeOf(node);
+			const name = callee.split(".").pop();
 			if (
 				/\.insert$/.test(callee) &&
-				textOf(node.arguments[0] ?? node) === "mergeJobs"
+				tableOf(node.arguments[0]) === "mergeJobs"
 			)
 				add("makes a job");
 			// `x.update(mergeJobs).set({ state })`
-			if (
+			const updated =
 				ts.isPropertyAccessExpression(node.expression) &&
-				node.expression.name.text === "set" &&
-				isCall(node.expression.expression, /\.update$/) &&
-				textOf(
-					(node.expression.expression as ts.CallExpression).arguments[0] ??
-						node,
-				) === "mergeJobs"
+				node.expression.name.text === "set"
+					? callBehind(node.expression.expression)
+					: null;
+			if (
+				updated &&
+				/\.update$/.test(calleeOf(updated)) &&
+				tableOf(updated.arguments[0]) === "mergeJobs"
 			) {
 				const state = property(node.arguments[0], "state");
-				const value = state
-					? ts.isPropertyAssignment(state)
-						? textOf(state.initializer)
-						: "state"
-					: null;
 				// A literal other than "queued" is not a release.
-				if (value !== null && (value === '"queued"' || !/^"/.test(value)))
+				if (state && (literal(state) ?? "queued") === "queued")
 					add("releases a job");
 			}
-			if (callee === "writeApproval") add("writes an approval");
-			if (callee === "recordHostMergeApproval") add("writes a host approval");
+			if (name === "writeApproval") add("writes an approval");
+			if (name === "recordHostMergeApproval") add("writes a host approval");
 			if (
 				/(^|\.)(set|setGroup)$/.test(callee) &&
 				(() => {
@@ -185,14 +346,11 @@ export function sites(parsed: Parsed[]): Site[] {
 						node.arguments[node.arguments.length - 1],
 						"winnerRunId",
 					);
-					return (
-						w !== undefined &&
-						!(ts.isPropertyAssignment(w) && textOf(w.initializer) === "null")
-					);
+					return w !== undefined && literal(w) !== "null";
 				})()
 			)
 				add("names a winner");
-			if (callee === "pickByApproval") add("names a winner");
+			if (name === "pickByApproval") add("names a winner");
 		});
 	return out;
 }
@@ -220,11 +378,11 @@ export function cardTools(
 							.expression as ts.CallExpression,
 					),
 				) ||
-				textOf(
+				tableOf(
 					(
 						(node.expression as ts.PropertyAccessExpression)
 							.expression as ts.CallExpression
-					).arguments[0] ?? node,
+					).arguments[0],
 				) !== "brainActions"
 			)
 				return;

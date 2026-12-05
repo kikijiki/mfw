@@ -16,6 +16,12 @@ import {
  */
 
 const ROUNDS = 200;
+/**
+ * Boards the rounds are spread over, each its own daemon on its own project. A
+ * round is mostly waiting, on git and on the schedule's own pauses, so side by
+ * side the same rounds take a fraction of the time.
+ */
+const LANES = 4;
 
 /** The queue's dependencies, as boot built them: the barriers wrap these. */
 interface Hooked {
@@ -289,24 +295,45 @@ async function round(f: LifecycleFixture, seed: number) {
 
 describe("withdrawing while the queue works", () => {
 	test(`${ROUNDS} randomised interleavings: main moves iff the approval held`, async () => {
-		const f = await lifecycleFixture();
+		const boards: LifecycleFixture[] = [];
 		try {
-			const totals = { landed: 0, kept: 0, refused: 0, cancelled: 0 };
-			for (let seed = 1; seed <= ROUNDS; seed++) {
-				const r = await round(f, seed);
-				if (r.landed) totals.landed++;
-				else totals.kept++;
-				if (r.refusedWhileLanding) totals.refused++;
-				if (r.cancelled) totals.cancelled++;
-			}
+			// One at a time, so that a boot that fails leaves none half made.
+			for (let i = 0; i < LANES; i++) boards.push(await lifecycleFixture());
+			const totals = {
+				rounds: 0,
+				landed: 0,
+				kept: 0,
+				refused: 0,
+				cancelled: 0,
+			};
+			let broken = false;
+			const lanes = await Promise.allSettled(
+				boards.map(async (f, lane) => {
+					for (let seed = lane + 1; seed <= ROUNDS; seed += LANES) {
+						if (broken) return;
+						const r = await round(f, seed).catch((e) => {
+							broken = true;
+							throw e;
+						});
+						totals.rounds++;
+						if (r.landed) totals.landed++;
+						else totals.kept++;
+						if (r.refusedWhileLanding) totals.refused++;
+						if (r.cancelled) totals.cancelled++;
+					}
+				}),
+			);
+			for (const lane of lanes)
+				if (lane.status === "rejected") throw lane.reason;
 			console.log("interleavings", JSON.stringify(totals));
+			expect(totals.rounds).toBe(ROUNDS);
 			// The schedule reaches each outcome often enough to mean something.
 			expect(totals.landed).toBeGreaterThan(20);
 			expect(totals.kept).toBeGreaterThan(20);
 			expect(totals.cancelled).toBeGreaterThan(20);
 			expect(totals.refused).toBeGreaterThan(3);
 		} finally {
-			await f.cleanup();
+			for (const f of boards) await f.cleanup();
 		}
 	}, 560_000);
 });

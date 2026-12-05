@@ -193,10 +193,9 @@ const QUEUE_KEYS = [
 	"mergeApprovalKey(runId)",
 	"runChecksKey(runId)",
 	"taskBaselineKey(taskId)",
-	// Why a queued job waits for the owner, and what it was judged on; the same
-	// row, read to say so on a screen.
+	// Why a queued job waits for the owner, and what it was judged on; a screen
+	// is told it by the same read.
 	"waitKeyOf(job.runId)",
-	"waitKeyOf(runId)",
 ];
 
 /**
@@ -233,6 +232,8 @@ const QUEUE_GIT = [
  * holds: say here what it is, and whether a landing asks it.
  */
 const GIT_CONTENT_READERS: Record<string, string> = {
+	"commit-links.ts":
+		"landing: the targets of the commit's links, followed to say what a merge or an approval covers",
 	"containment/check-gate.ts":
 		"landing: compares a check's entry point with the base it must match",
 	"containment/dev-env-sources.ts": "the approved dev environment's files",

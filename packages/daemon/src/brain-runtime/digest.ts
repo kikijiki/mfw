@@ -182,7 +182,8 @@ export function eventLine(e: WakeEvent): string {
 			return s === null || s === "" ? null : `${k}=${s}`;
 		})
 		.filter((s): s is string => s !== null)
-		.slice(0, 6);
+		// An estimate in a spend figure is never the fact that is cut off.
+		.slice(0, typeof e.payload.estimated === "number" ? 7 : 6);
 	return `#${e.seq} ${clock(e.ts)} ${e.type}${subject ? ` ${subject}` : ""}${facts.length ? ` ${facts.join(" ")}` : ""}`;
 }
 

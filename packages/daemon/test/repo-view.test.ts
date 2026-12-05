@@ -395,6 +395,20 @@ describe("worktrees", () => {
 	});
 });
 
+describe("a worktree file behind a link that goes round", () => {
+	test("is refused in those words, and not called outside the workspace", async () => {
+		await symlink("round.txt", join(wtPath, "round.txt"));
+		const e = (await svc
+			.worktreeFileDiff({ id: await otherId(), path: "round.txt" })
+			.catch((error: Error) => error)) as Error;
+		await rm(join(wtPath, "round.txt"));
+		expect([e.name, e.message.includes("go round")]).toEqual([
+			"RefusedPathError",
+			true,
+		]);
+	});
+});
+
 describe("commits", () => {
 	test("log is paged by cursor, newest first, with refs and task ids", async () => {
 		const p1 = await svc.commits({ ref: "main", limit: 3 });

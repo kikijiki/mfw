@@ -200,7 +200,7 @@ const OTHER: Record<string, [number, string]> = {
 		"a developer's probe, run by hand; it starts stand-ins, never an agent CLI",
 	],
 	"tools/desk-beats-live.ts": [
-		3,
+		2,
 		"a browser check run by hand, with a stand-in agent",
 	],
 	"tools/screenshots.ts": [

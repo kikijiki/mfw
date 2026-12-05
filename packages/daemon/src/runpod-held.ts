@@ -85,6 +85,8 @@ export interface HeldFacts {
 	keyMismatch: boolean;
 	/** The limits and caps it is past right now. */
 	limits: readonly HeldLimit[];
+	/** The spend limit is passed by mfw's estimate: no price is listed. */
+	spendEstimated?: boolean;
 	/** For how long it has been past one, or 0, by its dates and limits. */
 	overForMs: number;
 	/**
@@ -258,7 +260,11 @@ export function describeHeldCost(pod: {
 }
 
 export function judgeHeld(facts: HeldFacts): HeldVerdict | null {
-	const why = facts.limits.map((limit) => LIMIT_WORDS[limit]);
+	const why = facts.limits.map((limit) =>
+		limit === "spend" && facts.spendEstimated
+			? `by mfw's estimate, ${LIMIT_WORDS.spend}`
+			: LIMIT_WORDS[limit],
+	);
 	const over = facts.limits.length > 0;
 	/** Watched past a limit for longer than mfw's own way out is given. */
 	const stuck = over && facts.watchedForMs >= STOP_GRACE_MS;

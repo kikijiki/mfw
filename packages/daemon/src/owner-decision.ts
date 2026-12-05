@@ -36,8 +36,10 @@ import { LANDING_CARD_TOOLS, landsOnYes } from "./owner-authority.ts";
  *   until a result of the task lands or the owner closes the task.
  *
  * The owner's own acts that end one forget it first (`endedByOwner`), so what
- * they cancel is never taken for someone else's end. Kept in the project's
- * database, so a restart changes nothing.
+ * they cancel is never taken for someone else's end. Their "no" on the card
+ * about files the host runs is not one of those: it gives the merge up, and
+ * the decision is kept as ended. Kept in the project's database, so a restart
+ * changes nothing.
  */
 export interface OwnerDecision {
 	taskId: string;

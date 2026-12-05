@@ -15,6 +15,7 @@ import { EventBus, type StoredEvent } from "@mfw/db/eventlog";
 import { ulid } from "@mfw/db/ids";
 import { runs } from "@mfw/db/schema";
 import { git } from "../src/git.ts";
+import { IDLE_RETRY_MS } from "../src/landing-block.ts";
 import { silentLogger } from "../src/log.ts";
 import { MergeQueue } from "../src/merge-queue.ts";
 import type { TaskService } from "../src/task-service.ts";
@@ -302,7 +303,8 @@ describe("the daemon and a human sharing one index", () => {
 		for (const id of boardIds) expect(tracked).toContain(id);
 		expect((await git(["status", "--porcelain"], e.root)).stdout).toBe("");
 		expect((await e.tasks.list()).length).toBe(8);
-	});
+		// Dozens of real commits from both sides: the limit only ends a hung run.
+	}, 30_000);
 });
 
 describe("board writes and merges at the same time", () => {
@@ -311,7 +313,9 @@ describe("board writes and merges at the same time", () => {
 		const ids = await seed(e, 6);
 		const boardBefore = await idsOnDisk(e);
 
+		let now = Date.now();
 		const queue = new MergeQueue({
+			now: () => now,
 			handle: e.handle,
 			approvalTask: claimedByTheMergingRun(e.handle),
 			checkPolicy: noProjectChecks,
@@ -365,6 +369,14 @@ describe("board writes and merges at the same time", () => {
 		})();
 		await Promise.all([drain, churn]);
 		await e.board.flush();
+
+		// A board commit can come between a landing's check and its move. The
+		// queue then puts the job back and tries it again after a while
+		// (`landing-block.ts`): let that while pass.
+		now += IDLE_RETRY_MS;
+		while ((await queue.tick()) !== "idle") {
+			/* keep going */
+		}
 
 		// Every merge landed...
 		for (let i = 0; i < 4; i++) {

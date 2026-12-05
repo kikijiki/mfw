@@ -568,3 +568,48 @@ describe("validateDocSources", () => {
 		).rejects.toThrow(/glob/);
 	});
 });
+
+describe("a documentation path that is not simply a file", () => {
+	test("whose folder became a file reads as a missing document, not as outside", async () => {
+		const { svc, root } = await setup();
+		expect((await svc.read("docs", "guide/setup.md")).body).toContain("zebra");
+		await rm(join(root, "docs", "guide"), { recursive: true });
+		await writeFile(join(root, "docs", "guide"), "now a file\n");
+		svc.invalidate();
+		await expect(svc.read("docs", "guide/setup.md")).rejects.toThrow(
+			"no such document: guide/setup.md",
+		);
+	});
+
+	test("under a source configured below a file lists as empty", async () => {
+		const { svc } = await setup({
+			configured: [{ id: "under", label: "Under", path: "board.yaml/more" }],
+		});
+		expect((await svc.entries("under")).entries).toEqual([]);
+	});
+
+	test("behind a link that goes round says so, and not that it leaves", async () => {
+		const { svc, root } = await setup({
+			configured: [
+				{ id: "docs", label: "Docs", path: "docs" },
+				{ id: "round", label: "Round", path: "round" },
+			],
+		});
+		await symlink("round", join(root, "round"));
+		await symlink("loop.md", join(root, "docs", "loop.md"));
+		for (const asked of [
+			() => svc.read("docs", "loop.md"),
+			() => svc.readImage("docs", "loop.md"),
+			() => svc.entries("round"),
+		]) {
+			const e = (await asked().then(
+				() => null,
+				(error: Error) => error,
+			)) as Error;
+			expect([e.name, e.message.includes("go round")]).toEqual([
+				"RefusedPathError",
+				true,
+			]);
+		}
+	});
+});

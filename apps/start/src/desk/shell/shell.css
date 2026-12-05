@@ -765,11 +765,14 @@ html[data-boot-lean] .dk-screen__lean svg,
    leave it no height, and nothing in it can be read. There the whole of it
    flows in the desk's panel, which scrolls it, and the decision bar stands at
    its end, over none of it.
+   How short is short is counted in `em`, which in a media query is the
+   browser's default font: 880 px of height at 16 px, and as much more as the
+   type is larger, since the headers grow with it.
    A review with checks to read before it is approved (`mfw-review-checks`)
    does the same at EVERY height, so that how tall the window is, or how large
    the type, never leaves it no room: the second block is the same three rules
    as the first, for that review alone (`reviewFlow.test.ts` holds them equal). */
-@media (max-height: 879px) {
+@media (max-height: 54.9375em) {
 	.dk-scaffold:has(.mfw-review-scroll) {
 		height: auto;
 		min-height: 100%;

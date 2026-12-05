@@ -4,6 +4,7 @@ import {
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
+	readdirSync,
 	readFileSync,
 	realpathSync,
 	rmSync,
@@ -110,7 +111,11 @@ for p in '${home}/.ssh' '${mfwHome}' '${project}'; do [ ! -e "$p" ] || exit 99; 
 if touch /mfw-not-contained 2>/dev/null; then exit 99; fi
 `;
 
-	async function run(role: ReadOnlyAgentRole, body: string, network = true) {
+	async function run(
+		role: ReadOnlyAgentRole | "task" | "repair",
+		body: string,
+		network = true,
+	) {
 		const runId = `role-${role}-${++seq}`;
 		const runDir = join(stateDir, "runs", runId);
 		ensureRunDirLayout(runDir);
@@ -188,6 +193,8 @@ if touch /mfw-not-contained 2>/dev/null; then exit 99; fi
 		stateDir = join(project, ".mfw");
 		mkdirSync(stateDir, { recursive: true });
 		writeFileSync(join(project, "primary.txt"), "p\n");
+		Bun.spawnSync([GIT as string, "init", "-q", "--template=", project]);
+		mkdirSync(join(project, ".git", "lfs"));
 		handle = await openProjectDb(stateDir);
 		// A home toolchain root, the one place a CLI may live under the home.
 		bin = join(home, ".local/bin");
@@ -301,6 +308,34 @@ kill -9 ${victim.pid} 2>/dev/null && echo KILLED >> "$R"; echo done >> "$R"`,
 			expect(victim.exitCode).toBeNull();
 		}, 30_000);
 	});
+
+	// What lets the server leave a project's large-file stores unread between
+	// attaching it and the board's own commits (`storeRefusal`).
+	test.each([
+		"task",
+		"repair",
+		...ROLES,
+	] as const)("%s can make nothing under the primary repository's .git", async (role) => {
+		const dotGit = () =>
+			readdirSync(join(project, ".git"), { recursive: true })
+				.map(String)
+				.sort();
+		const before = dotGit();
+		const r = await run(
+			role,
+			`ln -s x /tmp/control && echo can-link >> "$R"
+for d in '${project}/.git' "/proc/1/root${project}/.git" "/work/../..${project}/.git" /git/../../project/.git; do
+  for s in lfs annex; do
+    mkdir -p "$d/$s/objects" 2>/dev/null
+    ln -s /nonexistent "$d/$s/objects/planted" 2>/dev/null
+  done
+done
+echo tried >> "$R"`,
+		);
+		expect(r.result).toBe("can-link\ntried\n");
+		expect(dotGit()).toEqual(before);
+		assertOutsideIntact();
+	}, 40_000);
 
 	test("only the brain gets the brain socket, and only its own turn's", async () => {
 		const before = brainHits;

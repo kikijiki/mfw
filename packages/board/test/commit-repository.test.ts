@@ -3,7 +3,18 @@
  * that files brought with the board make. Planted programs only write a marker.
  */
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { cp, mkdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import {
+	chmod,
+	cp,
+	mkdir,
+	readdir,
+	readFile,
+	rm,
+	symlink,
+	utimes,
+	writeFile,
+} from "node:fs/promises";
 import { join } from "node:path";
 import { lookalikeFiles } from "../../board-core/test/support/lookalike.ts";
 import { removeTemps, temp } from "../../board-core/test/support/outside.ts";
@@ -592,5 +603,123 @@ describe("--commit where nothing is wrong", () => {
 		const said = await done(side);
 		expect(said.code, said.stderr).toBe(0);
 		expect(subject(side)).toBe("task: TK-001: done");
+	});
+});
+
+describe("--commit where a document folder is a repository kept in place", () => {
+	/** A board whose `tasks` folder is a clone with its own `.git` folder. */
+	async function inPlace(): Promise<string> {
+		const files = await boardWithTask();
+		const task = await readFile(join(files, "tasks", "TK-001.md"), "utf8");
+		const documents = await repository(join(await temp(), "documents"), {
+			"TK-001.md": task,
+		});
+		const main = await repository(join(await temp(), "main"), {
+			"board.yaml": BOARD,
+		});
+		identify(main);
+		expect(plainGit(main, "clone", "-q", documents, "tasks").code).toBe(0);
+		// An old checkout: recorded as a submodule, its git directory in its folder.
+		await writeFile(
+			join(main, ".gitmodules"),
+			`[submodule "tasks"]\n\tpath = tasks\n\turl = ${documents}\n`,
+		);
+		expect(plainGit(main, "add", ".gitmodules", "tasks").code).toBe(0);
+		expect(plainGit(main, "commit", "-q", "-m", "documents").code).toBe(0);
+		expect(
+			plainGit(main, "ls-files", "--stage", "tasks").out.startsWith("160000"),
+		).toBe(true);
+		return main;
+	}
+
+	/** The identity by variable: a submodule's config is not the test's to set. */
+	async function asSomeone<T>(run: () => Promise<T>): Promise<T> {
+		const before = { ...process.env };
+		for (const who of ["AUTHOR", "COMMITTER"]) {
+			process.env[`GIT_${who}_NAME`] = "t";
+			process.env[`GIT_${who}_EMAIL`] = "t@example.invalid";
+		}
+		try {
+			return await run();
+		} finally {
+			for (const who of ["AUTHOR", "COMMITTER"]) {
+				for (const name of [`GIT_${who}_NAME`, `GIT_${who}_EMAIL`]) {
+					if (before[name] === undefined) delete process.env[name];
+					else process.env[name] = before[name];
+				}
+			}
+		}
+	}
+
+	test("is refused, says how to move its git directory in, and commits there once that is done", async () => {
+		const main = await inPlace();
+		await asSomeone(async () => {
+			const refused = await done(main);
+			expect(refused.code).not.toBe(0);
+			expect(refused.stderr).toContain("git submodule absorbgitdirs");
+			expect(refused.stderr).toContain("another repository than the board");
+			// Nothing was committed in either repository.
+			expect(subject(join(main, "tasks"))).toBe("init");
+			expect(subject(main)).toBe("documents");
+
+			// The way out the message names.
+			const moved = plainGit(main, "submodule", "absorbgitdirs");
+			expect([moved.code, moved.err]).toEqual([
+				0,
+				expect.stringContaining("Migrating git directory of 'tasks'"),
+			]);
+			// The refused change was written but not committed: undo it for a new one.
+			expect(plainGit(join(main, "tasks"), "checkout", "--", ".").code).toBe(0);
+			const said = await done(main);
+			expect(said.code, said.stderr).toBe(0);
+			expect(subject(join(main, "tasks"))).toBe("task: TK-001: done");
+		});
+	});
+});
+
+describe("--commit where your large-file filter would store through a link of a copy's", () => {
+	test("is refused, and writes nothing outside", async () => {
+		const base = await temp("mfw-board-lfs-");
+		const victim = join(base, "victim");
+		await mkdir(victim);
+		await writeFile(join(victim, "CANARY"), "canary\n");
+		const filter = join(base, "store.sh");
+		await writeFile(
+			filter,
+			'#!/bin/sh\ntee "$(git rev-parse --git-dir)/lfs/objects/ab/stored"\n',
+		);
+		await chmod(filter, 0o755);
+		const copy = async () => {
+			const dir = await repository(await boardWithTask(), {});
+			identify(dir);
+			await mkdir(join(dir, ".git", "lfs", "objects"), { recursive: true });
+			await symlink(victim, join(dir, ".git", "lfs", "objects", "ab"));
+			await writeFile(
+				join(dir, ".git", "info", "attributes"),
+				"tasks/*.md filter=lfsish\n",
+			);
+			return dir;
+		};
+		const settings = `[filter "lfsish"]\n\tclean = ${filter}\n`;
+
+		// The control: your own git stores where the link leads.
+		const control = await copy();
+		await writeFile(join(control, "tasks", "other.md"), "x\n");
+		await withOwnSettings(settings, (env) => {
+			const added = Bun.spawnSync(["git", "add", "tasks/other.md"], {
+				cwd: control,
+				env,
+			});
+			expect(added.exitCode).toBe(0);
+		});
+		expect(existsSync(join(victim, "stored"))).toBe(true);
+		await rm(join(victim, "stored"));
+
+		const dir = await copy();
+		const said = await withOwnSettings(settings, () => done(dir));
+		expect(said.code).not.toBe(0);
+		expect(said.stderr).toContain("a link there leads outside it");
+		expect(await readdir(victim)).toEqual(["CANARY"]);
+		expect(subject(dir)).toBe("init");
 	});
 });

@@ -81,7 +81,11 @@ import type { EnvConfig } from "./containment/dev-env-config.ts";
 import { seedDeps } from "./containment/dev-env-deps.ts";
 import { approvalPlan } from "./containment/dev-env-plan.ts";
 import { resolveDevEnv } from "./containment/dev-env-resolve.ts";
-import { EnvTrustStore, envProtection } from "./containment/dev-env-trust.ts";
+import {
+	type EnvTrustRecord,
+	EnvTrustStore,
+	envProtectionNow,
+} from "./containment/dev-env-trust.ts";
 import {
 	codexTurnRule,
 	serverCodexHomeProblem,
@@ -134,7 +138,7 @@ import type { ProbeTransport } from "./host-registry-probe.ts";
 import { remoteRunNotes } from "./host-remote-runs.ts";
 import { HostService, registryTransport } from "./host-service.ts";
 import { recordHumanAction } from "./human-actions.ts";
-import { InboxService } from "./inbox.ts";
+import { InboxService, NOTE_GONE_MS } from "./inbox.ts";
 import { eachIsolated } from "./isolated.ts";
 import {
 	acquireKernelLock,
@@ -151,7 +155,11 @@ import { LifetimeManager } from "./lifetime.ts";
 import { createLocalExecutionTarget } from "./local-execution-target.ts";
 import { type Logger, rootLogger } from "./log.ts";
 import { Maintenance } from "./maintenance.ts";
-import { cancelSentence, goesToReview } from "./merge-approval.ts";
+import {
+	cancelSentence,
+	claimGivenBackAs,
+	goesToReview,
+} from "./merge-approval.ts";
 import { hostExecutedChange } from "./merge-gate.ts";
 import { checkoutHold, settleLandingBranch } from "./merge-holds.ts";
 import { type MergeJobView, MergeQueue } from "./merge-queue.ts";
@@ -680,6 +688,7 @@ export async function attachProject(
 			| "leases"
 			| "unownedPods"
 			| "capProblem"
+			| "lockTrouble"
 			| "unrentedPods"
 			| "deletedPods"
 			| "heldPods"
@@ -698,15 +707,26 @@ export async function attachProject(
 		claudeRateLimits?: RateLimitObserver;
 	},
 ): Promise<ProjectServices> {
+	// Said before and after: the checks read the large-file stores, so they take
+	// as long as those are large, and a boot waits for them.
+	const checking = performance.now();
+	log.info(
+		{ project: cfg.name, root: cfg.root },
+		"attaching: checking the repository and its large-file stores",
+	);
 	// Must run before any write: mkdir(recursive) would recreate a moved or
 	// unmounted root and report a healthy attach.
-	await assertGitRepo(cfg.root);
+	await assertGitRepo(cfg.root, log);
 	// From source, host scripts come from the checkout: a project that merges
 	// into that same repository could rewrite what the host runs next.
 	const sourceRefusal = await sourceRunRefusal(import.meta.url, cfg.root);
 	if (sourceRefusal) throw new Error(sourceRefusal);
 	// A typo in `boardRoot` must not be "fixed" by mkdir(recursive) below.
-	if (cfg.boardRoot) await assertBoardRoot(cfg.boardRoot, cfg.root);
+	if (cfg.boardRoot) await assertBoardRoot(cfg.boardRoot, cfg.root, log);
+	log.info(
+		{ project: cfg.name, ms: Math.round(performance.now() - checking) },
+		"attaching: the repository is checked",
+	);
 	// Canonical root: git cwd, workspace base and path-escape prefix all compare
 	// as strings, and boot() can be called without loadConfig's normalization.
 	const root = normalizeRoot(cfg.root);
@@ -928,14 +948,17 @@ export async function attachProject(
 			{ root, workspaceRoot },
 		);
 	// What this project's environment approval covers: a merge changing it is ask-first.
-	const envProtected = (): ((path: string) => boolean) => {
+	const envProtected = async (): Promise<(path: string) => boolean> => {
+		let store: EnvTrustStore;
+		let record: EnvTrustRecord | null;
 		try {
-			return envProtection(
-				new EnvTrustStore(opts.mfwHome).read(realpathSync(root)),
-			);
+			store = new EnvTrustStore(opts.mfwHome);
+			record = store.read(realpathSync(root));
 		} catch {
 			return () => false;
 		}
+		// A failure here fails the merge's gate: it takes nothing for unprotected.
+		return envProtectionNow(store, record);
 	};
 
 	// The project's approved dev environment (containment/dev-env-resolve.ts),
@@ -1263,11 +1286,10 @@ export async function attachProject(
 						const moved = await tasks.giveBack(
 							job.taskId,
 							job.runId,
-							goesToReview(cause) && run.kind !== "repair"
-								? "review"
-								: task.status === "in_progress"
-									? "ready"
-									: task.status,
+							claimGivenBackAs(
+								task.status,
+								goesToReview(cause) && run.kind !== "repair",
+							),
 							note,
 						);
 						if (!moved) note += CARD_LEFT;
@@ -1325,12 +1347,17 @@ export async function attachProject(
 		// A conflict rebases in a host-owned scratch clone.
 		...(rebaseOpts
 			? {
-					rebaseClone: async (job: MergeJobView, onto: string) =>
+					rebaseClone: async (
+						job: MergeJobView,
+						onto: string,
+						publishing: (tip: string) => Promise<void>,
+					) =>
 						rebaseQuarantineInScratch(rebaseOpts, {
 							runId: job.runId,
 							targetBranch: job.targetBranch,
 							onto,
 							isFirewalled: firewalledPath(await readProtectedBoardPaths(root)),
+							publishing,
 						}),
 				}
 			: {}),
@@ -2067,7 +2094,7 @@ export async function attachProject(
 					root,
 					run.baseSha,
 					quarantineRef(run.id),
-					envProtected(),
+					await envProtected(),
 				);
 			},
 			routeHeld: async (task, pick) => {
@@ -2129,6 +2156,10 @@ export async function attachProject(
 		},
 		renewAdmission: (runId) => admission.renewRun(runId),
 		maintenance: async ({ exclusive }) => {
+			// Checks nothing out, so it waits for no verification and no idle pass.
+			await inbox.prune({ goneForMs: NOTE_GONE_MS }).catch((e) => {
+				plog.warn({ err: e }, "periodic note pruning failed");
+			});
 			const coordinated = await verification.backgroundWork(async (signal) => {
 				if (!exclusive) {
 					// Provider runs are live: only groom and gc, never the sweep.
@@ -2213,10 +2244,11 @@ export async function attachProject(
 		triggers,
 		// Read live off the scheduler, not `cfg`, so settings changes apply immediately.
 		selfRepairMainRed: () => scheduler.selfRepairMainRed,
+		leadRoute: () => resolveBrainConfig(liveBrainConfig) !== null,
 		mergeQueue,
 		admission,
 		budgets,
-		hostNotes: () =>
+		hostNotes: (spokenFor) =>
 			collectHostNotes({
 				binding,
 				grants: opts.workloadGrants,
@@ -2249,7 +2281,10 @@ export async function attachProject(
 					}),
 				heldMerges: () => mergeQueue.heldJobs(),
 				checkoutHold: () => checkoutHold(handle.db, root),
-				blockedLandings: () => blockedLandings(handle.db),
+				blockedLandings: async () =>
+					(await blockedLandings(handle.db)).filter(
+						(b) => !spokenFor.has(b.runId),
+					),
 				// A task no longer on the board has no later result to wait for.
 				ownerDecisions: async () => {
 					const all = await ownerDecisions(handle.db);
@@ -3461,6 +3496,7 @@ export async function boot(opts: BootOptions): Promise<Orchestrator> {
 					),
 				),
 			capProblem: () => (desk.ref === first() ? runpod.capNotEnforced() : null),
+			lockTrouble: () => (desk.ref === first() ? runpod.lockTrouble() : null),
 			unrentedPods: () => runpod.unrentedListed(),
 			lostTokens: async () =>
 				(await nameOnlyTokens(home)).filter((token) =>
@@ -4023,6 +4059,7 @@ export async function boot(opts: BootOptions): Promise<Orchestrator> {
 async function assertBoardRoot(
 	rawBoardRoot: string,
 	rawRoot: string,
+	log: Logger,
 ): Promise<void> {
 	const boardRoot = normalizeRoot(rawBoardRoot);
 	try {
@@ -4034,17 +4071,30 @@ async function assertBoardRoot(
 		);
 	}
 	if (boardRoot === normalizeRoot(rawRoot)) return; // same as the repo: the default layout
-	await assertUsableRepository(boardRoot);
+	await assertUsableRepository(boardRoot, log);
 }
 
-/** Throws what the audit of `folder` refuses, in the refusal's own words. */
-async function assertUsableRepository(folder: string): Promise<void> {
-	const refused = await repoConfigRefusal(folder);
+/**
+ * Throws what the audit of `folder` refuses, in the refusal's own words. Asked
+ * at attach, so the large-file and annex stores are looked through too.
+ */
+async function assertUsableRepository(
+	folder: string,
+	log: Logger,
+): Promise<void> {
+	const refused = await repoConfigRefusal(folder, {
+		stores: true,
+		queued: () =>
+			log.info(
+				{ root: folder },
+				"attaching: waiting for another look through large-file stores to end",
+			),
+	});
 	if (refused) throw refused.error ?? new Error(refused.message);
 }
 
 /** A project must be a git repository (workspaces, merge queue, tracked board). Checked before anything is written. */
-async function assertGitRepo(rawRoot: string): Promise<void> {
+async function assertGitRepo(rawRoot: string, log: Logger): Promise<void> {
 	// Normalize so a trailing slash from a hand-edited config does not fail the toplevel comparison.
 	const root = normalizeRoot(rawRoot);
 	try {
@@ -4054,7 +4104,7 @@ async function assertGitRepo(rawRoot: string): Promise<void> {
 		throw new Error(`${root} does not exist or is not a directory`);
 	}
 	// First: a refused repository is one, and saying it is none would be wrong.
-	await assertUsableRepository(root);
+	await assertUsableRepository(root, log);
 	const inside = await git(["rev-parse", "--is-inside-work-tree"], root);
 	// 127 = `runProc` could not spawn git at all (no git on PATH, or no Bun.spawn
 	// under a Node `vite dev` server); don't misreport it as "not a git repository".

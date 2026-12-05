@@ -27,7 +27,7 @@ import {
 	relative,
 	resolve,
 } from "node:path";
-import { RefusedPathError } from "@mfw/board-core";
+import { isAbsence, RefusedPathError } from "@mfw/board-core";
 
 /** The record in a run clone's folder of which repository it was made for. */
 export const WORKSPACE_MARKER = "mfw-workspace.json";
@@ -69,12 +69,16 @@ interface RecordOwner {
 	legacy?: { id: string; runIds: ReadonlySet<string> };
 }
 
-/** The path with every link resolved, as far as it exists. */
+/**
+ * The path with every link resolved, as far as it exists. Throws where it
+ * cannot be followed for another reason than a missing name.
+ */
 function real(path: string): string {
 	const absolute = resolve(path);
 	try {
 		return realpathSync(absolute);
-	} catch {
+	} catch (e) {
+		if (!isAbsence(e, absolute)) throw e;
 		const parent = dirname(absolute);
 		return parent === absolute
 			? absolute
@@ -133,12 +137,17 @@ export async function moveRunClones(
  */
 export function isOwnRunPath(path: string, places: RepositoryPlaces): boolean {
 	if (!isAbsolute(path)) return false;
-	const target = real(path);
-	if (below(real(places.root), target)) return true;
-	const clone = below(real(places.workspaceRoot), target)?.[0];
-	if (!clone) return false;
-	const owner = madeFor(join(real(places.workspaceRoot), clone));
-	return owner === null || owner === resolve(places.root);
+	try {
+		const target = real(path);
+		if (below(real(places.root), target)) return true;
+		const clone = below(real(places.workspaceRoot), target)?.[0];
+		if (!clone) return false;
+		const owner = madeFor(join(real(places.workspaceRoot), clone));
+		return owner === null || owner === resolve(places.root);
+	} catch {
+		// What cannot be followed is not shown to be this repository's.
+		return false;
+	}
 }
 
 /**
@@ -146,6 +155,8 @@ export function isOwnRunPath(path: string, places: RepositoryPlaces): boolean {
  * "other" project then IS this one, and its identity is not to be replaced.
  */
 export async function isSameFolder(a: string, b: string): Promise<boolean> {
+	// A path that cannot be looked at is not shown to be the other, and stops
+	// nothing: the server's lock on a folder is on the file it opens there.
 	const [first, second] = await Promise.all(
 		[a, b].map((path) => stat(path).catch(() => null)),
 	);

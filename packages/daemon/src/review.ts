@@ -17,10 +17,12 @@ import {
 	type LandingBlock,
 } from "./landing-block.ts";
 import { PLAIN } from "./lead/plain-errors.ts";
+import { quoteBlock } from "./lead/quote-data.ts";
 import type { QueuePause } from "./lead/red-hold.ts";
 import type { Logger } from "./log.ts";
 import { type CancelCause, causeOfSentence } from "./merge-approval.ts";
 import type { JobWait } from "./merge-queue.ts";
+import { ownerDecision } from "./owner-decision.ts";
 import {
 	changeFacts,
 	type FileFacts,
@@ -155,6 +157,13 @@ export interface ReviewBundle {
 	/** The task's standing pick of an attempt group: nothing but `runId` may
 	 *  be approved or land for it. */
 	pick: { runId: string } | null;
+	/** The owner's pick or approval of other work of the task, which keeps this
+	 *  result from landing by itself (`owner-decision.ts`). `ended`: something
+	 *  else ended it; `why` is the record's words, to be quoted. Null: none. */
+	held: {
+		decision: "pick" | "approval";
+		ended: { why: string } | null;
+	} | null;
 }
 
 export type ReviewCause =
@@ -373,6 +382,7 @@ export class ReviewService {
 				target: null,
 				mergeJob: null,
 				pick: null,
+				held: null,
 			};
 		}
 		const pick = await this.pickOf(taskId);
@@ -415,6 +425,23 @@ export class ReviewService {
 			target: mergeJob?.target ?? run.integrationBranch ?? null,
 			mergeJob,
 			pick: pick ? { runId: pick.runId } : null,
+			held: await this.heldFor(taskId, run),
+		};
+	}
+
+	/** Neither the run they decided on nor the host's own repair is held so. */
+	private async heldFor(
+		taskId: string,
+		run: RunRow,
+	): Promise<ReviewBundle["held"]> {
+		if (run.kind !== "task") return null;
+		const decided = await ownerDecision(this.deps.handle.db, taskId);
+		if (!decided || decided.runId === run.id) return null;
+		return {
+			decision: decided.kind,
+			ended: decided.ended
+				? { why: quoteBlock(decided.ended.why, 2000, "repo") }
+				: null,
 		};
 	}
 

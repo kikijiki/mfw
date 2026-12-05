@@ -657,7 +657,9 @@ describe("a crash while a database is set aside", () => {
 			expect(await marked(done.setAside as string, "theirs")).toBe(false);
 			expect(await histories(root, "theirs")).toBe(1);
 			expect(await marked(root, "theirs")).toBe(false);
-			// And it can still be looked at for adoption.
+			// And it can still be looked at for adoption, also past a plain file
+			// left among the set-aside folders.
+			await writeFile(join(root, ".mfw", "set-aside", "zz-note"), "x\n");
 			const plan = await planAdoption({
 				binding,
 				records: store,

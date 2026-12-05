@@ -1012,6 +1012,8 @@ export type SpendSource =
 	| "run_usage"
 	| "brain_usage"
 	| "runpod_billing"
+	/** mfw's own estimate of a rental's charge: no price was listed. */
+	| "runpod_estimate"
 	| "host_slot_time";
 
 /**

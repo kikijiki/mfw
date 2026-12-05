@@ -13,9 +13,12 @@
  * one sha, an allowlisted url, a fresh bare repo under a scratch root). Nothing
  * is checked out; importing the objects into a workspace is the seeder's job.
  */
+
 import { randomBytes } from "node:crypto";
 import { mkdtemp } from "node:fs/promises";
 import { join } from "node:path";
+import { errorText, exactText, oddPath } from "@mfw/board-core";
+import { oddRecorded } from "./gitlinks.ts";
 import { type HostGit, HostGitError, urlAllowed } from "./runner.ts";
 
 export interface SubmoduleEntry {
@@ -147,17 +150,50 @@ async function show(
 	host: HostGit,
 	repo: string,
 	spec: string,
-): Promise<string | undefined> {
+): Promise<Uint8Array | undefined> {
 	const r = await host.run(["cat-file", "-p", spec], {
 		cwd: repo,
 		repo,
 		maxOutputBytes: 1024 * 1024,
+		rawStdout: true,
 	});
 	if (r.exitCode !== 0) return undefined;
-	if (r.raw.truncated) {
+	if (r.raw.truncated || !r.raw.stdoutBytes) {
 		throw new HostGitError("validation", ".gitmodules is over 1 MiB");
 	}
-	return r.raw.stdout;
+	return r.raw.stdoutBytes;
+}
+
+/** A line of `.gitmodules` that names a branch, which decides nothing here. */
+const BRANCH_LINE = /^[ \t]*branch[ \t]*=/i;
+
+/**
+ * The text of a `.gitmodules`, whose paths and names decide what is seeded: a
+ * line that is no text is refused. A comment or a branch may be written in
+ * anything; a branch is read byte for byte, so that quoting or a continuation
+ * in it is still seen.
+ */
+function gitmodulesText(bytes: Uint8Array): string {
+	const lines: string[] = [];
+	for (let from = 0; from < bytes.length; ) {
+		const at = bytes.indexOf(10, from);
+		const end = at === -1 ? bytes.length : at;
+		const line = bytes.subarray(from, end);
+		from = end + 1;
+		const first = line.find((b) => b !== 0x20 && b !== 0x09);
+		if (first === 0x23 || first === 0x3b) continue;
+		const bytewise = Buffer.from(line).toString("latin1");
+		const text =
+			exactText(line) ?? (BRANCH_LINE.test(bytewise) ? bytewise : null);
+		if (text === null) {
+			throw new HostGitError(
+				"validation",
+				errorText(oddPath(Buffer.from(line))),
+			);
+		}
+		lines.push(text);
+	}
+	return lines.join("\n");
 }
 
 /** `path -> sha` of every gitlink in the base commit. */
@@ -170,14 +206,27 @@ async function baseGitlinks(
 		cwd: repo,
 		repo,
 		maxOutputBytes: 128 * 1024 * 1024,
+		rawStdout: true,
 	});
-	if (r.exitCode !== 0 || r.raw.truncated) {
+	const listing = r.raw.stdoutBytes;
+	if (r.exitCode !== 0 || !listing) {
 		throw new HostGitError("validation", "cannot list the base tree");
 	}
 	const links = new Map<string, string>();
-	for (const rec of r.raw.stdout.split("\0")) {
-		const m = /^160000 commit ([0-9a-f]{40})\t(.+)$/s.exec(rec);
-		if (m) links.set(m[2] as string, m[1] as string);
+	for (let from = 0; from < listing.length; ) {
+		const end = listing.indexOf(0, from);
+		const record = listing.subarray(from, end === -1 ? listing.length : end);
+		from = end === -1 ? listing.length : end + 1;
+		const tab = record.indexOf(9);
+		const head = Buffer.from(record.subarray(0, tab)).toString("latin1");
+		const sha = /^160000 commit ([0-9a-f]{40})$/.exec(head)?.[1];
+		if (!sha) continue;
+		const path = record.subarray(tab + 1);
+		const text = exactText(path);
+		if (text === null) {
+			throw new HostGitError("validation", errorText(oddRecorded(repo, path)));
+		}
+		links.set(text, sha);
 	}
 	return links;
 }
@@ -207,7 +256,8 @@ export async function planSubmoduleSeeds(
 		);
 	}
 	const links = await baseGitlinks(o.host, o.primaryRepo, o.baseSha);
-	const text = await show(o.host, o.primaryRepo, `${o.baseSha}:.gitmodules`);
+	const held = await show(o.host, o.primaryRepo, `${o.baseSha}:.gitmodules`);
+	const text = held === undefined ? undefined : gitmodulesText(held);
 	const plan: SubmodulePlan = { seeds: [], refusals: [] };
 	if (text === undefined) {
 		for (const path of links.keys()) {

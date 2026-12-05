@@ -46,6 +46,8 @@ const DisarmSchema = z.object({
 		"exec-pin-drift",
 		/** A merge touched an armed file, or the record predates exec pins. */
 		"re-arm-needed",
+		/** The pin was made before mfw read commands as now, and holds less. */
+		"pin-covers-less",
 	]),
 	/** The hash found on disk when the pin broke; absent if the file is gone. */
 	foundHash: z.string().optional(),

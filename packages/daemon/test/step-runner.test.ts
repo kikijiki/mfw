@@ -17,6 +17,7 @@ import { EventBus, eventsSince } from "@mfw/db/eventlog";
 import { ulid } from "@mfw/db/ids";
 import { engineKv, runSteps, runs } from "@mfw/db/schema";
 import { and, eq } from "drizzle-orm";
+import { holdDatabase } from "../../db/test/support/other-process.ts";
 import { AgentHost } from "../src/agent-host.ts";
 import { ClarifyService } from "../src/clarify.ts";
 import { PROJECT_DEFAULTS } from "../src/config.ts";
@@ -2786,6 +2787,34 @@ describe("a review whose result cannot be saved never loops", () => {
 		await u.env.cleanup();
 	});
 
+	test.each([
+		["its feed entry written at once", 0],
+		["its feed entry lost too", 1],
+	])("a record lost twice, %s, is said once before the retry", async (_what, lostEntries) => {
+		const u = await unsaved({ losses: 2 });
+		const feed = u.runner as unknown as {
+			audit: (...args: unknown[]) => Promise<boolean>;
+		};
+		const write = feed.audit.bind(u.runner);
+		let lost = lostEntries;
+		feed.audit = async (...args) =>
+			args[1] === "critic" && lost-- > 0 ? false : write(...args);
+		await u.runner.finalize(u.runId);
+		await u.runner.finalize(u.runId);
+		const said = (await eventsSince(u.env.handle.db, 0, 5000))
+			.filter(
+				(e) =>
+					e.type === "run.finalize_step" &&
+					(e.payload as { step?: string }).step === "critic",
+			)
+			.map((e) => e.payload as { ok?: boolean; detail?: string });
+		expect(said.map((s) => s.ok)).toEqual([false, true]);
+		expect(said[0]?.detail).toBe(
+			"the review's result could not be saved because the database was busy",
+		);
+		await u.env.cleanup();
+	});
+
 	test("one lost save is retried, and a save that works ends the run normally", async () => {
 		const u = await unsaved({ losses: 1 });
 		await u.runner.finalize(u.runId);
@@ -3615,4 +3644,244 @@ describe("a run on the default config", () => {
 		expect(t.env.merges).toEqual([]);
 		await t.done();
 	});
+});
+
+describe("a review that fails while another process writes to the database", () => {
+	/** How long the other process keeps the write lock: well inside the wait. */
+	const HELD_MS = 1_500;
+
+	/** The longest the server's own thread went without running a timer. */
+	function watchThread() {
+		let last = performance.now();
+		let longest = 0;
+		const timer = setInterval(() => {
+			const now = performance.now();
+			longest = Math.max(longest, now - last);
+			last = now;
+		}, 20);
+		return {
+			longest: () => longest,
+			stop: () => {
+				clearInterval(timer);
+				// A stall that ended just now has not had its tick yet.
+				longest = Math.max(longest, performance.now() - last);
+			},
+		};
+	}
+
+	test("neither stalls the server nor loses the reason, and the database still commits", async () => {
+		const env = await makeEnv();
+		const dbPath = join(env.root, ".mfw", "mfw.db");
+		const held: Awaited<ReturnType<typeof holdDatabase>>[] = [];
+		const runner = env.makeRunner({
+			brain: {
+				...env.brain,
+				enabled: true,
+				criticEnabled: true,
+				critic: async () => {
+					// Another writer takes the lock while the review runs, and has
+					// it when the result is to be saved.
+					held.push(await holdDatabase(dbPath, HELD_MS, "writing"));
+					return { status: "failed", reason: "the sandbox was refused" };
+				},
+			},
+		});
+		const wt = await addWorkspace(env.root, `nl-${ulid().slice(-6)}`);
+		await commitIn(wt.path, "a.txt", "work\n");
+		const runId = ulid();
+		const taskId = await claimedTask(env, runId, {
+			title: "failed review under a lock",
+			verification: PASSING_DOD,
+		});
+		await seedRun(env, {
+			kind: "task",
+			runId,
+			taskId,
+			wt,
+			events: doneEvent("done"),
+			exit: "exit:0",
+		});
+		const thread = watchThread();
+		const started = performance.now();
+		try {
+			await runner.finalize(runId);
+		} finally {
+			thread.stop();
+			for (const h of held) await h.release();
+		}
+		// The lock really was held when the result was saved ...
+		expect(performance.now() - started).toBeGreaterThan(HELD_MS / 2);
+		// ... and the server went on meanwhile.
+		expect(thread.longest()).toBeLessThan(HELD_MS / 3);
+		const critic = (await env.registry.steps(runId)).find(
+			(step) => step.step === "critic",
+		);
+		// The journal has what the review said, not that the database was busy.
+		expect(critic?.status).toBe("done");
+		expect(JSON.stringify(critic?.result)).toContain("the sandbox was refused");
+		expect(critic?.error ?? "").not.toMatch(/busy|locked|progress/i);
+		// Nothing was parked for a busy database.
+		expect((await env.registry.get(runId))?.state).not.toBe("finalize_error");
+		// The connection still commits.
+		await env.handle.withTx((tx) =>
+			tx.insert(engineKv).values({
+				key: "after-the-lock",
+				value: { ok: true },
+				updatedAt: new Date(),
+			}),
+		);
+		const [after] = await env.handle.db
+			.select()
+			.from(engineKv)
+			.where(eq(engineKv.key, "after-the-lock"));
+		expect(after?.value).toEqual({ ok: true });
+		await env.cleanup();
+	}, 60_000);
+
+	test("a write that is not in a transaction waits for it without stalling the server either", async () => {
+		const env = await makeEnv();
+		const held = await holdDatabase(
+			join(env.root, ".mfw", "mfw.db"),
+			HELD_MS,
+			"writing",
+		);
+		const thread = watchThread();
+		try {
+			await env.handle.db.insert(engineKv).values({
+				key: "direct",
+				value: { ok: true },
+				updatedAt: new Date(),
+			});
+		} finally {
+			thread.stop();
+			await held.release();
+		}
+		expect(thread.longest()).toBeLessThan(HELD_MS / 3);
+		const [row] = await env.handle.db
+			.select()
+			.from(engineKv)
+			.where(eq(engineKv.key, "direct"));
+		expect(row?.value).toEqual({ ok: true });
+		await env.cleanup();
+	}, 60_000);
+});
+
+describe("a review whose failure could not be saved at all", () => {
+	const SAID =
+		"the review's result could not be saved because the database was busy";
+
+	/** The journal feed's failed steps of a run, as the owner reads them. */
+	const failures = async (env: Env, runId: string) =>
+		(await eventsSince(env.handle.db, 0, 5000))
+			.filter(
+				(e) =>
+					e.type === "run.finalize_step" &&
+					e.runId === runId &&
+					(e.payload as { ok?: boolean }).ok === false,
+			)
+			.map((e) => e.payload as { step: string; detail?: string });
+
+	/**
+	 * A finalization whose review fails while another process holds the write
+	 * lock for as long as it takes: every write that would record it gives up.
+	 */
+	async function lockedOut(
+		later: (env: Env, runId: string) => Promise<{ status: "ok" | "failed" }>,
+	) {
+		const env = await makeEnv();
+		const dbPath = join(env.root, ".mfw", "mfw.db");
+		const held: Awaited<ReturnType<typeof holdDatabase>>[] = [];
+		let calls = 0;
+		const runId = ulid();
+		const runner = env.makeRunner({
+			reviewGraceMs: 120_000,
+			brain: {
+				...env.brain,
+				enabled: true,
+				criticEnabled: true,
+				critic: async () => {
+					if (++calls > 1)
+						return { flagged: false, ...(await later(env, runId)) };
+					held.push(await holdDatabase(dbPath, 120_000, "writing"));
+					return { status: "failed", reason: "the sandbox was refused" };
+				},
+			},
+		});
+		const wt = await addWorkspace(env.root, `nl-${ulid().slice(-6)}`);
+		await commitIn(wt.path, "a.txt", "work\n");
+		const taskId = await claimedTask(env, runId, {
+			title: "review under a long lock",
+			verification: PASSING_DOD,
+		});
+		await seedRun(env, {
+			kind: "task",
+			runId,
+			taskId,
+			wt,
+			events: doneEvent("done"),
+			exit: "exit:0",
+		});
+		await runner.finalize(runId).catch(() => {});
+		await runner.reviewSettled();
+		const critic = async () =>
+			(await env.registry.steps(runId)).find((s) => s.step === "critic");
+		const release = async () => {
+			for (const h of held.splice(0)) await h.release();
+		};
+		return { env, runner, runId, taskId, critic, release, calls: () => calls };
+	}
+
+	test("is saved with its reason by the next pass that can write, before the retry", async () => {
+		let atRetry: unknown = null;
+		const t = await lockedOut(async (env, runId) => {
+			atRetry = await failures(env, runId);
+			return { status: "ok" };
+		});
+		try {
+			// Nothing could be written.
+			expect((await t.critic())?.status).toBe("running");
+			// Another pass while the lock is still held runs no review again.
+			await t.runner.finalize(t.runId).catch(() => {});
+			await t.runner.reviewSettled();
+			expect(t.calls()).toBe(1);
+			await t.release();
+			await t.runner.finalize(t.runId);
+			await t.runner.reviewSettled();
+			expect(atRetry).toEqual([{ step: "critic", ok: false, detail: SAID }]);
+			expect((await t.critic())?.status).toBe("done");
+		} finally {
+			await t.release();
+			await t.env.cleanup();
+		}
+	}, 120_000);
+
+	test("counts as the first of its two tries: the second failing hands the run to the owner", async () => {
+		const again: Awaited<ReturnType<typeof holdDatabase>>[] = [];
+		const t = await lockedOut(async (env) => {
+			// Held past the wait for the result, and free again soon after.
+			again.push(
+				await holdDatabase(join(env.root, ".mfw", "mfw.db"), 7_000, "writing"),
+			);
+			return { status: "ok" };
+		});
+		try {
+			await t.release();
+			await t.runner.finalize(t.runId);
+			await t.runner.reviewSettled();
+			expect(t.calls()).toBe(2);
+			const run = await t.env.registry.get(t.runId);
+			expect(run?.state).toBe("finalize_error");
+			expect(run?.note).toContain("finalize_error at critic");
+			expect((await t.critic())?.status).toBe("failed");
+			expect((await t.env.tasks.get(t.taskId))?.status).toBe("blocked");
+			expect((await failures(t.env, t.runId)).map((f) => f.step)).toEqual([
+				"critic",
+				"critic",
+			]);
+		} finally {
+			for (const h of again) await h.release();
+			await t.release();
+			await t.env.cleanup();
+		}
+	}, 120_000);
 });

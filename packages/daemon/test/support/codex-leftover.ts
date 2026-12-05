@@ -4,6 +4,7 @@
  * process that survives being ended.
  */
 import { spyOn } from "bun:test";
+import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -22,7 +23,11 @@ export const noSandbox = (): string | null =>
 /** A number no process can have: what a release saw and could not end. */
 export const GONE = 2 ** 22 + 7;
 
-/** A real sandbox with `dir` mounted, as a run's has its lent dir. */
+/**
+ * A real sandbox with `dir` mounted, as a run's has its lent dir. It returns
+ * once the program inside runs, so with every mount made: however long the
+ * machine takes to start it.
+ */
 export async function sandboxOn(dir: string) {
 	const proc = Bun.spawn(
 		[
@@ -41,13 +46,15 @@ export async function sandboxOn(dir: string) {
 			"--proc",
 			"/proc",
 			"--",
-			SLEEP as string,
-			"60",
+			"/bin/sh",
+			"-c",
+			`echo up && exec ${SLEEP} 60`,
 		],
-		{ stdout: "ignore", stderr: "pipe" },
+		{ stdout: "pipe", stderr: "pipe" },
 	);
-	await Bun.sleep(400);
-	if (proc.exitCode !== null) {
+	const said = await proc.stdout.getReader().read();
+	if (said.done) {
+		await proc.exited;
 		throw new Error(
 			`the sandbox did not start: ${await new Response(proc.stderr).text()}`,
 		);
@@ -55,12 +62,13 @@ export async function sandboxOn(dir: string) {
 	return proc;
 }
 
-/** The lent dir the tests use, in the shape lending writes. */
+/**
+ * A lent dir in the shape lending writes, named afresh as lending names it:
+ * what has it mounted is found by that name in every process of the machine, so
+ * a name shared between tests makes one test end another's sandbox.
+ */
 export const newRoot = (home: string) => {
-	const root = join(
-		home,
-		"agents/codex/checkout/22222222-2222-4222-8222-222222222222/root",
-	);
+	const root = join(home, "agents/codex/checkout", randomUUID(), "root");
 	mkdirSync(root, { recursive: true, mode: 0o700 });
 	return root;
 };

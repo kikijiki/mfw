@@ -1,12 +1,14 @@
 import {
 	alreadyLandedSentence,
 	branchPhrase,
+	ENDED_DECISION,
 	PLAIN,
 } from "@mfw/daemon/lead/plain-errors";
 import { cancelSentence } from "@mfw/daemon/merge-approval";
 import { Check, CircleSlash, GitMerge, ThumbsDown } from "lucide-react";
 
 import { Button } from "~/components/ui/button";
+import { Quoted } from "../../components/Raw";
 import type { RouterOutputs } from "../../lib/trpc";
 import { changeBlock, type ReviewChange } from "./ChangeState";
 
@@ -110,6 +112,33 @@ export function PickNote({
 			{PICKED_NOTE}
 			{offers ? " Approve it, or reject it to send the task back." : null}
 		</p>
+	);
+}
+
+type Held = NonNullable<RouterOutputs["review"]["bundle"]["held"]>;
+
+/** Why this result waits when nothing about it asked for a review: the owner's
+ *  own pick or approval of other work of the task. */
+export function HeldNote({ held }: { held: Held }) {
+	const muted = { color: "var(--mfw-fg-muted)" };
+	return (
+		<div
+			className="flex min-w-0 shrink-0 flex-col gap-1"
+			data-testid="held-note"
+		>
+			{held.ended ? (
+				<>
+					<strong style={{ color: "var(--mfw-fg)" }}>
+						{ENDED_DECISION[held.decision]}
+					</strong>
+					<span style={muted}>{ENDED_DECISION.why}</span>
+					<span style={muted}>Why it ended, from mfw’s records:</span>
+					<Quoted text={held.ended.why} />
+				</>
+			) : (
+				<span style={muted}>{PLAIN.waitsOnYourDecision}</span>
+			)}
+		</div>
 	);
 }
 
@@ -263,7 +292,7 @@ export function DecisionBar({
 		>
 			{decision.message ? (
 				<span
-					className="flex w-full min-w-0 items-center gap-2"
+					className="flex w-full min-w-0 flex-wrap items-center gap-2"
 					role="status"
 					data-testid="decision-message"
 				>
@@ -280,7 +309,10 @@ export function DecisionBar({
 							style={{ color: "var(--mfw-fg-muted)" }}
 						/>
 					)}
-					<span style={{ color: "var(--mfw-fg-muted)" }}>
+					<span
+						className="min-w-0 max-w-fit grow basis-32"
+						style={{ color: "var(--mfw-fg-muted)" }}
+					>
 						{decision.message}
 					</span>
 					{onShowOwed ? (
@@ -326,8 +358,9 @@ export function DecisionBar({
 						<ThumbsDown aria-hidden /> Reject… <Kbd>r</Kbd>
 					</Button>
 					<Button
-						// The longer words wrap on a phone rather than leave it.
-						className="h-auto min-h-9 min-w-0 flex-1 whitespace-normal sm:flex-none"
+						// Its words stay on one line beside Reject, or it takes a row
+						// of its own; only where a whole row is too narrow do they wrap.
+						className="h-auto min-h-9 min-w-0 shrink grow basis-auto whitespace-normal sm:flex-none"
 						data-testid="approve"
 						disabled={
 							disabled || approving || unread || decision.approve !== "on"

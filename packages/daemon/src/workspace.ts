@@ -1,7 +1,13 @@
 import { constants, type Stats } from "node:fs";
-import { realpath, stat } from "node:fs/promises";
+import { lstat, realpath, stat } from "node:fs/promises";
 import { extname, join, relative, resolve, sep } from "node:path";
-import { isRefusedPath, treeFiles } from "@mfw/board-core";
+import {
+	isAbsence,
+	isRefusedPath,
+	mayBeThere,
+	treeFiles,
+	unlooked,
+} from "@mfw/board-core";
 import { git, gitRaw } from "./git.ts";
 import { repoConfigRefusal } from "./host-git/repo-config.ts";
 import { PLAIN } from "./lead/plain-errors.ts";
@@ -12,9 +18,9 @@ import type { RunRegistry } from "./run-registry.ts";
  *
  * Path containment is why this is a daemon service and not a tRPC router: a
  * lexical `startsWith(root)` check passes a symlink inside the tree that points
- * at `/etc`, and agents commit symlinks freely. Every path goes through
- * `fs.realpath` first so the check runs on the physical path, and listings
- * never follow symlinks (a link out of the tree is reported as a link).
+ * at `/etc`, and agents commit symlinks freely. Every path is first followed by
+ * the tree's guard (`ConfinedDir`) so the check runs on the physical path, and
+ * listings never follow symlinks (a link out of the tree is reported as a link).
  *
  * Reads are capped (default 1 MiB), binaries are refused with a marker, and
  * listings are capped so a `node_modules` directory cannot flood a response.
@@ -26,6 +32,18 @@ export class PathEscapeError extends Error {
 		super(`path '${requested}' resolves outside the workspace`);
 		this.name = "PathEscapeError";
 	}
+}
+
+/**
+ * What a page is told where a guard did not take `requested`: that it is
+ * outside only where the refusal proves it, a name or a link that leads out.
+ * Any other refusal, and any other error, says itself.
+ */
+export function outsideIfProven(e: unknown, requested: string): unknown {
+	const leaves =
+		isRefusedPath(e) &&
+		(e.reason === "outside-path" || e.reason === "link-leaves");
+	return leaves ? new PathEscapeError(requested) : e;
 }
 
 /** Missing file/dir/workspace; mapped to NOT_FOUND by the API. */
@@ -189,8 +207,7 @@ export class WorkspaceService {
 		const tree = treeFiles(base);
 		const names = (
 			await tree.readdir(dir).catch((e) => {
-				if (isRefusedPath(e)) throw new PathEscapeError(input.path ?? ".");
-				throw e;
+				throw outsideIfProven(e, input.path ?? ".");
 			})
 		).map((e) => e.name);
 		const truncated = names.length > MAX_ENTRIES;
@@ -476,8 +493,7 @@ export class WorkspaceService {
 		const handle = await treeFiles(base)
 			.openFile(file, constants.O_RDONLY)
 			.catch((e) => {
-				if (isRefusedPath(e)) throw new PathEscapeError(requested);
-				throw e;
+				throw outsideIfProven(e, requested);
 			});
 		try {
 			if (length > 0) await handle.read(buf, 0, length, 0);
@@ -488,34 +504,43 @@ export class WorkspaceService {
 	}
 
 	/**
-	 * Resolve a caller-supplied path against `base` and verify it stays inside.
-	 * `realpath` first, string compare second: `<base>/link` with
-	 * `link -> /etc` passes any lexical prefix test. Absolute inputs are treated
-	 * as base-relative (`/etc/passwd` means `<base>/etc/passwd`).
+	 * Resolve a caller-supplied path against `base` and verify it stays inside:
+	 * `<base>/link` with `link -> /etc` passes any lexical prefix test. The
+	 * links are followed by the tree's guard, one name at a time, not by
+	 * `realpath`. Absolute inputs are treated as base-relative (`/etc/passwd`
+	 * means `<base>/etc/passwd`).
 	 */
 	private async resolveWithin(base: string, rel?: string): Promise<string> {
 		const requested = rel ?? "";
-		const target = resolve(base, requested.replace(/^[/\\]+/, ""));
-		let real: string;
+		const target = resolve(base, stripLeadingSlashes(requested));
 		try {
-			real = await realpath(target);
-		} catch {
+			const real = await treeFiles(base).realPath(target);
+			await lstat(real);
+			return real;
+		} catch (e) {
+			if (isRefusedPath(e)) {
+				// What is not there is only missing, wherever its name leads.
+				const leaves =
+					e.reason === "outside-path" || e.reason === "link-leaves";
+				if (!leaves || mayBeThere(target)) throw outsideIfProven(e, requested);
+			} else if (!isAbsence(e, target)) {
+				// What could not be looked at is not called missing.
+				throw unlooked(target, e, "tree");
+			}
 			throw new NotFoundError(`no such path: ${requested || "."}`);
 		}
-		if (real !== base && !real.startsWith(base + sep)) {
-			throw new PathEscapeError(requested);
-		}
-		return real;
 	}
 
 	/** Does a symlink point out of the tree? The flag is for the UI; the refusal
 	 *  is in `resolveWithin`. A dangling link escapes nothing. */
 	private async linkEscapes(base: string, link: string): Promise<boolean> {
 		try {
-			const real = await realpath(link);
-			return real !== base && !real.startsWith(base + sep);
-		} catch {
+			await treeFiles(base).realPath(link);
 			return false;
+		} catch (e) {
+			if (!isRefusedPath(e)) return false;
+			if (e.reason === "link-process") return true;
+			return e.reason === "link-leaves" && mayBeThere(link);
 		}
 	}
 }
@@ -524,8 +549,9 @@ function toPosix(p: string): string {
 	return p.split(sep).join("/");
 }
 
+/** Slashes only: a backslash is a letter of a name here. */
 function stripLeadingSlashes(p: string): string {
-	return p.replace(/^[/\\]+/, "");
+	return p.replace(/^\/+/, "");
 }
 
 /** Same NUL-sniff heuristic as `readFile`, over already-decoded text. */

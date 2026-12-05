@@ -196,7 +196,7 @@ export async function approvedAlone(f: GroupFixture): Promise<Picked> {
 }
 
 /** The owner's yes to a held card, through the route their screen uses. */
-async function sayYes(f: GroupFixture, actionId: string): Promise<void> {
+export async function sayYes(f: GroupFixture, actionId: string): Promise<void> {
 	const out = await createCaller({
 		orchestrator: f.orchestrator,
 	}).brain.resolveDecision({
@@ -253,6 +253,15 @@ export async function answeredHostCard(f: GroupFixture): Promise<Picked> {
  * keeps the merge waiting until `resume`.
  */
 export async function answeredLeadCard(f: GroupFixture): Promise<Picked> {
+	const { p, actionId } = await heldLeadCard(f);
+	await sayYes(f, actionId);
+	return p;
+}
+
+/** `answeredLeadCard` before the owner has answered the card. */
+export async function heldLeadCard(
+	f: GroupFixture,
+): Promise<{ p: Picked; actionId: string }> {
 	const p = await settledPair(f, {
 		task: { createdBy: "brain:decided" },
 		files: HOST_FILE,
@@ -264,8 +273,7 @@ export async function answeredLeadCard(f: GroupFixture): Promise<Picked> {
 	});
 	if (proposed.status !== "held")
 		throw new Error(`the lead's pick was ${proposed.status}, not held`);
-	await sayYes(f, proposed.actionId);
-	return p;
+	return { p, actionId: proposed.actionId };
 }
 
 /**

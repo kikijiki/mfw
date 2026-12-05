@@ -7,6 +7,7 @@ import type { InboxItem } from "./inbox.ts";
 import { isWaiting } from "./lead/note-order.ts";
 import { branchPhrase } from "./lead/plain-errors.ts";
 import { startOfLocalDay } from "./project-summary.ts";
+import { isEstimate } from "./spend-estimate.ts";
 
 /**
  * L2 mechanical headlines: one sentence per project, built only from facts
@@ -65,6 +66,7 @@ export interface HeadlineInputs {
 	budgets: readonly {
 		unit: "usd" | "tokens" | "slot_hours";
 		fraction: number;
+		estimated?: number;
 	}[];
 	/** This project's share of the act budget; absent reads as nothing held. */
 	attention?: HeadlineAttention;
@@ -86,6 +88,15 @@ export function spendFractionOf(
 	const usd = budgets.filter((b) => b.unit === "usd");
 	if (usd.length === 0) return null;
 	return Math.max(...usd.map((b) => b.fraction));
+}
+
+/** Whether the budget the percentage is of holds an estimate. */
+function fullestHoldsEstimate(budgets: HeadlineInputs["budgets"]): boolean {
+	const fraction = spendFractionOf(budgets);
+	return budgets.some(
+		(b) =>
+			b.unit === "usd" && b.fraction === fraction && isEstimate(b.estimated),
+	);
 }
 
 /** Pure: shape the collected facts into the sentence and its parts. */
@@ -122,7 +133,9 @@ export function buildHeadline(input: HeadlineInputs): Headline {
 	if (spendFraction !== null) {
 		parts.push({
 			key: "spend",
-			text: `spend ${Math.round(spendFraction * 100)}%`,
+			text: `spend ${Math.round(spendFraction * 100)}%${
+				fullestHoldsEstimate(input.budgets) ? ", part of it mfw’s estimate" : ""
+			}`,
 			link: "budgets",
 			// The ledger adds up the usage agents reported.
 			claimClass: "agent-reported",

@@ -4,6 +4,8 @@
  * "spent of limit" reading of a `budgets.list` row.
  */
 
+import { isEstimate, ofItEstimated } from "@mfw/daemon/spend-estimate";
+
 export type BudgetKind = "agent" | "resource" | "brain";
 export type BudgetScope = "project" | "machine";
 export type BudgetUnit = "usd" | "tokens" | "slot_hours";
@@ -29,6 +31,8 @@ export interface BudgetRowLike {
 	/** The share of the limit one run's reports may fill, if set. */
 	runShare: number | null;
 	used: number;
+	/** Of `used`, mfw's estimate: RunPod listed no price. */
+	estimated?: number;
 	fraction: number;
 	phase: "ok" | "warned" | "exhausted";
 	windowResetsAt: number;
@@ -171,10 +175,13 @@ export function formatAmount(n: number, unit: BudgetUnit): string {
 	return `${Math.round(n)} tokens`;
 }
 
-/** "$110.00 of $100.00 (110%)". */
+/** "$110.00 of $100.00 (110%)", with any estimate in it named. */
 export function spendReading(row: BudgetRowLike): string {
 	const pct = Math.round(row.fraction * 100);
-	return `${formatAmount(row.used, row.unit)} of ${formatAmount(row.limit, row.unit)} (${pct}%)`;
+	const estimate = isEstimate(row.estimated)
+		? `, ${ofItEstimated(formatAmount(row.estimated, row.unit))}`
+		: "";
+	return `${formatAmount(row.used, row.unit)} of ${formatAmount(row.limit, row.unit)} (${pct}%)${estimate}`;
 }
 
 export type BudgetTone = "ok" | "warn" | "critical";

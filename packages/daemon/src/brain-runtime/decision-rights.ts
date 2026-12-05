@@ -176,15 +176,16 @@ const HOST_EXECUTED_DIRS = [
 	".buildkite",
 	".woodpecker",
 ];
-const HOST_EXECUTED_NESTED_DIRS = [
-	[".github", "workflows"],
-	[".github", "actions"],
-	[".forgejo", "workflows"],
-	[".gitea", "workflows"],
-	// mise reads these as config (`.config/mise/config.toml`, `.config/mise/conf.d/*`).
-	[".config", "mise"],
-	["mise", "config.toml"],
-];
+export const HOST_EXECUTED_NESTED_DIRS: readonly (readonly [string, string])[] =
+	[
+		[".github", "workflows"],
+		[".github", "actions"],
+		[".forgejo", "workflows"],
+		[".gitea", "workflows"],
+		// mise reads these as config (`.config/mise/config.toml`, `.config/mise/conf.d/*`).
+		[".config", "mise"],
+		["mise", "config.toml"],
+	];
 const HOST_EXECUTED_FILES = [
 	// Harness instructions and configuration.
 	"claude.md",

@@ -22,9 +22,9 @@
  * only; it starts and stops its own browser and leaves nothing running. Exits
  * non-zero when a check fails.
  */
-import { spawn } from "node:child_process";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { spawnBrowser } from "./browser-process.ts";
 
 const root = resolve(import.meta.dir, "..");
 const desk = join(root, "apps/start/src/desk");
@@ -141,9 +141,9 @@ const profile = join(out, "profile");
 rmSync(profile, { recursive: true, force: true });
 mkdirSync(profile, { recursive: true });
 const port = 9800 + (process.pid % 500);
-const chrome = spawn(
-	chromePath,
+const chrome = spawnBrowser(
 	[
+		chromePath,
 		"--headless=new",
 		"--no-sandbox",
 		"--disable-gpu",
@@ -162,19 +162,9 @@ const chrome = spawn(
 		"--window-size=1200,900",
 		"about:blank",
 	],
-	{
-		stdio: "ignore",
-		detached: true,
-		env: { ...process.env, DBUS_SESSION_BUS_ADDRESS: "disabled:" },
-	},
+	{ ...process.env, DBUS_SESSION_BUS_ADDRESS: "disabled:" },
 );
-const stop = () => {
-	try {
-		if (chrome.pid) process.kill(-chrome.pid, "SIGKILL");
-	} catch {
-		// already gone
-	}
-};
+const stop = () => void chrome.stop();
 /** `BEATS_HEAP_MINUTES=10`: after the checks, stream 10 agents x 20 events/s for that long and report the heap after a forced GC every 30 s. */
 const HEAP_MINUTES = Number(process.env.BEATS_HEAP_MINUTES ?? 0);
 const guard = setTimeout(

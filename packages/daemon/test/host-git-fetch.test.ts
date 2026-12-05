@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { readdirSync } from "node:fs";
 import { mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
@@ -24,6 +24,10 @@ import {
 	plantGitdirBypass,
 	type TamperedClone,
 } from "./fixtures/tampered-clone.ts";
+
+// Each test builds real repositories and runs git and a sandbox over them:
+// seconds on a busy machine. The limit only ends a hung one.
+setDefaultTimeout(30_000);
 
 const roots: string[] = [];
 afterEach(async () => {

@@ -26,7 +26,17 @@
 
 import { createHash } from "node:crypto";
 import { realpathSync } from "node:fs";
+import { strictText, textOf } from "@mfw/board-core";
+import {
+	canBeNamed,
+	heldBytes,
+	linkOnTheWay,
+	SYMLINK_MODE,
+	sandboxFollower,
+	treeOf,
+} from "../commit-links.ts";
 import { hostGitCommand } from "../git.ts";
+import { DEV_ENV_WORKSPACE } from "./dev-env-rules.ts";
 
 export type EnvSourceKind = "direnv" | "mise" | "flake" | "devenv";
 
@@ -370,15 +380,95 @@ async function whyUnlisted(
 			);
 }
 
+const linkedFile = (path: string, link: string, commit: string) =>
+	new EnvSourceError(
+		`environment file ${path} is reached through the link ${link} at ${commit.slice(0, 12)}`,
+		`make ${link} a real folder that holds its own files: an environment file must be its own bytes`,
+	);
+
+const lostPast = (path: string, link: string, commit: string) =>
+	new EnvSourceError(
+		`environment file ${path} cannot be followed past the link ${link} at ${commit.slice(0, 12)}: the links there go round in a loop, through /proc or /dev/fd, or out of the repository's tree and up again`,
+		`replace ${link} with a real folder that holds its own files, and commit that`,
+	);
+
+/**
+ * Which of `paths` goes through a link of the commit. Asked one folder deeper
+ * at a time, only below what is a folder there, so a long path costs no more
+ * than the folders the commit has on its way.
+ */
+async function throughLinks(
+	root: string,
+	commit: string,
+	paths: readonly string[],
+): Promise<string[]> {
+	let open = paths.map((path) => ({ path, parts: path.split("/") }));
+	const found: string[] = [];
+	for (let deep = 1; open.length > 0; deep++) {
+		open = open.filter((o) => o.parts.length > deep);
+		if (open.length === 0) break;
+		const on = (o: (typeof open)[number]) => o.parts.slice(0, deep).join("/");
+		const listed = new Map(
+			(await listPaths(root, commit, [...new Set(open.map(on))])).map((e) => [
+				e.path,
+				e,
+			]),
+		);
+		open = open.filter((o) => {
+			const entry = listed.get(on(o));
+			if (entry?.mode === SYMLINK_MODE) found.push(o.path);
+			return entry?.type === "tree";
+		});
+	}
+	return found;
+}
+
+/**
+ * The files that `paths`, no names of the commit's tree, reach through a link
+ * of it, as the sandbox that holds the commit would. A path that reaches none
+ * is left out; one that who follows it decides is refused.
+ */
+async function behindLinks(
+	root: string,
+	commit: string,
+	paths: readonly string[],
+): Promise<{ path: string; link: string; file: TreeEntry }[]> {
+	const linked = await throughLinks(root, commit, paths);
+	if (linked.length === 0) return [];
+	const tree = await treeOf(root, commit);
+	const reach = sandboxFollower(root, tree, DEV_ENV_WORKSPACE);
+	const found: { path: string; link: string; file: TreeEntry }[] = [];
+	for (const path of linked.sort()) {
+		const held = linkOnTheWay(tree, heldBytes(path));
+		if (held === null) continue;
+		const link = textOf(held);
+		const to = await reach(heldBytes(path));
+		// Only what is proven not to be there is nothing.
+		if (typeof to !== "object") throw lostPast(path, link, commit);
+		const entry = to.there && to.at ? tree.entries.get(to.at) : undefined;
+		if (!to.at || !entry) continue;
+		const real = strictText(Buffer.from(to.at, "latin1"));
+		if (real === null) throw linkedFile(path, link, commit);
+		const type = entry.mode === "160000" ? "commit" : "blob";
+		found.push({ path, link, file: { ...entry, type, path: real } });
+	}
+	return found;
+}
+
 /**
  * Hash the named repository files at `commit`. Absent paths are skipped. A
  * path that is a symlink, a submodule or a directory is refused: an
  * environment file is a plain file, so that its bytes are what was approved.
+ *
+ * `through` says what becomes of a path that reaches a file through a link:
+ * "refuse" it, or "follow" it and hash that file under its own name. Without
+ * either it is absent, as no file of that name is in the commit.
  */
 export async function hashCommitFiles(
 	root: string,
 	commit: string,
 	paths: readonly string[],
+	opts: { through?: "refuse" | "follow" } = {},
 ): Promise<EnvFile[]> {
 	if (!OBJECT_ID.test(commit)) {
 		throw new EnvSourceError(
@@ -387,9 +477,8 @@ export async function hashCommitFiles(
 			"short_commit",
 		);
 	}
-	const wanted = [...new Set(paths)].sort();
-	if (wanted.length === 0) return [];
-	for (const p of wanted) {
+	const asked = [...new Set(paths)].sort();
+	for (const p of asked) {
 		if (
 			p === "" ||
 			p.startsWith("/") ||
@@ -397,18 +486,30 @@ export async function hashCommitFiles(
 			p.split("/").some((s) => s === "" || s === "." || s === "..")
 		) {
 			throw new EnvSourceError(
-				`environment file ${JSON.stringify(p)} is not a repository path`,
+				`environment file ${JSON.stringify(p.slice(0, 200))} is not a repository path`,
 				"name files relative to the repository root",
 			);
 		}
 	}
+	// A path no system call takes is no file's: it is absent like any other.
+	const wanted = asked.filter((p) => canBeNamed(heldBytes(p)));
+	if (wanted.length === 0) return [];
 	// Directories (".config/mise.toml" lives in one) are listed one level down.
 	const entries = await listPaths(root, commit, wanted).catch(async (e) => {
 		throw await whyUnlisted(root, commit, e);
 	});
+	const named = entries.filter((e) => wanted.includes(e.path));
+	const absent = wanted.filter((p) => !named.some((e) => e.path === p));
+	for (const one of opts.through
+		? await behindLinks(root, commit, absent)
+		: []) {
+		if (opts.through === "refuse") {
+			throw linkedFile(one.path, one.link, commit);
+		}
+		if (!named.some((e) => e.path === one.file.path)) named.push(one.file);
+	}
 	const files: EnvFile[] = [];
-	for (const e of entries) {
-		if (!wanted.includes(e.path)) continue;
+	for (const e of named) {
 		if (e.type !== "blob" || !BLOB_MODES.has(e.mode)) {
 			throw new EnvSourceError(
 				`environment file ${e.path} is a ${e.mode === "120000" ? "symlink" : e.type} at ${commit.slice(0, 12)}`,
@@ -484,10 +585,12 @@ export async function detectEnvSource(
 	setting: EnvSourceSetting = "auto",
 	opts: { lockfiles?: boolean } = {},
 ): Promise<EnvDetection> {
-	const files = await hashCommitFiles(root, commit, [
-		...ENV_FILE_PATHS,
-		...(opts.lockfiles ? DEPS_LOCKFILES : []),
-	]);
+	const files = await hashCommitFiles(
+		root,
+		commit,
+		[...ENV_FILE_PATHS, ...(opts.lockfiles ? DEPS_LOCKFILES : [])],
+		{ through: "refuse" },
+	);
 	const picked = classifySource(
 		files.map((f) => f.path),
 		setting,

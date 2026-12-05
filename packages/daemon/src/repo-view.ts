@@ -12,6 +12,7 @@ import type { RunRegistry, RunRow } from "./run-registry.ts";
 import {
 	MAX_IMAGE_BYTES,
 	NotFoundError,
+	outsideIfProven,
 	PathEscapeError,
 	RepoUnreadableError,
 	unanswered,
@@ -1442,7 +1443,7 @@ export class RepoViewService {
 		}
 		// A symlink out of the tree is never followed.
 		const escaped = (e: unknown): null => {
-			if (isRefusedPath(e)) throw new PathEscapeError(path);
+			if (isRefusedPath(e)) throw outsideIfProven(e, path);
 			return null;
 		};
 		let newSide: Awaited<ReturnType<RepoViewService["blobText"]>> = ABSENT_SIDE;

@@ -47,6 +47,9 @@ export interface LandingBlock {
 	/** `folderState` after the refusal; null for any other failure, which has
 	 *  its own retries. */
 	seen: string | null;
+	/** Why the last try parked the job (`MergeQueue.park`): data, to be quoted.
+	 *  Null for any other failure; absent on records of an earlier version. */
+	why?: string | null;
 }
 
 /** Who refused, as it is said: git, mfw's check before it runs git, or neither:
@@ -55,6 +58,16 @@ export type BlockedBy = "git" | "check" | "error";
 export const blockedBy = (
 	b: Pick<LandingBlock, "said" | "notRun">,
 ): BlockedBy => (b.said === null ? "error" : b.notRun ? "check" : "git");
+
+/**
+ * What refused the last failed try, where it did not end in a park: git or
+ * mfw's check before it runs git, as the branch would not move, else an error
+ * nothing expected. Null for a park, whose reason is `why`.
+ */
+export const refusalOf = (
+	b: Pick<LandingBlock, "why" | "seen" | "notRun">,
+): BlockedBy | null =>
+	b.why != null ? null : b.seen === null ? "error" : b.notRun ? "check" : "git";
 
 type Reader = Pick<ProjectDbHandle["db"], "select">;
 
@@ -139,12 +152,12 @@ export async function noteLandingFailure(
 		notRun?: boolean;
 		seen: string | null;
 		at: number;
+		why?: string;
 	},
 ): Promise<{ news: boolean }> {
-	const said =
-		failure.said === null
-			? null
-			: [...failure.said.trim()].slice(0, SAID_CAP).join("");
+	const capped = (words: string | null | undefined) =>
+		words == null ? null : [...words.trim()].slice(0, SAID_CAP).join("");
+	const said = capped(failure.said);
 	let news = true;
 	await save(handle, async (jobs, db) => {
 		const open = await openJobs(
@@ -163,24 +176,30 @@ export async function noteLandingFailure(
 			taskId: job.taskId,
 			target: job.targetBranch,
 			failures,
-			since: before?.since ?? failure.at,
+			since: before?.failures ? before.since : failure.at,
 			lastAt: failure.at,
 			said,
 			notRun: failure.notRun === true,
 			seen: failure.seen,
+			why: capped(failure.why),
 		};
 	});
 	return { news };
 }
 
-/** The job is no longer failing to land. */
-export async function clearLandingBlock(
+/**
+ * The job is no longer said to keep failing: it landed, it waits on something
+ * with a note of its own, or another try was asked for. What its last failed
+ * try met stays on record while it can still land (`failing-choice.ts`).
+ */
+export async function restLandingBlock(
 	handle: ProjectDbHandle,
 	jobId: number,
 ): Promise<void> {
-	if (!(String(jobId) in (await stored(handle.db)))) return;
+	if (!(await stored(handle.db))[String(jobId)]?.failures) return;
 	await save(handle, async (jobs) => {
-		delete jobs[String(jobId)];
+		const job = jobs[String(jobId)];
+		if (job) jobs[String(jobId)] = { ...job, failures: 0 };
 	});
 }
 

@@ -3,6 +3,8 @@ import type {
 	SpendHolds,
 	SpendView,
 } from "@mfw/daemon/lead/spend";
+import { isEstimate, ofItEstimated } from "@mfw/daemon/spend-estimate";
+import { formatCost } from "../../../lib/format";
 
 /**
  * The spend screen's pure part: which state it is in, the sentences the lead
@@ -52,6 +54,32 @@ export const PERIODS: readonly {
 /** The owner's offset from UTC in minutes at an instant, positive east, from the browser's own clock. */
 export const browserOffsetAt = (ms: number): number =>
 	-new Date(ms).getTimezoneOffset() || 0;
+
+/**
+ * How the two ends of an estimate's span are said on the owner's clock, each
+ * with the offset its own instant had: "Fri 15 January 09:30". Where the clock
+ * was set back between them, so that the later would read as no later, both
+ * name their offset.
+ */
+export function spanClock(
+	span: { from: number; to: number },
+	offsetAt: (ms: number) => number = browserOffsetAt,
+): (ms: number) => string {
+	const wall = (ms: number) => ms + offsetAt(ms) * 60_000;
+	const minute = (ms: number) => Math.floor(ms / 60_000);
+	const unclear =
+		minute(span.to) > minute(span.from) &&
+		minute(wall(span.to)) <= minute(wall(span.from));
+	return (ms) => {
+		const at = new Date(wall(ms)).toISOString();
+		const said = `${longDate(at.slice(0, 10))} ${at.slice(11, 16)}`;
+		return unclear ? `${said} (${offsetWords(offsetAt(ms))})` : said;
+	};
+}
+
+/** "UTC+01:00", "UTC-03:30". */
+const offsetWords = (minutes: number): string =>
+	`UTC${minutes < 0 ? "-" : "+"}${new Date(Math.abs(minutes) * 60_000).toISOString().slice(11, 16)}`;
 
 /** Local days since Monday, today included: 1 on a Monday, 7 on a Sunday. */
 export function daysThisWeek(
@@ -180,6 +208,18 @@ export function holdWords(
 	return null;
 }
 
+/** mfw's estimate in a figure, said after it; empty where there is none. */
+export const estimateClause = (usd: number | undefined): string =>
+	isEstimate(usd) ? `, ${ofItEstimated(formatCost(usd), "my")}` : "";
+
+/** The same as a sentence of its own, for after a line about a budget. */
+const estimateSentence = (v: SpendView): string => {
+	const usd = v.budget?.estimatedUsd;
+	return isEstimate(usd)
+		? ` Of what is used, ${ofItEstimated(formatCost(usd), "my").replace(" of it is", " is")}.`
+		: "";
+};
+
 export function stateOf(v: SpendView): SpendState {
 	const nothing = v.totals.rows === 0 && v.running.runs === 0;
 	if (!v.budget) return nothing ? "empty" : "no-budget";
@@ -261,12 +301,12 @@ export function stateLine(v: SpendView, period: Period): string {
 		case "no-budget":
 			return "No budget is set for this desk. You can set one under Capacity.";
 		case "under":
-			return `${percent(v)} percent of ${capWords(v)} is used ${since(v)}.`;
+			return `${percent(v)} percent of ${capWords(v)} is used ${since(v)}.${estimateSentence(v)}`;
 		case "near":
-			return `Close to ${capWords(v)}: ${percent(v)} percent used ${since(v)}.`;
+			return `Close to ${capWords(v)}: ${percent(v)} percent used ${since(v)}.${estimateSentence(v)}`;
 		case "over":
 			return v.budget
-				? `${atCap(v)}, counting ${since(v)}. The count starts again ${untilWords(v.budget.resetsAt, v.asOf)}.`
+				? `${atCap(v)}, counting ${since(v)}. The count starts again ${untilWords(v.budget.resetsAt, v.asOf)}.${estimateSentence(v)}`
 				: "";
 	}
 }
@@ -333,6 +373,9 @@ export interface Bar {
 	/** "Wed 17 June": for the table and the title. */
 	long: string;
 	usd: number;
+	/** Of `usd`, mfw's estimate: drawn apart, from `split` up to `top`. */
+	estimatedUsd: number;
+	split: number;
 	x: number;
 	/** The bar's top and bottom in the svg, and the dashed extension for what agents still running say today. */
 	top: number;
@@ -389,6 +432,8 @@ export function chartOf(v: SpendView): Chart {
 						: String(Number(parts[2])),
 				long: longDate(d.date),
 				usd: total,
+				estimatedUsd: d.estimatedUsd ?? 0,
+				split: y(total - (d.estimatedUsd ?? 0)),
 				x: cx - bw / 2,
 				top: y(total),
 				bottom: y(0),

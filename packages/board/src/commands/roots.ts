@@ -1,6 +1,6 @@
-import { realpathSync, statSync } from "node:fs";
+import { statSync } from "node:fs";
 import { resolve } from "node:path";
-import { quoted } from "@mfw/board-core";
+import { errorText, quoted, whereThereAs } from "@mfw/board-core";
 import {
 	boardKey,
 	ownerRootsFile,
@@ -79,11 +79,16 @@ export const roots: Command = {
 			);
 		}
 		const given = resolve(ctx.cwd, folder as string);
-		if (!statSync(given, { throwIfNoEntry: false })?.isDirectory()) {
+		// The real folder: a link that is changed later does not move the record.
+		let real: string | null;
+		try {
+			real = whereThereAs(given, "check-root-path");
+		} catch (e) {
+			throw new CliError(errorText(e), 1);
+		}
+		if (real === null || !statSync(real).isDirectory()) {
 			throw new CliError(`that is not a folder: ${quoted(given)}`, 1);
 		}
-		// The real folder: a link that is changed later does not move the record.
-		const real = realpathSync(given);
 		boards[key] = { ...mine, [root]: { path: real, declared: says } };
 		await writeRootBook(file, boards);
 		ctx.out(`recorded: this board's check root ${quoted(root)} is read from`);

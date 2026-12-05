@@ -10,6 +10,7 @@ import {
 	REPOSITORY_QUESTION,
 	REPOSITORY_REDIRECTS,
 	RefusedPathError,
+	storeRefusal,
 } from "@mfw/board-core";
 
 const execFileP = promisify(execFile);
@@ -94,16 +95,16 @@ async function repositoryOf(dir: string): Promise<FoundRepository | null> {
 	const answer = await execFileP(
 		"git",
 		[...QUIET_GIT, ...REPOSITORY_QUESTION],
-		{ cwd: dir, encoding: "utf8", env: quietGitEnv() as NodeJS.ProcessEnv },
+		{ cwd: dir, encoding: "buffer", env: quietGitEnv() as NodeJS.ProcessEnv },
 	).then(
-		({ stdout, stderr }) => ({ exitCode: 0, stdout, stderr }),
-		(e: { code?: number | string; stdout?: string; stderr?: string }) =>
+		({ stdout, stderr }) => ({ exitCode: 0, stdout, stderr: String(stderr) }),
+		(e: { code?: number | string; stdout?: Buffer; stderr?: Buffer }) =>
 			e.code === "ENOENT"
 				? null
 				: {
 						exitCode: typeof e.code === "number" ? e.code : null,
-						stdout: e.stdout ?? "",
-						stderr: e.stderr ?? "",
+						stdout: e.stdout ?? Buffer.alloc(0),
+						stderr: String(e.stderr ?? ""),
 					},
 	);
 	if (!answer) return null;
@@ -124,7 +125,8 @@ export async function isInsideWorkTree(dir: string): Promise<boolean> {
  * Whether a file in `folder` can be committed: false where the folder is in no
  * work tree. Throws a `RefusedPathError` where the repository git would take
  * there is not the one the board at `boardRoot` is in (a submodule of that one
- * is its own), or is one mfw will not use.
+ * is its own), or is one mfw will not use, also for a link in its large-file or
+ * annex store.
  */
 export async function commitTarget(
 	folder: string,
@@ -144,6 +146,9 @@ export async function commitTarget(
 			root: boardRoot,
 		});
 	}
+	// Your own large-file filter stores below `lfs` as the file is added.
+	const store = await storeRefusal(there.gitDir, there.commonDir);
+	if (store) throw store;
 	return true;
 }
 

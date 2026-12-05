@@ -1,4 +1,5 @@
 import type { Glance } from "@mfw/daemon/lead/types";
+import { isEstimate, NO_PRICE } from "@mfw/daemon/spend-estimate";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { BeatEngine } from "../beats/engine";
@@ -341,12 +342,19 @@ function Spend({
 						aria-valuemin={0}
 						aria-valuemax={100}
 						aria-valuenow={Math.round(pct * 100)}
-						aria-valuetext={`${Math.round(pct * 100)} percent of the budget used`}
+						aria-valuetext={`${Math.round(pct * 100)} percent of the budget used${isEstimate(b.estimatedUsd) ? ", part of it my estimate" : ""}`}
 					>
 						<span style={{ width: `${pct * 100}%` }} />
 					</div>
 					<p className="dk-now__cap">
-						{`${soFarWords(sinceWords(b.windowStart, now))}, ${b.scope === "machine" ? "all desks, agents’ figures" : "as the agents report it"}`}
+						{isEstimate(b.estimatedUsd) ? (
+							<EstimateCap
+								lead={`${soFarWords(sinceWords(b.windowStart, now))}${b.scope === "machine" ? ", all desks" : ""}`}
+								usd={b.estimatedUsd}
+							/>
+						) : (
+							`${soFarWords(sinceWords(b.windowStart, now))}, ${b.scope === "machine" ? "all desks, agents’ figures" : "as the agents report it"}`
+						)}
 					</p>
 					{/* One line under the cap either way: the screen the meter opens has both. */}
 					{held ? (
@@ -368,7 +376,13 @@ function Spend({
 						<Cost usd={so(spend.todayUsd)} />
 						{held ? <Paused mark={held.mark} /> : null}
 					</p>
-					<p className="dk-now__cap">so far today, as the agents report it</p>
+					<p className="dk-now__cap">
+						{isEstimate(spend.todayEstimatedUsd) ? (
+							<EstimateCap lead="so far today" usd={spend.todayEstimatedUsd} />
+						) : (
+							"so far today, as the agents report it"
+						)}
+					</p>
 					{held ? (
 						<p className="dk-now__cap">{held.line}</p>
 					) : (
@@ -377,6 +391,18 @@ function Spend({
 				</>
 			)}
 		</DeskLink>
+	);
+}
+
+/**
+ * Under a figure that holds mfw's estimate: how much of it, and why. Nothing
+ * here calls the figure the agents'.
+ */
+function EstimateCap({ lead, usd }: { lead: string; usd: number }) {
+	return (
+		<>
+			{lead}. <Cost usd={usd} /> of it is my estimate: {NO_PRICE}
+		</>
 	);
 }
 

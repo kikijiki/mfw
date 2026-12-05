@@ -298,8 +298,21 @@ export function backoffMs(failures: number): number {
 	return Math.min(BACKOFF_BASE_MS * 2 ** exp, BACKOFF_MAX_MS);
 }
 
+/** The time the password queues space their checks by, and how they wait. */
+export interface QueueClock {
+	now(): number;
+	sleep(ms: number): Promise<unknown>;
+}
+
+const MONOTONIC_CLOCK: QueueClock = {
+	now: () => performance.now(),
+	sleep: (ms) => Bun.sleep(ms),
+};
+
 export interface AuthServiceOptions {
 	now?: () => number;
+	/** The password queues' clock (tests read the pauses they ask for). */
+	queueClock?: QueueClock;
 	/** How often an open stream re-checks its session. */
 	streamRecheckMs?: number;
 	/** How often an open stream re-checks its API token. */
@@ -432,6 +445,7 @@ class PasswordCheckQueue {
 	constructor(
 		private readonly intervalMs: number,
 		private readonly maxPending: number,
+		private readonly clock: QueueClock,
 	) {}
 
 	run<T>(check: () => Promise<T>): Promise<T> {
@@ -445,9 +459,9 @@ class PasswordCheckQueue {
 			);
 		this.pending++;
 		const turn = this.tail.then(async () => {
-			const wait = this.last + this.intervalMs - performance.now();
-			if (wait > 0) await Bun.sleep(wait);
-			this.last = performance.now();
+			const wait = this.last + this.intervalMs - this.clock.now();
+			if (wait > 0) await this.clock.sleep(wait);
+			this.last = this.clock.now();
 			return check();
 		});
 		const settled = turn.finally(() => {
@@ -498,10 +512,12 @@ export class AuthService {
 		this.passwordChecks = new PasswordCheckQueue(
 			opts.passwordCheckIntervalMs ?? PASSWORD_CHECK_INTERVAL_MS,
 			opts.maxQueuedPasswordChecks ?? MAX_QUEUED_PASSWORD_CHECKS,
+			opts.queueClock ?? MONOTONIC_CLOCK,
 		);
 		this.proxiedChecks = new PasswordCheckQueue(
 			opts.proxiedCheckIntervalMs ?? PROXIED_CHECK_INTERVAL_MS,
 			MAX_QUEUED_PROXIED_CHECKS,
+			opts.queueClock ?? MONOTONIC_CLOCK,
 		);
 	}
 

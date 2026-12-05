@@ -7,11 +7,17 @@
  * primary's config, hooks or attributes is consulted. Objects are content
  * addressed, so a planted object cannot change what a commit id means.
  */
+
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, realpathSync } from "node:fs";
+import { mkdirSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
-import { NO_IMPLICIT_BARE, NO_TRANSPORT_ENV } from "@mfw/board-core";
+import {
+	NO_IMPLICIT_BARE,
+	NO_TRANSPORT_ENV,
+	realPath,
+	targetAt,
+} from "@mfw/board-core";
 import { mfwHome } from "../config.ts";
 import { runProc } from "../proc.ts";
 import { requireHostTool } from "../sandbox.ts";
@@ -55,13 +61,15 @@ export async function ensureLandingRepo(
 	if (!audit.repository) {
 		throw new Error(`${projectRoot} is not a git repository`);
 	}
-	const objects = join(realpathSync(audit.repository.commonDir), "objects");
-	const id = createHash("sha256")
-		.update(realpathSync(projectRoot))
-		.digest("hex")
-		.slice(0, 24);
+	const common = realPath(audit.repository.commonDir);
+	const project = realPath(projectRoot);
+	if (common === null || project === null) {
+		throw new Error(`${projectRoot} is not a git repository`);
+	}
+	const objects = join(common, "objects");
+	const id = createHash("sha256").update(project).digest("hex").slice(0, 24);
 	const gitDir = join(landingRoot, `${id}.git`);
-	if (!existsSync(join(gitDir, "HEAD"))) {
+	if (!targetAt(join(gitDir, "HEAD"))) {
 		mkdirSync(landingRoot, { recursive: true, mode: 0o700 });
 		const init = await runProc(
 			[

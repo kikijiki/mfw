@@ -58,6 +58,7 @@ import { HumanOverrideService } from "../human-override.ts";
 import type { Logger } from "../log.ts";
 import type { ProviderHold, RoutingDecision } from "../routing.ts";
 import type { RunRegistry, RunRow } from "../run-registry.ts";
+import { budgetReading } from "../spend-estimate.ts";
 import { isSpendRefusal, type SpendingGate } from "../spend-gate.ts";
 import type { TaskService } from "../task-service.ts";
 import { BrainActionService } from "./actions.ts";
@@ -1254,14 +1255,7 @@ export class BrainRuntime {
 						.join(", ")}.`
 				: "No provider holds.",
 			...(cap.budgets.length
-				? [
-						`Budgets: ${cap.budgets
-							.map(
-								(b) =>
-									`${b.key} ${b.used.toFixed(b.unit === "usd" ? 2 : 0)}/${b.limit} ${b.unit} (${b.phase})`,
-							)
-							.join(", ")}.`,
-					]
+				? [`Budgets: ${cap.budgets.map(budgetReading).join(", ")}.`]
 				: []),
 			cap.mainRed?.red
 				? "MAIN IS RED: nothing starts but the fix."

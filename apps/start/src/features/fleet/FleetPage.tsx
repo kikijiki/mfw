@@ -355,7 +355,8 @@ function PodPrice({
 			: pod.priceBasis === "gone"
 				? "when last listed"
 				: null;
-	if (pod.costPerHr === null) return old ? <span>price unknown</span> : null;
+	// One RunPod lists with no price, or a price of 0, says so too.
+	if (pod.costPerHr === null) return <span>price unknown</span>;
 	return (
 		<>
 			<Cost usd={pod.costPerHr} />

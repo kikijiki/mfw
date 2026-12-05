@@ -167,11 +167,15 @@ export async function openAuthDb(path: string): Promise<AuthDb> {
 	const client = pooledTransactions(createClient({ url }), {
 		open: () => createClient({ url }),
 		pragmas: AUTH_CONNECTION_PRAGMAS,
+		// Writes go through this connection, most of them as batches.
+		replaceAfterBusy: true,
 	});
 	try {
+		// The busy timeout first: nothing run before it waits for another
+		// connection's lock.
+		await client.execute("PRAGMA busy_timeout=5000");
 		await client.execute("PRAGMA journal_mode=WAL");
 		await client.execute("PRAGMA foreign_keys=ON");
-		await client.execute("PRAGMA busy_timeout=5000");
 		const row = await client.execute("PRAGMA user_version");
 		const current = Number(row.rows[0]?.user_version ?? 0);
 		const tables = await client.execute(

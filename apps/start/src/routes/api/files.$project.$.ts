@@ -57,6 +57,9 @@ export const Route = createFileRoute("/api/files/$project/$")({
 					const name = err instanceof Error ? err.name : "";
 					if (name === "PathEscapeError")
 						return text(403, "outside the workspace");
+					// A refusal's message is one of mfw's own sentences, true as it is.
+					if (name === "RefusedPathError")
+						return text(403, (err as Error).message);
 					if (name === "NotFoundError") return text(404, "not found");
 					if (name === "InvalidRefError")
 						return text(400, "invalid ref or path");

@@ -432,6 +432,26 @@ describe("loopback is one source (recheck N1)", () => {
 });
 
 describe("the password queue is bounded (recheck N1)", () => {
+	test("its own clock really waits between checks", async () => {
+		const spaced = await AuthService.open(join(dir, "spaced.db"), {
+			passwordCheckIntervalMs: 400,
+		});
+		try {
+			await spaced.setup((await spaced.beginFirstRun()) as string, PASSWORD);
+			const started = performance.now();
+			await Promise.all(
+				["10.0.3.1", "10.0.3.2", "10.0.3.3"].map((from) =>
+					spaced.login(PASSWORD, undefined, from),
+				),
+			);
+			// Two whole intervals lie between the first of them and the third. Only
+			// a lower bound: a busy machine can make it longer, never shorter.
+			expect(performance.now() - started).toBeGreaterThanOrEqual(790);
+		} finally {
+			spaced.close();
+		}
+	});
+
 	test("a full queue refuses new attempts with a retry time, and queued ones finish", async () => {
 		const small = await AuthService.open(join(dir, "queue.db"), {
 			now: () => clock,

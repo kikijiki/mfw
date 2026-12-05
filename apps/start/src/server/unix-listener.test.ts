@@ -94,6 +94,24 @@ async function start(
 const answers = (socket: string) =>
 	fetch("http://localhost/", { unix: socket }).then((r) => r.text());
 
+/**
+ * What answers once a connect is taken again. A server that was stopped with a
+ * full queue first has to run and work through it, and until it has, a connect
+ * is refused as it was while it was stopped.
+ */
+async function answersAgain(socket: string): Promise<string> {
+	const deadline = Date.now() + 20_000;
+	for (;;) {
+		try {
+			return await answers(socket);
+		} catch (e) {
+			const { code } = e as { code?: string };
+			if (code !== "FailedToOpenSocket" || Date.now() > deadline) throw e;
+			await Bun.sleep(20);
+		}
+	}
+}
+
 /** Connect until one is refused: the server's queue is then full. */
 async function fillQueue(socket: string): Promise<boolean> {
 	for (let i = 0; i < 6000; i++) {
@@ -135,7 +153,7 @@ describe("the private socket stays with the server that holds it", () => {
 
 		first.child.kill("SIGCONT");
 		for (const s of sockets.splice(0)) s.destroy();
-		expect(await answers(at.socket)).toBe("first");
+		expect(await answersAgain(at.socket)).toBe("first");
 	}, 30_000);
 
 	test("and not a moment longer: a killed server's socket is replaced at once, whatever of it lives on", async () => {

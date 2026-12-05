@@ -415,7 +415,7 @@ async function main(): Promise<number> {
 			!readFileSync(logFile, "utf8").includes(PASSWORD),
 		);
 	} finally {
-		browser?.proc.kill("SIGKILL");
+		await browser?.proc.stop();
 		if (server) await stopServer(server);
 		rmSync(validateTestHome(scratch), { recursive: true, force: true });
 	}

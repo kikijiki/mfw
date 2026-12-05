@@ -326,7 +326,7 @@ describe("review.mergeJob: a job that moved on is a plain conflict", () => {
 				"the tip moved since it was verified; re-run the task so it is verified again",
 			),
 			"CONFLICT",
-			"The branch moved since I looked. I\u2019ve refreshed the note.",
+			"Not tried: its branch no longer holds the commit that was checked, so I will not merge it. Redo the task, or stop merging it.",
 		],
 		[
 			"the branch moved (by its words)",
@@ -334,7 +334,7 @@ describe("review.mergeJob: a job that moved on is a plain conflict", () => {
 				"the tip moved since it was verified; re-run the task so it is verified again",
 			),
 			"CONFLICT",
-			"The branch moved since I looked. I\u2019ve refreshed the note.",
+			"Not tried: its branch no longer holds the commit that was checked, so I will not merge it. Redo the task, or stop merging it.",
 		],
 		[
 			"an agent is still on the task",

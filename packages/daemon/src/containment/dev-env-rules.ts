@@ -5,6 +5,11 @@
  * what the capture already filtered, because a cast can carry anything.
  */
 
+import { join } from "node:path";
+
+/** Where the host keeps what it knows of environments. */
+export const envHome = (mfwHome: string): string => join(mfwHome, "env");
+
 /** Where the environment's private data (mise installs) is seen in every sandbox. Equals `/cache/` + ENV_DATA_CACHE. */
 export const ENV_DATA_SANDBOX_PATH = "/cache/env-data";
 /** The run's own tree, as every sandbox sees it (SANDBOX_PATHS.workspace). */

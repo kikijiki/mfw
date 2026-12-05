@@ -1,6 +1,7 @@
 import { isRunActivity, type RunActivity } from "@mfw/core/activity";
 import type { ProjectDb } from "@mfw/db/client";
 import { spendLedger } from "@mfw/db/schema";
+import { estimatedUsdSql } from "@mfw/db/spend";
 import { gte, sql } from "drizzle-orm";
 import { type BudgetStatus, keyMatches, windowBounds } from "./budgets.ts";
 import {
@@ -18,6 +19,7 @@ import type {
 	RunPodPriceBasis,
 } from "./runpod-account-service.ts";
 import type { Orchestrator, ProjectServices } from "./services.ts";
+import { isEstimate } from "./spend-estimate.ts";
 
 /**
  * `fleet.summary`: where agents run and what they cost, in one read.
@@ -80,6 +82,8 @@ export interface FleetBudget {
 	window: string;
 	limit: number;
 	used: number;
+	/** Of `used`, mfw's estimate: RunPod listed no price. */
+	estimated?: number;
 	fraction: number;
 	warnAt: number | null;
 	phase: "ok" | "warned" | "exhausted";
@@ -92,8 +96,13 @@ export interface FleetSpend {
 	/** Start of the UTC day the figures cover. */
 	since: number;
 	usd: number;
+	/** Of `usd`, mfw's estimate: RunPod listed no price. */
+	estimatedUsd?: number;
 	tokens: number;
 }
+
+/** One account's ledger sums, and what of the dollars is mfw's estimate. */
+type AccountSpend = { usd: number; tokens: number; estimatedUsd?: number };
 
 export type FleetHealthState =
 	| "ok"
@@ -317,7 +326,7 @@ export interface FleetInputs {
 	holds: Readonly<Record<string, StoredProviderHold>>;
 	budgets: readonly { project: string; status: BudgetStatus }[];
 	/** Ledger sums since `spendSince`, per account key. */
-	spend: Readonly<Record<string, { usd: number; tokens: number }>>;
+	spend: Readonly<Record<string, AccountSpend>>;
 	spendSince: number;
 	runpod: Pick<
 		RunPodAccountReadModel,
@@ -415,6 +424,7 @@ function budgetView(project: string, b: BudgetStatus): FleetBudget {
 		window: b.window,
 		limit: b.limit,
 		used: b.used,
+		...(isEstimate(b.estimated) ? { estimated: b.estimated } : {}),
 		fraction: b.fraction,
 		warnAt: b.warnAt,
 		phase: b.phase,
@@ -468,12 +478,19 @@ function holdOf(
 function spendFor(input: FleetInputs, keys: readonly string[]): FleetSpend {
 	let usd = 0;
 	let tokens = 0;
+	let estimatedUsd = 0;
 	for (const [k, v] of Object.entries(input.spend)) {
 		if (!keys.some((key) => keyMatches(key, k))) continue;
 		usd += v.usd;
 		tokens += v.tokens;
+		estimatedUsd += v.estimatedUsd ?? 0;
 	}
-	return { since: input.spendSince, usd, tokens };
+	return {
+		since: input.spendSince,
+		usd,
+		tokens,
+		...(estimatedUsd > 0 ? { estimatedUsd } : {}),
+	};
 }
 
 function dedupeChips(chips: FleetRunChip[]): FleetRunChip[] {
@@ -941,11 +958,12 @@ export function buildFleetSummary(input: FleetInputs): FleetSummary {
 export async function spendByAccount(
 	db: ProjectDb,
 	since: number,
-): Promise<Record<string, { usd: number; tokens: number }>> {
+): Promise<Record<string, AccountSpend>> {
 	const rows = await db
 		.select({
 			key: spendLedger.accountKey,
 			usd: sql<number>`COALESCE(SUM(${spendLedger.usd}), 0)`,
+			estimatedUsd: estimatedUsdSql,
 			// A slot-time row keeps slot-seconds in `tokens_in`: not tokens.
 			tokens: sql<number>`COALESCE(SUM(CASE WHEN ${spendLedger.source} = 'host_slot_time' THEN 0 ELSE COALESCE(${spendLedger.tokensIn}, 0) + COALESCE(${spendLedger.tokensOut}, 0) END), 0)`,
 		})
@@ -953,7 +971,16 @@ export async function spendByAccount(
 		.where(gte(spendLedger.ts, new Date(since)))
 		.groupBy(spendLedger.accountKey);
 	return Object.fromEntries(
-		rows.map((r) => [r.key, { usd: Number(r.usd), tokens: Number(r.tokens) }]),
+		rows.map((r) => [
+			r.key,
+			{
+				usd: Number(r.usd),
+				tokens: Number(r.tokens),
+				...(Number(r.estimatedUsd) > 0
+					? { estimatedUsd: Number(r.estimatedUsd) }
+					: {}),
+			},
+		]),
 	);
 }
 
@@ -1009,7 +1036,7 @@ export async function gatherFleet(
 
 	const runs: FleetRunInput[] = [];
 	const budgets: { project: string; status: BudgetStatus }[] = [];
-	const spend: Record<string, { usd: number; tokens: number }> = {};
+	const spend: Record<string, AccountSpend> = {};
 	for (const svc of projects) {
 		const rows = (
 			await svc.registry.list({ states: [...ACTIVE_STATES], atWork: true })
@@ -1027,7 +1054,11 @@ export async function gatherFleet(
 			await spendByAccount(svc.handle.db, spendSince),
 		)) {
 			const have = spend[k] ?? { usd: 0, tokens: 0 };
-			spend[k] = { usd: have.usd + v.usd, tokens: have.tokens + v.tokens };
+			spend[k] = {
+				usd: have.usd + v.usd,
+				tokens: have.tokens + v.tokens,
+				estimatedUsd: (have.estimatedUsd ?? 0) + (v.estimatedUsd ?? 0),
+			};
 		}
 	}
 

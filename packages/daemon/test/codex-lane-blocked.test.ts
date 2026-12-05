@@ -13,6 +13,7 @@ import {
 	spyOn,
 	test,
 } from "bun:test";
+import { randomUUID } from "node:crypto";
 import {
 	chmodSync,
 	existsSync,
@@ -80,8 +81,9 @@ afterEach(() => {
 
 const at = (below: string) => join(home, below);
 const record = () => at("agents-state/fleet/codex.checkout.json");
-const lentDir = () =>
-	at("agents/codex/checkout/44444444-4444-4444-8444-444444444444");
+/** This file's own name: processes are matched by it across the whole machine. */
+const LENT = randomUUID();
+const lentDir = () => at(`agents/codex/checkout/${LENT}`);
 const newRoot = () => {
 	const root = join(lentDir(), "root");
 	mkdirSync(root, { recursive: true, mode: 0o700 });

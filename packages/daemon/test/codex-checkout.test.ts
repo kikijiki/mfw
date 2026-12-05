@@ -10,6 +10,7 @@ import {
 	setDefaultTimeout,
 	test,
 } from "bun:test";
+import { randomUUID } from "node:crypto";
 import {
 	chmodSync,
 	existsSync,
@@ -50,6 +51,7 @@ import {
 	fleetLoginDir,
 	readQuarantine,
 } from "../src/containment/fleet-config.ts";
+import { noSandbox, sandboxOn } from "./support/codex-leftover.ts";
 import { fakeLoginPath, seedFleetLogin } from "./support/fleet-login.ts";
 import { liveGate } from "./support/live-gate.ts";
 
@@ -73,7 +75,9 @@ beforeEach(() => {
 afterEach(() => rmSync(base, { recursive: true, force: true }));
 
 const stored = () => fakeLoginPath(home, "codex");
-const newRoot = (id = "11111111-1111-4111-8111-111111111111") => {
+/** This file's own name: processes are matched by it across the whole machine. */
+const LENT = randomUUID();
+const newRoot = (id: string = LENT) => {
 	const root = join(home, "agents/codex/checkout", id, "root");
 	mkdirSync(root, { recursive: true, mode: 0o700 });
 	return root;
@@ -545,43 +549,9 @@ describe("modes a run leaves in the lent dir", () => {
 	});
 });
 
-const BWRAP = Bun.which("bwrap");
-const SLEEP = Bun.which("sleep");
-const skip = liveGate(
-	"codex-checkout",
-	BWRAP && SLEEP ? null : "no bwrap or sleep",
-);
+const skip = liveGate("codex-checkout", noSandbox());
 
 describe.skipIf(skip !== null)("a sandbox that outlives its launcher", () => {
-	/** A real sandbox with the lent dir mounted, as a run's is. */
-	async function sandboxOn(root: string) {
-		const proc = Bun.spawn(
-			[
-				BWRAP as string,
-				"--unshare-all",
-				"--unshare-user",
-				"--die-with-parent",
-				"--ro-bind",
-				"/",
-				"/",
-				"--tmpfs",
-				"/tmp",
-				"--bind",
-				root,
-				"/tmp/codex",
-				"--proc",
-				"/proc",
-				"--",
-				SLEEP as string,
-				"30",
-			],
-			{ stdout: "ignore", stderr: "pipe" },
-		);
-		await Bun.sleep(400);
-		expect(proc.exitCode).toBeNull();
-		return proc;
-	}
-
 	test("the login is not moved while any process still has the dir", async () => {
 		const root = newRoot();
 		dieHolding(root);

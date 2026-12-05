@@ -207,6 +207,7 @@ const LISTED: Record<string, Partial<Record<Kind, readonly string[]>>> = {
 		fact: [
 			"The desk never says that removing a Pod would bring the account within a cap: what a listing leaves out, and what a Pod costs, can be other than it shows.",
 			"No other Pod is deleted on its account: where only it puts the account over a cap, dispatch closes and the desk says why.",
+			"A held Pod's run is asked to stop on it, and its note says the figure is an estimate; no Pod is deleted on it.",
 			"**A Pod is not deleted while a run's result may be only on it.**",
 			"**The RunPod account's hard caps can cost you a healthy Pod.** mfw deletes only Pods it may delete.",
 			"A Pod whose project cannot attach is not deleted by anything automatic; only your own confirmed cleanup removes it, and only where the account records no result.",

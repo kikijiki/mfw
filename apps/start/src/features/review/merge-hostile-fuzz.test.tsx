@@ -16,6 +16,7 @@ import { LandingKeepsFailing } from "./ChangeState";
 import {
 	DecisionBar,
 	decisionFor,
+	HeldNote,
 	type ReviewMergeJob,
 	WAITS_FOR,
 } from "./DecisionBar";
@@ -145,6 +146,22 @@ describe("the decision bar", () => {
 					expect((html.match(/”/g) ?? []).length).toBeLessThanOrEqual(1);
 				}
 			}
+		}
+	});
+});
+
+describe("why a later result is held, as recorded", () => {
+	test.each(HOSTILE)("is quoted, with nothing unseen %#", (why) => {
+		for (const decision of ["pick", "approval"] as const) {
+			const html = renderToStaticMarkup(
+				<HeldNote held={{ decision, ended: { why } }} />,
+			);
+			clean(html);
+			const quoted = /<blockquote[\s\S]*?<\/blockquote>/.exec(html)?.[0] ?? "";
+			expect(quoted).not.toBe("");
+			const words = html.replace(quoted, "");
+			for (const spoken of ["onerror", "deployed", "gnp.exe", "algo"])
+				expect(words).not.toContain(spoken);
 		}
 	});
 });

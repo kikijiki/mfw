@@ -3,15 +3,22 @@ import {
 	holdsSomething,
 	type SpendPause,
 } from "../budgets.ts";
+import {
+	coverWords,
+	isEstimate,
+	NO_PRICE,
+	ofItEstimated,
+} from "../spend-estimate.ts";
 import type { CardFact, CardOption, CardQuote } from "./cards.ts";
 
 /**
  * The words of a spending pause's note. Templates over the pause's own host
  * records: the only data in them are the owner's budget key (set in quotation
  * marks, `budgetName`) and the task's title, which travels as a quotation.
- * Every amount is formatted here by the host, and the two sources of a figure
- * stay apart: what the host measured (seen) and what the agents' tools reported
- * (told). Each sentence about what is held says exactly what the daemon holds.
+ * Every amount is formatted here by the host, and the sources of a figure stay
+ * apart: what the host measured (seen), what mfw estimated where no price was
+ * listed, and what the agents' tools reported (told). Each sentence about what
+ * is held says exactly what the daemon holds.
  */
 
 interface PauseCardHelpers {
@@ -110,11 +117,21 @@ function holdWords(p: SpendPause): string {
 	return `${hold} I asked ${n === 1 ? "the run that uses it" : `the ${n} runs that use it`} to pause. The current turn finishes first. I stop nothing unless you ask.`;
 }
 
+/** How the estimate in the figures was made, and the rental time it is for. */
+function estimateWords(p: SpendPause, h: PauseCardHelpers): string {
+	const { estimated, estimateCovers } = p.figures;
+	if (!isEstimate(estimated)) return "";
+	const how = ` Where ${NO_PRICE} when I charged, I estimated: at the last price it had listed, or, for a Pod it never priced, the most its run may pay.`;
+	return estimateCovers
+		? `${how} ${coverWords(estimateCovers, h.amount(estimated, "usd"), h.when)}`
+		: how;
+}
+
 function whyOf(p: SpendPause, h: PauseCardHelpers): string {
 	if (p.target === "run")
-		return `${holdWords(p)} ${shareWords(p, h)} ${BEYOND_RULE}`;
+		return `${holdWords(p)} ${shareWords(p, h)} ${BEYOND_RULE}${estimateWords(p, h)}`;
 	const beyond = p.figures.budgetBeyond > 0 ? ` ${BEYOND_RULE}` : "";
-	return `${limitWords(p, h)}${holdWords(p)}${beyond}`;
+	return `${limitWords(p, h)}${holdWords(p)}${beyond}${estimateWords(p, h)}`;
 }
 
 function continueOption(p: SpendPause): CardOption {
@@ -219,6 +236,16 @@ export function spendPauseBody(
 			value: `${n(p.figures.measured)}${over}`,
 			first: true,
 		},
+		// A figure of its own, and mfw's: never part of what was measured.
+		...(isEstimate(p.figures.estimated)
+			? [
+					{
+						label: `My estimate: ${NO_PRICE}`,
+						value: `${n(p.figures.estimated)}${over}`,
+						first: true as const,
+					},
+				]
+			: []),
 		{
 			label: "The agents’ tools reported",
 			value: `${n(p.figures.told)}${over}`,
@@ -253,7 +280,11 @@ export function spendPauseBody(
 	facts.push(
 		{
 			label: "Counted against the budget now",
-			value: `${n(p.figures.budgetUsed)} of ${n(p.figures.budgetLimit)}`,
+			value: `${n(p.figures.budgetUsed)} of ${n(p.figures.budgetLimit)}${
+				isEstimate(p.figures.budgetEstimated)
+					? `; ${ofItEstimated(n(p.figures.budgetEstimated), "my")}`
+					: ""
+			}`,
 		},
 		{ label: "The count starts again", value: h.when(p.resetsAt) },
 	);

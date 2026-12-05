@@ -333,6 +333,7 @@ async function readTriggers(
 				record.execPin !== undefined &&
 				(
 					await verifyExecPin(record.execPin, {
+						run: def.action.run,
 						root: entry.root,
 						gitCwd: entry.root,
 						rev: "HEAD",

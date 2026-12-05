@@ -82,11 +82,11 @@ import { hardenedPush } from "./host-git/push.ts";
 import { repoConfigRefusal } from "./host-git/repo-config.ts";
 import {
 	blockedLandings,
-	clearLandingBlock,
 	folderState,
 	type LandingBlock,
 	landingFailures,
 	noteLandingFailure,
+	restLandingBlock,
 	retryDue,
 } from "./landing-block.ts";
 import { combinedPlan, type LandingChecks } from "./landing-checks.ts";
@@ -106,10 +106,13 @@ import {
 	type ContentAuthor,
 	cancelSentence,
 	causeOfSentence,
+	GIVEN_UP,
 	isTerminalJob,
 	keepsApproval,
 	type MergeApproval,
+	MOVED_TIP_REFUSAL,
 	mergeApprovalKey,
+	pinRefusal,
 	readMergeApproval,
 	TERMINAL_JOB_STATES,
 } from "./merge-approval.ts";
@@ -122,6 +125,7 @@ import {
 	landedDependencyPaths,
 	recordDependencyChange,
 	recordHostMergeApproval,
+	shownPaths,
 } from "./merge-gate.ts";
 import {
 	checkoutHold,
@@ -258,7 +262,10 @@ export interface MergeQueueDeps {
 	 * The paths this project's approved dev environment covers, read when a
 	 * merge is judged: changing one is ask-first, and invalidates the approval.
 	 */
-	envProtectedPaths?: () => readonly string[] | ((path: string) => boolean);
+	envProtectedPaths?: () =>
+		| readonly string[]
+		| ((path: string) => boolean)
+		| Promise<readonly string[] | ((path: string) => boolean)>;
 	/**
 	 * The task's status, claim and card seal as the board holds them now, or
 	 * null when it has no such task. What an approval is sealed to and
@@ -332,10 +339,12 @@ export interface MergeQueueDeps {
 	 * Rebase a clone run's quarantine ref onto `onto` in a host-owned scratch
 	 * clone, moving the ref to the result on success. Absent (workspace
 	 * projects) means a clone run's conflict parks without a rebase.
+	 * `publishing` is told the result before the ref moves to it.
 	 */
 	rebaseClone?: (
 		job: MergeJobView,
 		onto: string,
+		publishing: (tip: string) => Promise<void>,
 	) => Promise<
 		| { ok: true }
 		| { ok: false; kind: "conflict"; paths: string[]; detail: string }
@@ -475,6 +484,19 @@ type LandingWait = { key: string; why: keyof typeof WAITS };
 
 /** See `MergeQueue.waitingOn`. */
 export type JobWait = LandingWait["why"] | "held_elsewhere";
+
+/** What stops the queue taking a queued job now (`MergeQueue.notRunning`). */
+export type NotNow =
+	/** `branch`: where mfw lands, which is not checked out. */
+	| { at: "checkout"; branch: string }
+	/** A red that does not let it through, and the branch it is about, when its
+	 *  record names it. */
+	| { at: "red"; branch: string | null }
+	/** Another repository holds its run. */
+	| { at: "elsewhere" }
+	| { at: "project"; why: LandingWait["why"] }
+	/** Its refused landing is not due another try. */
+	| { at: "backoff" };
 
 const waitKeyOf = (runId: string): string => `landing_wait:${runId}`;
 
@@ -1445,7 +1467,7 @@ export class MergeQueue {
 			this.deps.projectRoot,
 			run.baseSha,
 			pinned,
-			this.deps.envProtectedPaths?.() ?? [],
+			(await this.deps.envProtectedPaths?.()) ?? [],
 		).catch(() => null);
 		// Nothing a person did not see is approved by their click.
 		return change?.unlisted ? null : change;
@@ -2445,18 +2467,12 @@ export class MergeQueue {
 		// until it is back.
 		if (await releaseCheckoutHold(this.deps.handle, this.deps.projectRoot))
 			return "paused";
-		const red = await this.mainRed();
-		const through = red.red ? await this.admitted(red) : null;
-		if (red.red && !through) return "paused";
-		// The repair job is picked out of FIFO order so an older job cannot
-		// deadlock main_red.
 		// A job found waiting for the owner's answer is passed over in the same
 		// pass: it never keeps another from landing.
 		for (;;) {
-			const job = await this.nextJob(through ?? undefined);
-			// Red with no repair job ready is paused, not drained.
-			if (red.red && !job) return "paused";
-			if (!job) return "idle";
+			const job = await this.nextJob();
+			// Under a red branch, nothing ready is paused, not drained.
+			if (!job) return (await this.mainRed()).red ? "paused" : "idle";
 			this.working.add(job.id);
 			try {
 				const outcome = await this.process(job);
@@ -2465,7 +2481,7 @@ export class MergeQueue {
 				// is not stuck at landing now. A park speaks for itself only once
 				// its retries are spent (`park`).
 				if (!["deferred", "paused", "parked"].includes(outcome))
-					await clearLandingBlock(this.deps.handle, job.id);
+					await restLandingBlock(this.deps.handle, job.id);
 				if (outcome === "waiting") continue;
 				if (outcome === "deferred") this.putBack(job.id);
 				else this.putBackAt.delete(job.id);
@@ -2505,18 +2521,19 @@ export class MergeQueue {
 		);
 	}
 
-	/** Whether the job waits and nothing it waits on has changed. */
+	/** Why the job waits, while nothing it waits on has changed; null: it does
+	 *  not. */
 	private async stillWaits(job: {
 		runId: string;
 		taskId: string | null;
-	}): Promise<boolean> {
+	}): Promise<LandingWait["why"] | null> {
 		const [row] = await this.deps.handle.db
 			.select()
 			.from(engineKv)
 			.where(eq(engineKv.key, waitKeyOf(job.runId)));
-		const held = row?.value as Partial<LandingWait> | undefined;
-		if (!held?.key) return false;
-		return held.key === (await this.waitStanding(job.taskId));
+		const held = row?.value as LandingWait | undefined;
+		if (!held?.key) return null;
+		return held.key === (await this.waitStanding(job.taskId)) ? held.why : null;
 	}
 
 	/** Behind every job that has not been put back, and those put back before. */
@@ -2592,10 +2609,7 @@ export class MergeQueue {
 		);
 	}
 
-	private async nextJob(only?: {
-		run?: string;
-		task?: string;
-	}): Promise<MergeJobView | null> {
+	private async nextJob(): Promise<MergeJobView | null> {
 		const rows = await this.deps.handle.db
 			.select({
 				id: mergeJobs.id,
@@ -2609,33 +2623,61 @@ export class MergeQueue {
 			})
 			.from(mergeJobs)
 			.leftJoin(runs, eq(runs.id, mergeJobs.runId))
-			.where(
-				and(
-					eq(mergeJobs.state, "queued"),
-					only?.run ? eq(mergeJobs.runId, only.run) : undefined,
-					only?.task ? eq(mergeJobs.taskId, only.task) : undefined,
-				),
-			)
+			.where(eq(mergeJobs.state, "queued"))
 			.orderBy(asc(mergeJobs.enqueuedAt));
-		// First in, first out, except that a job put back waits for the others.
-		// One whose run another repository holds, one still waiting for the
-		// owner's answer, and one whose refused landing is not due another try,
-		// are passed over.
+		// First in, first out, except that a job put back waits for the others,
+		// and one the rule stops is passed over: so under a red branch what it
+		// lets through is taken ahead of older work, which cannot deadlock it.
 		const at = (job: { id: number }) => this.putBackAt.get(job.id) ?? 0;
+		const notNow = await this.runRule();
+		for (const job of rows.sort((a, b) => at(a) - at(b)))
+			if (!(await notNow(job))) return this.bound(job);
+		return null;
+	}
+
+	/**
+	 * WHETHER A QUEUED JOB RUNS NOW, AND WHAT STOPS IT. The dequeue takes a job
+	 * on null only, and every note that says why a job is not running says what
+	 * this gives, so the two cannot differ. What holds every job is read once.
+	 */
+	private async runRule(): Promise<
+		(job: {
+			id: number;
+			runId: string;
+			taskId: string | null;
+			targetBranch: string;
+		}) => Promise<NotNow | null>
+	> {
+		const { db } = this.deps.handle;
+		const checkout = await checkoutHold(db, this.deps.projectRoot);
+		const red = await this.mainRed();
 		const failed = new Map(
-			(await landingFailures(this.deps.handle.db)).map((b) => [b.jobId, b]),
+			(await landingFailures(db)).map((b) => [b.jobId, b]),
 		);
 		const folder = this.folderOnce();
-		for (const job of rows.sort((a, b) => at(a) - at(b)))
-			if (
-				!(await this.deps.heldElsewhere?.(job.runId)) &&
-				!(await this.stillWaits(job)) &&
-				(await this.dueAgain(failed.get(job.id), () =>
-					folder(job.targetBranch),
-				))
-			)
-				return this.bound(job);
-		return null;
+		return async (job) => {
+			if (checkout) return { at: "checkout", branch: checkout.branch };
+			if (red.red && !(await this.redAdmits(red, job)))
+				return { at: "red", branch: red.branch ?? null };
+			if (await this.deps.heldElsewhere?.(job.runId))
+				return { at: "elsewhere" };
+			const why = await this.stillWaits(job);
+			if (why) return { at: "project", why };
+			const due = await this.dueAgain(failed.get(job.id), () =>
+				folder(job.targetBranch),
+			);
+			return due ? null : { at: "backoff" };
+		};
+	}
+
+	/** What stops the queue taking the run's queued job now; null: it takes it
+	 *  in its turn, or has none queued. */
+	async notRunning(runId: string): Promise<NotNow | null> {
+		const [job] = await this.deps.handle.db
+			.select()
+			.from(mergeJobs)
+			.where(and(eq(mergeJobs.runId, runId), eq(mergeJobs.state, "queued")));
+		return job ? (await this.runRule())(job) : null;
 	}
 
 	private async dueAgain(
@@ -2788,7 +2830,11 @@ export class MergeQueue {
 	private async setState(
 		id: number,
 		state: (typeof IN_FLIGHT)[number] | "queued",
-		patch: Partial<{ attempt: number; error: string | null }> = {},
+		patch: Partial<{
+			attempt: number;
+			error: string | null;
+			parkRetries: number;
+		}> = {},
 		/** The owner's own answer puts it there: theirs from that write on. */
 		answeredBy?: "owner",
 	): Promise<void> {
@@ -2906,7 +2952,9 @@ export class MergeQueue {
 				return "parked";
 			}
 			await this.setState(job.id, "rebasing");
-			const rebased = await this.deps.rebaseClone(job, baseSha);
+			const rebased = await this.deps.rebaseClone(job, baseSha, (tip) =>
+				this.recordRebased(job.id, tip),
+			);
 			if (!rebased.ok) {
 				await this.park(
 					job,
@@ -2953,13 +3001,17 @@ export class MergeQueue {
 			await this.park(job, "the rebased branch cannot be read", "conflict");
 			return "parked";
 		}
-		// Recorded first, so a crash or a failed check retries the verification
-		// of this tip instead of refusing the queue's own rebase.
+		await this.recordRebased(job.id, rebased);
+		return this.verifyRebasedAndLand(job, baseSha, rebased, checks, kept);
+	}
+
+	/** Recorded first, so a crash or a failed check retries the verification of
+	 *  this tip instead of refusing the queue's own rebase. */
+	private async recordRebased(jobId: number, tip: string): Promise<void> {
 		await this.deps.handle.db
 			.update(mergeJobs)
-			.set({ rebasedSha: rebased, updatedAt: new Date() })
-			.where(eq(mergeJobs.id, job.id));
-		return this.verifyRebasedAndLand(job, baseSha, rebased, checks, kept);
+			.set({ rebasedSha: tip, updatedAt: new Date() })
+			.where(eq(mergeJobs.id, jobId));
 	}
 
 	/** The commit a job may land, and the tip its own rebase left to verify. */
@@ -3169,7 +3221,7 @@ export class MergeQueue {
 			this.deps.projectRoot,
 			baseSha,
 			sha,
-			this.deps.envProtectedPaths?.() ?? [],
+			(await this.deps.envProtectedPaths?.()) ?? [],
 		);
 		if (!change) return "allowed";
 		if (change.unlisted) {
@@ -3202,7 +3254,7 @@ export class MergeQueue {
 			runId: job.runId,
 			fingerprint: change.fingerprint,
 		};
-		const reason = `changes host-executed files: ${change.paths.slice(0, 5).join(", ")}${
+		const reason = `changes host-executed files: ${shownPaths(change.paths, 5).join(", ")}${
 			change.paths.length > 5 ? ` and ${change.paths.length - 5} more` : ""
 		}`;
 		const stored = await this.deps.handle.withTx(async (tx) => {
@@ -3228,8 +3280,15 @@ export class MergeQueue {
 					branch: job.branch,
 					target: job.targetBranch,
 					commit: sha,
-					paths: change.paths.slice(0, 50),
+					paths: shownPaths(change.paths, 50),
 					pathCount: change.paths.length,
+					...(change.unfollowed
+						? {
+								unfollowed: shownPaths(change.unfollowed, 5),
+								unfollowedCount: change.unfollowed.length,
+							}
+						: {}),
+					...(change.tooManyLinks ? { tooManyLinks: true } : {}),
 					pushes: this.push.enabled,
 				},
 				status: "held",
@@ -3259,7 +3318,7 @@ export class MergeQueue {
 		});
 		this.deps.bus.publish([stored]);
 		this.deps.log.warn(
-			{ job: job.id, runId: job.runId, paths: change.paths.slice(0, 20) },
+			{ job: job.id, runId: job.runId, paths: shownPaths(change.paths, 20) },
 			"merge held for the owner: it changes host-executed files",
 		);
 	}
@@ -3583,7 +3642,7 @@ export class MergeQueue {
 	/** The one job a red main lets through: its own repair. */
 	private async redAdmits(
 		red: Awaited<ReturnType<MergeQueue["mainRed"]>>,
-		job: MergeJobView,
+		job: Pick<MergeJobView, "runId" | "taskId">,
 	): Promise<boolean> {
 		const through = await this.admitted(red);
 		if (through === null) return false;
@@ -3634,12 +3693,7 @@ export class MergeQueue {
 		if (!job || isTerminalJob(job.state)) return null;
 		if (await this.deps.heldElsewhere?.(runId)) return "held_elsewhere";
 		if (job.state !== "queued") return null;
-		if (!(await this.stillWaits({ runId, taskId: job.taskId }))) return null;
-		const [row] = await this.deps.handle.db
-			.select()
-			.from(engineKv)
-			.where(eq(engineKv.key, waitKeyOf(runId)));
-		return (row?.value as LandingWait | undefined)?.why ?? null;
+		return this.stillWaits({ runId, taskId: job.taskId });
 	}
 
 	/**
@@ -3799,7 +3853,7 @@ export class MergeQueue {
 				root,
 				baseSha,
 				sha,
-				this.deps.envProtectedPaths?.() ?? [],
+				(await this.deps.envProtectedPaths?.()) ?? [],
 			);
 			return await landedDependencyPaths(root, baseSha, sha, held?.paths ?? []);
 		} catch (e) {
@@ -3900,9 +3954,9 @@ export class MergeQueue {
 		const retries = job.parkRetries + 1;
 		const exhausted = retries >= MAX_PARK_RETRIES;
 
-		const finalReason = exhausted
-			? `${reason}; mfw retried this automatically ${retries} time${retries === 1 ? "" : "s"} and could not resolve it; the brain decides`
-			: reason;
+		// No count: a spent budget is not a number of the host's retries (a "no"
+		// on a card spends it too), and the owner's own tries use none of it.
+		const finalReason = exhausted ? `${reason}${GIVEN_UP}` : reason;
 		const stored = await this.deps.handle.withTx(async (tx) => {
 			const parked = await tx
 				.update(mergeJobs)
@@ -3930,14 +3984,16 @@ export class MergeQueue {
 			});
 		});
 		this.deps.bus.publish([stored]);
+		// The record is of the last try, so it keeps no earlier one's refusal.
+		await noteLandingFailure(this.deps.handle, job, {
+			said: null,
+			seen: null,
+			at: this.now(),
+			why: reason,
+		});
 		if (!exhausted) {
 			// With retries left it has no note of its own: it is a failed landing
 			// like any other, and the second in a row is said.
-			await noteLandingFailure(this.deps.handle, job, {
-				said: null,
-				seen: null,
-				at: this.now(),
-			});
 			this.deps.log.warn(
 				{ job: job.id, reason, retries },
 				"merge job parked; will retry automatically",
@@ -3950,7 +4006,7 @@ export class MergeQueue {
 		);
 		// Not a landing being tried any more: what follows is `onParked`'s, or
 		// the parked merge's own note.
-		await clearLandingBlock(this.deps.handle, job.id);
+		await restLandingBlock(this.deps.handle, job.id);
 		await this.deps.onParked(job, finalReason, kind);
 	}
 
@@ -4005,41 +4061,40 @@ export class MergeQueue {
 	 * Re-queue a parked job; reuses the same run workspace and branch.
 	 * `byOwner`: their "try again", which sends the work to land and so makes it
 	 * their decision (`owner-decision.ts`); the host's own retries go by
-	 * `retryParked` and make none.
+	 * `retryParked` and make none. The try is theirs, so it uses none of the
+	 * host's: a failure of it leaves the count as it was.
+	 *
+	 * Refused, like the host's own pass over it, when the run's source no longer
+	 * holds the commit that was checked and shown (or one the queue's own rebase
+	 * left to verify): what nobody saw is never taken in by "try again".
 	 */
 	async retry(jobId: number, opts: { byOwner?: true } = {}): Promise<void> {
 		await this.refuseLanded(jobId);
 		const job = await this.requireParked(jobId);
-		await clearLandingBlock(this.deps.handle, jobId);
 		const tip = await this.sourceTip(job);
 		const pin = await this.pinOf(jobId);
-		const moved =
-			tip !== null &&
-			pin.verifiedSha !== null &&
-			tip !== pin.verifiedSha &&
-			tip !== pin.rebasedSha;
 		// Before the claim is touched: a refused retry changes nothing but the
 		// reason on the job, which stays parked.
-		if (moved && !(await this.approvedChecks(job.runId))?.plan) {
+		const holds =
+			tip !== null && (tip === pin.verifiedSha || tip === pin.rebasedSha);
+		if (pin.verifiedSha !== null && !holds) {
 			await this.deps.handle.db
 				.update(mergeJobs)
 				.set({ error: MOVED_TIP_REFUSAL, updatedAt: new Date() })
 				.where(and(eq(mergeJobs.id, jobId), eq(mergeJobs.state, "parked")));
 			throw new MergeJobError(MOVED_TIP_REFUSAL);
 		}
+		await restLandingBlock(this.deps.handle, jobId);
 		if (job.taskId) await this.deps.reclaimTask?.(job);
-		// A tip changed by hand (a resolved conflict) with checks to run is not
-		// trusted: it takes the same re-verification as the queue's own rebase.
-		if (moved) {
-			await this.deps.handle.db
-				.update(mergeJobs)
-				.set({ rebasedSha: tip, updatedAt: new Date() })
-				.where(eq(mergeJobs.id, jobId));
-		}
 		await this.setState(
 			jobId,
 			"queued",
-			{ error: null },
+			{
+				error: null,
+				...(opts.byOwner
+					? { parkRetries: Math.max(0, job.parkRetries - 1) }
+					: {}),
+			},
 			opts.byOwner ? "owner" : undefined,
 		);
 		const stored = await this.deps.handle.withTx(async (tx) =>
@@ -4294,15 +4349,6 @@ export class MergeJobError extends Error {
 		super(message);
 		this.name = "MergeJobError";
 	}
-}
-
-const MOVED_TIP_REFUSAL =
-	"the tip moved since it was verified; re-run the task so it is verified again";
-
-function pinRefusal(tip: string, verified: string | null): string {
-	return verified
-		? `the branch tip ${tip.slice(0, 12)} is not the commit that was verified (${verified.slice(0, 12)}): it must be verified again before it can merge`
-		: `this job has no verified commit recorded (tip ${tip.slice(0, 12)}): send the task back to ready to run it again`;
 }
 
 /** git's answer inside one of the queue's own errors about a git command. */

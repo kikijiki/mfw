@@ -1,4 +1,4 @@
-import { existsSync, realpathSync } from "node:fs";
+import { realpathSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -15,8 +15,10 @@ import {
 	parseOwnershipExemptions,
 	validateOwnsPattern,
 } from "./ownership.ts";
+import { mayBeThere } from "./presence.ts";
 import { evaluateRefs, grammarOf, type RefTarget } from "./refs.ts";
 import { errorText, quoted } from "./refusal-text.ts";
+import { whereThereAs } from "./repository-path.ts";
 import { evaluateRules } from "./rules.ts";
 import {
 	type ScannedFile,
@@ -392,7 +394,8 @@ function boardProject(boardRoot: string): string {
 	const board = realOr(resolve(boardRoot));
 	const tooWide = new Set(["/", realOr(homedir())]);
 	for (let at = board; ; at = dirname(at)) {
-		if (existsSync(join(at, ".git"))) return tooWide.has(at) ? board : at;
+		// A `.git` that cannot be looked at must not widen this to what is above.
+		if (mayBeThere(join(at, ".git"))) return tooWide.has(at) ? board : at;
 		if (dirname(at) === at) return board;
 	}
 }
@@ -484,10 +487,12 @@ function locateRoot(
 	const dir = resolve(boardRoot, declared);
 	const project = boardProject(boardRoot);
 	let judged: string | undefined;
+	let unusable: unknown;
 	try {
-		judged = realpathSync(dir);
-	} catch {
-		judged = undefined;
+		judged = whereThereAs(dir, "check-root-path") ?? undefined;
+	} catch (e) {
+		// A run's own folder, or your record, still stands in for it.
+		unusable = e;
 	}
 	const leads =
 		judged ?? join(realOr(resolve(boardRoot)), relative(boardRoot, dir));
@@ -558,7 +563,17 @@ function locateRoot(
 		opts.onRoot?.(name, chosen, flag !== undefined ? "--root" : variable);
 		return { dir: chosen };
 	}
-	if (kept && !record) {
+	if (record) return { dir: record.path, judged: record.path };
+	if (unusable) {
+		throw new CheckEnvironmentError(
+			[
+				`root '${name}': ${errorText(unusable)}`,
+				`For one run only: --root ${name}=<path>. To keep a folder for this board:`,
+				`  ${recordCommand(opts, name, "<folder>")}`,
+			].join("\n"),
+		);
+	}
+	if (kept) {
 		throw rootRefusal(
 			`mfw-board will not read the check root '${name}': board.yaml now names another folder than when you recorded yours, so it is not clear which you mean.`,
 			[
@@ -572,7 +587,6 @@ function locateRoot(
 			],
 		);
 	}
-	if (record) return { dir: record.path, judged: record.path };
 	if (!stays) {
 		throw rootRefusal(
 			`mfw-board will not read the check root '${name}' that board.yaml names: it is outside the board's repository, and you have not recorded it for this board.`,

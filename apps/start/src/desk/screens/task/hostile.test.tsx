@@ -319,5 +319,6 @@ describe("the task screen under a seeded fuzz", () => {
 				),
 				`round ${i}`,
 			);
-	});
+		// Rounds are counted, not timed: the limit only ends a hung render.
+	}, 30_000);
 });

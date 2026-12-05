@@ -327,6 +327,7 @@ async function evaluate(
 				input.root,
 				record.commit,
 				watches,
+				{ through: "follow" },
 			);
 			await input.store.addDiscovered(input.root, fingerprint, discovered);
 		} catch (err) {

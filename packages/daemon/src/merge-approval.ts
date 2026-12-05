@@ -193,6 +193,45 @@ const isChangeCause = (cause: CancelCause): cause is ChangeCause =>
 export const goesToReview = (cause: CancelCause): boolean =>
 	cause === "needs_owner" || cause === "checks_unrecorded";
 
+/**
+ * The status a closed job's claim gives its task back in. One rule for the
+ * hook that closes it (`onCancelled` in `boot.ts`) and for the note that says
+ * beforehand what an answer will do to the task.
+ */
+export const claimGivenBackAs = (
+	status: TaskStatus,
+	toReview: boolean,
+): TaskStatus =>
+	toReview ? "review" : status === "in_progress" ? "ready" : status;
+
+/** What the queue records when a job's source is not the commit it may land. */
+export const MOVED_TIP_REFUSAL =
+	"the tip moved since it was verified; re-run the task so it is verified again";
+
+export function pinRefusal(tip: string, verified: string | null): string {
+	return verified
+		? `the branch tip ${tip.slice(0, 12)} is not the commit that was verified (${verified.slice(0, 12)}): it must be verified again before it can merge`
+		: `this job has no verified commit recorded (tip ${tip.slice(0, 12)}): send the task back to ready to run it again`;
+}
+
+/** Ends the reason of a park that used the last of the job's tries. */
+export const GIVEN_UP = "; mfw will not try this again by itself";
+
+const COMMIT = "(?:[0-9a-f]{1,12}|\\(unreadable\\))";
+const OWN_REFUSAL = new RegExp(
+	`^(?:${MOVED_TIP_REFUSAL}|the branch tip ${COMMIT} is not the commit that was verified \\(${COMMIT}\\): it must be verified again before it can merge|this job has no verified commit recorded \\(tip ${COMMIT}\\): send the task back to ready to run it again)(?:${GIVEN_UP}(?:; the brain decides)?)?$`,
+);
+
+/**
+ * What a screen says where a job's recorded reason is the queue's own refusal
+ * of a commit it may not land, word for word: those are mfw's words and commit
+ * names, so they are not shown as text from the project. Null for any other.
+ */
+export const ownRefusalSaid = (reason: string): string | null =>
+	OWN_REFUSAL.test(reason)
+		? "The run’s branch no longer holds the commit that was checked and shown, so mfw did not take it in."
+		: null;
+
 /** What the review card of a task whose landing was cancelled says. */
 export const returnedSentence = (cause: CancelCause): string =>
 	cause === "checks_unrecorded"

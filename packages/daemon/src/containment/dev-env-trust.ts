@@ -27,16 +27,21 @@ import { join } from "node:path";
 import { KeyedLock } from "@mfw/board-core";
 import { writeFileAtomic } from "@mfw/core/fsatomic";
 import { z } from "zod";
+import { gitComplete } from "../git.ts";
+import { loadDevEnv } from "./dev-env-cached.ts";
 import { rootNamedPaths } from "./dev-env-plan.ts";
+import { envHome } from "./dev-env-rules.ts";
 import {
 	DEPS_LOCKFILES,
 	definitionHash,
 	detectEnvSource,
 	type EnvDetection,
 	type EnvFile,
+	EnvSourceError,
 	type EnvSourceKind,
 	type EnvSourceSetting,
 	hashCommitFiles,
+	resolveCommit,
 } from "./dev-env-sources.ts";
 
 const OBJECT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
@@ -150,7 +155,7 @@ export function lockfileKey(files: readonly EnvFile[]): string {
 	);
 }
 
-export const envHome = (mfwHome: string): string => join(mfwHome, "env");
+export { envHome };
 
 const projectKey = (root: string): string => sha256(root).slice(0, 24);
 
@@ -158,7 +163,7 @@ export class EnvTrustStore {
 	private readonly dir: string;
 	private readonly lock: KeyedLock;
 
-	constructor(mfwHome: string) {
+	constructor(readonly mfwHome: string) {
 		// Nothing is created until something is written: the doctor reads this.
 		this.dir = join(envHome(mfwHome), "approvals");
 		this.lock = new KeyedLock(join(envHome(mfwHome), "locks"));
@@ -237,17 +242,65 @@ export interface EnvApprovalInput {
 	now?: () => Date;
 }
 
+/** How many paths an approval keeps of those the environment files name. */
+const MAX_REFERENCED = 1024;
+
+/**
+ * Why nobody could approve the environment `detection` found: one of its files
+ * names a path that cannot be followed and may come back into the tree, so no
+ * list of files covers it. Null where there is no such path.
+ */
+async function unapprovable(
+	root: string,
+	commit: string,
+	detection: EnvDetection,
+): Promise<Extract<EnvDetection, { kind: "unsupported" }> | null> {
+	if (detection.kind === "none" || detection.kind === "unsupported") {
+		return null;
+	}
+	try {
+		await rootNamedPaths(root, commit);
+		return null;
+	} catch (e) {
+		if (!(e instanceof EnvSourceError)) throw e;
+		return {
+			kind: "unsupported",
+			files: detection.files,
+			reason: e.message,
+			fix: e.fix,
+		};
+	}
+}
+
 /** What `allow` would record, for the card and the CLI to show before it does. */
 export async function proposeApproval(
 	input: Omit<EnvApprovalInput, "via" | "now">,
 ): Promise<{ detection: EnvDetection; configHash: string }> {
-	const detection = await detectEnvSource(
-		input.root,
-		input.commit,
-		input.setting,
-		{ lockfiles: hasSetup(input.config) },
-	);
+	const found = await detectEnvSource(input.root, input.commit, input.setting, {
+		lockfiles: hasSetup(input.config),
+	});
+	const detection =
+		(await unapprovable(input.root, input.commit, found)) ?? found;
 	return { detection, configHash: envConfigHash(input.config) };
+}
+
+/**
+ * The files the cached evaluation of this very approval watched. A new approval
+ * of the same bytes reuses that result, so it will not be reported again.
+ */
+async function watchedBy(
+	store: EnvTrustStore,
+	record: EnvTrustRecord,
+): Promise<EnvFile[]> {
+	const capture = await loadDevEnv(
+		store.mfwHome,
+		record.root,
+		envFingerprint(record),
+	);
+	if (!capture || capture.watches.length === 0) return [];
+	return hashCommitFiles(record.root, record.commit, capture.watches, {
+		through: "follow",
+	});
 }
 
 /** Approve the environment at one commit. An unsupported setup cannot be approved. */
@@ -259,20 +312,31 @@ export async function allowEnv(
 	if (detection.kind === "unsupported") {
 		throw new Error(`${detection.reason}. Fix: ${detection.fix}`);
 	}
+	const source = detection.kind === "none" ? null : detection.kind;
 	const record: EnvTrustRecord = {
 		version: 1,
 		project: input.project,
 		root: input.root,
 		state: "allowed",
 		commit: input.commit,
-		source: detection.kind === "none" ? null : detection.kind,
+		source,
 		files: detection.files,
 		discovered: [],
-		referenced: (await rootNamedPaths(input.root, input.commit)).slice(0, 1024),
+		// Nothing is evaluated without a source, so nothing it names can be read.
+		referenced: (
+			await rootNamedPaths(input.root, input.commit).catch((e) => {
+				if (source === null && e instanceof EnvSourceError) return [];
+				throw e;
+			})
+		).slice(0, MAX_REFERENCED),
 		configHash,
 		at: (input.now ?? (() => new Date()))().toISOString(),
 		via: input.via,
 	};
+	const known = new Set(record.files.map((f) => f.path));
+	record.discovered = (await watchedBy(store, record)).filter(
+		(f) => !known.has(f.path),
+	);
 	await store.put(record);
 	return record;
 }
@@ -300,6 +364,54 @@ export async function denyEnv(
 	return record;
 }
 
+/** What an approval does not cover of what is evaluated at its own commit. */
+export interface Narrower {
+	paths: string[];
+	/** Set where that cannot be told at all. */
+	why?: string;
+}
+
+/**
+ * Whether an approval covers less than mfw now finds the evaluation of its own
+ * commit to read: one written before links were followed as the sandbox
+ * follows them. Null where it covers all of it, which an approval written now
+ * always does, so the owner is asked at most once.
+ */
+async function narrowerThanNow(
+	store: EnvTrustStore,
+	record: EnvTrustRecord,
+): Promise<Narrower | null> {
+	if (record.source === null) return null;
+	let needed: string[];
+	try {
+		needed = [
+			...(await rootNamedPaths(record.root, record.commit)).slice(
+				0,
+				MAX_REFERENCED,
+			),
+			...(await watchedBy(store, record)).map((f) => f.path),
+		];
+	} catch (e) {
+		const readable = await resolveCommit(record.root, record.commit).then(
+			() => true,
+			() => false,
+		);
+		if (readable && !(e instanceof EnvSourceError)) throw e;
+		const why = readable
+			? (e as EnvSourceError).message
+			: "that commit cannot be read any more";
+		return {
+			paths: [],
+			why: `mfw cannot check what the environment reads at the approved commit: ${why}`,
+		};
+	}
+	const covers = envProtection(record);
+	const paths = [...new Set(needed)]
+		.filter((p) => !DEPS_LOCKFILES.includes(p) && !covers(p))
+		.sort();
+	return paths.length > 0 ? { paths } : null;
+}
+
 export type EnvStatus =
 	/** The commit declares no environment (or `env.source` is `none`). */
 	| { state: "none" }
@@ -313,6 +425,8 @@ export type EnvStatus =
 			/** Approved or new environment files whose bytes differ, or that came or went. */
 			changed: string[];
 			configChanged: boolean;
+			/** The approval covers less than is evaluated at the commit it names. */
+			narrower?: Narrower;
 	  }
 	| {
 			state: "approved";
@@ -352,6 +466,48 @@ export function changedFiles(
 }
 
 /**
+ * Which paths in `referenced` (excluding package lockfiles) changed between
+ * `fromCommit` and `toCommit`. Returns null if `fromCommit` cannot be compared
+ * (e.g. commit gone), so `narrowerThanNow` can report why.
+ */
+async function changedReferenced(
+	root: string,
+	fromCommit: string,
+	toCommit: string,
+	referenced: readonly string[],
+): Promise<string[] | null> {
+	if (fromCommit === toCommit) return [];
+	const paths = referenced.filter((p) => !DEPS_LOCKFILES.includes(p));
+	if (paths.length === 0) return [];
+	const out: string[] = [];
+	try {
+		for (let i = 0; i < paths.length; i += 200) {
+			const chunk = paths.slice(i, i + 200);
+			const raw = await gitComplete(
+				[
+					"diff-tree",
+					"-r",
+					"-z",
+					"--name-only",
+					"--no-renames",
+					fromCommit,
+					toCommit,
+					"--",
+					...chunk,
+				],
+				root,
+			);
+			for (const p of raw.split("\0")) {
+				if (p) out.push(p);
+			}
+		}
+	} catch {
+		return null;
+	}
+	return out;
+}
+
+/**
  * Whether the approval covers `commit`. Reads only the primary's objects.
  * `commit` may be the approved one or any later one.
  */
@@ -380,28 +536,85 @@ export async function envStatusAt(input: {
 		// Nothing to evaluate or install. A denial still stands for a later commit that adds one.
 		return { state: "none" };
 	}
-	if (!record) return { state: "not_approved", detection };
+	/** The owner is not asked about what nobody could approve. */
+	const ask = async (status: EnvStatus): Promise<EnvStatus> => {
+		const bad = await unapprovable(input.root, input.commit, detection);
+		return bad
+			? { state: "unsupported", reason: bad.reason, fix: bad.fix }
+			: status;
+	};
+	if (!record) return ask({ state: "not_approved", detection });
 	if (record.state === "denied") return { state: "denied", record };
 	const discoveredNow = await hashCommitFiles(
 		input.root,
 		input.commit,
 		record.discovered.map((f) => f.path),
 	);
-	const changed = changedFiles(approvedFiles(record), [
-		...detection.files,
-		...discoveredNow,
-	]);
+	const refChanged =
+		record.source !== null
+			? await changedReferenced(
+					input.root,
+					record.commit,
+					input.commit,
+					record.referenced,
+				)
+			: [];
+	const changed = [
+		...new Set([
+			...changedFiles(approvedFiles(record), [
+				...detection.files,
+				...discoveredNow,
+			]),
+			...(refChanged ?? []),
+		]),
+	].sort();
 	const configChanged = envConfigHash(input.config) !== record.configHash;
 	const sourceChanged =
 		record.source !== (detection.kind === "none" ? null : detection.kind);
 	if (changed.length > 0 || configChanged || sourceChanged) {
-		return {
+		return ask({
 			state: "drifted",
 			record,
 			detection,
 			changed,
 			configChanged,
-		};
+		});
+	}
+	const narrower = await narrowerThanNow(input.store, record);
+	if (narrower) {
+		return ask({
+			state: "drifted",
+			record,
+			detection,
+			changed,
+			configChanged,
+			narrower,
+		});
+	}
+	if (record.source !== null && input.commit !== record.commit) {
+		let nowNamed: string[];
+		try {
+			nowNamed = (await rootNamedPaths(input.root, input.commit)).slice(
+				0,
+				MAX_REFERENCED,
+			);
+		} catch (e) {
+			if (!(e instanceof EnvSourceError)) throw e;
+			return { state: "unsupported", reason: e.message, fix: e.fix };
+		}
+		const covers = envProtection(record);
+		const newlyReached = nowNamed
+			.filter((p) => !DEPS_LOCKFILES.includes(p) && !covers(p))
+			.sort();
+		if (newlyReached.length > 0) {
+			return ask({
+				state: "drifted",
+				record,
+				detection,
+				changed: newlyReached,
+				configChanged,
+			});
+		}
 	}
 	const lockfiles = detection.files.filter((f) =>
 		DEPS_LOCKFILES.includes(f.path),
@@ -451,6 +664,23 @@ export function envProtection(
 		named.has(path) ||
 		(nix && path.toLowerCase().endsWith(".nix")) ||
 		(mise && path.startsWith(".config/mise/"));
+}
+
+/**
+ * What the merge gate protects for an approval now: `envProtection`, and what
+ * an approval that covers less than is read at its own commit missed. The host
+ * may run that whether or not the owner has answered yet.
+ */
+export async function envProtectionNow(
+	store: EnvTrustStore,
+	record: EnvTrustRecord | null,
+): Promise<(path: string) => boolean> {
+	const own = envProtection(record);
+	if (record?.state !== "allowed") return own;
+	const narrower = await narrowerThanNow(store, record);
+	if (narrower?.why) return () => true;
+	const missed = new Set(narrower?.paths ?? []);
+	return missed.size === 0 ? own : (path) => own(path) || missed.has(path);
 }
 
 /**

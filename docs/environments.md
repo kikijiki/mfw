@@ -98,6 +98,13 @@ evaluation reports reading, such as a file an `.envrc` sources or watches, are
 added after the first evaluation. They belong to the approved commit, so adding
 them grants nothing; they widen what counts as a change.
 
+- A root environment file that names a path mfw cannot follow, because it
+  leaves the repository's tree and may come back (a `..` after leaving it, or
+  a way through `/proc` or `/dev/fd`), cannot be approved: write the path
+  from the repository's folder.
+- An approval that covers less than mfw now finds read at its own commit no
+  longer stands. You are asked once more, and told which files it missed.
+
 The hash is split in two classes:
 
 | Class | Files | A change to it alone |

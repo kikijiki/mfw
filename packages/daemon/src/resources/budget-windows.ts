@@ -26,6 +26,8 @@ import {
 	total,
 	type UnitSpend,
 } from "../spend-count.ts";
+import type { EstimateCover } from "../spend-estimate.ts";
+import { coverOfAll, coverOfRental, readRentals } from "../spend-rentals.ts";
 import { ownedChargeKey, type ResourceStore } from "./store.ts";
 
 const DIMENSION = "spend";
@@ -43,6 +45,13 @@ function storable(amount: number): number {
 	return Number.isFinite(amount)
 		? Math.max(0, Math.min(amount, MAX_AMOUNT))
 		: 0;
+}
+
+/** One unit's figure as a pool holds it. */
+interface Charge {
+	entryKey: string;
+	amount: number;
+	atMs: number;
 }
 
 export interface BudgetWindowRef {
@@ -64,10 +73,14 @@ export interface Ledger {
 /** A unit as counted, and which of the ledgers it was read from. */
 export interface LedgerUnit extends CountedUnit {
 	ledger: number;
+	/** The rental time this unit's estimate was charged for, where recorded. */
+	covers?: EstimateCover | null;
 }
 
 export interface BudgetMeasure extends CountedSpend {
 	units: LedgerUnit[];
+	/** The rental time all of `estimated` was charged for; null: not all known. */
+	estimateCovers: EstimateCover | null;
 }
 
 type WindowSpec = Extract<Dimension, { kind: "window" }>["window"];
@@ -151,7 +164,8 @@ async function readUnits(
 	budget: BudgetWindowRef,
 	bounds: { start: number; end: number },
 	now: number,
-): Promise<UnitSpend[]> {
+): Promise<(UnitSpend & { covers?: EstimateCover | null })[]> {
+	const rentals = await readRentals(handle.db);
 	const rows = await handle.db
 		.select({
 			id: spendLedger.id,
@@ -174,16 +188,28 @@ async function readUnits(
 					: undefined,
 			),
 		);
-	const units = new Map<string, UnitSpend>();
+	const units = new Map<
+		string,
+		UnitSpend & { covers?: EstimateCover | null }
+	>();
 	const unitOf = (
 		unit: string,
 		runId: string | null,
 		taskId: string | null,
 		at: number,
-	): UnitSpend => {
+	): UnitSpend & { covers?: EstimateCover | null } => {
 		let u = units.get(unit);
 		if (!u) {
-			u = { unit, runId, taskId, measured: 0, booked: 0, live: 0, at };
+			u = {
+				unit,
+				runId,
+				taskId,
+				measured: 0,
+				estimated: 0,
+				booked: 0,
+				live: 0,
+				at,
+			};
 			units.set(unit, u);
 		}
 		u.taskId ??= taskId;
@@ -199,9 +225,18 @@ async function readUnits(
 		);
 		const amount = amountOf(budget.unit, r.source, r);
 		// A source this build does not know is read as reported, the weaker claim.
-		if (SPEND_SOURCE_PROVENANCE[r.source] === "host-observed")
+		const provenance = SPEND_SOURCE_PROVENANCE[r.source];
+		if (provenance === "host-observed")
 			u.measured = total([u.measured, amount]);
-		else u.booked = total([u.booked, amount]);
+		else if (provenance === "host-estimate") {
+			u.estimated = total([u.estimated ?? 0, amount]);
+			// One estimate row per run.
+			u.covers = coverOfRental(
+				r.runId ? rentals[r.runId] : undefined,
+				amount,
+				bounds.start,
+			);
+		} else u.booked = total([u.booked, amount]);
 	}
 	if (budget.unit === "slot_hours") return [...units.values()];
 
@@ -276,10 +311,18 @@ async function readUnits(
 	return [...units.values()];
 }
 
+/** Whether a budget's figure can hold mfw's estimate of a RunPod charge. */
+const canHoldEstimates = (budget: BudgetWindowRef): boolean =>
+	budget.unit === "usd" &&
+	budget.kind !== "brain" &&
+	accountMatches(budget.key, RUNPOD_ACCOUNT_KEY);
+
 /**
  * Budget usage as core windows. Each budget is a pool whose window holds one
  * settled charge per unit, at what that unit counts, so a machine-wide total is
- * one read and survives a project being detached.
+ * one read and survives a project being detached. A budget that can hold
+ * estimates has a second pool of each unit's estimated part, so a detached
+ * project's estimate is still known as one.
  */
 export class BudgetWindows {
 	private readonly defined = new Map<string, string>();
@@ -303,6 +346,7 @@ export class BudgetWindows {
 	private async ensurePool(
 		poolId: string,
 		budget: BudgetWindowRef,
+		title = `Budget ${budget.id}`,
 	): Promise<void> {
 		const limit = storable(
 			budget.unit === "tokens" ? budget.limit / TOKENS_PER_UNIT : budget.limit,
@@ -311,7 +355,7 @@ export class BudgetWindows {
 		if (this.defined.get(poolId) === signature) return;
 		await this.store.definePool({
 			id: poolId,
-			title: `Budget ${budget.id}`,
+			title,
 			dimensions: [
 				{
 					kind: "window",
@@ -347,15 +391,22 @@ export class BudgetWindows {
 	): Promise<BudgetMeasure> {
 		const poolId = this.poolIdOf(budget, ref);
 		await this.ensurePool(poolId, budget);
+		const estimatePool = canHoldEstimates(budget)
+			? poolId.replace(/^budget\.b/, "budget.e")
+			: null;
+		if (estimatePool)
+			await this.ensurePool(
+				estimatePool,
+				budget,
+				`Budget ${budget.id}, mfw's estimate`,
+			);
 		const scale = budget.unit === "tokens" ? TOKENS_PER_UNIT : 1;
 		const units: LedgerUnit[] = [];
 		// A unit's id comes from a project database, so each binding's charge for
 		// it is a row of its own: none lowers or overwrites another's, attached or
 		// not. Two ledgers naming the same unit add up.
-		const charges = new Map<
-			string,
-			{ entryKey: string; amount: number; atMs: number }
-		>();
+		const charges = new Map<string, Charge>();
+		const estimates = new Map<string, Charge>();
 		for (const [ledger, from] of ledgers.entries()) {
 			const read = await readUnits(from.handle, budget, bounds, opts.now);
 			const counted = read.map((u) => ({
@@ -364,47 +415,80 @@ export class BudgetWindows {
 			}));
 			units.push(...counted);
 			for (const u of counted) {
-				const entryKey = ownedChargeKey(poolId, bounds.start, from.ref, u.unit);
-				const prior = charges.get(entryKey);
-				charges.set(entryKey, {
-					entryKey,
-					amount: storable(u.counted / scale + (prior?.amount ?? 0)),
-					atMs: Math.max(
-						Math.min(Math.max(u.at, bounds.start), bounds.end - 1),
-						prior?.atMs ?? 0,
-					),
-				});
+				const add = (to: Map<string, Charge>, pool: string, amount: number) => {
+					const entryKey = ownedChargeKey(pool, bounds.start, from.ref, u.unit);
+					const prior = to.get(entryKey);
+					to.set(entryKey, {
+						entryKey,
+						amount: storable(amount / scale + (prior?.amount ?? 0)),
+						atMs: Math.max(
+							Math.min(Math.max(u.at, bounds.start), bounds.end - 1),
+							prior?.atMs ?? 0,
+						),
+					});
+				};
+				add(charges, poolId, u.counted);
+				// A unit with no estimate has no charge here: its rows only grow.
+				if (estimatePool && u.estimated > 0)
+					add(estimates, estimatePool, u.estimated);
 			}
 		}
-		const memo = `${poolId}\0${bounds.start}`;
-		const signature = createHash("sha256")
-			.update(JSON.stringify([...charges.values()]))
-			.digest("hex");
-		if (this.copied.get(memo) !== signature) {
-			await this.store.syncCharges({
-				poolId,
-				dimension: DIMENSION,
-				projectId: budget.scope === "machine" ? "machine" : ref,
-				charges: [...charges.values()],
-			});
-			this.copied.set(memo, signature);
-		}
+		const owner = budget.scope === "machine" ? "machine" : ref;
 		const attached = sumUnits(units);
-		const stored =
-			(await this.store.budgetTotal(
-				poolId,
-				DIMENSION,
-				bounds.start,
-				bounds.end,
-			)) * scale;
-		const detached = stored - attached.used;
-		const gone = detached > 1e-3 ? detached : 0;
+		/** What a pool holds beyond the attached ledgers: detached desks'. */
+		const beyond = async (
+			pool: string,
+			own: Map<string, Charge>,
+			here: number,
+		) => {
+			await this.copy(pool, bounds.start, owner, [...own.values()]);
+			const stored =
+				(await this.store.budgetTotal(
+					pool,
+					DIMENSION,
+					bounds.start,
+					bounds.end,
+				)) * scale;
+			return stored - here > 1e-3 ? stored - here : 0;
+		};
+		const gone = await beyond(poolId, charges, attached.used);
+		const goneEstimated = estimatePool
+			? Math.min(
+					gone,
+					await beyond(estimatePool, estimates, attached.estimated),
+				)
+			: 0;
 		return {
 			...attached,
 			used: total([attached.used, gone]),
-			// A detached desk's charges read as reported, the weaker claim.
-			reportedTotal: total([attached.reportedTotal, gone]),
+			// A detached desk's estimate stays one. The rest of its charges read as
+			// reported, the weaker claim.
+			estimated: total([attached.estimated, goneEstimated]),
+			reportedTotal: total([attached.reportedTotal, gone - goneEstimated]),
+			// A detached desk's share carries no record of its time.
+			estimateCovers: goneEstimated > 0 ? null : coverOfAll(units),
 			units,
 		};
+	}
+
+	/** Copy a window's charges into a pool, unless they are as last copied. */
+	private async copy(
+		poolId: string,
+		start: number,
+		projectId: string,
+		charges: Charge[],
+	): Promise<void> {
+		const memo = `${poolId}\0${start}`;
+		const signature = createHash("sha256")
+			.update(JSON.stringify(charges))
+			.digest("hex");
+		if (charges.length === 0 || this.copied.get(memo) === signature) return;
+		await this.store.syncCharges({
+			poolId,
+			dimension: DIMENSION,
+			projectId,
+			charges,
+		});
+		this.copied.set(memo, signature);
 	}
 }

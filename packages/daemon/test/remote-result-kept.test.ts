@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { existsSync } from "node:fs";
 import {
 	mkdir,
@@ -36,6 +36,10 @@ import { type GroupFixture, groupFixture } from "./support/group-fixture.ts";
  * The clone's own record says so from before the agent starts, whatever then
  * happens to the download or to applying it.
  */
+
+// Each test seeds a real run clone with dozens of git calls: seconds on a busy
+// machine. The limit only ends a hung one.
+setDefaultTimeout(30_000);
 
 const cleanup: (() => Promise<unknown>)[] = [];
 afterEach(async () => {

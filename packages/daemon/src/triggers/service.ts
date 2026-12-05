@@ -296,7 +296,7 @@ export class TriggerService {
 				record.hash === def.hash &&
 				!record.disarmed &&
 				def.action.kind === "script"
-					? await this.pinRefusal(record.execPin)
+					? await this.pinRefusal(record.execPin, def.action.run)
 					: null;
 			const granted = record?.secrets ?? [];
 			const missing = def.secrets.filter((s) => !granted.includes(s));
@@ -332,7 +332,9 @@ export class TriggerService {
 			} else if (pinRefusal) {
 				await this.raiseDrift(
 					def.id,
-					"exec-pin-drift",
+					pinRefusal.code === "covers_less"
+						? "pin-covers-less"
+						: "exec-pin-drift",
 					record.hash,
 					`${pinRefusal.code}:${pinRefusal.path ?? ""}`,
 				);
@@ -425,8 +427,12 @@ export class TriggerService {
 	}
 
 	/** Why the primary checkout no longer matches `pin`, or null if it does. */
-	private async pinRefusal(pin: ExecPin): Promise<ExecRefusal | null> {
+	private async pinRefusal(
+		pin: ExecPin,
+		run: string,
+	): Promise<ExecRefusal | null> {
 		const verified = await verifyExecPin(pin, {
+			run,
 			root: this.deps.projectRoot,
 			gitCwd: this.deps.projectRoot,
 			rev: "HEAD",

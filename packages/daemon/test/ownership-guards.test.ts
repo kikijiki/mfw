@@ -177,7 +177,11 @@ const REVIEWED: Record<keyof typeof SCANS, Reviewed> = {
 			"02890b65",
 			"its own method, for a run `waitsForOwner` did not hold, and AgentHost, which signals only this folder's session",
 		],
-		"daemon/usage/codex-usage.ts": [2, "7fe39103", OWN_CHILD],
+		"daemon/usage/codex-usage.ts": [
+			3,
+			"d278d53e",
+			"the child this call spawned, and the process group it leads (spawned detached)",
+		],
 	},
 	deletes: {
 		"board-core/confined.ts": [11, "d4c8da18", THE_GUARD],

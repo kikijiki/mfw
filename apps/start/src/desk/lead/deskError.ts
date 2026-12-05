@@ -45,7 +45,7 @@ export function noteError(error: unknown): string {
 		case "NOT_FOUND":
 		case "CONFLICT":
 		case "PRECONDITION_FAILED":
-			// Only a sentence the host itself wrote for this ("The branch moved since I looked.") is shown; anything else is the generic line.
+			// Only a sentence the host itself wrote for this (`PLAIN.branchMoved`, say) is shown; anything else is the generic line.
 			return isPlainSentence(message) ? message : REFRESHED;
 		case "BAD_REQUEST":
 			return isPlainSentence(message) ? message : COULD_NOT;

@@ -12,8 +12,21 @@
  * Read from the primary's objects with host git; nothing is evaluated.
  */
 
+import { quoted, textOf } from "@mfw/board-core";
+import {
+	canBeNamed,
+	heldBytes,
+	linkOnTheWay,
+	sandboxFollower,
+	treeOf,
+} from "../commit-links.ts";
 import { gitComplete } from "../git.ts";
-import { ENV_FILE_PATHS, readCommitBlob } from "./dev-env-sources.ts";
+import { DEV_ENV_WORKSPACE } from "./dev-env-rules.ts";
+import {
+	ENV_FILE_PATHS,
+	EnvSourceError,
+	readCommitBlob,
+} from "./dev-env-sources.ts";
 
 const MAX_STAT_BYTES = 16 * 1024;
 const MAX_DIFF_BYTES = 64 * 1024;
@@ -48,26 +61,113 @@ const cap = (text: string, max: number): { text: string; cut: boolean } =>
 		? { text: `${text.slice(0, max)}\n[… cut at ${max} bytes]`, cut: true }
 		: { text, cut: false };
 
+/** Without the slashes at its end, in one pass however many there are. */
+function trimmed(word: string): string {
+	let end = word.length;
+	while (end > 0 && word[end - 1] === "/") end--;
+	return word.slice(0, end);
+}
+
+/** The words of environment files that may name a path. */
+const wordsOf = (texts: readonly string[]): string[] =>
+	texts.flatMap((t) =>
+		t
+			.split(/[\s"'`=(){}[\];,:<>|&$]+/)
+			.map((raw) => trimmed(raw.replace(/^\.\//, "")))
+			.filter((word) => word !== ""),
+	);
+
+/** Time slice in ms before yielding back to the event loop. */
+const SLICE_MS = 8;
+const turn = () => new Promise<void>((done) => setImmediate(done));
+
+/** The environment files name a path that may lead back and cannot be followed. */
+function mayReturn(word: string, link: string | null): EnvSourceError {
+	const by = link === null ? "" : `, through the link ${quoted(link, 120)}`;
+	return new EnvSourceError(
+		`the project's environment files name ${quoted(word, 120)}${by}, which mfw cannot follow: it leaves the repository's tree and may come back into it (a ".." after leaving, or through /proc or /dev/fd), so no approval could cover what is read there`,
+		'name the file by a path from the repository\'s folder that stays in it (no ".." after leaving, nothing through /proc or /dev/fd), or replace the link, and commit that',
+	);
+}
+
 /** Tracked paths a root environment file names: words that are paths in the tree. */
 export function namedPaths(
 	texts: readonly string[],
 	tracked: ReadonlySet<string>,
 ): string[] {
-	const out = new Set<string>();
-	for (const t of texts) {
-		for (const raw of t.split(/[\s"'`=(){}[\];,:<>|&$]+/)) {
-			const word = raw.replace(/^\.\//, "").replace(/\/+$/, "");
-			if (word && tracked.has(word)) out.add(word);
+	return [...new Set(wordsOf(texts).filter((w) => tracked.has(w)))].sort();
+}
+
+/**
+ * `namedPaths`, and the tracked files those words lead to (normalized and
+ * followed through links of the commit, as in the sandbox that evaluates it).
+ * Never skipped when a commit has no symlinks: words like `/work/real/x.sh` or
+ * `./real/./x.sh` still normalize to tracked paths. Refused where a word may
+ * lead back into the tree by a way that cannot be told.
+ */
+async function pathsReached(
+	root: string,
+	commit: string,
+	texts: readonly string[],
+	tracked: ReadonlyMap<string, string>,
+): Promise<string[]> {
+	const out = new Set(namedPaths(texts, new Set(tracked.keys())));
+	const words = [...new Set(wordsOf(texts))].filter(
+		(word) => word.includes("/") || tracked.has(word),
+	);
+	if (words.length === 0) return [...out].sort();
+	const tree = await treeOf(root, commit);
+	const reach = sandboxFollower(root, tree, DEV_ENV_WORKSPACE);
+	let slice = performance.now();
+	for (const word of words) {
+		if (performance.now() - slice >= SLICE_MS) {
+			await turn();
+			slice = performance.now();
 		}
+		const held = heldBytes(word);
+		if (!canBeNamed(held)) continue;
+		const to = await reach(held);
+		if (typeof to === "object") {
+			const path = to.there && to.at ? textOf(to.at) : "";
+			if (tracked.has(path)) out.add(path);
+			continue;
+		}
+		const link = linkOnTheWay(tree, held, DEV_ENV_WORKSPACE);
+		if (to === "may-return") {
+			throw mayReturn(word, link === null ? null : textOf(link));
+		}
+		// Where it leads cannot be told: the link on the way is protected,
+		// which the merge gate then cannot follow either.
+		if (link !== null) out.add(textOf(link));
 	}
 	return [...out].sort();
 }
 
-/** Tracked paths the root environment files at `commit` name: a sourced script, an imported module. */
-export async function rootNamedPaths(
+const read = new Map<string, Promise<string[]>>();
+const KEPT_READINGS = 32;
+
+/**
+ * Tracked paths the root environment files at `commit` name: a sourced script,
+ * an imported module. Asked at every dispatch of the commit an approval names,
+ * and a commit never changes, so each is read once.
+ */
+export function rootNamedPaths(
 	root: string,
 	commit: string,
 ): Promise<string[]> {
+	const key = `${root}\0${commit}`;
+	let found = read.get(key);
+	if (!found) {
+		if (read.size >= KEPT_READINGS) read.clear();
+		found = readNamedPaths(root, commit);
+		read.set(key, found);
+		// A refusal or a failure is asked again: what stood in the way may be gone.
+		found.catch(() => read.delete(key));
+	}
+	return found;
+}
+
+async function readNamedPaths(root: string, commit: string): Promise<string[]> {
 	const listing = await gitComplete(
 		["ls-tree", "-r", "-z", "--full-tree", commit],
 		root,
@@ -84,7 +184,7 @@ export async function rootNamedPaths(
 		const oid = tracked.get(p);
 		if (oid) texts.push((await readCommitBlob(root, oid)).toString("utf8"));
 	}
-	return namedPaths(texts, new Set(tracked.keys())).filter(
+	return (await pathsReached(root, commit, texts, tracked)).filter(
 		(p) => !ENV_FILE_PATHS.includes(p),
 	);
 }
@@ -156,7 +256,7 @@ export async function approvalPlan(
 	}
 	const all = new Set([
 		...[...tracked.keys()].filter(isEnvShapedPath),
-		...namedPaths(rootTexts, new Set(tracked.keys())),
+		...(await pathsReached(root, commit, rootTexts, tracked)),
 	]);
 	const referenced = [...all].sort();
 	return {

@@ -19,15 +19,20 @@
  * The only operation meant to touch a clone is a fetch run from a host-owned
  * repository; see `fetch.ts`.
  */
-import { existsSync, lstatSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import {
 	borrowedPart,
+	entryAt,
 	errorText,
 	gitReportedError,
+	looking,
 	NO_IMPLICIT_BARE,
 	NO_TRANSPORT_ENV,
-	RefusedPathError,
+	namedCommonDir,
+	pathText,
+	targetAt,
+	unlessAbsent,
 } from "@mfw/board-core";
 import { type ProcResult, runProc, runProcRecords } from "../proc.ts";
 import { isUnder, resolveReal } from "./paths.ts";
@@ -115,6 +120,8 @@ export interface HostGitRunOpts {
 	input?: string;
 	timeoutMs?: number;
 	maxOutputBytes?: number;
+	/** Also give stdout as bytes (`raw.stdoutBytes`), for a path taken from it. */
+	rawStdout?: true;
 }
 
 export interface HostGitResult {
@@ -350,13 +357,8 @@ const LISTINGS = new Set([
 	"config",
 ]);
 
-function isDirectory(p: string): boolean {
-	try {
-		return lstatSync(p).isDirectory();
-	} catch {
-		return false;
-	}
-}
+const isDirectory = (p: string): boolean =>
+	namedPath(() => looking(p, () => entryAt(p)))?.isDirectory() === true;
 
 export const DEFAULT_MAX_MEMORY_BYTES = 2 * 1024 * 1024 * 1024;
 export const DEFAULT_MAX_CPU_SECONDS = 120;
@@ -364,12 +366,36 @@ export const DEFAULT_MAX_CPU_SECONDS = 120;
 /** Env vars inherited from the daemon. Everything else is dropped. */
 const INHERITED_ENV = ["PATH", "LANG", "LC_ALL", "TMPDIR", "TZ"];
 
-function readSmallFile(p: string): string | undefined {
+/** What a small file holds, or undefined where it is proven that it is not there. */
+function readSmallFile(p: string): Buffer | undefined {
+	const held = namedPath(() =>
+		looking(p, () => unlessAbsent(p, () => readFileSync(p))),
+	);
+	return held?.subarray(0, 64 * 1024);
+}
+
+/** A path a repository names, taken as board-core reads it, or why not. */
+function namedPath<T>(read: () => T): T {
 	try {
-		return readFileSync(p, "utf8").slice(0, 64 * 1024);
-	} catch {
-		return undefined;
+		return read();
+	} catch (e) {
+		throw new HostGitError("foreign_repository", errorText(e));
 	}
+}
+
+/** The lines of such a file that are neither empty nor a comment. */
+function namedLines(bytes: Buffer): Buffer[] {
+	const lines: Buffer[] = [];
+	for (let from = 0; from < bytes.length; ) {
+		const at = bytes.indexOf(10, from);
+		const end = at === -1 ? bytes.length : at;
+		const line = bytes.subarray(from, end);
+		if (line.toString("latin1").trim() !== "" && line[0] !== 0x23) {
+			lines.push(line);
+		}
+		from = end + 1;
+	}
+	return lines;
 }
 
 /**
@@ -377,16 +403,8 @@ function readSmallFile(p: string): string | undefined {
  * this runner takes is a plain clone or a bare one: its `commondir`, where it
  * has one, names itself.
  */
-function assertOwnParts(gitDir: string, commondir: string | undefined): void {
-	const named =
-		commondir === undefined ? null : resolve(gitDir, commondir.trim());
-	const part =
-		named !== null && resolveReal(named) !== resolveReal(gitDir)
-			? new RefusedPathError("git-commondir", "git-part", {
-					path: join(gitDir, "commondir"),
-					target: named,
-				})
-			: borrowedPart(gitDir, gitDir);
+function assertOwnParts(gitDir: string): void {
+	const part = namedPath(() => borrowedPart(gitDir, gitDir));
 	if (part) throw new HostGitError("foreign_repository", errorText(part));
 }
 
@@ -605,12 +623,8 @@ export class HostGit {
 		this.assertHostOwned("repo", repo);
 		let gitDir = repo;
 		const dotgit = join(repo, ".git");
-		let st: ReturnType<typeof lstatSync> | undefined;
-		try {
-			st = lstatSync(dotgit);
-		} catch {
-			// a bare gitdir
-		}
+		// None: a bare gitdir.
+		const st = namedPath(() => looking(dotgit, () => entryAt(dotgit)));
 		if (st) {
 			if (!st.isDirectory()) {
 				throw new HostGitError(
@@ -636,20 +650,23 @@ export class HostGit {
 			// A symlink here is fine only if it stays out of the workspace.
 			this.assertHostOwned(`${rel} of the gitdir`, join(gitDir, rel));
 		}
-		const common = readSmallFile(join(gitDir, "commondir"));
-		if (common !== undefined) {
-			this.assertHostOwned("commondir", resolve(gitDir, common.trim()));
+		const common = namedPath(() => namedCommonDir(gitDir));
+		if (common !== null) {
+			this.assertHostOwned("commondir", resolve(gitDir, common));
 		}
 		for (const alt of ["alternates", "http-alternates"]) {
 			const text = readSmallFile(join(gitDir, "objects", "info", alt));
 			if (text === undefined) continue;
-			for (const line of text.split("\n")) {
-				const l = line.trim();
-				if (l === "" || l.startsWith("#")) continue;
-				this.assertHostOwned(`${alt} entry`, resolve(gitDir, "objects", l));
+			for (const line of namedLines(text)) {
+				this.assertHostOwned(
+					`${alt} entry`,
+					resolve(gitDir, "objects", namedPath(() => pathText(line)).trim()),
+				);
 			}
 		}
-		if (existsSync(gitDir)) assertOwnParts(gitDir, common);
+		if (namedPath(() => looking(gitDir, () => targetAt(gitDir)))) {
+			assertOwnParts(gitDir);
+		}
 		return gitDir;
 	}
 
@@ -815,6 +832,7 @@ export class HostGit {
 			env: this.commandEnv(opts),
 			timeoutMs: opts.timeoutMs ?? 120_000,
 			...(opts.maxOutputBytes ? { maxOutputBytes: opts.maxOutputBytes } : {}),
+			...(opts.rawStdout ? { rawStdout: true } : {}),
 			hostGitChecked: true,
 		});
 		const result = {

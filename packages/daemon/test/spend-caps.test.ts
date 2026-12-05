@@ -1200,7 +1200,101 @@ describe("host-measured charges are written by the daemon", () => {
 		});
 		expect(asked.every((r) => r === "lease-1")).toBe(true);
 		const [row] = await h.u.handle.db.select().from(spendLedger);
-		expect(row).toMatchObject({ source: "runpod_billing", estimated: true });
+		expect(row).toMatchObject({
+			source: "runpod_billing",
+			accountKey: "runpod:account",
+			estimated: true,
+		});
+	});
+
+	test("an estimated RunPod price counts against every RunPod budget, in a row of its own", async () => {
+		let lease = { hourlyUsd: 2, startMs: NOW, endMs: null, estimate: false };
+		const h = await harness(
+			{
+				resources: {
+					"runpod:main": { window: "day", limitUsd: 3 },
+					"runpod:*": { window: "day", limitUsd: 100 },
+				},
+			},
+			{ leaseCost: async () => lease },
+		);
+		await runOn(h, "P", { target: "runpod", leaseRef: "lease-1" });
+		const rows = async () => {
+			await h.svc.evaluate();
+			const found = await h.u.handle.db.select().from(spendLedger);
+			expect(found.every((r) => r.accountKey === "runpod:account")).toBe(true);
+			return Object.fromEntries(found.map((r) => [r.source, r.usd]));
+		};
+		h.u.clock.t += 1_800_000;
+		expect(await rows()).toEqual({ runpod_billing: 1 });
+
+		// The listing gives no price any more: what is added is mfw's estimate.
+		lease = { ...lease, estimate: true };
+		h.u.clock.t += 3_600_000;
+		expect(await rows()).toEqual({ runpod_billing: 1, runpod_estimate: 2 });
+		for (const id of ["resource:runpod:main", "resource:runpod:*"])
+			expect(await h.budget(h.svc, id)).toMatchObject({
+				used: 3,
+				measured: 1,
+				estimated: 2,
+				reported: { value: 0 },
+			});
+		expect((await h.budget(h.svc, "resource:runpod:main")).phase).toBe(
+			"exhausted",
+		);
+		const view = await h.view();
+		expect(view.totals).toMatchObject({
+			bookedUsd: 3,
+			hostUsd: 1,
+			estimatedUsd: 2,
+			todayEstimatedUsd: 2,
+		});
+		expect(view.days.at(-1)).toMatchObject({ hostUsd: 1, estimatedUsd: 2 });
+		expect(view.budgets[0]).toMatchObject({
+			usedUsd: 3,
+			hostUsd: 1,
+			estimatedUsd: 2,
+			reportedUsd: 0,
+		});
+		expect(view.byAgent.items).toMatchObject([
+			{ name: "RunPod, my estimate: no price listed", usd: 2, hostUsd: 0 },
+			{ name: "RunPod", usd: 1, hostUsd: 1 },
+		]);
+
+		// A lower price is listed: nothing is added, and what was estimated stays so.
+		lease = { ...lease, hourlyUsd: 0.5, estimate: false };
+		h.u.clock.t += 1_800_000;
+		expect(await rows()).toEqual({ runpod_billing: 1, runpod_estimate: 2 });
+
+		// A listed price whose total passes it: only the rest is measured.
+		lease = { ...lease, hourlyUsd: 2 };
+		expect(await rows()).toEqual({ runpod_billing: 2, runpod_estimate: 2 });
+		expect((await h.view()).totals).toMatchObject({
+			hostUsd: 2,
+			estimatedUsd: 2,
+		});
+	});
+
+	test("a rental crossing into a new window counts there in both its parts", async () => {
+		let lease = { hourlyUsd: 1, startMs: NOW, endMs: null, estimate: false };
+		const h = await harness(
+			{ resources: { "runpod:main": { window: "day", limitUsd: 1000 } } },
+			{ leaseCost: async () => lease },
+		);
+		await runOn(h, "P", { target: "runpod", leaseRef: "lease-1" });
+		h.u.clock.t += 3_600_000;
+		await h.svc.evaluate();
+		lease = { ...lease, estimate: true };
+		h.u.clock.t += 3_600_000;
+		await h.svc.evaluate();
+		lease = { ...lease, estimate: false };
+		h.u.clock.t += 24 * 3_600_000;
+		await h.svc.evaluate();
+		expect(await h.budget(h.svc, "resource:runpod:main")).toMatchObject({
+			used: 26,
+			measured: 25,
+			estimated: 1,
+		});
 	});
 });
 

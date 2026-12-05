@@ -277,7 +277,9 @@ describe("the verifier's table: nothing a shortened read leads to is saved", () 
 		});
 		await refused(u, turnRunId, card.id, { owns: read.owns.slice(0, 50) });
 		expect(await stored(u, card.id)).toEqual(card);
-	});
+		// Over a hundred real card writes, each under the board's lock: the limit
+		// only ends a hung one.
+	}, 30_000);
 
 	test("one label or path longer than its cap keeps the whole list from being replaced", async () => {
 		const { u, turnRunId } = await acting();

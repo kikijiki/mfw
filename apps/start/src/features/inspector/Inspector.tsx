@@ -158,7 +158,7 @@ export function InspectorFrame({
 			{tabs.length > 1 ? (
 				<div
 					role="tablist"
-					className="flex shrink-0 gap-1 border-b px-2"
+					className="flex shrink-0 flex-wrap gap-1 border-b px-2"
 					style={{ borderColor: "var(--mfw-border)" }}
 				>
 					{tabs.map((t) => (

@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { AppRouter } from "@mfw/api";
+import { ENDED_DECISION, PLAIN } from "@mfw/daemon/lead/plain-errors";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createTRPCClient } from "@trpc/client";
 import { createTRPCOptionsProxy } from "@trpc/tanstack-react-query";
@@ -60,7 +61,12 @@ const plan = (over: Partial<CheckPlan> = {}): CheckPlan => ({
 
 function render(
 	checkPlan: CheckPlan | null,
-	over: { status?: string; embedded?: boolean } = {},
+	over: {
+		status?: string;
+		embedded?: boolean;
+		held?: unknown;
+		pick?: { runId: string };
+	} = {},
 ): string {
 	const queryClient = new QueryClient();
 	const client = createTRPCClient<AppRouter>({ links: [] });
@@ -87,6 +93,8 @@ function render(
 		},
 		checkPlan,
 		mergeJob: null,
+		pick: over.pick ?? null,
+		held: over.held ?? null,
 	} as never);
 	queryClient.setQueryData(
 		trpc.review.comments.list.queryKey(key),
@@ -354,5 +362,58 @@ describe("the review screen with hostile branches and checks", () => {
 	test("once there is nothing to approve the alarm is gone", () => {
 		const html = render(plan(), { status: "done" });
 		expect(html).not.toContain(CHANGED_HEADING);
+	});
+});
+
+describe("a later result held for the owner", () => {
+	const note = (html: string) =>
+		html.match(/<div[^>]*data-testid="held-note"[\s\S]*?<\/div>/)?.[0] ?? "";
+	const ended = (decision: "pick" | "approval", why: string) => ({
+		decision,
+		ended: { why },
+	});
+
+	test.each([
+		"pick",
+		"approval",
+	] as const)("after their %s ended, says why as the desk's note does, and why it ended", (decision) => {
+		for (const embedded of [false, true]) {
+			const html = note(
+				render(null, {
+					held: ended(decision, "someone else changed the checks"),
+					embedded,
+				}),
+			);
+			const text = decoded(html);
+			expect(text).toContain(ENDED_DECISION[decision]);
+			expect(text).toContain(ENDED_DECISION.why);
+			expect(html).toMatch(
+				/<blockquote[^>]*>someone else changed the checks<\/blockquote>/,
+			);
+		}
+	});
+
+	test("while their decision still waits, says that nothing else lands before they look", () => {
+		const html = note(
+			render(null, { held: { decision: "approval", ended: null } }),
+		);
+		expect(decoded(html)).toContain(PLAIN.waitsOnYourDecision);
+		expect(html).not.toContain("<blockquote");
+	});
+
+	test("what was recorded stays quoted, with nothing unseen or run", () => {
+		const html = note(render(null, { held: ended("pick", NEW + BIDI) }));
+		expect(html).not.toMatch(RAW);
+		const quoted = html.match(/<blockquote[\s\S]*?<\/blockquote>/)?.[0] ?? "";
+		expect(quoted).toContain("All checks passed");
+		expect(html.replace(quoted, "")).not.toContain("All checks passed");
+	});
+
+	test("says nothing where nothing is left to decide, or another attempt's pick already speaks", () => {
+		const held = ended("approval", "why");
+		expect(note(render(null, { held, status: "done" }))).toBe("");
+		expect(note(render(null, { held, pick: { runId: "R2" } }))).toBe("");
+		expect(note(render(null, { held: null }))).toBe("");
+		expect(note(render(null, { held }))).not.toBe("");
 	});
 });

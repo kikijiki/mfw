@@ -7,8 +7,7 @@
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { z } from "zod";
-import { DEV_ENV_LIMITS, isStorePath } from "./dev-env-rules.ts";
-import { envHome } from "./dev-env-trust.ts";
+import { DEV_ENV_LIMITS, envHome, isStorePath } from "./dev-env-rules.ts";
 import { readRegularFile } from "./safe-file.ts";
 
 const HEX64 = /^[0-9a-f]{64}$/;

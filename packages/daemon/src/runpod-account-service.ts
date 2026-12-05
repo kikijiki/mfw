@@ -20,6 +20,7 @@ import {
 import type { RunPodCorePort } from "./resources/runpod-bridge.ts";
 import {
 	RunPodAccountStore,
+	type RunPodAccountStoreOptions,
 	type RunPodCleanupRecord,
 	type RunPodHeldRecord,
 	type RunPodLeaseRecord,
@@ -95,6 +96,8 @@ const CAP_OVER =
 	"the RunPod account is over its hard caps and the Pods left over are ones mfw may not delete: the caps are not being enforced";
 const CAP_UNPRICED =
 	"a RunPod Pod mfw may not delete has no trustworthy price: the spend cap cannot be enforced in full";
+const CAP_ZERO_PRICE =
+	"RunPod lists a Pod at a price of 0, which mfw does not take as free: the spend cap cannot be enforced in full";
 const UNLISTED_REFUSAL =
 	"RunPod's latest listing did not include this Pod, and a run's result may be only on it: mfw concludes nothing from one listing, and has not deleted it.";
 const CANNOT_TELL_REFUSAL =
@@ -223,6 +226,8 @@ export interface RunPodAccountServiceOptions {
 	absenceAttempts?: number;
 	absenceDelayMs?: number;
 	sshKeygenPath?: string;
+	/** How long one mutation lease lasts; the account store's own by default. */
+	mutationLockMs?: number;
 	sshKeyBootstrap?: (
 		identifier: string,
 		directory: string,
@@ -520,6 +525,26 @@ function podHourlyPrice(pod: RunPodPod): number | null {
 	return pod.costPerHr ?? pod.adjustedCostPerHr;
 }
 
+/** The price a listing gives a Pod, or null: none, or 0, which is not taken as free. */
+function listedPrice(pod: RunPodPod): number | null {
+	return podHourlyPrice(pod) || null;
+}
+
+/**
+ * What a lease's Pod is taken to cost an hour while no listing gives it a price:
+ * the last one that did, or, for a Pod never priced, the most its run may pay
+ * for one. Null while no Pod of it is known. An estimate: it is never shown as
+ * the Pod's price, and no Pod is deleted on it.
+ */
+function estimatedPrice(lease: RunPodLeaseRecord): number | null {
+	return (
+		lease.lastPricedHourly ||
+		lease.observedShape?.hourlyPrice ||
+		(lease.providerPodId === null ? null : lease.quotedHourlyPrice) ||
+		null
+	);
+}
+
 function rawFinite(
 	raw: Readonly<Record<string, unknown>> | undefined,
 	key: string,
@@ -700,6 +725,7 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 	private closing = new AbortController();
 	/** Other accounts' databases under this home, opened to tell of their holds. */
 	private readonly otherStores = new Map<string, RunPodAccountStore>();
+	private lockLost: { since: number } | null = null;
 	private capProblem: string | null = null;
 	private readonly absenceAttempts: number;
 	private readonly absenceDelayMs: number;
@@ -750,11 +776,48 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 			const store = await RunPodAccountStore.open(
 				this.options.mfwHome,
 				this.accountId,
+				this.storeOptions(),
 			);
 			store.afterAbsent = (lease) => this.reportAbsent(lease);
 			this.store = store;
 		}
 		return this.store;
+	}
+
+	/**
+	 * Since when a mutation lease has run out, or been taken, with none renewed
+	 * after it; null while leases hold. Said on a desk (`host-notes.ts`).
+	 */
+	lockTrouble(): { since: number } | null {
+		return this.lockLost;
+	}
+
+	private storeOptions(): RunPodAccountStoreOptions {
+		return {
+			...(this.options.mutationLockMs
+				? { lockMs: this.options.mutationLockMs }
+				: {}),
+			onLockSound: () => {
+				this.lockLost = null;
+			},
+			onLockTrouble: ({ error, lapsed }) => {
+				if (lapsed) this.lockLost ??= { since: Date.now() };
+				const { code } = error as { code?: unknown };
+				const facts = {
+					code: typeof code === "string" ? code : safeCode(error),
+				};
+				if (lapsed)
+					this.options.log.error(
+						facts,
+						"the RunPod mutation lock ran out or was taken while its holder was at work",
+					);
+				else
+					this.options.log.warn(
+						facts,
+						"the RunPod mutation lock could not be renewed; it is tried again",
+					);
+			},
+		};
 	}
 
 	/**
@@ -1055,7 +1118,7 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 	): HeldLimit[] {
 		return current
 			? this.limitsNow(lease, listed)
-			: limitsOf(this.violationsNow(lease, null, false));
+			: this.heldLimits(lease, null, false);
 	}
 
 	/** The same between passes, which may be an hour apart. Asks RunPod nothing. */
@@ -1142,7 +1205,7 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 			try {
 				const other =
 					this.otherStores.get(name) ??
-					(await RunPodAccountStore.open(home, name));
+					(await RunPodAccountStore.open(home, name, this.storeOptions()));
 				this.otherStores.set(name, other);
 				out.push({ store: other, current: false });
 			} catch (error) {
@@ -1207,8 +1270,8 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 		}
 		const limits = lease ? this.limitsShown(lease, current, listed) : [];
 		const hourlyUsd =
-			(listed ? podHourlyPrice(listed) : null) ??
-			lease?.observedHourlyPrice ??
+			((listed ? podHourlyPrice(listed) : null) ??
+				lease?.observedHourlyPrice) ||
 			null;
 		/** When it went past the first of them: dated by mfw, or worked out. */
 		const since: number[] = [];
@@ -1233,6 +1296,10 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 			unchecked,
 			keyMismatch: Boolean(lease && listed && this.keyMismatch(lease, listed)),
 			limits,
+			spendEstimated:
+				lease !== null &&
+				limits.includes("spend") &&
+				this.overSpendOnEstimate(lease, current ? listed : null),
 			overForMs: since.length > 0 ? Math.max(0, now - Math.min(...since)) : 0,
 			collectFailed: hold.collectFailedAt !== null,
 			gaveUp: hold.gaveUpAt !== null,
@@ -1331,12 +1398,38 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 		return violations;
 	}
 
+	/**
+	 * Whether a lease with no price to go by is past its spend limit by mfw's
+	 * estimate. For asking its run to stop, never for deleting its Pod.
+	 */
+	private overSpendOnEstimate(
+		lease: RunPodLeaseRecord,
+		pod: RunPodPod | null,
+	): boolean {
+		if (pod ? listedPrice(pod) : lease.observedHourlyPrice) return false;
+		const price = estimatedPrice(lease);
+		const ageHours = Math.max(0, Date.now() - lease.createdAt) / 3_600_000;
+		return price !== null && price * ageHours >= lease.request.maxSpend;
+	}
+
+	/** The limits a held Pod is past, as its run is asked to stop for them. */
+	private heldLimits(
+		lease: RunPodLeaseRecord,
+		pod: RunPodPod | null,
+		policyApplies: boolean,
+	): HeldLimit[] {
+		return limitsOf([
+			...this.violationsNow(lease, pod, policyApplies),
+			...(this.overSpendOnEstimate(lease, pod) ? ["spend_limit_reached"] : []),
+		]);
+	}
+
 	private limitsNow(
 		lease: RunPodLeaseRecord,
 		pod: RunPodPod | null,
 	): HeldLimit[] {
 		return [
-			...limitsOf(this.violationsNow(lease, pod, true)),
+			...this.heldLimits(lease, pod, true),
 			...(this.capsAsked.has(lease.ref) ? (["caps"] as const) : []),
 		];
 	}
@@ -1712,13 +1805,19 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 		hourlyUsd: number;
 		startMs: number;
 		endMs: number | null;
+		/** No price is listed: `hourlyUsd` is mfw's estimate of one. */
+		estimate?: boolean;
 	} | null> {
 		const lease = await (await this.accountStore()).getLease(ref);
-		if (!lease || lease.observedHourlyPrice === null) return null;
+		if (!lease) return null;
+		const listed = lease.observedHourlyPrice || null;
+		const hourlyUsd = listed ?? estimatedPrice(lease);
+		if (hourlyUsd === null) return null;
 		return {
-			hourlyUsd: lease.observedHourlyPrice,
+			hourlyUsd,
 			startMs: lease.createdAt,
 			endMs: lease.phase === "absent" ? lease.lastObservedAt : null,
+			...(listed === null ? { estimate: true } : {}),
 		};
 	}
 
@@ -2067,7 +2166,7 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 	async status(): Promise<RunPodAccountStatus> {
 		const credentialReady = await this.options.client.credentialReady();
 		const live = this.latestInventory.filter(isLivePod);
-		const prices = live.map(podHourlyPrice);
+		const prices = live.map(listedPrice);
 		const cleanupPending = this.policy.enabled
 			? (await (await this.accountStore()).listCleanup()).filter(
 					(record) => record.absenceConfirmedAt === null,
@@ -2843,7 +2942,7 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 				const live = [
 					...inventory.pods.filter(isLivePod).map((pod) => ({
 						id: pod.id,
-						hourlyPrice: podHourlyPrice(pod),
+						hourlyPrice: listedPrice(pod),
 					})),
 					...unseen,
 				];
@@ -4236,7 +4335,7 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 			const start = lease?.createdAt ?? queued?.firstSeenAt ?? row.observedAt;
 			const end = queued?.absenceConfirmedAt ?? now;
 			const estimatedRuntimeHours = Math.max(0, end - start) / 3_600_000;
-			const hourlyBurn = podHourlyPrice(row.pod as RunPodPod);
+			const hourlyBurn = listedPrice(row.pod as RunPodPod);
 			const cleanupPending =
 				queued?.absenceConfirmedAt === null || lease?.phase === "terminating";
 			const cleanupRequestedAt =
@@ -4269,8 +4368,9 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 				actualShape: observedRunPodShape(row.pod as RunPodPod),
 				ceilings: { hard, effective },
 				priceBasis: "listing" as const,
-				costPerHr: row.pod.costPerHr,
-				adjustedCostPerHr: row.pod.adjustedCostPerHr,
+				costPerHr: hourlyBurn === null ? null : row.pod.costPerHr,
+				adjustedCostPerHr:
+					hourlyBurn === null ? null : row.pod.adjustedCostPerHr,
 				hourlyBurn,
 				estimatedRuntimeHours,
 				estimatedInfrastructureCost:
@@ -4561,6 +4661,8 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 		/** A Pod with no price that cannot be deleted, and whether it is kept. */
 		let unpricedOther = false;
 		let unpricedHeld = false;
+		/** One listed at 0 that could be deleted: it is not, for that. */
+		let zeroPriced = false;
 		/** By Pod: those that may hold a result, with the lease each is for. */
 		const held = new Map<
 			string,
@@ -4582,11 +4684,15 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 		this.capsAsked = new Set();
 
 		for (const pod of [...live]) {
-			if (podHourlyPrice(pod) !== null) continue;
+			if (listedPrice(pod) !== null) continue;
 			if (untouchable(pod)) {
 				if (held.has(pod.id)) unpricedHeld = true;
 				else unpricedOther = true;
 				askToStop(pod.id);
+				continue;
+			}
+			if (podHourlyPrice(pod) === 0) {
+				zeroPriced = true;
 				continue;
 			}
 			const lease = leaseForPod(pod);
@@ -4674,7 +4780,9 @@ export class RunPodAccountService implements ExecutionAccountServicePort {
 				? CAP_UNPRICED_HELD
 				: overWithUnseen
 					? CAP_UNLISTED
-					: null;
+					: zeroPriced
+						? CAP_ZERO_PRICE
+						: null;
 		if (this.capProblem !== null && (unseenUnpriced || overWithUnseen))
 			this.gate.close(this.capProblem);
 		return deleted;

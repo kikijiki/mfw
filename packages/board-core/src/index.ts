@@ -9,8 +9,23 @@ export * from "./field-ops.ts";
 export { writeFileAtomic } from "./fsatomic.ts";
 export * from "./ids.ts";
 export { acquireKernelLock } from "./kernel-lock.ts";
+export {
+	type Held,
+	strictText,
+	textOf,
+	type Walked,
+	type WalkJump,
+	walkLinks,
+} from "./link-walk.ts";
 export { KeyedLock } from "./lock.ts";
 export * from "./ownership.ts";
+export {
+	entryAt,
+	isAbsence,
+	mayBeThere,
+	targetAt,
+	unlessAbsent,
+} from "./presence.ts";
 export {
 	gitReportedError,
 	NO_IMPLICIT_BARE,
@@ -35,7 +50,30 @@ export {
 	judgeRepository,
 	REPOSITORY_QUESTION,
 } from "./repository.ts";
-export { borrowedPart } from "./repository-pointer.ts";
+export {
+	foldersIn,
+	type StoreWatch,
+	storeRefusal,
+} from "./repository-links.ts";
+export {
+	exactText,
+	looking,
+	oddPath,
+	pathText,
+	realPath,
+	recordedAt,
+	saidOf,
+	shownBytes,
+	unlooked,
+	whereThere,
+	whereThereAs,
+} from "./repository-path.ts";
+export {
+	borrowedPart,
+	commonDirText,
+	initRefusal,
+	namedCommonDir,
+} from "./repository-pointer.ts";
 export * from "./rules.ts";
 export * from "./schedule.ts";
 export * from "./store.ts";

@@ -273,9 +273,19 @@ describe("AgentHost v2", () => {
 				dot: true,
 				onlyFiles: true,
 			})) {
-				expect(await readFile(join(fixture.base, file), "utf8")).not.toContain(
-					canary,
+				const text = await readFile(join(fixture.base, file), "utf8").catch(
+					(e: NodeJS.ErrnoException) => {
+						// The run's proxy outlives the exit record by a moment, and
+						// takes its entry here with it: what is gone is not on disk.
+						if (
+							e.code === "ENOENT" &&
+							/(^|\/)run\/e\/[0-9a-f]{12}\.json$/.test(file)
+						)
+							return "";
+						throw e;
+					},
 				);
+				expect(text, file).not.toContain(canary);
 			}
 			await rm(fixture.base, { recursive: true, force: true });
 		});

@@ -1,5 +1,11 @@
 import type { SpendView as SpendData } from "@mfw/daemon/lead/spend";
 import {
+	coverWords,
+	isEstimate,
+	NO_PRICE,
+	ofItEstimated,
+} from "@mfw/daemon/spend-estimate";
+import {
 	keepPreviousData,
 	useQuery,
 	useQueryClient,
@@ -26,6 +32,7 @@ import {
 	barWidth,
 	CHART,
 	chartOf,
+	estimateClause,
 	holdWords,
 	PERIODS,
 	type Period,
@@ -33,6 +40,7 @@ import {
 	SPEND_EVENTS,
 	share,
 	sharedFigureLine,
+	spanClock,
 	spendInput,
 	spentSoFar,
 	stateLine,
@@ -237,6 +245,13 @@ function Head({
 			<small>spent, no budget set</small>
 		</>
 	);
+	// What of the headline's figure is mfw's estimate, said right under it.
+	const estimated =
+		stateOf(data) === "empty" && !b
+			? undefined
+			: b
+				? b.estimatedUsd
+				: data.totals.estimatedUsd;
 	const head = (
 		<div className="dk-spend__head" data-in-head={slot ? "" : undefined}>
 			<Menu
@@ -258,6 +273,11 @@ function Head({
 			) : (
 				<h2 className="dk-spend__title">{title}</h2>
 			)}
+			{isEstimate(estimated) ? (
+				<p className="dk-spend__headest">
+					<Cost usd={estimated} /> of it is my estimate: {NO_PRICE}.
+				</p>
+			) : null}
 		</div>
 	);
 	return slot ? createPortal(head, slot) : head;
@@ -297,9 +317,21 @@ function Chart({ data }: { data: SpendData }) {
 				) : null}
 				{c.bars.map((b, i) => (
 					<g key={b.date}>
-						{b.usd > 0 ? (
-							<Tip label={`${b.long}: ${formatCost(b.usd)}`}>
-								<path className="dk-spend__bar" d={barPath(b, bw)} />
+						{b.usd - b.estimatedUsd > 0 ? (
+							<Tip
+								label={`${b.long}: ${formatCost(b.usd)}${estimateClause(b.estimatedUsd)}`}
+							>
+								<path className="dk-spend__bar" d={barPath(b, bw, b.split)} />
+							</Tip>
+						) : null}
+						{b.estimatedUsd > 0 ? (
+							<Tip
+								label={`${b.long}: ${formatCost(b.usd)}${estimateClause(b.estimatedUsd)}`}
+							>
+								<path
+									className="dk-spend__est"
+									d={barPath({ ...b, bottom: b.split }, bw)}
+								/>
 							</Tip>
 						) : null}
 						{b.runTop !== null ? (
@@ -337,6 +369,15 @@ function Chart({ data }: { data: SpendData }) {
 					</g>
 				))}
 			</svg>
+			{c.bars.some((b) => isEstimate(b.estimatedUsd)) ? (
+				<figcaption className="dk-spend__cap">
+					{/* the segment's own class: it is whatever a bar draws */}
+					<svg className="dk-spend__key" viewBox="0 0 14 10" aria-hidden="true">
+						<rect className="dk-spend__est" x="1" y="1" width="12" height="8" />
+					</svg>
+					My estimate in a bar: {NO_PRICE}.
+				</figcaption>
+			) : null}
 			{c.pace && data.budget && pace ? (
 				<figcaption className="dk-spend__cap">
 					The dashed line is the cap spread evenly: <Cost usd={c.pace.usd} /> a
@@ -351,6 +392,7 @@ function Chart({ data }: { data: SpendData }) {
 							<th scope="row">{c.bars[i]?.long}</th>
 							<td>
 								<Cost usd={d.bookedUsd} />
+								{estimateClause(d.estimatedUsd)}
 							</td>
 						</tr>
 					))}
@@ -376,7 +418,8 @@ function Figures({ data }: { data: SpendData }) {
 	const t = data.totals;
 	// The ledger's own rows: a resource charge is the host's measurement, a run's usage is what its tool reported. Never merged under one class.
 	const hostUsd = Math.min(t.hostUsd, t.bookedUsd);
-	const toldUsd = Math.max(0, t.bookedUsd - hostUsd);
+	const estimatedUsd = Math.min(t.estimatedUsd ?? 0, t.bookedUsd - hostUsd);
+	const toldUsd = Math.max(0, t.bookedUsd - hostUsd - estimatedUsd);
 	const proj = data.projection;
 	const over = stateOf(data) === "over";
 	return (
@@ -393,6 +436,16 @@ function Figures({ data }: { data: SpendData }) {
 								Measured by the host
 							</ClaimSpan>
 							: <Cost usd={hostUsd} />.
+						</>
+					) : null}
+					{isEstimate(estimatedUsd) ? (
+						<>
+							{" "}
+							<ClaimSpan claim="inference" focusable>
+								My estimate
+							</ClaimSpan>
+							, as {NO_PRICE}: <Cost usd={estimatedUsd} />, at the last price it
+							listed for a Pod, or the most its run may pay.
 						</>
 					) : null}
 					{toldUsd >= 0.005 ? (
@@ -415,6 +468,13 @@ function Figures({ data }: { data: SpendData }) {
 						</>
 					) : null}
 					.
+					{isEstimate(t.todayEstimatedUsd) ? (
+						<>
+							{" "}
+							<Cost usd={t.todayEstimatedUsd} /> of it is my estimate:{" "}
+							{NO_PRICE}.
+						</>
+					) : null}
 				</p>
 			) : null}
 			{data.running.runs > 0 ? (
@@ -446,6 +506,9 @@ function Figures({ data }: { data: SpendData }) {
 					<span className="dk-spend__why">
 						My read from {plural(proj.daysOfData, "day")} of bookings, not a
 						promise.
+						{isEstimate(t.estimatedUsd) || isEstimate(data.budget?.estimatedUsd)
+							? " Part of what it rests on is my estimate of a charge."
+							: null}
 					</span>
 				</p>
 			) : null}
@@ -466,6 +529,7 @@ function Counted({
 	budget: NonNullable<SpendData["budget"]>;
 }) {
 	const host = budget.hostUsd;
+	const estimated = budget.estimatedUsd ?? 0;
 	const told = budget.reportedUsd;
 	const running = budget.runningUsd;
 	const parts = [
@@ -475,6 +539,14 @@ function Counted({
 					the host measured
 				</ClaimSpan>{" "}
 				<Cost usd={host} />
+			</>
+		) : null,
+		isEstimate(estimated) ? (
+			<>
+				<ClaimSpan claim="inference" focusable>
+					my estimate
+				</ClaimSpan>{" "}
+				<Cost usd={estimated} /> ({NO_PRICE})
 			</>
 		) : null,
 		told >= 0.005 ? (
@@ -501,13 +573,16 @@ function Counted({
 			Counted against the cap: <Cost usd={spentSoFar(budget)} />
 			{parts.length > 0 ? ": " : "."}
 			{parts.map((p, i) => (
-				// biome-ignore lint/suspicious/noArrayIndexKey: at most three fixed parts
+				// biome-ignore lint/suspicious/noArrayIndexKey: at most four fixed parts
 				<span key={i}>
 					{i > 0 ? (i === parts.length - 1 ? ", and " : ", ") : null}
 					{p}
 				</span>
 			))}
 			{parts.length > 0 ? "." : null}
+			{isEstimate(estimated) && budget.estimateCovers
+				? ` ${coverWords(budget.estimateCovers, formatCost(estimated), spanClock(budget.estimateCovers))}`
+				: null}
 			{shared ? ` ${shared}` : null}
 			{told >= 0.005 || running >= 0.005
 				? " The agents’ figures are their own reports, not something I measured."
@@ -575,7 +650,7 @@ function Breakdown({
 										<q className="dk-said">{dataLabel(p.project, 60)}</q>
 									)}
 								</span>
-								<Amount usd={p.usd} of={total} />
+								<Amount usd={p.usd} of={total} estimated={p.estimatedUsd} />
 							</li>
 						))}
 					</ol>
@@ -605,7 +680,7 @@ function Breakdown({
 										</>
 									)}
 								</span>
-								<Amount usd={a.usd} of={total} />
+								<Amount usd={a.usd} of={total} estimated={a.estimatedUsd} />
 							</li>
 						))}
 						{agents.othersCount > 0 ? (
@@ -613,7 +688,11 @@ function Breakdown({
 								<span className="dk-spend__what">
 									and {plural(agents.othersCount, "other")}
 								</span>
-								<Amount usd={agents.othersUsd} of={total} />
+								<Amount
+									usd={agents.othersUsd}
+									of={total}
+									estimated={agents.othersEstimatedUsd}
+								/>
 							</li>
 						) : null}
 					</ol>
@@ -648,7 +727,12 @@ function Breakdown({
 											</small>
 										) : null}
 									</span>
-									<Amount usd={t.usd} of={total} running={t.runningUsd} />
+									<Amount
+										usd={t.usd}
+										of={total}
+										running={t.runningUsd}
+										estimated={t.estimatedUsd}
+									/>
 								</li>
 							);
 						})}
@@ -657,7 +741,11 @@ function Breakdown({
 								<span className="dk-spend__what">
 									and {plural(tasks.othersCount, "other card")}
 								</span>
-								<Amount usd={tasks.othersUsd} of={total} />
+								<Amount
+									usd={tasks.othersUsd}
+									of={total}
+									estimated={tasks.othersEstimatedUsd}
+								/>
 							</li>
 						) : null}
 						{tasks.untaggedUsd >= 0.005 ? (
@@ -665,7 +753,11 @@ function Breakdown({
 								<span className="dk-spend__what">
 									not tied to a card (the lead’s own thinking, machines)
 								</span>
-								<Amount usd={tasks.untaggedUsd} of={total} />
+								<Amount
+									usd={tasks.untaggedUsd}
+									of={total}
+									estimated={tasks.untaggedEstimatedUsd}
+								/>
 							</li>
 						) : null}
 					</ol>
@@ -725,14 +817,23 @@ function Amount({
 	usd,
 	of,
 	running,
+	estimated,
 }: {
 	usd: number;
 	of: number;
 	running?: number;
+	/** Of `usd`, mfw's estimate. */
+	estimated?: number | undefined;
 }) {
 	return (
 		<span className="dk-spend__amt">
 			<Cost usd={usd} />
+			{isEstimate(estimated) ? (
+				<small className="dk-spend__plus">
+					{" "}
+					{ofItEstimated(formatCost(estimated), "my")}
+				</small>
+			) : null}
 			{running && running >= 0.005 ? (
 				<small className="dk-spend__plus">
 					{" "}

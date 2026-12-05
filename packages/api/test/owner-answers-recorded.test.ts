@@ -22,6 +22,7 @@ import {
 import { OWNER } from "../../daemon/test/support/owner.ts";
 import { answeredHostCard, answeredLeadCard } from "./group-pick-fixture.ts";
 import {
+	calleeOf,
 	callsIn,
 	cardTools,
 	each,
@@ -33,6 +34,7 @@ import {
 	type Site,
 	sites,
 	stringConstants,
+	tableOf,
 	transactionOf,
 } from "./owner-answers-scan.ts";
 
@@ -113,8 +115,8 @@ describe("every kind of card says what a yes to it lands", () => {
 			each(source, (node) => {
 				if (
 					ts.isCallExpression(node) &&
-					/\.update$/.test(node.expression.getText()) &&
-					node.arguments[0]?.getText() === "brainActions" &&
+					/\.update$/.test(calleeOf(node)) &&
+					tableOf(node.arguments[0]) === "brainActions" &&
 					// `x.update(brainActions).set({ status: next.status, ... })`
 					node.parent.parent.getText().includes("status: next.status")
 				)
@@ -357,6 +359,126 @@ describe("every route of the API that reaches the merge queue or the lead's acti
 		else if ("through" in how)
 			expect(callsAny(functionNamed(how.through), ...how.calls)).toBe(true);
 		else expect(how.lands.length).toBeGreaterThan(20);
+	});
+});
+
+/** Source text the scan reads as it reads a file. */
+const written = (code: string): Parsed[] => [
+	{
+		file: "written.ts",
+		source: ts.createSourceFile(
+			"written.ts",
+			code,
+			ts.ScriptTarget.Latest,
+			true,
+		),
+	},
+];
+
+const kindsIn = (code: string) => sites(written(code)).map((s) => s.kind);
+
+describe("the scan follows simple aliases", () => {
+	const release = '.set({ state: "queued" })';
+	test.each([
+		[
+			"a table under another name",
+			`async function f(tx) { const jobs = mergeJobs; await tx.update(jobs)${release}; }`,
+			["releases a job"],
+		],
+		[
+			"a table named through its module, in two steps",
+			"async function f(tx) { const a = schema.mergeJobs; const b = a; await tx.insert(b).values(row); }",
+			["makes a job"],
+		],
+		[
+			"a table imported under another name",
+			'import { mergeJobs as queue } from "@mfw/db/schema"; async function f(tx) { await tx.insert(queue).values(row); }',
+			["makes a job"],
+		],
+		[
+			"a table taken apart from its module",
+			"const { mergeJobs: lined } = schema; async function f(tx) { await tx.insert(lined).values(row); }",
+			["makes a job"],
+		],
+		[
+			"the write's own method held in a name",
+			`async function f(tx) { const change = tx.update.bind(tx); await change(mergeJobs)${release}; }`,
+			["releases a job"],
+		],
+		[
+			"a half-built write held in a name",
+			`async function f(tx) { const change = tx.update(mergeJobs); await change${release}; }`,
+			["releases a job"],
+		],
+		[
+			"a recording function under another name",
+			"async function f(tx) { const write = writeApproval; await write(tx, record); const host = recordHostMergeApproval; await host(tx, run); }",
+			["writes an approval", "writes a host approval"],
+		],
+		[
+			"the method that names a winner",
+			"async function f() { const pick = this.deps.registry.setGroup.bind(this.deps.registry); await pick(id, { winnerRunId: run }); }",
+			["names a winner"],
+		],
+		[
+			"the pick function, imported under another name",
+			'import { pickByApproval as choose } from "./group-pick.ts"; const g = async (tx) => choose(tx, run);',
+			["names a winner"],
+		],
+		[
+			"a state value held to its type",
+			'async function f(tx) { await tx.update(mergeJobs).set({ state: "queued" as const }); await tx.update(mergeJobs).set({ state: "queued" satisfies State }); await tx.update(mergeJobs).set({ state: <const>"queued" }); }',
+			["releases a job", "releases a job", "releases a job"],
+		],
+		[
+			"a quoted or bracketed key",
+			'async function f(tx) { await tx.update(mergeJobs).set({ "state": "queued" }); await tx.update(mergeJobs).set({ ["state"]: next }); await registry.setGroup(id, { "winnerRunId": run }); }',
+			["releases a job", "releases a job", "names a winner"],
+		],
+		[
+			"a table held to a type the old way",
+			"async function f(tx) { const jobs = <any>mergeJobs; await tx.insert(jobs).values(row); }",
+			["makes a job"],
+		],
+		[
+			"another state, however it is written, releases nothing",
+			'async function f(tx) { await tx.update(mergeJobs).set({ state: "parked" as const }); await tx.update(mergeJobs).set({ "state": ("held") }); await registry.setGroup(id, { winnerRunId: null as string | null }); }',
+			[],
+		],
+	] as const)("%s", (_name, code, kinds) => {
+		expect(kindsIn(code)).toEqual([...kinds]);
+	});
+
+	test("a name is looked up where it is used: another thing of the same name is not it", () => {
+		expect(
+			kindsIn(`const jobs = mergeJobs;
+			async function a(tx, jobs) { await tx.insert(jobs).values(row); }
+			async function b(tx) { const jobs = otherRows; await tx.insert(jobs).values(row); }
+			async function c(tx) { const jobs = await tx.select().from(mergeJobs); await tx.insert(jobs).values(row); }`),
+		).toEqual([]);
+	});
+
+	test("a route that holds the queue in a name, and a card made through one", () => {
+		const found = routes(
+			written(`export const r = router({ go: p.mutation(async ({ ctx }) => {
+				const queue = ctx.svc.mergeQueue;
+				await queue.retry(1);
+				const { actions: lead } = ctx.svc.brainRuntime;
+				await lead.act({});
+			}) });`),
+		);
+		expect(found.map((route) => route.key)).toEqual([
+			"written.ts: go -> mergeQueue.retry",
+			"written.ts: go -> brainRuntime.actions.act",
+		]);
+		expect(
+			cardTools(
+				written(
+					'async function f(tx) { const cards = brainActions; await tx.insert(cards).values({ tool: "new_card" }); }',
+				),
+				new Map(),
+			).tools,
+		).toEqual(["new_card"]);
 	});
 });
 

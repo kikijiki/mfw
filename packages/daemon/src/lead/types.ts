@@ -131,15 +131,19 @@ export type GlanceNote = z.infer<typeof noteSchema>;
 export const spendSchema = z.object({
 	/** Spend since local midnight, summed from the usage the agents reported. */
 	todayUsd: z.number().nonnegative(),
+	/** Of `todayUsd`, mfw's estimate: RunPod listed no price. */
+	todayEstimatedUsd: z.number().nonnegative().optional(),
 	agentUsd: z.number().nonnegative(),
 	brainUsd: z.number().nonnegative(),
 	/** The fullest dollar budget, or null when none is configured (never 0%). */
 	budget: z
 		.object({
 			limitUsd: z.number(),
-			/** Everything counted against the cap, as enforcement counts it: hostUsd + reportedUsd + runningUsd. */
+			/** Everything counted against the cap, as enforcement counts it: hostUsd + estimatedUsd + reportedUsd + runningUsd. */
 			usedUsd: z.number(),
 			hostUsd: z.number().optional(),
+			/** Of `usedUsd`, mfw's estimate: not seen, and not the agents'. */
+			estimatedUsd: z.number().optional(),
 			reportedUsd: z.number().optional(),
 			runningUsd: z.number().optional(),
 			/** Reported past runs' shares: not counted against this cap. */

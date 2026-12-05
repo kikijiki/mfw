@@ -26,7 +26,6 @@ import {
 	constants,
 	type Dirent,
 	lstatSync,
-	readlinkSync,
 	realpathSync,
 	type Stats,
 } from "node:fs";
@@ -44,15 +43,14 @@ import {
 	unlink,
 } from "node:fs/promises";
 import { homedir } from "node:os";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
-	basename,
-	dirname,
-	isAbsolute,
-	join,
-	relative,
-	resolve,
-	sep,
-} from "node:path";
+	shownBytes,
+	strictText,
+	textOf,
+	type Walked,
+	walkLinks,
+} from "./link-walk.ts";
 import {
 	quoted,
 	type RefusalArea,
@@ -158,20 +156,40 @@ function plainName(name: string): string {
 	return name;
 }
 
-/** `path` with its deepest existing part resolved: where a dangling link points. */
-async function resolveNearest(path: string): Promise<string> {
-	const rest: string[] = [];
-	let current = path;
-	for (;;) {
-		try {
-			return join(await realpath(current), ...rest);
-		} catch {
-			const up = dirname(current);
-			if (up === current) return path;
-			rest.unshift(basename(current));
-			current = up;
-		}
+/** Where a link below a guard leads, or why the guard does not follow it. */
+type Led =
+	| {
+			refused: "git-part-unread" | "link-process" | "link-odd" | "link-loop";
+			target?: string;
+	  }
+	/** `stops`: the code any program gets that tries to open it. */
+	| { target: string; stops?: "ENOENT" | "ENOTDIR" };
+
+/**
+ * Follows `link` as the kernel does for any program. Not `realpath`: Bun's
+ * follows `/proc` as mfw's own, puts another name in place of one that is no
+ * text, and reads on past a file where a `..` follows it.
+ */
+function ledBy(link: string): Led {
+	let walked: Walked;
+	try {
+		walked = walkLinks(Buffer.from(link), (to) => strictText(to) !== null);
+	} catch {
+		return { refused: "git-part-unread" };
 	}
+	if ("perProcess" in walked) {
+		return { refused: "link-process", target: textOf(walked.perProcess) };
+	}
+	if ("odd" in walked) {
+		return { refused: "link-odd", target: shownBytes(walked.target) };
+	}
+	if ("loop" in walked) return { refused: "link-loop" };
+	if ("at" in walked) return { target: textOf(walked.at) };
+	if ("throughFile" in walked) {
+		return { target: textOf(walked.throughFile), stops: "ENOTDIR" };
+	}
+	const target = textOf(walked.missing);
+	return walked.climbs ? { target, stops: "ENOENT" } : { target };
 }
 
 interface Located {
@@ -301,23 +319,21 @@ export class ConfinedDir {
 			this.refuse("link-forbidden", path, { link: shown });
 		}
 		const link = join(rootReal, ...segments.slice(0, index + 1));
-		let target: string;
-		try {
-			target = await realpath(link);
-		} catch (e) {
-			if (errno(e) === "ELOOP") {
-				this.refuse("link-loop", path, { link: shown });
-			}
-			let raw: string;
-			try {
-				raw = await readlink(link);
-			} catch {
-				this.refuse("changed", path, { link: shown });
-			}
-			target = await resolveNearest(resolve(dirname(link), raw));
+		const led = ledBy(link);
+		if ("refused" in led) {
+			this.refuse(led.refused, path, { link: shown, target: led.target });
 		}
+		const { target } = led;
 		if (outsideOf(rootReal, target)) {
 			this.refuse("link-leaves", path, { link: shown, target });
+		}
+		if (led.stops) {
+			throw Object.assign(
+				new Error(`${led.stops}: nothing is behind '${link}'`),
+				{
+					code: led.stops,
+				},
+			);
 		}
 		const inside = relative(rootReal, target);
 		return [
@@ -601,15 +617,15 @@ export class ConfinedDir {
 			) {
 				this.refuse("link-forbidden", path, { link: shown });
 			}
-			let target: string;
-			try {
-				target = realpathSync(current);
-			} catch {
-				target = resolve(dirname(current), readlinkSync(current));
+			const led = ledBy(current);
+			if ("refused" in led) {
+				this.refuse(led.refused, path, { link: shown, target: led.target });
 			}
+			const { target } = led;
 			if (outsideOf(rootReal, target)) {
 				this.refuse("link-leaves", path, { link: shown, target });
 			}
+			if (led.stops) return;
 			const rest = relative(rootReal, target);
 			this.allowed(
 				[...(rest === "" ? [] : rest.split(sep)), ...asked.slice(index + 1)],

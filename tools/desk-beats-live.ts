@@ -20,7 +20,6 @@
  * Frames go to <outDir>. The one stand-in is the systemd scope, as in the
  * smoke. Exits non-zero when a check fails.
  */
-import { spawn } from "node:child_process";
 import {
 	chmodSync,
 	existsSync,
@@ -47,6 +46,7 @@ import {
 	SUPPORT,
 	toolPath,
 } from "./agent-launch-smoke.ts";
+import { spawnBrowser } from "./browser-process.ts";
 
 const out = resolve(
 	process.argv[2] ?? join(import.meta.dir, "..", ".work/beats-live"),
@@ -170,9 +170,9 @@ const profile = join(out, "profile");
 rmSync(profile, { recursive: true, force: true });
 mkdirSync(profile, { recursive: true });
 const cdpPort = 9300 + (process.pid % 500);
-const chrome = spawn(
-	chromePath as string,
+const chrome = spawnBrowser(
 	[
+		chromePath as string,
 		"--headless=new",
 		"--no-sandbox",
 		"--disable-gpu",
@@ -187,19 +187,9 @@ const chrome = spawn(
 		"--window-size=1440,900",
 		"about:blank",
 	],
-	{
-		stdio: "ignore",
-		detached: true,
-		env: { ...process.env, DBUS_SESSION_BUS_ADDRESS: "disabled:" },
-	},
+	{ ...process.env, DBUS_SESSION_BUS_ADDRESS: "disabled:" },
 );
-const stopChrome = () => {
-	try {
-		if (chrome.pid) process.kill(-chrome.pid, "SIGKILL");
-	} catch {
-		// gone
-	}
-};
+const stopChrome = () => void chrome.stop();
 let ws!: WebSocket;
 let seq = 0;
 const waiting = new Map<number, (r: unknown) => void>();

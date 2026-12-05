@@ -222,6 +222,10 @@ export async function judgeProbe(
 	const timer = setTimeout(() => {
 		timedOut = true;
 		child.kill("SIGKILL");
+		// bwrap killed in its first milliseconds leaves what it had started
+		// alive on these pipes, waiting for the spec: with its input closed it
+		// ends, and so do they.
+		stdin.end();
 	}, timeoutMs);
 	// Kept drained so a chatty child cannot block on a full pipe.
 	const stderr = new Response(

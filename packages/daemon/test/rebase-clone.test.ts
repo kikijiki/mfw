@@ -102,6 +102,37 @@ describe("rebaseQuarantineInScratch", () => {
 		).toBe(second);
 	});
 
+	test("the rebased tip is told before the ref moves to it, and if telling fails it does not move", async () => {
+		const t = await setup();
+		const old = await t.quarantine("r8", "c.txt", "mine\n");
+		const onto = await t.advance("a.txt", "two\n");
+		const ref = "refs/mfw/quarantine/r8";
+		const seen: string[] = [];
+		await expect(
+			rebaseQuarantineInScratch(t.opts, {
+				runId: "r8",
+				targetBranch: "main",
+				onto,
+				publishing: async (tip) => {
+					seen.push(tip, await gitOk(["rev-parse", ref], t.primary));
+					throw new Error("could not record it");
+				},
+			}),
+		).rejects.toThrow("could not record it");
+		expect(seen).toEqual([expect.any(String), old]);
+		expect(await gitOk(["rev-parse", ref], t.primary)).toBe(old);
+		const res = await rebaseQuarantineInScratch(t.opts, {
+			runId: "r8",
+			targetBranch: "main",
+			onto,
+			publishing: async (tip) => {
+				seen.push(tip);
+			},
+		});
+		expect(await gitOk(["rev-parse", ref], t.primary)).toBe(seen[2] as string);
+		expect(res).toEqual({ ok: true, tip: seen[2] as string });
+	});
+
 	test("a conflict keeps no pre-rebase ref", async () => {
 		const t = await setup();
 		await t.quarantine("r7", "b.txt", "base\nfrom run\n");

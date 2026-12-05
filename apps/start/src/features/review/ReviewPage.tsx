@@ -59,6 +59,7 @@ import {
 	CANCELS_HINT,
 	DecisionBar,
 	decisionFor,
+	HeldNote,
 	PickNote,
 } from "./DecisionBar";
 import { DiffView } from "./DiffView";
@@ -641,6 +642,10 @@ export function ReviewPage({
 						{...(wide ? SCROLLS : {})}
 					>
 						{picked ? <PickNote offers={decision.approve === "on"} /> : null}
+						{/* While another attempt is picked, the bar says why this one waits. */}
+						{bundle.data.held && asks && pick === null ? (
+							<HeldNote held={bundle.data.held} />
+						) : null}
 						{bundle.data.mergeJob?.blocked &&
 						bundle.data.mergeJob.state !== "cancelled" ? (
 							<LandingKeepsFailing blocked={bundle.data.mergeJob.blocked} />

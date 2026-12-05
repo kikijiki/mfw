@@ -7,7 +7,9 @@
  *   each store path bound on its own. A closure also holds tools nobody
  *   declared (git's holds python3 and perl), so the `bin` and `sbin` of a
  *   member that is neither declared, nor a declared tool's launcher, nor a
- *   system link are hidden. If the closure cannot be computed the binaries are
+ *   system link are hidden. Two exceptions add no capability: a shell once one
+ *   is declared, and another build of a declared program that git's own shell
+ *   scripts start. If the closure cannot be computed the binaries are
  *   unresolved and the launch is refused;
  * - FHS distros: `/usr`, `/bin`, `/sbin`, `/lib*` whole, so there the declared
  *   list limits `PATH` and not what can run;
@@ -28,6 +30,7 @@ import {
 	constants,
 	lstatSync,
 	readdirSync,
+	readFileSync,
 	readlinkSync,
 	statSync,
 } from "node:fs";
@@ -135,6 +138,8 @@ const NIX_SUPPORT_LINKS = [
 const SHELL_PACKAGE =
 	/^[0-9a-df-np-sv-z]{32}-(?:bash|bash-interactive|dash)-\d/;
 
+const SHELL_SHEBANG = /^#!\s*\S*\/(?:ba|da)?sh(?:\s|$)/;
+
 /** Executable directories hidden in an undeclared closure member. */
 const MASKED_DIRS = ["bin", "sbin"] as const;
 
@@ -143,6 +148,10 @@ const MAX_WRAPPER_BYTES = 64 * 1024;
 /** An ELF this size or smaller may be a generated wrapper around another program. */
 const MAX_ELF_WRAPPER_BYTES = 4 * 1024 * 1024;
 const MAX_LAUNCH_CHAIN = 16;
+/** git's shell scripts and the libraries they source are smaller than this. */
+const MAX_GIT_SCRIPT_BYTES = 256 * 1024;
+const STORE_PROGRAM =
+	/\/nix\/store\/[0-9a-df-np-sv-z]{32}-[A-Za-z0-9+._?=-]+\/bin\/[A-Za-z0-9+._-]+/g;
 const MAX_CERT_ENTRIES = 512;
 const STORE_FILE =
 	/\/nix\/store\/[0-9a-df-np-sv-z]{32}-[A-Za-z0-9+._?=-]+(?:\/[A-Za-z0-9+._-]+)*/g;
@@ -406,6 +415,47 @@ function launchChain(fs: Fs, entry: string): string[] {
 	return [...out];
 }
 
+/**
+ * git's own shell scripts (`submodule`, `filter-branch`, `merge-octopus`) start
+ * sed, grep and coreutils programs by the store path git was built with, often
+ * another build than the declared one: a host's `basename` is usually
+ * coreutils-full's. The packages holding such a program whose name is in
+ * `declared`, read only from git's store package `store`.
+ */
+function gitScriptPackages(
+	fs: Fs,
+	store: string,
+	declared: ReadonlySet<string>,
+): string[] {
+	const dir = `${store}/libexec/git-core`;
+	const out = new Set<string>();
+	let names: string[];
+	try {
+		names = readdirSync(fs.host(dir));
+	} catch {
+		return [];
+	}
+	for (const name of names) {
+		let text: string;
+		try {
+			const file = fs.host(`${dir}/${name}`);
+			const st = lstatSync(file);
+			if (!st.isFile() || st.size > MAX_GIT_SCRIPT_BYTES) continue;
+			text = readFileSync(file, "latin1");
+		} catch {
+			continue;
+		}
+		// A shell's script, or a library one sources, which has no shebang.
+		if (text.startsWith("\x7fELF")) continue;
+		if (text.startsWith("#!") && !SHELL_SHEBANG.test(text)) continue;
+		for (const [program] of text.matchAll(STORE_PROGRAM)) {
+			const pkg = storePathOf(program);
+			if (pkg && declared.has(posix.basename(program))) out.add(pkg);
+		}
+	}
+	return [...out];
+}
+
 /** The store paths the `/etc/ssl` links point at: CA bundles, as data. */
 function certRoots(fs: Fs): string[] {
 	const out = new Set<string>();
@@ -543,6 +593,16 @@ export function discoverToolchain(opts: ToolchainOptions): ToolchainPlan {
 	let masks: string[] = [];
 	let closureMethod: StoreClosure["method"] | undefined;
 	const visible = new Set(launchRoots);
+	// Unmasked below if the closure holds them; never a reason to bind anything.
+	const declaredNames = new Set(
+		storeResolved.map((b) => posix.basename(b.path)),
+	);
+	const gitNamed = new Set(
+		storeResolved
+			.filter((b) => posix.basename(b.path) === "git")
+			.flatMap((b) => launchChain(fs, b.path))
+			.flatMap((store) => gitScriptPackages(fs, store, declaredNames)),
+	);
 	if (resolved.length + storeResolved.length > 0 && isDir(fs, NIX_STORE)) {
 		for (const link of NIX_SUPPORT_LINKS) {
 			const target = exists(fs, link) ? realpathIn(fs, link) : null;
@@ -562,7 +622,7 @@ export function discoverToolchain(opts: ToolchainOptions): ToolchainPlan {
 			closureMethod = closure.method;
 			for (const path of closure.paths) {
 				add({ path, source: "nix", reason: "closure", optional: false });
-				if (visible.has(path)) continue;
+				if (visible.has(path) || gitNamed.has(path)) continue;
 				if (shellDeclared && SHELL_PACKAGE.test(posix.basename(path))) continue;
 				for (const d of MASKED_DIRS) {
 					const dir = `${path}/${d}`;

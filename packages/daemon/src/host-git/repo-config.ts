@@ -14,16 +14,27 @@
  * Git also goes into repositories inside the work tree (`gitlinks.ts`), where
  * their config decides what runs. They are held to the same rules.
  */
-import { type Dirent, existsSync, realpathSync, statSync } from "node:fs";
-import { readdir } from "node:fs/promises";
+import { statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
+	entryAt,
 	errorText,
 	type FoundRepository,
+	foldersIn,
+	looking,
 	NO_IMPLICIT_BARE,
 	NO_TRANSPORT_ENV,
+	pathText,
 	REPOSITORY_REDIRECTS,
 	RefusedPathError,
+	realPath,
+	recordedAt,
+	type StoreWatch,
+	saidOf,
+	shownBytes,
+	storeRefusal,
+	targetAt,
+	whereThere,
 } from "@mfw/board-core";
 import { runProc } from "../proc.ts";
 import { requireHostTool } from "../sandbox.ts";
@@ -114,12 +125,14 @@ const MAX_CACHED = 512;
 
 /** The keys of one config file, or null when it cannot be read. */
 async function keysOf(path: string): Promise<string[] | null> {
-	const stamp = stampOf(path);
-	if (stamp === "absent") return [];
+	let stamp: string;
 	// `git config --file` would block on a FIFO until its timeout.
 	try {
+		stamp = stampOf(path);
+		if (stamp === "absent") return [];
 		if (!statSync(path).isFile()) return null;
 	} catch {
+		// What cannot be looked at is not a config that names nothing.
 		return null;
 	}
 	const hit = audits.get(path);
@@ -168,28 +181,44 @@ export type Inside = "none" | "recorded" | "present";
  * The repository a command run in `cwd` with `env` would use, checked, or why
  * it must not run. A caller runs its command on what is named here. `inside` is
  * for a command git may go further with: the repositories `recorded` in that
- * one, and in theirs, or every one `present` in its work tree.
+ * one, and in theirs, or every one `present` in its work tree. `stores` also
+ * looks through the large-file and annex stores of the repository and of those
+ * recorded in it, which takes as long as they are large.
  */
 export async function auditRepository(
 	cwd: string,
 	env: Record<string, string>,
-	opts: { inside?: Inside } = {},
+	opts: { inside?: Inside; stores?: boolean; queued?: () => void } = {},
 ): Promise<Audit> {
-	const audit = await auditOne(cwd, env);
-	const { inside = "none" } = opts;
+	const { inside = "none", stores = false, queued } = opts;
+	const watch: Stores = stores ? { queued } : false;
+	// Thrown by a path on the way that mfw does not use, or cannot look up.
+	const thrown = (e: unknown): RepoConfigRefusal => {
+		if (!(e instanceof RefusedPathError)) throw e;
+		return { keys: [], message: errorText(e), error: e };
+	};
+	const audit = await auditOne(cwd, env, watch).catch((e: unknown) => ({
+		refusal: thrown(e),
+	}));
 	if (inside === "none" || "refusal" in audit || !audit.repository) {
 		return audit;
 	}
+	const outer = audit.repository;
 	const refusal = await (inside === "recorded"
-		? recordedRefusal(audit.repository, env)
-		: presentRefusal(audit.repository, env));
+		? recordedRefusal(outer, env, watch)
+		: presentRefusal(outer, env)
+	).catch(thrown);
 	return refusal ? { refusal } : audit;
 }
+
+/** Whether the large-file stores are looked through, and who hears of a wait. */
+type Stores = false | StoreWatch;
 
 /** The repository git takes in `cwd`, and its config. */
 async function auditOne(
 	cwd: string,
 	env: Record<string, string>,
+	stores: Stores = false,
 ): Promise<Audit> {
 	// First: git would sit on a pipe or a device until it was ended.
 	const special = specialFileNear(cwd);
@@ -206,18 +235,27 @@ async function auditOne(
 	}
 	if (!found.repository) return found;
 	const refusal = await configRefusal(found.repository);
-	return refusal ? { refusal } : found;
+	if (refusal) return { refusal };
+	if (!stores) return found;
+	const { gitDir, commonDir } = found.repository;
+	const part = await storeRefusal(gitDir, commonDir, undefined, stores);
+	return part
+		? { refusal: { keys: [], message: errorText(part), error: part } }
+		: found;
 }
 
 /**
  * Why host git must not run in `cwd`, or null when nothing stands against it:
- * the repository there and every one git could go into from it.
+ * the repository there and every one git could go into from it. Attaching a
+ * project also asks about its `stores`, and hears where that has to wait.
  */
 export async function repoConfigRefusal(
 	cwd: string,
+	opts: { stores?: boolean; queued?: () => void } = {},
 ): Promise<RepoConfigRefusal | null> {
 	const audit = await auditRepository(cwd, hostGitEnv(), {
 		inside: "recorded",
+		...opts,
 	});
 	return "refusal" in audit ? audit.refusal : null;
 }
@@ -250,8 +288,9 @@ async function auditInside(
 	folder: string,
 	real: string,
 	env: Record<string, string>,
+	stores: Stores = false,
 ): Promise<{ repository: FoundRepository } | { refusal: RepoConfigRefusal }> {
-	const audit = await auditOne(folder, env);
+	const audit = await auditOne(folder, env, stores);
 	if ("refusal" in audit) {
 		const { disallowed } = audit.refusal;
 		return {
@@ -271,6 +310,7 @@ async function auditInside(
 async function recordedRefusal(
 	outer: FoundRepository,
 	env: Record<string, string>,
+	stores: Stores,
 ): Promise<RepoConfigRefusal | null> {
 	const own = ownEnv(env);
 	const seen = new Set<string>();
@@ -286,8 +326,11 @@ async function recordedRefusal(
 		for (const path of links.paths) {
 			const folder = join(workTree, path);
 			// As git: with nothing at `.git` there is no repository to go into.
-			if (!existsSync(join(folder, ".git"))) continue;
-			const real = realpathSync(folder);
+			// Walked, so that no link on the way is followed as mfw's own.
+			const dot = join(folder, ".git");
+			if (recordedAt(folder, () => whereThere(dot)) === null) continue;
+			const real = realPath(folder);
+			if (real === null) return insideUnknown(folder, "it cannot be followed");
 			if (seen.has(real)) continue;
 			seen.add(real);
 			if (seen.size > MAX_NESTED) {
@@ -296,7 +339,7 @@ async function recordedRefusal(
 					`there are more than ${MAX_NESTED} of them`,
 				);
 			}
-			const audit = await auditInside(folder, real, own);
+			const audit = await auditInside(folder, real, own, stores);
 			if ("refusal" in audit) return audit.refusal;
 			queue.push({ repository: audit.repository, env: own });
 		}
@@ -307,7 +350,8 @@ async function recordedRefusal(
 /**
  * Why a repository anywhere in this one's work tree is refused. Git goes into
  * none but a folder that holds a `.git`, whatever records it and whenever it
- * did, and reaches none through a link.
+ * did, and reaches none through a link. Folders are read by their bytes: any
+ * name will do for one that holds no repository.
  */
 async function presentRefusal(
 	outer: FoundRepository,
@@ -316,34 +360,36 @@ async function presentRefusal(
 	const { workTree } = outer;
 	if (!workTree) return null;
 	const own = ownEnv(env);
-	const folders = [workTree];
+	const top = Buffer.from(workTree);
+	const folders: Buffer[] = [top];
 	let found = 0;
 	for (const folder of folders) {
-		let entries: Dirent[];
+		let inner: Buffer[];
+		let holds: boolean;
 		try {
-			entries = await readdir(folder, { withFileTypes: true });
+			holds =
+				folder !== top && entryAt(Buffer.concat([folder, DOT_GIT])) !== null;
+			inner = await foldersIn(folder);
 		} catch (e) {
-			return insideUnknown(folder, errorText(e));
+			return insideUnknown(shownBytes(folder), saidOf(e));
 		}
-		for (const entry of entries) {
-			if (entry.name !== ".git") {
-				if (entry.isDirectory()) folders.push(join(folder, entry.name));
-				continue;
-			}
-			if (folder === workTree) continue;
-			found++;
-			if (found > MAX_NESTED) {
-				return insideUnknown(
-					folder,
-					`there are more than ${MAX_NESTED} of them`,
-				);
-			}
-			const audit = await auditInside(folder, realpathSync(folder), own);
-			if ("refusal" in audit) return audit.refusal;
+		for (const path of inner) {
+			if (!path.subarray(folder.length).equals(DOT_GIT)) folders.push(path);
 		}
+		if (!holds) continue;
+		const path = pathText(folder);
+		if (++found > MAX_NESTED) {
+			return insideUnknown(path, `there are more than ${MAX_NESTED} of them`);
+		}
+		const real = realPath(path);
+		if (real === null) return insideUnknown(path, "it cannot be followed");
+		const audit = await auditInside(path, real, own);
+		if ("refusal" in audit) return audit.refusal;
 	}
 	return null;
 }
+
+const DOT_GIT = Buffer.from("/.git");
 
 function insideConfig(
 	folder: string,
@@ -362,10 +408,21 @@ const unreadable = (file: string): RepoConfigRefusal => ({
 	message: `refusing to run git: cannot read ${file}. Fix: repair that file with \`git config --file\`.`,
 });
 
-/** The nearest `.git` above `cwd`, whatever it is. */
-function dotGitNear(cwd: string): string | null {
+/** What a folder git is run in, or one above it, holds at `path`. */
+const inRunFolder = (path: string) =>
+	looking(path, () => targetAt(path), "git-lookup");
+
+/** The nearest `.git` above `cwd` that leads to something, whatever it is. */
+function dotGitNear(cwd: string): { dot: string; folder: boolean } | null {
+	// Where `cwd` is no folder nothing runs there, and the command says so.
+	if (!inRunFolder(cwd)?.isDirectory()) return null;
 	for (let at = cwd; ; at = dirname(at)) {
-		if (existsSync(join(at, ".git"))) return join(at, ".git");
+		const dot = join(at, ".git");
+		const st = inRunFolder(dot);
+		if (st) {
+			if (!st.isDirectory() && !st.isFile()) return { dot, folder: false };
+			return { dot, folder: st.isDirectory() };
+		}
 		if (at === dirname(at)) return null;
 	}
 }
@@ -375,18 +432,18 @@ function dotGitNear(cwd: string): string | null {
  * `.git` itself, a folder: a pipe or a device. It can only refuse a call.
  */
 function specialFileNear(cwd: string): string | null {
-	const dot = dotGitNear(cwd);
-	if (!dot) return null;
-	const folder = statSync(dot).isDirectory();
-	if (!folder && !statSync(dot).isFile()) return dot;
-	if (!folder) return null;
+	const near = dotGitNear(cwd);
+	if (!near) return null;
+	const { dot, folder } = near;
+	const special = (file: string) => {
+		const st = inRunFolder(file);
+		return st !== null && !st.isFile();
+	};
+	if (!folder) return special(dot) ? dot : null;
 	return (
 		["HEAD", "commondir", "config", "config.worktree"]
 			.map((name) => join(dot, name))
-			.find((file) => {
-				const st = statSync(file, { throwIfNoEntry: false });
-				return st !== undefined && !st.isFile();
-			}) ?? null
+			.find(special) ?? null
 	);
 }
 
@@ -398,9 +455,13 @@ function specialFileNear(cwd: string): string | null {
 async function configRefusalNear(
 	cwd: string,
 ): Promise<RepoConfigRefusal | null> {
-	const gitDir = dotGitNear(cwd);
-	return gitDir && statSync(gitDir).isDirectory()
-		? configRefusal({ gitDir, commonDir: gitDir, workTree: dirname(gitDir) })
+	const near = dotGitNear(cwd);
+	return near?.folder
+		? configRefusal({
+				gitDir: near.dot,
+				commonDir: near.dot,
+				workTree: dirname(near.dot),
+			})
 		: null;
 }
 

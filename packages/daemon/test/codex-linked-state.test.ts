@@ -12,6 +12,7 @@ import {
 	setDefaultTimeout,
 	test,
 } from "bun:test";
+import { randomUUID } from "node:crypto";
 import {
 	chmodSync,
 	existsSync,
@@ -57,11 +58,10 @@ beforeEach(() => {
 });
 afterEach(() => rmSync(base, { recursive: true, force: true }));
 
+/** This file's own name: processes are matched by it across the whole machine. */
+const LENT = randomUUID();
 const newRoot = (home: string) => {
-	const root = join(
-		home,
-		"agents/codex/checkout/33333333-3333-4333-8333-333333333333/root",
-	);
+	const root = join(home, "agents/codex/checkout", LENT, "root");
 	mkdirSync(root, { recursive: true, mode: 0o700 });
 	return root;
 };

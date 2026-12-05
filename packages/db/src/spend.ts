@@ -1,4 +1,4 @@
-import { type AnyColumn, and, eq, gte, lt, sql } from "drizzle-orm";
+import { type AnyColumn, and, eq, gte, inArray, lt, sql } from "drizzle-orm";
 import type { ProjectDb, ProjectDbTx } from "./client.ts";
 import { ulid } from "./ids.ts";
 import { type SpendKind, type SpendSource, spendLedger } from "./schema.ts";
@@ -100,6 +100,81 @@ export async function recordSpend(
 		},
 	});
 }
+
+/** The two rows one rental's charge is held in: what was listed, and mfw's estimate. */
+const RENTAL_SOURCES = ["runpod_billing", "runpod_estimate"] as const;
+
+const nanos = (n: number) => Math.round(n * 1e9) / 1e9;
+
+/**
+ * Bring a rental's charge up to `totalUsd`. What that adds goes to the row of
+ * what it was worked out from: a listed price (`runpod_billing`), or mfw's
+ * estimate where none was listed (`runpod_estimate`), so the two are never one
+ * figure. Nothing is lowered, and both rows move to `ts`: a rental counts, in
+ * full, where its latest charge falls. Returns what the rental was held at
+ * before (`booked`, up to `lastBookedAt`; null: never charged) and what this
+ * charge `added`.
+ */
+export async function bookRentalSpend(
+	tx: ProjectDbTx,
+	input: {
+		runId: string;
+		taskId?: string | null;
+		accountKey: string;
+		totalUsd: number;
+		estimate: boolean;
+		ts: Date;
+	},
+): Promise<{ booked: number; added: number; lastBookedAt: number | null }> {
+	const rows = await tx
+		.select({
+			source: spendLedger.source,
+			usd: spendLedger.usd,
+			ts: spendLedger.ts,
+		})
+		.from(spendLedger)
+		.where(
+			and(
+				eq(spendLedger.runId, input.runId),
+				inArray(spendLedger.source, [...RENTAL_SOURCES]),
+			),
+		);
+	const held = new Map(rows.map((r) => [r.source, r.usd ?? 0]));
+	const booked = [...held.values()].reduce((a, b) => a + b, 0);
+	const added = Math.max(0, nanos(input.totalUsd - booked));
+	const target = input.estimate ? "runpod_estimate" : "runpod_billing";
+	for (const source of RENTAL_SOURCES) {
+		const usd = nanos(
+			(held.get(source) ?? 0) + (source === target ? added : 0),
+		);
+		if (!held.has(source) && usd <= 0) continue;
+		await recordSpend(
+			tx,
+			{
+				kind: "resource",
+				accountKey: input.accountKey,
+				source,
+				runId: input.runId,
+				taskId: input.taskId,
+				usd,
+				// Either way a price times an age, never an invoice.
+				estimated: true,
+				ts: input.ts,
+			},
+			"raise",
+			{ moveTs: true },
+		);
+	}
+	return {
+		booked,
+		added,
+		lastBookedAt:
+			rows.length === 0 ? null : Math.max(...rows.map((r) => r.ts.getTime())),
+	};
+}
+
+/** SQL: what of the ledger's dollars is mfw's estimate. */
+export const estimatedUsdSql = sql<number>`COALESCE(SUM(CASE WHEN ${spendLedger.source} = 'runpod_estimate' THEN ${spendLedger.usd} ELSE 0 END), 0)`;
 
 /** SQL: the larger of a stored figure and a new one, either of which may be absent. */
 function larger(column: AnyColumn, value: number | null) {
@@ -217,6 +292,8 @@ export async function recordBrainUsage(
 
 export interface SpendTotals {
 	usd: number;
+	/** Of `usd`, mfw's estimate: never to be shown as measured. */
+	estimatedUsd: number;
 	tokensIn: number;
 	tokensOut: number;
 	rows: number;
@@ -243,6 +320,7 @@ export async function spendTotals(
 	const [row] = await db
 		.select({
 			usd: sql<number>`COALESCE(SUM(${spendLedger.usd}), 0)`,
+			estimatedUsd: estimatedUsdSql,
 			// A slot-time row keeps slot-seconds in `tokens_in`: not tokens.
 			tokensIn: sql<number>`COALESCE(SUM(CASE WHEN ${spendLedger.source} = 'host_slot_time' THEN 0 ELSE ${spendLedger.tokensIn} END), 0)`,
 			tokensOut: sql<number>`COALESCE(SUM(${spendLedger.tokensOut}), 0)`,
@@ -252,6 +330,7 @@ export async function spendTotals(
 		.where(where);
 	return {
 		usd: Number(row?.usd ?? 0),
+		estimatedUsd: Number(row?.estimatedUsd ?? 0),
 		tokensIn: Number(row?.tokensIn ?? 0),
 		tokensOut: Number(row?.tokensOut ?? 0),
 		rows: Number(row?.rows ?? 0),

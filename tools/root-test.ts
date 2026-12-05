@@ -25,8 +25,13 @@ export function validateTestHome(path: string, tempRoot = tmpdir()): string {
 	return home;
 }
 
-/** Test files per `bun test` process; see `testShards`. */
-export const SHARD_FILES = 40;
+/**
+ * Test files per `bun test` process; see `testShards`. Small enough that one
+ * shard ends within a single time-limited call. The API's tests boot a whole
+ * daemon each, so fewer of them go into one.
+ */
+export const SHARD_FILES = 20;
+export const API_SHARD_FILES = 4;
 
 export function testArgs(
 	repoRoot: string,
@@ -40,24 +45,57 @@ export function testArgs(
 	];
 }
 
+const dealt = (files: readonly string[], size: number): string[][] => {
+	const count = Math.ceil(files.length / size);
+	return Array.from({ length: count }, (_, shard) =>
+		files.filter((_, i) => i % count === shard),
+	);
+};
+
 /**
  * Splits the suite into several `bun test` processes. One process running
  * everything (~3500 tests, minutes) has segfaulted in Bun 1.3.13 on CI late in
  * the run, after every test passed; short-lived processes do not accumulate
- * whatever it trips over. Files are sorted so shards are stable.
+ * whatever it trips over. Files are sorted so shards are stable, and dealt out
+ * in turn: slow files of one kind sit side by side by name.
+ *
+ * Three groups never share a process: the web app's, because after one of them
+ * Bun 1.3.13 fails to resolve an import when the daemon bundles its MCP server;
+ * the API's, which are slower and so fewer to a process; and the rest.
  */
 export function testShards(
 	files: readonly string[],
 	size = SHARD_FILES,
+	apiSize = API_SHARD_FILES,
 ): string[][] {
-	const sorted = [...files].sort();
-	const shards: string[][] = [];
-	for (let i = 0; i < sorted.length; i += size)
-		shards.push(sorted.slice(i, i + size));
-	return shards;
+	const web: string[] = [];
+	const api: string[] = [];
+	const rest: string[] = [];
+	for (const file of [...files].sort()) {
+		if (/\/apps\/start\/src\//.test(file)) web.push(file);
+		else if (file.includes("/packages/api/test/")) api.push(file);
+		else rest.push(file);
+	}
+	return [...dealt(web, size), ...dealt(api, apiSize), ...dealt(rest, size)];
 }
 
-async function discoverTests(repoRoot: string): Promise<string[]> {
+/** The shards a run was asked for: all of them, or the one `--shard N` names. */
+export function chosenShards(argv: readonly string[], count: number): number[] {
+	if (argv.length === 0) return Array.from({ length: count }, (_, i) => i);
+	const [flag, value, ...rest] = argv;
+	const n = Number(value);
+	if (
+		flag !== "--shard" ||
+		rest.length > 0 ||
+		!/^[1-9][0-9]*$/.test(value ?? "")
+	)
+		throw new Error("usage: bun run test [--shard N]");
+	if (n > count)
+		throw new Error(`there is no shard ${n}: the suite has ${count}`);
+	return [n - 1];
+}
+
+export async function discoverTests(repoRoot: string): Promise<string[]> {
 	const found: string[] = [];
 	for (const tree of ["packages", "apps"]) {
 		const glob = new Bun.Glob("**/*.test.{ts,tsx}");
@@ -101,8 +139,13 @@ async function stopTmux(socket: string) {
 	}
 }
 
-export async function main(): Promise<number> {
+export async function main(
+	argv: readonly string[] = process.argv.slice(2),
+): Promise<number> {
 	const repoRoot = resolve(import.meta.dir, "..");
+	const shards = testShards(await discoverTests(repoRoot));
+	// Before anything is made: an argument that names nothing runs nothing.
+	const chosen = chosenShards(argv, shards.length);
 	const explicitHome = validateTestHome(
 		await mkdtemp(join(tmpdir(), TEST_HOME_PREFIX)),
 	);
@@ -120,8 +163,8 @@ export async function main(): Promise<number> {
 
 	try {
 		let exitCode = 0;
-		const shards = testShards(await discoverTests(repoRoot));
-		for (const [i, shard] of shards.entries()) {
+		for (const i of chosen) {
+			const shard = shards[i] as string[];
 			console.log(`\n== test shard ${i + 1}/${shards.length} ==`);
 			child = Bun.spawn([process.execPath, ...testArgs(repoRoot, shard)], {
 				cwd: repoRoot,

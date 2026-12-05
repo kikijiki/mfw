@@ -24,7 +24,7 @@
  *  - The sealed checkout is writable by the command it runs.
  */
 import { createHash } from "node:crypto";
-import { constants, createReadStream } from "node:fs";
+import { constants, createReadStream, lstatSync } from "node:fs";
 import {
 	chmod,
 	lstat,
@@ -46,6 +46,14 @@ import {
 	resolve,
 	sep,
 } from "node:path";
+import {
+	errorText,
+	isAbsence,
+	isRefusedPath,
+	quoted,
+	walkLinks,
+	whereThereAs,
+} from "@mfw/board-core";
 import { z } from "zod";
 import { git, gitComplete, gitOk } from "../git.ts";
 
@@ -85,6 +93,12 @@ export const ExecPinSchema = z.object({
 	),
 	/** Bare command names, re-resolved at execution and checked for location. */
 	tools: z.array(z.string()),
+	/**
+	 * How the command was read to find these. A pin without it was made before
+	 * links were followed as the command does, and is read again to see that it
+	 * covers what runs.
+	 */
+	analysis: z.literal(2).optional(),
 });
 
 export type ExecPin = z.infer<typeof ExecPinSchema>;
@@ -120,7 +134,9 @@ export type ExecRefusalCode =
 	/** The tree differs from the armed commit outside the owner's list. */
 	| "tree_changed"
 	/** Git could not answer. Says nothing about drift, so it never disarms. */
-	| "git_error";
+	| "git_error"
+	/** The pin was made before this reading of commands, and holds less. */
+	| "covers_less";
 
 export interface ExecRefusal {
 	ok: false;
@@ -478,6 +494,151 @@ const MAKE_FILES: Record<string, string[]> = {
 	just: ["justfile", "Justfile", ".justfile"],
 };
 
+// Paths a command names
+
+/** The longest path a system call takes, and the longest name a folder holds. */
+const PATH_MAX = 4095;
+const NAME_MAX = 255;
+
+/** A name longer than that names nothing anywhere. */
+const hasLongName = (path: string): boolean =>
+	path.split(sep).some((name) => Buffer.byteLength(name) > NAME_MAX);
+
+/** How much of a word or a path a refusal repeats. */
+const brief = (text: string): string =>
+	text.length > 200 ? `${text.slice(0, 200)}…` : text;
+
+/**
+ * A path of names a folder could hold, too long as a whole. mfw does not take
+ * it apart: another program may get there a step at a time, so it is refused.
+ */
+function tooLong(path: string): never {
+	fail(
+		"unanalyzable",
+		`${brief(path)} is longer than any system call takes (${path.length} characters), so mfw cannot tell what the command would reach there`,
+		"Name the file by a shorter path, then arm the trigger again.",
+		brief(path),
+	);
+}
+
+/**
+ * Refuses unless the failed look at `path` proves that nothing is there
+ * (`presence.ts`), or it holds a name longer than any folder can: the program
+ * that is run may otherwise still get to something.
+ */
+function provenAbsent(path: string, error: unknown): void {
+	if (isAbsence(error, path)) return;
+	const code = (error as NodeJS.ErrnoException).code;
+	if (code === "ENAMETOOLONG") {
+		if (hasLongName(path)) return;
+		tooLong(path);
+	}
+	fail(
+		"unanalyzable",
+		`${path} cannot be looked at (${code}), so mfw cannot tell what the command would reach there`,
+		"Mend what stands on the way there (a permission, a loop of links), or name another file, then arm the trigger again.",
+		path,
+	);
+}
+
+/** What is at `path`, a link at its end not followed; null where nothing is. */
+async function lookUp(path: string) {
+	try {
+		return await lstat(path);
+	} catch (e) {
+		provenAbsent(path, e);
+		return null;
+	}
+}
+
+/**
+ * The file `word` names from `base`, as mfw reads it, refused where the program
+ * that is given it could reach another: through `/proc` or `/dev/fd`, which are
+ * each process's own, or by a `..` after a link, which the kernel takes from
+ * where the link leads and the written path does not. Folders of the project
+ * that it goes up from are added to `climbed`, for the commit to be asked about.
+ */
+function namedFile(
+	root: string,
+	climbed: Set<string>,
+	base: string,
+	word: string,
+): string {
+	const written = isAbsolute(word) ? word : `${base}/${word}`;
+	// Before it is taken apart: that costs far more than its length.
+	if (Buffer.byteLength(written) > PATH_MAX && !hasLongName(written)) {
+		tooLong(word);
+	}
+	if (throughOwnPlace(written)) {
+		fail(
+			"unanalyzable",
+			`the command cannot be pinned because ${word} goes through /proc or /dev/fd, which mean something else to the program that runs it`,
+			"Name the file itself, by a path that does not go through them.",
+			word,
+		);
+	}
+	let at: string = sep;
+	for (const part of written.split(sep)) {
+		if (part === "" || part === ".") continue;
+		if (part !== "..") {
+			at = join(at, part);
+			continue;
+		}
+		if (isLink(at)) throw climbsLink(word, at);
+		if (at !== root && isInside(at, root)) climbed.add(relative(root, at));
+		at = dirname(at);
+	}
+	return resolve(base, word);
+}
+
+function climbsLink(word: string, link: string): Refused {
+	return new Refused(
+		refusal(
+			"symlink",
+			`the command cannot be pinned because ${word} goes up (\`..\`) from the symlink ${link}, so the program that runs it may reach another file than the one mfw reads`,
+			"Write the path without `..`, then arm the trigger again.",
+			word,
+		),
+	);
+}
+
+function isLink(path: string): boolean {
+	try {
+		return lstatSync(path).isSymbolicLink();
+	} catch (e) {
+		provenAbsent(path, e);
+		return false;
+	}
+}
+
+/** Whether following `path` reaches a place of each process's own. */
+function throughOwnPlace(path: string): boolean {
+	try {
+		return "perProcess" in walkLinks(Buffer.from(path));
+	} catch (e) {
+		provenAbsent(path, e);
+		return false;
+	}
+}
+
+/**
+ * Where a file outside the repository is, for the program that runs it; null
+ * where it is proven that there is none.
+ */
+function externalFile(path: string): string | null {
+	try {
+		return whereThereAs(path, "pinned-file");
+	} catch (e) {
+		if (!isRefusedPath(e)) throw e;
+		fail(
+			"unanalyzable",
+			`${path} cannot be pinned: ${errorText(e)}`,
+			"Arm the trigger again once that is mended.",
+			path,
+		);
+	}
+}
+
 // Reading files
 
 interface ReadFile {
@@ -713,11 +874,7 @@ const IMPORT_SUFFIXES = [
 ];
 
 async function isRegular(path: string): Promise<boolean> {
-	try {
-		return (await lstat(path)).isFile();
-	} catch {
-		return false;
-	}
+	return (await lookUp(path))?.isFile() ?? false;
 }
 
 // Building a pin
@@ -738,6 +895,8 @@ class PinBuilder {
 	readonly files = new Map<string, ExecPin["files"][number]>();
 	readonly external = new Map<string, ExecPin["external"][number]>();
 	readonly tools = new Set<string>();
+	/** Folders of the repository that a path goes up from. */
+	readonly climbed = new Set<string>();
 	private readonly seenScripts = new Set<string>();
 	/** The working directory of the command being resolved. */
 	private commandDir: string;
@@ -747,6 +906,10 @@ class PinBuilder {
 		private readonly pathVar: string,
 	) {
 		this.commandDir = root;
+	}
+
+	private named(base: string, word: string): string {
+		return namedFile(this.root, this.climbed, base, word);
 	}
 
 	async addCommandString(run: string, baseDir: string): Promise<void> {
@@ -805,7 +968,7 @@ class PinBuilder {
 					"Use a literal path.",
 				);
 			}
-			return resolve(baseDir, target);
+			return this.named(baseDir, target);
 		}
 		if (head === "." || head === "source") {
 			const target = words[1];
@@ -816,7 +979,7 @@ class PinBuilder {
 					"Source a literal tracked path.",
 				);
 			}
-			await this.addPath(resolve(baseDir, target), "source");
+			await this.addPath(this.named(baseDir, target), "source");
 			return baseDir;
 		}
 		if (head !== "[" && /[*?[]/.test(head)) {
@@ -846,7 +1009,7 @@ class PinBuilder {
 		}
 		if (!BUILTINS.has(head)) {
 			if (head.includes("/")) {
-				await this.addPath(resolve(baseDir, head), "entry");
+				await this.addPath(this.named(baseDir, head), "entry");
 			} else {
 				const found = Bun.which(head, { PATH: this.pathVar, cwd: baseDir });
 				if (!found) {
@@ -880,6 +1043,7 @@ class PinBuilder {
 						arg,
 					);
 				}
+				this.named(baseDir, arg);
 				if (!(await existsNoFollow(abs))) {
 					fail(
 						"missing",
@@ -894,6 +1058,7 @@ class PinBuilder {
 				abs !== this.root &&
 				(await existsNoFollow(abs))
 			) {
+				this.named(baseDir, arg);
 				if (!(await lstat(abs)).isDirectory())
 					await this.addPath(abs, "source");
 			}
@@ -935,6 +1100,8 @@ class PinBuilder {
 		if (!name) return;
 		const pkg = join(baseDir, "package.json");
 		if (!isInside(pkg, this.root) || !(await existsNoFollow(pkg))) return;
+		// Before it is read: the runner would follow a link its own way.
+		await assertNoSymlink(this.root, relative(this.root, pkg));
 		let scripts: Record<string, unknown> = {};
 		try {
 			const parsed = JSON.parse(await readFile(pkg, "utf8")) as {
@@ -1009,12 +1176,9 @@ class PinBuilder {
 		dir: string,
 	): Promise<string | null> {
 		for (const suffix of IMPORT_SUFFIXES) {
-			const candidate = resolve(dir, ref + suffix);
+			const candidate = this.named(dir, ref + suffix);
 			if (await isRegular(candidate)) return candidate;
-			if (
-				suffix === "" &&
-				(await lstat(candidate).catch(() => null))?.isSymbolicLink()
-			) {
+			if (suffix === "" && (await lookUp(candidate))?.isSymbolicLink()) {
 				return candidate; // refused with a clear reason by addPath
 			}
 		}
@@ -1033,7 +1197,7 @@ class PinBuilder {
 				"Use an absolute interpreter or /usr/bin/env.",
 			);
 		}
-		await this.addPath(target, "source");
+		await this.addPath(this.named(sep, target), "source");
 		if (basename(target) !== "env") return;
 		const name = shebang.slice(1).find((w) => !w.startsWith("-"));
 		if (!name) return;
@@ -1051,12 +1215,8 @@ class PinBuilder {
 
 	private async addExternal(path: string): Promise<void> {
 		if (this.external.has(path)) return;
-		let real: string;
-		try {
-			real = await realpath(path);
-		} catch {
-			fail("missing", `${path} does not exist`, REARM, path);
-		}
+		const real = externalFile(path);
+		if (real === null) fail("missing", `${path} does not exist`, REARM, path);
 		if (isInside(real, this.root)) {
 			fail(
 				"symlink",
@@ -1085,7 +1245,87 @@ class PinBuilder {
 }
 
 async function existsNoFollow(path: string): Promise<boolean> {
-	return (await lstat(path).catch(() => null)) !== null;
+	return (await lookUp(path)) !== null;
+}
+
+/**
+ * The command runs in a checkout of the commit: a folder it goes up from must
+ * be no link there either.
+ */
+async function assertNoClimbedLink(
+	root: string,
+	commit: string,
+	climbed: ReadonlySet<string>,
+): Promise<void> {
+	if (climbed.size === 0) return;
+	const listing = await gitComplete(
+		["ls-tree", "-z", "--full-tree", commit, "--", ...climbed],
+		root,
+	);
+	const linked = listing.split("\0").find((r) => r.startsWith("120000 "));
+	if (linked) {
+		const path = linked.slice(linked.indexOf("\t") + 1);
+		throw climbsLink(`a path that goes through ${path}`, path);
+	}
+}
+
+const EARLIER =
+	"this trigger was armed before mfw followed links as the command does";
+
+/** Pins found to cover what their command runs, so each is read once. */
+const covering = new Set<string>();
+
+/**
+ * For a pin made before this reading of commands: refuses unless reading `run`
+ * now finds nothing that the pin does not hold. Its files were just found
+ * unchanged in `root`.
+ */
+async function assertCoversNow(
+	pin: ExecPin,
+	root: string,
+	opts: VerifyPinOptions,
+): Promise<void> {
+	const less = (how: string, path?: string): never =>
+		fail(
+			"covers_less",
+			`${EARLIER}, and what it pinned covers less than the command now runs: ${how}`,
+			REARM,
+			path,
+		);
+	if (opts.run === undefined) less("without its command, that cannot be told");
+	const key = `${pinDigest(pin)}\0${opts.run}`;
+	if (covering.has(key)) return;
+	const builder = new PinBuilder(root, opts.pathVar ?? process.env.PATH ?? "");
+	try {
+		await builder.addCommandString(opts.run as string, root);
+		if (pin.commit) {
+			await assertNoClimbedLink(
+				opts.gitCwd ?? root,
+				pin.commit,
+				builder.climbed,
+			);
+		}
+	} catch (e) {
+		if (!(e instanceof Refused)) throw e;
+		less(e.refusal.reason, e.refusal.path);
+	}
+	const held = new Set([
+		...pin.files.map((f) => f.path),
+		...pin.external.map((x) => x.path),
+	]);
+	const missed = [...builder.files.keys(), ...builder.external.keys()].filter(
+		(p) => !held.has(p),
+	);
+	if (missed.length > 0) {
+		less(
+			`${missed
+				.slice(0, 5)
+				.map((p) => quoted(p, 120))
+				.join(", ")} is run and was not pinned`,
+			missed[0],
+		);
+	}
+	covering.add(key);
 }
 
 /** Resolve and hash everything `run` executes from `root`. Never throws for a refusal. */
@@ -1124,6 +1364,7 @@ export async function buildExecPin(
 			);
 		}
 		const commit = head.exitCode === 0 ? head.stdout.trim() : null;
+		if (commit) await assertNoClimbedLink(root, commit, builder.climbed);
 		let tree: string | null = null;
 		if (commit) {
 			tree = await gitOk(["rev-parse", `${commit}^{tree}`], root);
@@ -1163,6 +1404,7 @@ export async function buildExecPin(
 					a.path.localeCompare(b.path),
 				),
 				tools: [...builder.tools].sort(),
+				analysis: 2,
 			},
 		};
 	} catch (e) {
@@ -1180,6 +1422,8 @@ export interface VerifyPinOptions {
 	gitCwd?: string;
 	/** Revision the tree should hold. Omitted skips the committed-blob check. */
 	rev?: string;
+	/** The armed command: a pin made before this reading of it needs it. */
+	run?: string;
 	pathVar?: string;
 	/**
 	 * `root` is a sealed checkout: git wrote it under this process's umask, so
@@ -1282,7 +1526,7 @@ export async function verifyExecPin(
 			}
 		}
 		for (const ext of pin.external) {
-			const real = await realpath(ext.path).catch(() => null);
+			const real = externalFile(ext.path);
 			if (real !== ext.real) {
 				fail(
 					"interpreter_changed",
@@ -1332,6 +1576,7 @@ export async function verifyExecPin(
 				);
 			}
 		}
+		if (pin.analysis === undefined) await assertCoversNow(pin, root, opts);
 		await opts.afterVerify?.();
 		return { ok: true, entry };
 	} catch (e) {

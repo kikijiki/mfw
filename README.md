@@ -562,6 +562,9 @@ tmux, direnv, mise, devenv and openssl. Nix itself and its daemon come from the
 host, and Chrome is not packaged in the shell. Outside the dev shell, one-off:
 `nix shell nixpkgs#direnv nixpkgs#mise nixpkgs#devenv -c bun run test`.
 
+`bun run test` runs the suite as several processes in turn. Where one call has a
+time limit, `bun run test --shard N` runs the Nth of them alone.
+
 The full local gate (CI runs a subset, see `.github/workflows/ci-check.yml`):
 
 ```sh

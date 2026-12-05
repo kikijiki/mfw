@@ -113,4 +113,45 @@ describe("how the probe ended decides before what it said", () => {
 		await allFail(items);
 		expect(items[0]?.detail).toContain("timed out");
 	});
+
+	// What real bwrap does when it is killed in its first milliseconds, before
+	// "die with parent" holds: what it had started lives on, holding the pipes,
+	// and waits for the spec on its input.
+	test("a killed child that leaves one behind on its pipes does not hang the probe", async () => {
+		let left: ReadableStreamDefaultController<Uint8Array>[] = [];
+		const held = () =>
+			new ReadableStream<Uint8Array>({ start: (c) => void left.push(c) });
+		const launch = () => {
+			let finish: (code: number) => void = () => {};
+			return {
+				pid: 1,
+				stdin: {
+					write() {},
+					// Its input closed, the one left behind goes, and the pipes shut.
+					end() {
+						for (const pipe of left.splice(0)) pipe.close();
+					},
+				},
+				stdout: held(),
+				stderr: held(),
+				exited: new Promise<number>((r) => {
+					finish = r;
+				}),
+				kill: () => finish(137),
+			};
+		};
+		const warn = spyOn(console, "warn").mockImplementation(() => {});
+		try {
+			const items = await collectProbe(
+				{ env: {} } as unknown as CompiledSandbox,
+				{ spec: {}, expectation: expectation() } as unknown as ProbePlan,
+				{ scope: "none", timeoutMs: 30, launch: launch as never },
+			);
+			await allFail(items);
+			expect(items[0]?.detail).toContain("timed out");
+		} finally {
+			warn.mockRestore();
+			left = [];
+		}
+	}, 10_000);
 });

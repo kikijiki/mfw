@@ -27,7 +27,7 @@ const REPOSITORY_FACING = [
 	"packages/daemon/src/triggers/*.ts",
 	"packages/daemon/src/resources/{identity,store}.ts",
 	"packages/daemon/src/brain-runtime/{turn-run,runtime}.ts",
-	"packages/daemon/src/{task-service,adrs,docs,default-board-config,board-config-edit,board-guard,board-inspect,board-layout,board-schema,definitions,lifetime,repo-view,workspace,run-registry,maintenance,project-boundaries,verifier,boot,supervisor,desk-notices,refusal-view,ownership,database-binding,project-binding}.ts",
+	"packages/daemon/src/{commit-links,task-service,adrs,docs,default-board-config,board-config-edit,board-guard,board-inspect,board-layout,board-schema,definitions,lifetime,repo-view,workspace,run-registry,maintenance,project-boundaries,verifier,boot,supervisor,desk-notices,refusal-view,ownership,database-binding,project-binding}.ts",
 ];
 
 /** Host files that name `.mfw`, use `node:fs` and are not scanned. */
@@ -55,15 +55,15 @@ const NOT_COVERED = new Set([
 const REVIEWED: Record<string, { uses: Record<string, number>; why: string }> =
 	{
 		"packages/board-core/src/board-folder.ts": {
-			uses: { existsSync: 1, lstat: 1, readlink: 1, realpath: 2 },
+			uses: { lstat: 1, readlink: 1, realpath: 2 },
 			why: "walking the way to a named board folder to judge its links; nothing is read",
 		},
 		"packages/board-core/src/checkout.ts": {
-			uses: { lstatSync: 1, readFileSync: 2, realpathSync: 1 },
+			uses: { lstatSync: 1, realpathSync: 1 },
 			why: "git's own worktree pointers, to tell another checkout of one repository",
 		},
 		"packages/board-core/src/checks.ts": {
-			uses: { existsSync: 1, realpathSync: 2, stat: 1 },
+			uses: { realpathSync: 1, stat: 1 },
 			why: "where a root is: nothing is read; tables and exemptions go through a guard",
 		},
 		"packages/board-core/src/confined.ts": {
@@ -74,10 +74,9 @@ const REVIEWED: Record<string, { uses: Record<string, number>; why: string }> =
 				open: 9,
 				readdir: 4,
 				readFile: 2,
-				readlink: 3,
-				readlinkSync: 1,
-				realpath: 3,
-				realpathSync: 2,
+				readlink: 2,
+				realpath: 1,
+				realpathSync: 1,
 				rename: 2,
 				rmdir: 2,
 				unlink: 4,
@@ -89,28 +88,43 @@ const REVIEWED: Record<string, { uses: Record<string, number>; why: string }> =
 			why: "exported for the host's own files; no repository path in this library is written with it",
 		},
 		"packages/board-core/src/repository.ts": {
-			uses: { existsSync: 2, lstatSync: 1, readlinkSync: 1, realpathSync: 2 },
+			uses: { readlinkSync: 1 },
 			why: "judges the repository git named: whether its `.git` is a link (read only to show it) and whether its git directory lies in a work tree; nothing is read from it or written",
+		},
+		"packages/board-core/src/presence.ts": {
+			uses: { lstatSync: 1, statSync: 1 },
+			why: "the one answer to whether something is there, for what is audited or followed: kinds only",
+		},
+		"packages/board-core/src/repository-links.ts": {
+			uses: {
+				statSync: 1,
+				lstatSync: 3,
+				readdir: 3,
+				readdirSync: 3,
+				readlinkSync: 1,
+			},
+			why: "looks for links that lead out of a git directory: names, kinds and link targets only, by the bytes of the names; no file's content is read and nothing is written",
+		},
+		"packages/board-core/src/link-walk.ts": {
+			uses: { lstatSync: 1, readlinkSync: 1, statfsSync: 1 },
+			why: "follows a path's links one name at a time: kinds, link targets and whether a link lies in a procfs",
 		},
 		"packages/board-core/src/repository-pointer.ts": {
 			uses: {
-				existsSync: 2,
 				lstatSync: 1,
-				readdirSync: 1,
 				readFileSync: 1,
-				readlinkSync: 2,
-				realpathSync: 8,
-				statSync: 4,
+				readlinkSync: 1,
+				statSync: 1,
 			},
-			why: "judges what leads git to a repository before git is run there: names and link targets of the git directory, and git's own small pointer files (`.git`, a worktree's `gitdir`, alternates), size-capped; nothing is written",
+			why: "judges what leads git to a repository before git is run there: names and link targets of the git directory (its `hooks` too, before a `git init`), and git's own small pointer files (`.git`, a worktree's `gitdir`, alternates), size-capped; nothing is written",
 		},
 		"packages/board-core/src/scan.ts": {
 			uses: { readdir: 1 },
 			why: "names only, for a root outside a git work tree; every read goes through the guard",
 		},
 		"packages/board/src/commands/roots.ts": {
-			uses: { realpathSync: 1, statSync: 1 },
-			why: "a folder the person typed, to record its real path",
+			uses: { statSync: 1 },
+			why: "whether the folder the person typed, followed to its real path, is one",
 		},
 		"packages/board/src/commands/shared.ts": {
 			uses: { "Bun.file/write": 1 },
@@ -238,8 +252,8 @@ const REVIEWED: Record<string, { uses: Record<string, number>; why: string }> =
 			why: "the kind of two names in a verifier clone; a link is reported as a link",
 		},
 		"packages/daemon/src/workspace.ts": {
-			uses: { realpath: 3, stat: 5 },
-			why: "the viewer resolves and compares a path; reads and listings go through a guard",
+			uses: { lstat: 1, realpath: 1, stat: 5 },
+			why: "the base's real path, and the kind of what the guard resolved; reads and listings go through the guard",
 		},
 	};
 

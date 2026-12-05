@@ -62,8 +62,9 @@ export interface GroupFixture {
 	home: string;
 	orchestrator: Orchestrator;
 	svc: ProjectServices;
-	/** Shut the daemon down (tmux sessions stay) and boot over the same state. */
-	restart(): Promise<ProjectServices>;
+	/** Shut the daemon down (tmux sessions stay) and boot over the same state,
+	 *  with the project's config `changed` where given. */
+	restart(changed?: Partial<ProjectConfig>): Promise<ProjectServices>;
 	/** Shape what the driver does for the runs that start next. */
 	control(c: {
 		fail?: string[];
@@ -172,8 +173,9 @@ export async function groupFixture(
 		get svc() {
 			return svc;
 		},
-		async restart() {
+		async restart(changed = {}) {
 			await orchestrator.shutdown();
+			Object.assign(config, changed);
 			return start();
 		},
 		async control(c) {

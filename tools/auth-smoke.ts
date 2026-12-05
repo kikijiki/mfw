@@ -28,6 +28,7 @@ import net from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { BUN_NO_AUTOLOAD } from "../packages/core/src/bun-start.ts";
+import { spawnBrowser } from "./browser-process.ts";
 import { validateTestHome } from "./root-test.ts";
 
 const ROOT = resolve(import.meta.dir, "..");
@@ -661,7 +662,7 @@ async function plantedCookieInChrome(
 			}),
 	});
 	const cdpPort = await freePort();
-	const chrome = Bun.spawn(
+	const chrome = spawnBrowser(
 		[
 			chromeBin,
 			"--headless=new",
@@ -677,11 +678,7 @@ async function plantedCookieInChrome(
 			"--remote-debugging-address=127.0.0.1",
 			"about:blank",
 		],
-		{
-			env: { PATH: process.env.PATH ?? "", HOME: join(scratch, "home") },
-			stdout: "ignore",
-			stderr: "ignore",
-		},
+		{ PATH: process.env.PATH ?? "", HOME: join(scratch, "home") },
 	);
 	let ws: WebSocket | null = null;
 	try {
@@ -820,8 +817,7 @@ async function plantedCookieInChrome(
 		} catch {
 			// already closed
 		}
-		chrome.kill("SIGKILL");
-		await chrome.exited;
+		await chrome.stop();
 		sibling.stop(true);
 	}
 }
@@ -845,7 +841,7 @@ async function passkeysInChrome(
 		return;
 	}
 	const cdpPort = await freePort();
-	const chrome = Bun.spawn(
+	const chrome = spawnBrowser(
 		[
 			chromeBin,
 			"--headless=new",
@@ -861,11 +857,7 @@ async function passkeysInChrome(
 			"--remote-debugging-address=127.0.0.1",
 			"about:blank",
 		],
-		{
-			env: { PATH: process.env.PATH ?? "", HOME: join(scratch, "home") },
-			stdout: "ignore",
-			stderr: "ignore",
-		},
+		{ PATH: process.env.PATH ?? "", HOME: join(scratch, "home") },
 	);
 	let ws: WebSocket | null = null;
 	try {
@@ -1260,8 +1252,7 @@ async function passkeysInChrome(
 		} catch {
 			// already closed
 		}
-		chrome.kill("SIGKILL");
-		await chrome.exited;
+		await chrome.stop();
 	}
 }
 

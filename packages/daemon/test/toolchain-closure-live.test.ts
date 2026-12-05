@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
+import { agentToolCandidates } from "../src/containment/agent-profile.ts";
 import {
 	discoverToolchain,
 	type ToolchainPlan,
@@ -174,17 +175,24 @@ describe.skipIf(skip !== null)("store closure under bwrap", () => {
 		}
 		expect(others.some((i) => /perl|python/.test(i))).toBe(true);
 		expectAbsent(p, others);
-		// filter-branch also calls these by name, as an agent's toolchain provides.
+		// git's scripts also start sed, grep and coreutils programs, by the store
+		// path git was built with and by name, as an agent's toolchain provides.
 		const withTools = discoverToolchain({
 			home: homedir(),
-			binaries: [...DECLARED, "sed", "grep"],
+			binaries: agentToolCandidates(DECLARED),
 			path: process.env.PATH ?? "",
 		});
-		const filter = inSandbox(
-			withTools,
-			"git init -q r && cd r && git -c user.name=t -c user.email=t@t commit -q --allow-empty -m a && FILTER_BRANCH_SQUELCH_WARNING=1 git -c user.name=t -c user.email=t@t filter-branch -f --msg-filter cat HEAD",
-		);
-		expect(filter.code).toBe(0);
+		const g =
+			"git -c user.name=t -c user.email=t@t -c protocol.file.allow=always";
+		for (const script of [
+			`git init -q r && cd r && ${g} commit -q --allow-empty -m a && FILTER_BRANCH_SQUELCH_WARNING=1 ${g} filter-branch -f --msg-filter cat HEAD`,
+			`git init -q s && ${g} -C s commit -q --allow-empty -m s && git init -q r && cd r && ${g} submodule add -q /tmp/s sub && ${g} commit -qm a && ${g} submodule update --init && ${g} submodule status`,
+		]) {
+			const r = inSandbox(withTools, script);
+			// A hidden program does not always fail the script that wanted it.
+			expect(r.err).not.toContain("No such file or directory");
+			expect(r.code).toBe(0);
+		}
 	});
 
 	test("a hidden directory cannot be written", () => {

@@ -34,6 +34,7 @@ import {
 	applyHostMergeDecision,
 	HOST_MERGE_TOOL,
 	hostExecutedChange,
+	MAX_LINK_TARGETS,
 } from "../src/merge-gate.ts";
 import { type MergeJobView, MergeQueue } from "../src/merge-queue.ts";
 import { MFW_EXCLUDE, makeTasks } from "./fixtures/board.ts";
@@ -64,8 +65,11 @@ interface Gate {
 
 const open: Gate[] = [];
 
+/** The project's protection, as it is given or as it takes a moment to be. */
+type Protected = string[] | ((path: string) => boolean);
+
 async function gate(
-	opts: { envProtected?: string[] | ((path: string) => boolean) } = {},
+	opts: { envProtected?: Protected | (() => Promise<Protected>) } = {},
 ): Promise<Gate> {
 	const root = await mkdtemp(join(tmpdir(), "mfw-host-gate-"));
 	const bare = `${root}-remote.git`;
@@ -90,7 +94,15 @@ async function gate(
 		projectRoot: root,
 		log: silentLogger(),
 		...(opts.envProtected
-			? { envProtectedPaths: () => opts.envProtected ?? [] }
+			? {
+					envProtectedPaths: () => {
+						const given = opts.envProtected ?? [];
+						// One that takes no path works the protection out.
+						return typeof given === "function" && given.length === 0
+							? (given as () => Promise<Protected>)()
+							: (given as Protected);
+					},
+				}
 			: {}),
 		reverify: async () => ({ passed: true }),
 		onMerged: async (_job, sha) => {
@@ -190,6 +202,145 @@ afterEach(async () => {
 		await rm(g.bare, { recursive: true, force: true });
 	}
 	await removeTemps();
+});
+
+/**
+ * A parked job whose branch was moved after the owner's yes. Their "try again"
+ * refuses the commit nobody saw. And were the queue to verify that tip, as it
+ * does one its own rebase left, the old approval still does not cover its new
+ * content: the gate asks again.
+ */
+async function refusedThenGated(g: Gate, runId: string, workspace: string) {
+	const [job] = await g.handle.db
+		.select({ id: mergeJobs.id })
+		.from(mergeJobs)
+		.where(eq(mergeJobs.runId, runId));
+	const id = job?.id as number;
+	await expect(g.queue.retry(id)).rejects.toThrow(/the tip moved/);
+	expect(await g.queue.tick()).toBe("idle");
+	const moved = (await git(["rev-parse", "HEAD"], workspace)).stdout.trim();
+	await g.handle.db
+		.update(mergeJobs)
+		.set({ rebasedSha: moved, state: "queued" })
+		.where(eq(mergeJobs.id, id));
+	expect(await g.queue.tick()).toBe("held");
+}
+
+describe("protection that takes a moment to work out", () => {
+	test("is waited for before a merge may land", async () => {
+		let resolved = false;
+		const g = await gate({
+			envProtected: async () => {
+				await Bun.sleep(40);
+				resolved = true;
+				return (path: string) => path === "tools/x.sh";
+			},
+		});
+		const runId = await g.branchRun("mfw/slow", { "tools/x.sh": "x\n" });
+		await g.enqueue(runId, "mfw/slow");
+		expect(await g.queue.tick()).toBe("held");
+		expect(resolved).toBe(true);
+	});
+
+	test("an error reading protection never lets a merge land", async () => {
+		const g = await gate({
+			envProtected: async () => {
+				throw new Error("boom reading env protection");
+			},
+		});
+		const runId = await g.branchRun("mfw/err", { "tools/x.sh": "x\n" });
+		await g.enqueue(runId, "mfw/err");
+		const before = (await git(["rev-parse", "main"], g.root)).stdout.trim();
+		const outcome = await g.queue.tick();
+		expect(outcome).not.toBe("merged");
+		const after = (await git(["rev-parse", "main"], g.root)).stdout.trim();
+		expect(after).toBe(before);
+	});
+});
+
+describe("a merge whose tree holds links nobody can follow", () => {
+	test("is held with a card that names them, and with nothing of unbounded length", async () => {
+		const g = await gate();
+		const runId = await g.branchRun("mfw/links", { "notes.txt": "n\n" });
+		const wt = join(g.root, "workspaces", "mfw/links");
+		const folder = join(wt, ".github", "workflows");
+		await mkdir(folder, { recursive: true });
+		const odd = `\u202E\u201D${"l".repeat(230)}`;
+		for (let i = 0; i < 300; i++) {
+			await symlink("/proc/self/cwd/x", join(folder, `${odd}${i}`));
+		}
+		await gitOk(["add", "-A", "-f"], wt);
+		await gitOk(["commit", "-q", "-m", "links"], wt);
+		await g.enqueue(runId, "mfw/links");
+		expect(await g.queue.tick()).toBe("held");
+
+		const [job] = await g.handle.db
+			.select({ error: mergeJobs.error })
+			.from(mergeJobs)
+			.where(eq(mergeJobs.runId, runId));
+		expect(job?.error?.length).toBeLessThan(2_000);
+		const card = await g.card();
+		const args = card?.args as Record<string, unknown>;
+		expect(args.unfollowedCount).toBe(300);
+		expect(args.unfollowed).toHaveLength(5);
+		// Each name is cut, wherever it is kept: 200 characters and the mark.
+		const kept = [
+			...(args.unfollowed as string[]),
+			...(args.paths as string[]),
+		].map((p) => p.length);
+		expect(Math.max(...kept)).toBe(201);
+		expect(job?.error).toContain("…");
+		expect(JSON.stringify(args).length).toBeLessThan(20_000);
+
+		const items = await new InboxService({
+			handle: g.handle,
+			project: "demo",
+			tasks: await makeTasks(g.handle, new EventBus(), join(g.root, ".mfw")),
+		}).list();
+		const note = items.find((i) => i.requestId === card?.id);
+		expect(note?.detail).toContain("and 295 more lead to");
+		expect(note?.detail.length).toBeLessThan(25_000);
+		expect(note?.detail).toContain("\\u{202e}");
+		expect(note?.card?.why).toContain("cannot tell what 300 ");
+		const said = JSON.stringify(note?.card);
+		expect(said).toContain("and 295 more");
+		expect(said).not.toContain("\u202E");
+		expect(said.length).toBeLessThan(25_000);
+	});
+
+	test("past the number of links followed, says that", async () => {
+		const g = await gate();
+		const runId = await g.branchRun("mfw/many", { "notes.txt": "n\n" });
+		const wt = join(g.root, "workspaces", "mfw/many");
+		const folder = join(wt, ".claude", "skills");
+		await mkdir(folder, { recursive: true });
+		for (let i = 0; i <= MAX_LINK_TARGETS; i++) {
+			await symlink(`../../s${i}`, join(folder, `s${i}`));
+		}
+		await gitOk(["add", "-A", "-f"], wt);
+		await gitOk(["commit", "-q", "-m", "links"], wt);
+		await g.enqueue(runId, "mfw/many");
+		const outcome = await g.queue.tick();
+		const [job] = await g.handle.db
+			.select({ error: mergeJobs.error })
+			.from(mergeJobs)
+			.where(eq(mergeJobs.runId, runId));
+		expect([outcome, job?.error]).toEqual([
+			"held",
+			expect.stringContaining("changes host-executed files"),
+		]);
+		const card = await g.card();
+		expect((card?.args as Record<string, unknown>).tooManyLinks).toBe(true);
+		const items = await new InboxService({
+			handle: g.handle,
+			project: "demo",
+			tasks: await makeTasks(g.handle, new EventBus(), join(g.root, ".mfw")),
+		}).list();
+		const note = items.find((i) => i.requestId === card?.id);
+		expect(note?.detail).toContain("more links than mfw follows");
+		expect(note?.card?.why).toContain("more links than mfw follows");
+		// 2,000 targets are read before the gate gives up: seconds on a busy machine.
+	}, 60_000);
 });
 
 describe("a run whose files make a folder a git repository", () => {
@@ -358,14 +509,7 @@ describe("a merge of host-executed files waits for the owner", () => {
 		// The moved tip is not the commit that was queued.
 		expect(await g.queue.tick()).toBe("parked");
 		expect(await g.tip()).toBe(before);
-		// An operator's retry verifies it again, and the old approval still does
-		// not cover the new content.
-		const [job] = await g.handle.db
-			.select({ id: mergeJobs.id })
-			.from(mergeJobs)
-			.where(eq(mergeJobs.runId, runId));
-		await g.queue.retry(job?.id as number);
-		expect(await g.queue.tick()).toBe("held");
+		await refusedThenGated(g, runId, join(g.root, "workspaces", "mfw/a"));
 		expect(await g.tip()).toBe(before);
 		const second = await g.card();
 		expect(second?.id).not.toBe(first?.id);
@@ -757,12 +901,7 @@ describe("one owner decision covers the merge of the same content", () => {
 		const before = await g.tip();
 
 		expect(await g.queue.tick()).toBe("parked");
-		const [job] = await g.handle.db
-			.select({ id: mergeJobs.id })
-			.from(mergeJobs)
-			.where(eq(mergeJobs.runId, runId));
-		await g.queue.retry(job?.id as number);
-		expect(await g.queue.tick()).toBe("held");
+		await refusedThenGated(g, runId, wt);
 		expect(await g.tip()).toBe(before);
 		expect(await g.cards()).toHaveLength(1);
 	});
@@ -873,4 +1012,68 @@ describe("an approved nix environment protects nix files at any depth", () => {
 		await plain.enqueue(lands, "mfw/nested");
 		expect(await plain.queue.tick()).toBe("merged");
 	});
+});
+
+describe("a protected link that mfw cannot follow", () => {
+	test("holds every change, and the card says why and what ends it", async () => {
+		const g = await gate();
+		await symlink("/proc/self/cwd/run.sh", join(g.root, ".envrc"));
+		await git(["add", "-A"], g.root);
+		await git(["commit", "-q", "-m", "envrc"], g.root);
+		const runId = await g.branchRun("mfw/a", { "notes.txt": "n\n" });
+		await g.enqueue(runId, "mfw/a");
+		expect(await g.queue.tick()).toBe("held");
+		expect(((await g.card())?.args as { paths: string[] }).paths).toEqual([
+			"notes.txt",
+		]);
+		const item = (
+			await new InboxService({
+				handle: g.handle,
+				project: "p",
+				tasks: await makeTasks(g.handle, new EventBus(), join(g.root, ".mfw")),
+			}).list()
+		).find((i) => i.detail.includes("Merging into"));
+		expect(item?.detail).toContain("mfw cannot tell what");
+		expect(item?.detail).toContain(".envrc");
+		expect(item?.detail).toContain("To end this");
+		expect(item?.detail).toContain("permission");
+	});
+});
+
+describe("the folder a committed commondir names", () => {
+	/** A tree where `board` is a repository to git, whose `commondir` holds `named`. */
+	async function held(named: string | Buffer, changed: string) {
+		const g = await gate();
+		await mkdir(join(g.root, "board"), { recursive: true });
+		await writeFile(join(g.root, "board", "HEAD"), "ref: refs/heads/main\n");
+		await writeFile(join(g.root, "board", "commondir"), named);
+		await git(["add", "-A"], g.root);
+		await git(["commit", "-q", "-m", "named"], g.root);
+		const from = await g.tip();
+		await mkdir(dirname(join(g.root, changed)), { recursive: true });
+		await writeFile(join(g.root, changed), "x\n");
+		await git(["add", "-A"], g.root);
+		await git(["commit", "-q", "-m", "changed"], g.root);
+		return (await hostExecutedChange(g.root, from, await g.tip()))?.paths;
+	}
+
+	for (const [what, named, changed] of [
+		["a space at its end", "gitdata \n", "board/gitdata /inner"],
+		["a no-break space", "gitdata\u00a0\n", "board/gitdata\u00a0/inner"],
+		["a space before it", " gitdata\r\n", "board/ gitdata/inner"],
+		[
+			"more after a NUL, which git leaves",
+			"gitdata\0x\n",
+			"board/gitdata/inner",
+		],
+		[
+			"bytes that are no text: the whole tree is protected",
+			Buffer.from("caf\xe9\n", "latin1"),
+			"elsewhere/inner",
+		],
+	] as const) {
+		test(`is read as git reads it: ${what}`, async () => {
+			expect(await held(named, changed)).toContain(changed);
+		});
+	}
 });

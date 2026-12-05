@@ -58,6 +58,16 @@ describe("screenOfNote: where Open goes", () => {
 			{ kind: "task", id: "H-44" },
 		],
 		[
+			"a lead's message about a task opens the task",
+			item("brain_notice", { taskId: "H-44", ref: "task:H-44" }),
+			{ kind: "task", id: "H-44" },
+		],
+		[
+			"a lead's message about nothing in particular opens the notebook",
+			item("brain_notice", { ref: "brain" }),
+			{ kind: "notebook" },
+		],
+		[
 			"a parked merge opens its node",
 			item("merge_parked", { mergeJobId: 7, ref: "merge:7" }),
 			{ kind: "node", ref: "merge:7" },
@@ -425,9 +435,9 @@ describe("noteError: one plain sentence, never an id, a code or a stack", () => 
 			"a conflict in the host's own words",
 			fail(
 				"CONFLICT",
-				"The branch moved since I looked. I\u2019ve refreshed the note.",
+				"Not tried: its branch no longer holds the commit that was checked, so I will not merge it. Redo the task, or stop merging it.",
 			),
-			"The branch moved since I looked. I\u2019ve refreshed the note.",
+			"Not tried: its branch no longer holds the commit that was checked, so I will not merge it. Redo the task, or stop merging it.",
 		],
 		["a precondition", fail("PRECONDITION_FAILED", "x"), REFRESHED],
 		[

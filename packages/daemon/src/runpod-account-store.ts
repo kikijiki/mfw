@@ -74,6 +74,8 @@ export interface RunPodLeaseRecord {
 	observedShape: ObservedRunPodShape | null;
 	quotedHourlyPrice: number;
 	observedHourlyPrice: number | null;
+	/** The latest price above 0 any listing showed of its Pod, kept when a later one shows none. */
+	lastPricedHourly: number | null;
 	estimatedSpend: number;
 	createdAt: number;
 	updatedAt: number;
@@ -362,6 +364,7 @@ function leaseFromRow(row: Record<string, unknown>): RunPodLeaseRecord {
 				: parseJson<ObservedRunPodShape>(row.observed_shape_json),
 		quotedHourlyPrice: rowNumber(row.quoted_hourly_price),
 		observedHourlyPrice: nullableNumber(row.observed_hourly_price),
+		lastPricedHourly: nullableNumber(row.last_priced_hourly),
 		estimatedSpend: rowNumber(row.estimated_spend),
 		createdAt: rowNumber(row.created_at),
 		updatedAt: rowNumber(row.updated_at),
@@ -425,12 +428,30 @@ function cleanupFromRow(row: Record<string, unknown>): RunPodCleanupRecord {
 	};
 }
 
+/** The mutation lock could not be renewed while its holder was at work. */
+export interface RunPodLockTrouble {
+	/** Why: the write failed, or nothing was there to renew. */
+	error: unknown;
+	/** The lease has run out or is another's: someone else may be mutating. */
+	lapsed: boolean;
+}
+
+export interface RunPodAccountStoreOptions {
+	/** How long one mutation lease lasts; it is renewed at a quarter of it. */
+	lockMs?: number;
+	/** Told of each renewal that failed. */
+	onLockTrouble?: (trouble: RunPodLockTrouble) => void;
+	/** Told when a lease is renewed, or one is given back with no trouble. */
+	onLockSound?: () => void;
+}
+
 export class RunPodAccountStore {
 	private queue: Promise<unknown> = Promise.resolve();
 
 	private constructor(
 		readonly path: string,
 		private readonly client: Client,
+		private readonly options: RunPodAccountStoreOptions,
 	) {}
 
 	static path(mfwHome: string, accountId: string): string {
@@ -443,21 +464,26 @@ export class RunPodAccountStore {
 	static async open(
 		mfwHome: string,
 		accountId: string,
+		options: RunPodAccountStoreOptions = {},
 	): Promise<RunPodAccountStore> {
 		const path = RunPodAccountStore.path(mfwHome, accountId);
 		await mkdir(dirname(path), { recursive: true, mode: 0o700 });
 		const url = `file:${path}`;
+		// The busy timeout first: nothing run before it waits for another
+		// connection's lock.
 		const connectionPragmas = [
+			`PRAGMA busy_timeout=${WRITER_WAIT_MS};`,
 			"PRAGMA synchronous=FULL;",
 			"PRAGMA foreign_keys=ON;",
-			`PRAGMA busy_timeout=${WRITER_WAIT_MS};`,
 		].join("\n");
 		const client = pooledTransactions(createClient({ url }), {
 			open: () => createClient({ url }),
 			pragmas: connectionPragmas,
+			// Every write goes through this connection.
+			replaceAfterBusy: true,
 		});
 		await client.executeMultiple(
-			`PRAGMA journal_mode=WAL;\n${connectionPragmas}`,
+			`${connectionPragmas}\nPRAGMA journal_mode=WAL;`,
 		);
 		const versionResult = await client.execute("PRAGMA user_version");
 		const version = rowNumber(versionResult.rows[0]?.user_version ?? 0);
@@ -493,6 +519,7 @@ export class RunPodAccountStore {
 					observed_shape_json TEXT,
 					quoted_hourly_price REAL NOT NULL,
 					observed_hourly_price REAL,
+					last_priced_hourly REAL,
 					estimated_spend REAL NOT NULL,
 					created_at INTEGER NOT NULL,
 					updated_at INTEGER NOT NULL,
@@ -714,6 +741,18 @@ export class RunPodAccountStore {
 					);
 			}
 		}
+		const hasLastPrice = (
+			await client.execute("PRAGMA table_info(leases)")
+		).rows.some((row) => rowString(row.name) === "last_priced_hourly");
+		if (!hasLastPrice) {
+			await client.executeMultiple(`
+				BEGIN IMMEDIATE;
+				ALTER TABLE leases ADD COLUMN last_priced_hourly REAL;
+				UPDATE leases SET last_priced_hourly = observed_hourly_price
+					WHERE observed_hourly_price > 0;
+				COMMIT;
+			`);
+		}
 		const requiredColumns: ReadonlyArray<readonly [string, readonly string[]]> =
 			[
 				[
@@ -730,6 +769,7 @@ export class RunPodAccountStore {
 						"ssh_host_public_key",
 						"phase",
 						"estimated_spend",
+						"last_priced_hourly",
 					],
 				],
 				[
@@ -813,7 +853,7 @@ export class RunPodAccountStore {
 				}
 			}
 		}
-		return new RunPodAccountStore(path, client);
+		return new RunPodAccountStore(path, client, options);
 	}
 
 	async getOperatorSettings(): Promise<RunPodOperatorSettingsRecord | null> {
@@ -914,14 +954,17 @@ export class RunPodAccountStore {
 	 */
 	async withMutationLock<T>(fn: () => Promise<T>): Promise<T> {
 		const token = randomUUID();
+		const lockMs = this.options.lockMs ?? MUTATION_LOCK_MS;
+		let expiresAt = 0;
 		const deadline = Date.now() + WRITER_WAIT_MS;
 		for (;;) {
 			const now = Date.now();
 			const acquired = await this.client.execute({
 				sql: `UPDATE mutation_lock SET token = ?, expires_at = ?
 					WHERE id = 1 AND (token IS NULL OR expires_at <= ?)`,
-				args: [token, now + MUTATION_LOCK_MS, now],
+				args: [token, now + lockMs, now],
 			});
+			expiresAt = now + lockMs;
 			if (acquired.rowsAffected === 1) break;
 			if (Date.now() >= deadline) {
 				throw new Error("RunPod mutation writer wait exceeded 5000ms");
@@ -929,34 +972,51 @@ export class RunPodAccountStore {
 			await Bun.sleep(25);
 		}
 		let stopped = false;
+		let troubled = false;
+		const trouble = (of: RunPodLockTrouble) => {
+			troubled = true;
+			this.options.onLockTrouble?.(of);
+		};
 		let renewal: ReturnType<typeof setTimeout> | null = null;
 		const renew = async (): Promise<void> => {
 			if (stopped) return;
-			await this.client
-				.execute({
+			const until = Date.now() + lockMs;
+			try {
+				const renewed = await this.client.execute({
 					sql: "UPDATE mutation_lock SET expires_at = ? WHERE id = 1 AND token = ?",
-					args: [Date.now() + MUTATION_LOCK_MS, token],
-				})
-				.catch(() => {
-					// The original lease remains valid; the next renewal retries.
+					args: [until, token],
 				});
-			if (!stopped)
-				renewal = setTimeout(() => void renew(), MUTATION_LOCK_MS / 4);
+				if (renewed.rowsAffected !== 1)
+					trouble({
+						error: new Error("the RunPod mutation lock is no longer held"),
+						lapsed: true,
+					});
+				else {
+					expiresAt = until;
+					this.options.onLockSound?.();
+				}
+			} catch (error) {
+				// The lease on record may still hold; the next renewal retries.
+				trouble({ error, lapsed: Date.now() >= expiresAt });
+			}
+			if (!stopped) renewal = setTimeout(() => void renew(), lockMs / 4);
 		};
-		renewal = setTimeout(() => void renew(), MUTATION_LOCK_MS / 4);
+		renewal = setTimeout(() => void renew(), lockMs / 4);
 		try {
 			return await fn();
 		} finally {
 			stopped = true;
 			if (renewal) clearTimeout(renewal);
-			await this.client
+			const given = await this.client
 				.execute({
 					sql: "UPDATE mutation_lock SET token = NULL, expires_at = 0 WHERE id = 1 AND token = ?",
 					args: [token],
 				})
-				.catch(() => {
-					// A stale bounded lock expires and is recoverable on the next mutation.
-				});
+				.catch(() => null);
+			// A stale bounded lock expires and is recoverable on the next
+			// mutation. One that was this pass's to the end, and given back, says
+			// the account takes leases again.
+			if (given?.rowsAffected === 1 && !troubled) this.options.onLockSound?.();
 		}
 	}
 
@@ -1257,8 +1317,8 @@ export class RunPodAccountStore {
 				await this.client.execute({
 					sql: `UPDATE leases SET
 						phase = ?, provider_pod_id = ?, observed_shape_json = ?,
-						observed_hourly_price = ?, last_observed_at = ?,
-						teardown_attempts = ?, last_error_code = ?, updated_at = ?
+						observed_hourly_price = ?, last_priced_hourly = ?,
+						last_observed_at = ?, teardown_attempts = ?, last_error_code = ?, updated_at = ?
 						WHERE ref = ?`,
 					args: [
 						patch.phase ?? prior.phase,
@@ -1275,6 +1335,9 @@ export class RunPodAccountStore {
 						patch.observedHourlyPrice === undefined
 							? prior.observedHourlyPrice
 							: patch.observedHourlyPrice,
+						(patch.observedHourlyPrice ?? 0) > 0
+							? (patch.observedHourlyPrice as number)
+							: prior.lastPricedHourly,
 						patch.lastObservedAt ?? prior.lastObservedAt,
 						prior.teardownAttempts + (patch.incrementTeardown ? 1 : 0),
 						patch.lastErrorCode === undefined

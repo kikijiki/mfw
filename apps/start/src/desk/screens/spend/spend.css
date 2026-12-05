@@ -65,7 +65,7 @@
 	margin: 4px 0 0;
 	min-width: 0;
 }
-.dk-spend__chart svg {
+.dk-spend__chart > svg {
 	display: block;
 	width: 100%;
 	height: auto;
@@ -87,6 +87,18 @@
 }
 .dk-spend__bar:hover {
 	opacity: 1;
+}
+.dk-spend__est {
+	fill: var(--surf-fg);
+	fill-opacity: 0.28;
+	stroke: var(--surf-fg);
+	stroke-width: 1;
+}
+.dk-spend__key {
+	display: inline-block;
+	width: 14px;
+	height: 10px;
+	margin-right: 6px;
 }
 .dk-spend__run {
 	fill: none;
@@ -122,6 +134,11 @@
 	font-size: var(--fs-m);
 	line-height: 1.45;
 	overflow-wrap: anywhere;
+}
+.dk-spend__headest {
+	margin: 2px 0 0;
+	color: var(--surf-fg2);
+	font-size: var(--fs-s);
 }
 .dk-spend__note,
 .dk-spend__why {

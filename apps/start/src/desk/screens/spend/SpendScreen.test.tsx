@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import type { Glance } from "@mfw/daemon/lead/types";
 import { renderToString } from "react-dom/server";
 import { createIdleEngine } from "../../beats/engine";
@@ -337,6 +339,201 @@ describe("SpendScreen: booked, still running and my read are three things", () =
 		const only = textOf(renderSpend(all));
 		expect(only).toContain("Measured by the host: $8.00.");
 		expect(only).not.toContain("Reported by the agents’ tools");
+	});
+
+	test("what was booked at mfw's estimate of a price is a figure of its own, not the host's", () => {
+		const totals = {
+			bookedUsd: 8,
+			hostUsd: 5,
+			rows: 3,
+			unpricedRows: 0,
+			todayBookedUsd: 8,
+		};
+		const split = renderSpend(
+			spendData({ totals: { ...totals, estimatedUsd: 2 } }),
+		);
+		expect(textOf(split)).toContain(
+			"Measured by the host: $5.00. My estimate, as RunPod listed no price: $2.00, at the last price it listed for a Pod, or the most its run may pay. Reported by the agents’ tools: $1.00, booked as each run ended.",
+		);
+		expect(claimOf(split, "Measured by the host")).toBe("host-observed");
+		expect(claimOf(split, "My estimate")).toBe("inference");
+		expect(textOf(renderSpend(spendData({ totals })))).not.toContain(
+			"estimate:",
+		);
+	});
+
+	test("the chart's legend shows the estimate's own mark and names no shade", () => {
+		const days = WEEK.map((d, i) => (i === 1 ? { ...d, estimatedUsd: 2 } : d));
+		const html = renderSpend(spendData({ days }));
+		const legend =
+			[...html.matchAll(/<figcaption[^>]*>(.*?)<\/figcaption>/g)]
+				.map((m) => m[1] ?? "")
+				.find((c) => c.includes("estimate")) ?? "";
+		// The mark is drawn with the segment's own class, so a theme changes both.
+		expect(legend).toMatch(
+			/<svg[^>]*aria-hidden="true"[^>]*><rect class="dk-spend__est"/,
+		);
+		expect(html).toMatch(/<path class="dk-spend__est"/);
+		expect(textOf(legend)).toBe(
+			"My estimate in a bar: RunPod listed no price.",
+		);
+		expect(legend).not.toMatch(/pale|light|dim|dark/i);
+		expect(renderSpend(spendData())).not.toContain("dk-spend__key");
+		// The rule that stretches the chart is for the chart alone: as a
+		// descendant rule it blew the mark up to the chart's width.
+		const css = readFileSync(join(import.meta.dir, "spend.css"), "utf8");
+		expect(css).toContain(".dk-spend__chart > svg {");
+		expect(css).not.toMatch(/\.dk-spend__chart svg\b/);
+		// An svg is a block by default here: the mark sits beside its words.
+		expect(css).toMatch(/\.dk-spend__key \{\s*display: inline-block;/);
+	});
+
+	/** The cap's line for an estimate of $5 over a span, read on a clock in `zone`. */
+	const estimateOn = (
+		zone: string,
+		span: { from: number; to: number; earlier?: boolean },
+		seenAt = AS_OF,
+	): string => {
+		const was = process.env.TZ;
+		process.env.TZ = zone;
+		try {
+			const budget = {
+				...budgetLine(20, 5, "day"),
+				reportedUsd: 0,
+				estimatedUsd: 5,
+				estimateCovers: { earlier: false, ...span },
+			};
+			// The offset the question was asked with is the one at `seenAt`.
+			const d = spendData({
+				budget,
+				budgets: [budget],
+				asOf: seenAt,
+				tzOffsetMinutes: -new Date(seenAt).getTimezoneOffset() || 0,
+			});
+			return textOf(renderSpend(d));
+		} finally {
+			process.env.TZ = was ?? "UTC";
+		}
+	};
+	const placed = (when: string) => `My estimate of $5.00 is ${when}.`;
+	const between = (from: string, to: string) =>
+		placed(`for rental time between ${from} and ${to}`);
+
+	test("a cap filled partly by estimate places it in rental time, on the owner's clock", () => {
+		const span = {
+			from: Date.UTC(2026, 5, 13, 9),
+			to: Date.UTC(2026, 5, 18, 9, 30),
+		};
+		const said = between("Sat 13 June 10:00", "Thu 18 June 10:30");
+		const before =
+			"That starts before this period, so time from before the period is in this figure.";
+		const screen = estimateOn("Europe/London", { ...span, earlier: true });
+		expect(screen).toContain(`${said} ${before}`);
+		expect(screen).toContain("percent of the cap is used since");
+		expect(screen).toContain("$5.00 is my estimate: RunPod listed no price.");
+		expect(screen).not.toMatch(/because|earlier days|It appeared/);
+		const inside = estimateOn("Europe/London", span);
+		expect(inside).toContain(said);
+		expect(inside).not.toContain("before this period");
+	});
+
+	// The clock is read at each end, not once for the whole screen.
+	test.each([
+		[
+			"summer times, seen in winter",
+			"Europe/London",
+			Date.UTC(2026, 11, 20, 12),
+			[Date.UTC(2026, 9, 20, 12), Date.UTC(2026, 10, 2, 12)],
+			["Tue 20 October 13:00", "Mon 2 November 12:00"],
+		],
+		[
+			"winter times, seen in summer",
+			"Europe/London",
+			Date.UTC(2026, 5, 18, 12),
+			[Date.UTC(2026, 0, 20, 12), Date.UTC(2026, 5, 18, 9)],
+			["Tue 20 January 12:00", "Thu 18 June 10:00"],
+		],
+		[
+			"a day that the spring change would move on",
+			"Europe/London",
+			Date.UTC(2027, 2, 28, 12),
+			[Date.UTC(2027, 2, 27, 23, 30), Date.UTC(2027, 2, 28, 12)],
+			["Sat 27 March 23:30", "Sun 28 March 13:00"],
+		],
+		[
+			"a day that the autumn change would move back",
+			"Europe/London",
+			Date.UTC(2027, 9, 31, 12),
+			[Date.UTC(2027, 9, 30, 23, 30), Date.UTC(2027, 9, 31, 12)],
+			["Sun 31 October 00:30", "Sun 31 October 12:00"],
+		],
+		[
+			"west of Greenwich, summer times seen in winter",
+			"America/New_York",
+			Date.UTC(2026, 11, 20, 12),
+			[Date.UTC(2026, 9, 20, 2), Date.UTC(2026, 11, 19, 12)],
+			["Mon 19 October 22:00", "Sat 19 December 07:00"],
+		],
+	] as const)("%s are each said as that day's clock had them", (_what, zone, seenAt, [
+		from,
+		to,
+	], [start, end]) => {
+		expect(estimateOn(zone, { from, to }, seenAt)).toContain(
+			between(start, end),
+		);
+	});
+
+	// Where the clock was set back between the ends, the wall time repeats.
+	test.each([
+		["the same", [0, 30], [1, 30], ["01:30", "01:30"]],
+		["the earlier", [0, 45], [1, 15], ["01:45", "01:15"]],
+	] as const)("an end that would read as %s time names its offset, as the other does", (_what, a, b, [
+		start,
+		end,
+	]) => {
+		const from = Date.UTC(2026, 9, 25, ...a);
+		const to = Date.UTC(2026, 9, 25, ...b);
+		expect(estimateOn("Europe/London", { from, to })).toContain(
+			between(
+				`Sun 25 October ${start} (UTC+01:00)`,
+				`Sun 25 October ${end} (UTC+00:00)`,
+			),
+		);
+	});
+
+	test("a span across a change that reads in order names no offset", () => {
+		const text = estimateOn("Europe/London", {
+			from: Date.UTC(2026, 9, 25, 0, 30),
+			to: Date.UTC(2026, 9, 25, 3),
+		});
+		expect(text).toContain(
+			between("Sun 25 October 01:30", "Sun 25 October 03:00"),
+		);
+		expect(text).not.toContain("(UTC");
+	});
+
+	test("a span inside one minute is not said as between a time and itself", () => {
+		const from = Date.UTC(2026, 5, 18, 9, 0, 5);
+		const text = estimateOn("Etc/UTC", { from, to: from + 30_000 });
+		expect(text).toContain(
+			placed("for less than a minute of rental time, at Thu 18 June 09:00"),
+		);
+		expect(text).not.toContain("between Thu");
+		// A minute's turn between them is two times to say.
+		expect(estimateOn("Etc/UTC", { from, to: from + 60_000 })).toContain(
+			between("Thu 18 June 09:00", "Thu 18 June 09:01"),
+		);
+	});
+
+	test("an estimate with no recorded stretch gets no sentence about time", () => {
+		const budget = {
+			...budgetLine(20, 5, "day"),
+			reportedUsd: 0,
+			estimatedUsd: 5,
+		};
+		const text = textOf(renderSpend(spendData({ budget, budgets: [budget] })));
+		expect(text).toContain("$5.00 is my estimate: RunPod listed no price.");
+		expect(text).not.toMatch(/rental time|before this period/);
 	});
 
 	test("runs that reported tokens but no dollars are counted apart", () => {

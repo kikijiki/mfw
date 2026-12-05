@@ -189,6 +189,79 @@ describe("toolchain discovery", () => {
 		expect(none.masks).toContain(`/nix/store/${BASH}/bin`);
 	});
 
+	test("NixOS: a program git's own scripts start stays executable when its name is declared", async () => {
+		const root = await fixture();
+		// Another build of coreutils and sed than the declared ones: git's.
+		const FULL = `${"g".repeat(32)}-coreutils-full-9.1`;
+		const CORE = `${"h".repeat(32)}-coreutils-9.1`;
+		const SED = `${"i".repeat(32)}-gnused-4.9`;
+		const GITSED = `${"j".repeat(32)}-gnused-4.9`;
+		const GREP = `${"k".repeat(32)}-gnugrep-3.1`;
+		const PERL = `${"l".repeat(32)}-perl-5.4`;
+		const bin = (pkg: string, name: string) => `/nix/store/${pkg}/bin/${name}`;
+		await exe(root, `nix/store/${GIT}/bin/git`, "\x7fELF");
+		const core = `nix/store/${GIT}/libexec/git-core`;
+		// A script, and a library it sources, which has no shebang.
+		await exe(
+			root,
+			`${core}/git-submodule`,
+			`#!/nix/store/${BASH}/bin/bash\n${bin(CORE, "basename")} x\n`,
+		);
+		await exe(
+			root,
+			`${core}/git-sh-setup`,
+			`# sourced\n${bin(GITSED, "sed")}\n`,
+		);
+		// Named by a script but declared by nobody, and named by a script that
+		// is not a shell's: both stay hidden.
+		await exe(
+			root,
+			`${core}/git-request-pull`,
+			`#!/bin/sh\n${bin(GREP, "grep")} x\n`,
+		);
+		await exe(
+			root,
+			`${core}/git-p4`,
+			`#!${bin(PY, "python3")}\n${bin(PERL, "sed")}\n`,
+		);
+		for (const [pkg, name] of [
+			[FULL, "basename"],
+			[CORE, "basename"],
+			[SED, "sed"],
+			[GITSED, "sed"],
+			[GREP, "grep"],
+			[PERL, "sed"],
+			[PY, "python3"],
+			[BASH, "bash"],
+		] as const) {
+			await exe(root, `nix/store/${pkg}/bin/${name}`);
+		}
+		await link(root, "bin/sh", `/nix/store/${BASH}/bin/bash`);
+		const plan = discoverToolchain({
+			home: "/users/u",
+			binaries: ["git", "basename", "sed"],
+			path: [GIT, FULL, SED].map((p) => `/nix/store/${p}/bin`).join(":"),
+			root,
+		});
+		expect(plan.unresolved).toEqual([]);
+		expect(plan.masks).toEqual(
+			[PY, GREP, PERL].map((p) => `/nix/store/${p}/bin`),
+		);
+		// Without git declared nothing its scripts name is kept.
+		const without = discoverToolchain({
+			home: "/users/u",
+			binaries: ["basename", "sed"],
+			path: [FULL, SED].map((p) => `/nix/store/${p}/bin`).join(":"),
+			root,
+			storeRoots: [`/nix/store/${GIT}`],
+		});
+		expect(without.masks).toEqual(
+			[GIT, CORE, GITSED, GREP, PERL, PY]
+				.map((p) => `/nix/store/${p}/bin`)
+				.sort(),
+		);
+	});
+
 	test("NixOS: refuses when the closure cannot be computed", async () => {
 		const root = await fixture();
 		await exe(root, `nix/store/${GIT}/bin/git`);

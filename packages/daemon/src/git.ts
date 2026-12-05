@@ -2,6 +2,7 @@ import {
 	errorText,
 	type FoundRepository,
 	gitReportedError,
+	initRefusal,
 } from "@mfw/board-core";
 import { HOST_GIT_OVERRIDES, hostGitEnv } from "./host-git/environment.ts";
 import { auditRepository } from "./host-git/repo-config.ts";
@@ -154,8 +155,12 @@ async function prepared(
 	if (UNAUDITED.has(command)) return { argv: [...base, ...args], env };
 	if (ABOUT_CONFIG.has(command)) {
 		const found = await findRepository(cwd, env);
-		return "refusal" in found
-			? { refused: errorText(found.refusal) }
+		if ("refusal" in found) return { refused: errorText(found.refusal) };
+		// `git init` writes through links of a copy's that other commands do not.
+		const outside =
+			command === "init" ? initRefusal(cwd, found.repository) : null;
+		return outside
+			? { refused: errorText(outside) }
 			: { argv: [...base, ...args], env };
 	}
 	const inside = reach(args, at);
@@ -240,9 +245,27 @@ export async function gitComplete(
 	cwd: string,
 	opts: { env?: Record<string, string> } = {},
 ): Promise<string> {
-	const call = await prepared(args, cwd, opts.env);
+	return (await complete(args, cwd, opts.env)).stdout.trim();
+}
+
+/** `gitComplete` for output taken as the bytes git wrote, such as a blob. */
+export async function gitBytes(
+	args: string[],
+	cwd: string,
+): Promise<Uint8Array> {
+	const r = await complete(args, cwd, undefined, { rawStdout: true });
+	return r.stdoutBytes ?? new Uint8Array();
+}
+
+async function complete(
+	args: string[],
+	cwd: string,
+	env?: Record<string, string>,
+	more: { rawStdout?: true } = {},
+) {
+	const call = await prepared(args, cwd, env);
 	if ("refused" in call) throw new Error(call.refused);
-	const r = await runProc(call.argv, { cwd, env: call.env });
+	const r = await runProc(call.argv, { cwd, env: call.env, ...more });
 	if (r.exitCode !== 0 || gitReportedError(r.stderr)) {
 		throw new Error(
 			`git ${args[0]} failed (${r.exitCode ?? r.signalCode}): ${r.stderr.trim() || r.stdout.trim()}`,
@@ -251,7 +274,7 @@ export async function gitComplete(
 	if (r.truncated) {
 		throw new Error(`git ${args[0]} produced more output than the cap`);
 	}
-	return r.stdout.trim();
+	return r;
 }
 
 export interface GitRawResult {

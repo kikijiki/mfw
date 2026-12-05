@@ -7,7 +7,6 @@ import {
 	BoardStore,
 	boardFiles,
 	type ConfinedDir,
-	isRefusedPath,
 	loadBoardConfig,
 	ownsPath,
 	repoFiles,
@@ -18,7 +17,11 @@ import type { DocSourceConfig } from "./config.ts";
 import { ensureBoardConfig } from "./default-board-config.ts";
 import { gitRaw } from "./git.ts";
 import type { Logger } from "./log.ts";
-import { NotFoundError, PathEscapeError } from "./workspace.ts";
+import {
+	NotFoundError,
+	outsideIfProven,
+	PathEscapeError,
+} from "./workspace.ts";
 
 /**
  * The Docs surface: every document a project has, in one index.
@@ -297,10 +300,9 @@ async function realOrNull(path: string): Promise<string | null> {
 	}
 }
 
-/** A refusal inside a documentation folder is the Docs page's "that path leaves". */
+/** What the Docs page is told of `e`: "that path leaves" only where it does. */
 function escaped(e: unknown, path: string): never {
-	if (isRefusedPath(e)) throw new PathEscapeError(path);
-	throw e;
+	throw outsideIfProven(e, path);
 }
 
 /** The first `length` bytes of a file inside a documentation folder. */

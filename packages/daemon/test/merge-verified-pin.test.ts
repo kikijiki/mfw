@@ -35,6 +35,8 @@ interface Pin {
 	verify(runId: string, name: string): Promise<string>;
 	enqueue(runId: string, name: string): Promise<unknown>;
 	commit(name: string, file: string, content: string): Promise<string>;
+	/** Put the branch back on an earlier commit, as a hand would. */
+	move(name: string, sha: string): Promise<void>;
 	job(runId: string): Promise<typeof mergeJobs.$inferSelect>;
 	main(): Promise<string>;
 	tip(name: string): Promise<string>;
@@ -144,6 +146,9 @@ async function pin(): Promise<Pin> {
 						}),
 			}),
 		commit,
+		move: async (name, sha) => {
+			await gitOk(["reset", "-q", "--hard", sha], wt(name));
+		},
 		job: async (runId) => {
 			const [row] = await handle.db
 				.select()
@@ -276,6 +281,35 @@ describe("the merge queue lands only the verified commit", () => {
 		await p.queue.retryParked();
 		expect(await p.queue.tick()).toBe("merged");
 		expect(p.reverified).toEqual([rebased, rebased]);
+	});
+
+	test.each([
+		["crashed", { passed: false, crashed: true }],
+		["failed", { passed: false }],
+	])("a tip the queue rebased, whose re-verification %s, is one an operator's retry accepts", async (_how, verdict) => {
+		const p = await pin();
+		const runId = await p.run("mfw/r", "base.txt", "target\n");
+		await p.commit("mfw/r", "base.txt", "branch\n");
+		const checked = await p.verify(runId, "mfw/r");
+		await p.enqueue(runId, "mfw/r");
+		await writeFile(join(p.root, "base.txt"), "target\n");
+		await git(["add", "-A"], p.root);
+		await git(["commit", "-q", "-m", "target moves"], p.root);
+		p.setReverify(async () => verdict);
+		expect(await p.queue.tick()).toBe("parked");
+		const rebased = await p.tip("mfw/r");
+		expect(rebased).not.toBe(checked);
+		expect(await p.job(runId)).toMatchObject({
+			verifiedSha: checked,
+			rebasedSha: rebased,
+		});
+
+		p.setReverify(async () => ({ passed: true }));
+		await p.queue.retry((await p.job(runId)).id, { byOwner: true });
+
+		expect(await p.queue.tick()).toBe("merged");
+		expect(p.reverified).toEqual([rebased, rebased]);
+		expect((await p.job(runId)).verifiedSha).toBe(rebased);
 	});
 
 	test("concurrent runs: one run's verification never covers another's tip", async () => {
@@ -437,36 +471,48 @@ describe("the merge queue lands only the verified commit", () => {
 		expect(p.reverified).toEqual([]);
 	});
 
-	test("an operator's retry of a moved tip with checks re-verifies that tip, then lands", async () => {
-		const p = await pin();
-		const runId = await p.run("mfw/a", "a.txt", "a\n");
-		await p.verify(runId, "mfw/a");
-		await p.enqueue(runId, "mfw/a");
-		const moved = await p.commit("mfw/a", "fix.txt", "fixed by hand\n");
-		expect(await p.queue.tick()).toBe("parked");
-		const { id } = await p.job(runId);
-
-		await p.queue.retry(id);
-
-		expect(p.reclaimed).toEqual([runId]);
-		expect(await p.queue.tick()).toBe("merged");
-		expect(p.reverified).toEqual([moved]);
-		expect((await p.job(runId)).verifiedSha).toBe(moved);
-	});
-
-	test("a moved tip whose re-verification fails on retry does not land", async () => {
+	// Nobody was shown the moved commit, so a "try again" never takes it in,
+	// whatever checks could be run on it.
+	test("an operator's retry of a moved tip with checks is refused: nobody saw that commit", async () => {
 		const p = await pin();
 		const before = await p.main();
 		const runId = await p.run("mfw/a", "a.txt", "a\n");
 		await p.verify(runId, "mfw/a");
 		await p.enqueue(runId, "mfw/a");
-		await p.commit("mfw/a", "bad.txt", "bad\n");
+		await p.commit("mfw/a", "fix.txt", "fixed by hand\n");
 		expect(await p.queue.tick()).toBe("parked");
-		p.setReverify(async () => ({ passed: false, detail: "tests" }));
-		await p.queue.retry((await p.job(runId)).id);
+		const { id } = await p.job(runId);
 
-		expect(await p.queue.tick()).toBe("parked");
+		await expect(p.queue.retry(id)).rejects.toThrow(MOVED);
+
+		expect(await p.job(runId)).toMatchObject({
+			state: "parked",
+			rebasedSha: null,
+		});
+		expect(p.reclaimed).toEqual([]);
+		expect(await p.queue.tick()).toBe("idle");
+		expect(p.reverified).toEqual([]);
 		expect(p.merged).toEqual([]);
 		expect(await p.main()).toBe(before);
+	});
+
+	test("with the checked commit back on the branch, the operator's retry lands it", async () => {
+		const p = await pin();
+		const runId = await p.run("mfw/a", "a.txt", "a\n");
+		await p.verify(runId, "mfw/a");
+		await p.enqueue(runId, "mfw/a");
+		const checked = await p.tip("mfw/a");
+		await p.commit("mfw/a", "bad.txt", "bad\n");
+		expect(await p.queue.tick()).toBe("parked");
+		const { id } = await p.job(runId);
+		await expect(p.queue.retry(id)).rejects.toThrow(MOVED);
+
+		await p.move("mfw/a", checked);
+		await p.queue.retry(id);
+
+		expect(p.reclaimed).toEqual([runId]);
+		expect(await p.queue.tick()).toBe("merged");
+		expect(p.reverified).toEqual([]);
+		expect((await p.job(runId)).verifiedSha).toBe(checked);
 	});
 });

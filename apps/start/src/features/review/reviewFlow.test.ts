@@ -15,7 +15,11 @@ const css = readFileSync(
 	"utf8",
 );
 
-const MEDIA = "@media (max-height: 879px) {";
+// In `em`, a media query counts in the browser's default font: under 880 px of
+// height at 16 px, and under 1320 px at 24 px, where the headers are that much
+// taller. In px, a tall narrow window with large type kept the bar pinned and
+// left the review no room at all.
+const MEDIA = "@media (max-height: 54.9375em) {";
 
 /** Rules as `[selector, declarations]`, with the white space gone. */
 function rulesOf(text: string): [string, string][] {
@@ -60,6 +64,40 @@ describe("the review that flows", () => {
 		expect(short[2]?.[1]).toBe("position: static;");
 		expect(checks[2]?.[0]).toBe(
 			".dk-scaffold:has(.mfw-review-checks) .mfw-decision-bar",
+		);
+	});
+
+	test("what is short follows the browser's font, and is 880 px at its default", () => {
+		expect(mediaAt).toBeGreaterThan(0);
+		expect(54.9375 * 16).toBe(879);
+		expect(css).not.toContain("(max-height: 879px)");
+	});
+
+	// Too narrow for both, the answer to give takes a row of its own: squeezed
+	// beside Reject its words spilled out of the button and out of the panel.
+	test("nothing in the bar or the panel's tabs is squeezed past its width", () => {
+		const bar = readFileSync(join(import.meta.dir, "DecisionBar.tsx"), "utf8");
+		const approve = bar.slice(
+			bar.indexOf("// Its words stay on one line"),
+			bar.indexOf('data-testid="approve"'),
+		);
+		// `basis-auto`: it asks for the width of its words on one line. `shrink`:
+		// the button's own style holds it at that width otherwise.
+		expect(approve).toContain("min-w-0 shrink grow basis-auto");
+		expect(approve).not.toContain(" flex-1");
+		// "Show the files" goes under the message when there is no room beside it.
+		const message = bar.slice(
+			bar.indexOf("{decision.message ? ("),
+			bar.indexOf("Show the files"),
+		);
+		expect(message).toContain("flex w-full min-w-0 flex-wrap");
+		expect(message).toContain("min-w-0 max-w-fit grow basis-32");
+		const tabs = readFileSync(
+			join(import.meta.dir, "../inspector/Inspector.tsx"),
+			"utf8",
+		);
+		expect(tabs).toMatch(
+			/role="tablist"\s+className="flex shrink-0 flex-wrap /,
 		);
 	});
 

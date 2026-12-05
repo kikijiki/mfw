@@ -1231,7 +1231,7 @@ async function main(): Promise<number> {
 			!readFileSync(logFile, "utf8").includes("navigation smoke passphrase"),
 		);
 	} finally {
-		browser?.proc.kill("SIGKILL");
+		await browser?.proc.stop();
 		relay?.close();
 		if (server) await stopServer(server);
 		rmSync(validateTestHome(scratch), { recursive: true, force: true });

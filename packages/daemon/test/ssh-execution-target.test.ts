@@ -23,7 +23,6 @@ import {
 	type HostObservation,
 	type RegisteredHost,
 } from "../src/host-registry.ts";
-import { bundleRemoteSupport } from "../src/remote-execution-support.ts";
 import {
 	holdsUnappliedResult,
 	remoteResultUnrecorded,
@@ -358,18 +357,21 @@ describe("what a run's row says of its remote machine", () => {
 });
 
 describe("ACP bridge shipping", () => {
-	test("the ACP bridge bundles with the SDK inlined", async () => {
-		const bridge = fileURLToPath(
-			new URL("../src/agents/bridges/acp-bridge.ts", import.meta.url),
-		);
-		// Bun's first bundle in a `bun test` process cannot resolve parent-relative
-		// imports (the daemon itself is unaffected); warm it with the bridge's SDK-importing translator.
-		await bundleRemoteSupport(
-			fileURLToPath(new URL("../src/agents/acp-translate.ts", import.meta.url)),
-		);
-		const bytes = await bundleRemoteSupport(bridge);
-		expect(bytes.byteLength).toBeGreaterThan(0);
-		const text = new TextDecoder().decode(bytes);
+	test("the ACP bridge bundles with the SDK inlined", () => {
+		const path = (file: string) =>
+			JSON.stringify(fileURLToPath(new URL(file, import.meta.url)));
+		// In a process of its own, as the daemon bundles it: in a `bun test`
+		// process that has loaded the SDK already (`acp-translate.test.ts` does),
+		// Bun 1.3.13 fails to read it again for a bundle.
+		const built = Bun.spawnSync([
+			process.execPath,
+			"-e",
+			`const { bundleRemoteSupport } = await import(${path("../src/remote-execution-support.ts")});
+process.stdout.write(await bundleRemoteSupport(${path("../src/agents/bridges/acp-bridge.ts")}));`,
+		]);
+		expect([built.exitCode, built.stderr.toString()]).toEqual([0, ""]);
+		const text = built.stdout.toString();
+		expect(text.length).toBeGreaterThan(0);
 		expect(text).not.toContain('from "@agentclientprotocol/sdk"');
 		expect(text).not.toMatch(/require\(["']@agentclientprotocol\/sdk/);
 	});

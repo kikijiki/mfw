@@ -4,8 +4,14 @@
  * one repository are two folders.
  */
 
-import { lstatSync, readFileSync, realpathSync } from "node:fs";
+import { lstatSync, realpathSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
+import { fromFolder, realPath } from "./repository-path.ts";
+import {
+	namedByGitFile,
+	namedCommonDir,
+	namedIn,
+} from "./repository-pointer.ts";
 
 const real = (path: string): string => {
 	try {
@@ -35,12 +41,14 @@ function checkoutOf(dir: string): Checkout | null {
 			if (lstatSync(dot).isDirectory()) {
 				return { repository: real(dot), within };
 			}
-			const text = readFileSync(dot, "utf8").replace(/^gitdir:\s*/, "");
-			const record = real(resolve(at, text.trim()));
-			const named = (file: string) =>
-				real(resolve(record, readFileSync(join(record, file), "utf8").trim()));
-			const repository = named("commondir");
-			return named("gitdir") === real(dot) &&
+			const led = namedByGitFile(dot);
+			const record = led === null ? null : realPath(fromFolder(at, led));
+			if (record === null) return null;
+			const named = (path: string | null) =>
+				path === null ? null : realPath(fromFolder(record, path));
+			const repository = named(namedCommonDir(record));
+			return repository !== null &&
+				named(namedIn(join(record, "gitdir"))) === realPath(dot) &&
 				dirname(record) === join(repository, "worktrees")
 				? { repository, within }
 				: null;

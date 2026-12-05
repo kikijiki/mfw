@@ -101,6 +101,8 @@ export function spawnCodexTransport(command: string): CodexRpcTransport {
 		// Not the server's own folder: a CLI can read settings from where it starts.
 		cwd: "/",
 		stdio: ["pipe", "pipe", "ignore"],
+		// Its own process group, so the whole of what it starts can be ended.
+		detached: true,
 	});
 	let buf = "";
 	const lineCbs: ((l: string) => void)[] = [];
@@ -128,6 +130,17 @@ export function spawnCodexTransport(command: string): CodexRpcTransport {
 		onLine: (cb) => lineCbs.push(cb),
 		onClose: (cb) => closeCbs.push(cb),
 		kill: () => {
+			// The group this spawn made: the child leads it, so its id is the
+			// child's. What the child started is in it too, whether or not the
+			// child itself is still there.
+			try {
+				if (proc.pid !== undefined && proc.pid > 1) {
+					process.kill(-proc.pid, "SIGTERM");
+					return;
+				}
+			} catch {
+				// no group: end the child itself
+			}
 			try {
 				proc.kill("SIGTERM");
 			} catch {

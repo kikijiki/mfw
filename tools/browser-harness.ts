@@ -6,6 +6,7 @@
 import { readFileSync } from "node:fs";
 import net from "node:net";
 import { join, resolve } from "node:path";
+import { spawnBrowser } from "./browser-process.ts";
 
 export const ROOT = resolve(import.meta.dir, "..");
 export const ENTRY =
@@ -120,7 +121,7 @@ export class Cdp {
 
 export async function launchChrome(scratch: string, bin: string) {
 	const cdpPort = await freePort();
-	const proc = Bun.spawn(
+	const proc = spawnBrowser(
 		[
 			bin,
 			"--headless=new",
@@ -136,11 +137,7 @@ export async function launchChrome(scratch: string, bin: string) {
 			"--remote-debugging-address=127.0.0.1",
 			"about:blank",
 		],
-		{
-			env: { PATH: process.env.PATH ?? "", HOME: join(scratch, "home") },
-			stdout: "ignore",
-			stderr: "ignore",
-		},
+		{ PATH: process.env.PATH ?? "", HOME: join(scratch, "home") },
 	);
 	/** A new tab of the one browser context; it opens in front. */
 	const newPage = async (): Promise<Cdp> => {

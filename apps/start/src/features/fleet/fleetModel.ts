@@ -4,6 +4,7 @@ import type {
 	FleetHold,
 	FleetRunChip,
 } from "@mfw/daemon/fleet";
+import { isEstimate, ofItEstimated } from "@mfw/daemon/spend-estimate";
 
 import { type Look, lookForRun } from "../../components/agent/look";
 import type { RunState } from "../../components/StatusPill";
@@ -91,7 +92,7 @@ export function budgetMeter(b: FleetBudget): Meter {
 		b.phase === "exhausted" ? "critical" : b.phase === "warned" ? "warn" : "ok";
 	return {
 		pct,
-		label: `${amount(b.unit, b.used)} / ${amount(b.unit, b.limit)} ${b.window}`,
+		label: `${amount(b.unit, b.used)} / ${amount(b.unit, b.limit)} ${b.window}${estimateNote(b.estimated)}`,
 		tone,
 	};
 }
@@ -148,9 +149,17 @@ export const HEALTH_TOKEN: Record<FleetHealthState, string> = {
 	disabled: "--mfw-fg-faint",
 };
 
+/** What of a dollar figure is mfw's estimate, said after it. */
+const estimateNote = (usd: number | undefined): string =>
+	isEstimate(usd) ? ` · ${ofItEstimated(formatCost(usd))}` : "";
+
 /** `$1.50 today · 100 tokens`. */
-export function spendLine(spend: { usd: number; tokens: number }): string {
-	return `${formatCost(spend.usd)} today · ${formatTokens(spend.tokens)} tokens`;
+export function spendLine(spend: {
+	usd: number;
+	estimatedUsd?: number | undefined;
+	tokens: number;
+}): string {
+	return `${formatCost(spend.usd)} today${estimateNote(spend.estimatedUsd)} · ${formatTokens(spend.tokens)} tokens`;
 }
 
 /** The budget's owner for display: a machine ceiling, or a project's own. */

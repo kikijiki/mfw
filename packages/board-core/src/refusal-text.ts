@@ -14,6 +14,8 @@ export type RefusalCode =
 	| "link-leaves"
 	| "link-forbidden"
 	| "link-loop"
+	| "link-process"
+	| "link-odd"
 	| "off-limits"
 	| "moved"
 	| "special"
@@ -32,6 +34,12 @@ export type RefusalCode =
 	| "git-commondir"
 	| "git-part-linked"
 	| "git-borrowed-objects"
+	| "git-odd-path"
+	| "git-part-unread"
+	| "git-part-dangling"
+	| "git-part-through"
+	| "git-store-unfinished"
+	| "git-store-stalled"
 	| "git-in-tree"
 	| "git-not-the-boards"
 	| "git-unlisted"
@@ -51,14 +59,23 @@ export type RefusalArea =
 	| "docs"
 	| "board-folder"
 	| "check-root"
+	| "check-root-path"
+	| "pinned-file"
 	| "database"
 	| "board-setting"
 	| "branch"
 	| "git-folder"
+	| "git-path"
+	| "git-recorded"
+	| "git-process"
 	| "git-link"
 	| "git-pointer"
 	| "git-pointer-other"
 	| "git-part"
+	| "git-unread"
+	| "git-lookup"
+	| "git-recorded-path"
+	| "git-stores"
 	| "git-objects"
 	| "git-store"
 	| "git-nested"
@@ -110,14 +127,23 @@ const SUBJECTS: Record<RefusalArea, string> = {
 	docs: "a path in a documentation folder",
 	"board-folder": "that board folder",
 	"check-root": "a file under a check root",
+	"check-root-path": "that check root",
+	"pinned-file": "that file",
 	database: "this project's database",
 	"board-setting": "a path written in board.yaml",
 	branch: "that branch",
 	"git-folder": "git in that folder",
+	"git-path": "git in that folder",
+	"git-recorded": "git in that folder",
+	"git-process": "git in that folder",
 	"git-link": "git on that repository",
 	"git-pointer": "the repository that folder's .git leads to",
 	"git-pointer-other": "the repository that folder's .git leads to",
 	"git-part": "that git directory",
+	"git-unread": "that git directory",
+	"git-lookup": "git in that folder",
+	"git-recorded-path": "git on this project",
+	"git-stores": "that git directory",
 	"git-objects": "that repository's objects",
 	"git-store": "git with that git directory",
 	"git-nested": "git in a document folder",
@@ -132,6 +158,10 @@ const REASONS: Record<RefusalCode, string> = {
 	"link-forbidden":
 		"there is a link there, not a plain folder or file, and no link is allowed there",
 	"link-loop": "the links there go round in a loop",
+	"link-process":
+		"it goes through /proc or /dev/fd, which mean something else to each program that follows them",
+	"link-odd":
+		"the links there lead by a name that is not valid Unicode, which mfw cannot read as itself",
 	"off-limits": "it leads into private files of git or mfw",
 	moved: "the folder is no longer where it was when mfw accepted it",
 	special: "it is not a regular file",
@@ -159,6 +189,18 @@ const REASONS: Record<RefusalCode, string> = {
 		"a link there leads outside it, and git would read and write through it",
 	"git-borrowed-objects":
 		"it takes objects from another repository (alternates)",
+	"git-odd-path":
+		"a path on the way holds a line break, a backslash or bytes that are not valid Unicode",
+	"git-part-unread":
+		"mfw could not read something there, so it cannot tell where it leads",
+	"git-part-dangling":
+		"a link there leads to nothing, and git would make what it names",
+	"git-part-through":
+		"a link there passes through a file as though it were a folder",
+	"git-store-unfinished":
+		"mfw gave up looking through its lfs and annex stores: they hold too much",
+	"git-store-stalled":
+		"mfw gave up looking through its lfs and annex stores: for a long time the walk made no progress",
 	"git-in-tree":
 		"it is inside the work tree, where ordinary files can change it",
 	"git-not-the-boards": "it is in another repository than the board",
@@ -177,15 +219,19 @@ const FIXES: Record<RefusalArea, string> = {
 		"remove what is there from the repository (mfw does not make it; git rm it if it is committed) and let mfw create a real folder or file; to keep this state on another disk, use a bind mount",
 	repository:
 		"replace the link or the path with a real file or folder inside the repository",
-	tree: "nothing to change unless you need that file: a link that leaves the tree is not followed",
+	tree: "nothing to change unless you need that file: if you do, make it readable, or put a real file or a link to one inside the tree there",
 	templates: "put the template file itself inside the board's templates folder",
 	task: "put the real spec.md or file inside the task's own folder",
 	gitdir:
 		"remove that link; mfw writes only its own block in .git/info/exclude",
-	docs: "move the document inside the documentation folder, or add the folder it is in as a documentation folder of its own",
+	docs: "put the real document inside the documentation folder, in place of a link on the way, or add the folder it is in as a documentation folder of its own",
 	"board-folder":
 		"set the board folder to the real folder you mean (boardRoot, or --config for the board CLI), or replace that link with real files",
 	"check-root": "put the file inside the folder that the root names",
+	"check-root-path":
+		"mend what stands on the way (a loop, a folder you may not search, a name or a path too long, /proc or /dev/fd, a backslash or a name that is no text, shown as %XX), or give the folder yourself, for one run or to keep",
+	"pinned-file":
+		"name the file by its real path, or mend what stands on the way to it (a loop, a folder you may not search, /proc or /dev/fd, a backslash or a name that is no text, shown as %XX)",
 	database:
 		"remove that link under .mfw; to keep mfw's state on another disk, use a bind mount",
 	"board-setting":
@@ -194,6 +240,12 @@ const FIXES: Record<RefusalArea, string> = {
 		"check out an ordinary branch there, or set integrationBranch in mfw's own settings",
 	"git-folder":
 		"remove the files there that make it one (a HEAD file beside a commondir, or beside objects and refs)",
+	"git-path":
+		"rename what holds it, so that no name on the way does; a byte that is no text is shown as %XX",
+	"git-recorded":
+		"rename that folder with `git mv` and commit the rename, so that HEAD no longer names the old one; a byte that is no text is shown as %XX",
+	"git-process":
+		"replace what leads there with the real folder or file, or with a link that reaches it without /proc or /dev/fd",
 	"git-link":
 		"remove the link and move the folder it leads to there, so that .git is a folder (a bind mount keeps it on another disk)",
 	"git-pointer":
@@ -202,12 +254,20 @@ const FIXES: Record<RefusalArea, string> = {
 		"if you moved a linked worktree yourself, run `git worktree repair` in it. A copied folder needs its own repository: remove its .git and run `git init`, or use `git worktree add`",
 	"git-part":
 		"remove that link or commondir file. If you need what a link led to, move it there (a bind mount keeps it on another disk)",
+	"git-unread":
+		"give yourself read and search permission on what is named (a tool run as root can leave it without), mend what else the system says of it (a loop, a name or a path too long), or remove it",
+	"git-lookup":
+		"give yourself read and search permission on what is named (a tool run as root can leave it without), mend what else the system says of it (a loop, a name or a path too long), or remove it",
+	"git-recorded-path":
+		"mend or remove what stands on the way to that recorded folder (a link that goes round, a folder you may not search, a name or path too long), or stop recording a repository there: `git rm --cached` on it, then commit",
+	"git-stores":
+		"look there for a loop of mounts, files a tool left behind or a disk or share that does not answer, and remove or mend it, or drop objects you no longer need",
 	"git-objects":
 		"if you set that up (git clone --shared or --reference), run `git repack -a -d` there, then delete that file. Otherwise only delete it",
 	"git-store":
 		"move it to the .git of that work tree. One outside every work tree must name its folder: `git --git-dir=<it> config core.worktree <folder>`",
 	"git-nested":
-		"remove the .git that was put in the board folder, or commit there yourself with git",
+		"if it is a submodule kept in place, run `git submodule absorbgitdirs` in the board's repository, so that the next --commit works there. Otherwise remove the .git that was put in the board folder, or commit there yourself with git",
 	"git-listing":
 		"run `git ls-files` in that folder and repair what git says is wrong there",
 	"git-repository": "repair what git says is wrong there",

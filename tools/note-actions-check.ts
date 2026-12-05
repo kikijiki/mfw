@@ -19,12 +19,13 @@
  */
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { screenOfNote } from "../apps/start/src/desk/lead/noteActions.ts";
 import { hrefOf } from "../apps/start/src/desk/shell/screen.ts";
-import type {
-	HostNote,
-	HostNoteKind,
+import {
+	collectHostNotes,
+	type HostNote,
+	type HostNoteKind,
 } from "../packages/daemon/src/host-notes.ts";
 import {
 	ATTENTION_BY_KIND,
@@ -45,6 +46,7 @@ import {
 	startDevServer,
 	trpc,
 } from "./screenshots/server.ts";
+import { serverPath } from "./screenshots/serverPath.ts";
 
 const arg = (name: string) => {
 	const i = process.argv.indexOf(`--${name}`);
@@ -90,6 +92,8 @@ const PROCEDURE: Record<Exclude<CardActionId, "open">, string> = {
 interface Sample {
 	name: string;
 	item: InboxItem;
+	/** Words the note must put on the page, beyond its title. */
+	says?: string[];
 }
 
 const RUN = "01M891VE4BKFYWVPE6548N9MZD";
@@ -253,6 +257,37 @@ const special: Sample[] = [
 			args: { target: "main", paths: ["a.ts"], pathCount: 1, branch: "x" },
 		},
 	}),
+	sample("lead-message-about-a-task", "brain_notice", onTask),
+	...(["pick", "approval"] as const).map((decision) =>
+		sample(
+			`merge-waiting-on-your-${decision}`,
+			"merge_parked",
+			{ ...onTask, mergeJobId: 7 },
+			{ kind: "decision_parked", decision },
+		),
+	),
+	...(
+		[
+			["line", { wait: { at: "line" } }],
+			["red", { wait: { at: "red", branch: "main" } }],
+			["refused", { wait: { at: "backoff" }, refusal: "git" }],
+		] as const
+	).map(([name, facts]) =>
+		sample(
+			`your-pick-back-in-the-queue-${name}`,
+			"merge_parked",
+			{ ...onTask, mergeJobId: 7 },
+			{ kind: "decision_parked", decision: "pick", ...facts },
+		),
+	),
+	sample("host-merge-over-your-pick", "brain_decision", asked, {
+		kind: "held",
+		call: {
+			flavour: "host_merge",
+			args: { target: "main", paths: ["a.ts"], pathCount: 1, branch: "x" },
+			choice: "pick",
+		},
+	}),
 	sample("main-red-with-cause", "main_red", onTask),
 	sample("main-red-no-cause", "main_red"),
 	sample("a-kind-nobody-knows", "future_kind" as InboxKind, {
@@ -292,6 +327,33 @@ const SHAPE: Record<InboxKind, Partial<InboxItem>> = {
 	failed_run: onRun,
 } as Record<InboxKind, Partial<InboxItem>>;
 
+/** The note that the owner's pick or approval was ended, as the host's own
+ *  collector words it from a recorded decision. */
+async function endedDecision(kind: "pick" | "approval"): Promise<Sample> {
+	const why = "someone else changed the project's checks";
+	const [note] = await collectHostNotes({
+		binding: { projectId: "harbor", root: join(work, "harbor") },
+		leases: [],
+		unownedPods: async () => [],
+		ownerDecisions: async () => [
+			{
+				taskId: "HAR-1",
+				kind,
+				runId: RUN,
+				groupId: null,
+				ended: { why, at: 1000 },
+			},
+		],
+	});
+	if (note?.what !== "decision_ended")
+		throw new Error("the host made no note of an ended decision");
+	return {
+		...hostSample(`host-decision-ended-${kind}`, note.what, note),
+		says: ["The lead cannot split it", why],
+	};
+}
+special.push(await endedDecision("pick"), await endedDecision("approval"));
+
 const kinds = (Object.keys(ATTENTION_BY_KIND) as InboxKind[]).filter(
 	(kind) => kind !== "host_grant",
 );
@@ -321,11 +383,6 @@ const check = (ok: boolean, what: string) => {
 	return ok;
 };
 
-const which = (cmd: string) => {
-	const path = Bun.which(cmd);
-	return path ? dirname(path) : "";
-};
-
 const server = await startDevServer({
 	appDir: join(ROOT, "apps", "start"),
 	port: await freePort(),
@@ -335,7 +392,7 @@ const server = await startDevServer({
 		MFW_HOME: home,
 		HOME: work,
 		TZ: "UTC",
-		PATH: ["bun", "git", "bwrap", "flock"].map(which).filter(Boolean).join(":"),
+		PATH: serverPath(join(work, "bin"), ["bun", "git", "bwrap", "flock", "sh"]),
 	},
 });
 const b = new ChromeBrowser();
@@ -470,9 +527,18 @@ try {
 	await b.settle(500, 15_000);
 	b.takeIssues();
 
-	for (const { name, item } of samples) {
+	for (const { name, item, says } of samples) {
 		const options: CardOption[] = item.card?.options ?? [];
-		if (!check(await show(item), `${name}: the note is on the desk`)) {
+		const shown = await show(item);
+		for (const words of says ?? [])
+			check(
+				shown &&
+					(await b.eval<boolean>(
+						`document.querySelector(".dk-note")?.textContent.includes(${JSON.stringify(words)}) === true`,
+					)),
+				`${name}: the note says "${words}"`,
+			);
+		if (!check(shown, `${name}: the note is on the desk`)) {
 			console.log(
 				await b.eval(`({
 					path: location.pathname,

@@ -64,6 +64,30 @@ const NEUTRAL = new Set([
 	"_",
 ]);
 
+/** Left as they are while every other name is given the daemon's own value:
+ *  the host's launcher looks programs up, and the stub's shell sets the rest. */
+const NOT_PLANTED = new Set(["PATH", "PWD", "SHLVL", "_"]);
+
+/** Each launch's own run id, which its env names. */
+const RUN_ID = /[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}/g;
+
+/** Run `work` with `vars` in the daemon's environment, then put it back. */
+async function withEnv<T>(
+	vars: Record<string, string>,
+	work: () => Promise<T>,
+): Promise<T> {
+	const before = Object.keys(vars).map((k) => [k, process.env[k]] as const);
+	Object.assign(process.env, vars);
+	try {
+		return await work();
+	} finally {
+		for (const [k, v] of before) {
+			if (v === undefined) delete process.env[k];
+			else process.env[k] = v;
+		}
+	}
+}
+
 describe.skipIf(skip !== null)("the critic under a real sandbox", () => {
 	let base: string;
 	let mfwHome: string;
@@ -128,7 +152,8 @@ env | sed 's/^/env:/'
 		rmSync(base, { recursive: true, force: true });
 	});
 
-	test("the child has no daemon env and no project root", async () => {
+	/** One call of the critic: what its stub CLI said, and the env it had. */
+	async function call() {
 		const reply = await new SandboxedCriticInference({
 			projectRoot: project,
 			mfwHome,
@@ -137,12 +162,6 @@ env | sed 's/^/env:/'
 			steps: cagedSteps(cage),
 		}).complete("DIFF-TEXT", { model: "m", timeoutMs: 30_000 });
 		const text = typeof reply === "string" ? reply : reply.text;
-		expect(text).toContain("prompt=DIFF-TEXT");
-		expect(text).not.toContain(
-			"args=-p --model m --output-format json --tools  DIFF",
-		);
-		expect(text).toMatch(/entries=\s*0/);
-		expect(text).toContain("project=hidden");
 		const child = new Map(
 			text
 				.split("\n")
@@ -150,17 +169,53 @@ env | sed 's/^/env:/'
 				.map((l) => {
 					const kv = l.slice(4);
 					const at = kv.indexOf("=");
-					return [kv.slice(0, at), kv.slice(at + 1)] as const;
+					return [
+						kv.slice(0, at),
+						kv.slice(at + 1).replace(RUN_ID, "<run>"),
+					] as const;
 				}),
 		);
-		expect(child.size).toBeGreaterThan(0);
-		// Set by every launch itself, to the value a daemon may also have.
-		NEUTRAL.add("DISABLE_AUTOUPDATER");
-		const inherited = Object.entries(process.env)
-			.filter(([k, v]) => !NEUTRAL.has(k) && v && child.get(k) === v)
-			.map(([k]) => k);
-		expect(inherited).toEqual([]);
-		// Nothing of the call is left behind.
+		return { text, child };
+	}
+
+	test("the child has no daemon env and no project root", async () => {
+		const first = await call();
+		expect(first.text).toContain("prompt=DIFF-TEXT");
+		expect(first.text).not.toContain(
+			"args=-p --model m --output-format json --tools  DIFF",
+		);
+		expect(first.text).toMatch(/entries=\s*0/);
+		expect(first.text).toContain("project=hidden");
+		expect(first.child.size).toBeGreaterThan(0);
+
+		// A launch sets many names itself, some to the value a daemon may well
+		// have too (TMPDIR=/tmp, a switch the CLI is given). So the daemon is
+		// given another value of its own for every name the child got, and one
+		// name the child must never see.
+		const planted: Record<string, string> = {};
+		for (const name of [...first.child.keys(), "MFW_TEST_DAEMON_ONLY"])
+			if (!NOT_PLANTED.has(name)) planted[name] = join(base, "d", name);
+		// A folder that is there: the host itself writes under TMPDIR.
+		planted.TMPDIR = join(base, "d");
+		mkdirSync(planted.TMPDIR, { recursive: true });
+		await withEnv(planted, async () => {
+			const { child } = await call();
+			// What the child gets does not move with the daemon's environment,
+			expect(child).toEqual(first.child);
+			// none of the daemon's own values is anywhere in it,
+			const values = [...child.values()];
+			expect(
+				Object.entries(planted)
+					.filter(([, mine]) => values.some((v) => v.includes(mine)))
+					.map(([name]) => name),
+			).toEqual([]);
+			// and nothing else of this process's environment came through.
+			const inherited = Object.entries(process.env)
+				.filter(([k, v]) => !NEUTRAL.has(k) && v && child.get(k) === v)
+				.map(([k]) => k);
+			expect(inherited).toEqual([]);
+		});
+		// Nothing of the calls is left behind.
 		expect(readdirSync(join(mfwHome, "workspaces"))).toEqual([]);
 	}, 60_000);
 });
