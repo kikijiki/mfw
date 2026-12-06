@@ -39,7 +39,6 @@ import type { StartedBy } from "../spend-gate.ts";
 import type { TaskService } from "../task-service.ts";
 import { TaskOwnershipHeldError } from "../tasks/index.ts";
 import type { VerificationPlan } from "../tasks/types.ts";
-import { orUnreadable } from "../unreadable-card.ts";
 import { clearAwaiting } from "./awaiting.ts";
 import {
 	type BoardRefusal,
@@ -1599,7 +1598,7 @@ export class BrainActionExecutor {
 		const verdict = await judgePick(
 			this.deps.handle.db,
 			grp,
-			await orUnreadable(this.deps.tasks.approvalTask(grp.taskId)),
+			await this.deps.tasks.pickTask(grp.taskId),
 		);
 		if (verdict.state === "stands") return false;
 		const { winnerRunId } = grp;

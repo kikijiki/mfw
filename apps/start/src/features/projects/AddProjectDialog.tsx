@@ -1,6 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
-
 import { Button } from "~/components/ui/button";
 import {
 	Dialog,
@@ -12,6 +11,7 @@ import {
 } from "~/components/ui/dialog";
 import { useToast } from "~/lib/toast";
 import { useTRPC } from "~/lib/trpc";
+import { useForgetOnceStarted } from "../../lib/starting";
 
 import {
 	type AddState,
@@ -101,6 +101,7 @@ export function AddProjectDialog({
 			},
 		}),
 	);
+	useForgetOnceStarted(add.error, add.reset);
 
 	const change = (next: AddState) => {
 		add.reset();

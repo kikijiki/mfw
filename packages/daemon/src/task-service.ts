@@ -52,6 +52,7 @@ import {
 	projectCheckSet,
 	trackedRegressions,
 } from "./checks-on-main.ts";
+import type { PickTask } from "./group-pick.ts";
 import { eachIsolated } from "./isolated.ts";
 import type { LandingChecks, ProjectChecks } from "./landing-checks.ts";
 import { LandingNowError } from "./landing-gate.ts";
@@ -130,6 +131,7 @@ import {
 	type UnmetBoard,
 	unmetNow,
 } from "./unmet-checks.ts";
+import { orUnreadable } from "./unreadable-card.ts";
 
 export { MalformedTaskFileError };
 
@@ -863,6 +865,8 @@ export class TaskService {
 
 	/** Set by boot: told when the board changed, so it can be committed. */
 	onBoardChanged: (() => void) | null = null;
+	/** Set by boot: whether the board's branch is checked out. Absent = true. */
+	onBoardBranch: (() => Promise<boolean>) | null = null;
 	/** Set by boot: quick capture runs the expansion worker immediately instead
 	 * of waiting for the maintenance cadence. */
 	onDraftCaptured: (() => void) | null = null;
@@ -916,6 +920,11 @@ export class TaskService {
 	/** True while the circuit breaker holds the index at its last good state. */
 	get isBoardSuspended(): boolean {
 		return this.suspended;
+	}
+
+	/** Whether the files on disk are the board this server believes. */
+	async isBoardTrusted(): Promise<boolean> {
+		return !this.suspended && ((await this.onBoardBranch?.()) ?? true);
 	}
 
 	/**
@@ -1316,6 +1325,11 @@ export class TaskService {
 		} catch (e) {
 			this.log.warn({ err: e }, "could not record board event");
 		}
+	}
+
+	/** Another branch is checked out: its files show nothing of the board. */
+	boardNotBelieved(): void {
+		this.store.boardNotBelieved();
 	}
 
 	/**
@@ -3012,6 +3026,14 @@ export class TaskService {
 		const verification = planWithout(written, this.stoppedChecks.leftOut(id));
 		const checks = await this.saved.of(verification);
 		return { ...task, checks, taskPlan: verification };
+	}
+
+	/** What the board says of `id` for judging a pick or an owner's decision:
+	 *  "unknown" while its card cannot be read, or while the board on disk is
+	 *  not believed. */
+	async pickTask(id: string): Promise<PickTask> {
+		if (!(await this.isBoardTrusted())) return "unknown";
+		return orUnreadable(this.approvalTask(id));
 	}
 
 	private async moveGuarded(

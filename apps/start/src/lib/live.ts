@@ -19,7 +19,12 @@ import {
 	patchTaskStatus,
 	spanChangesFor,
 } from "./flowPatch";
-import { type EventsFrame, getLiveHub, type LiveClient } from "./live-hub";
+import {
+	type EventsFrame,
+	getLiveHub,
+	type LiveClient,
+	type LiveHub,
+} from "./live-hub";
 import { browserRestoreHost, guardRestore } from "./restore-guard";
 import { catchUpOnReconnect, readSeenAgain, wroteHere } from "./seen";
 import type { TaskRow } from "./tasks";
@@ -877,6 +882,111 @@ function patchTaskRows(
 }
 
 // ---------------------------------------------------------------------------
+// followConnection: what the desk says of its line to the server
+// ---------------------------------------------------------------------------
+
+/**
+ * Says what the line to the server is, from the hub's state and how long it has
+ * not been up. `check` looks again now; `stop` ends it.
+ */
+export function followConnection(
+	hub: Pick<
+		LiveHub,
+		"state" | "lastContactAt" | "outageSince" | "onState" | "onAnswered"
+	>,
+	say: {
+		status: (next: LiveStatus | ((was: LiveStatus) => LiveStatus)) => void;
+		signedOut: (is: boolean) => void;
+		lastContact: (at: number | null) => void;
+	},
+	{
+		servable,
+		wasOffline,
+		caughtUp,
+	}: {
+		/** Whether a stream that is up can carry anything for this desk. */
+		servable: () => boolean;
+		/** Kept by the caller: an outage outlives a change of the project set. */
+		wasOffline: { current: boolean };
+		/** The line is back after an outage. */
+		caughtUp: () => void;
+	},
+): { check: () => void; stop: () => void } {
+	let timer: ReturnType<typeof setTimeout> | null = null;
+	const clear = () => {
+		if (timer) clearTimeout(timer);
+		timer = null;
+	};
+	const at = (ms: number) => {
+		clear();
+		timer = setTimeout(() => {
+			timer = null;
+			check();
+		}, ms);
+	};
+	const check = () => {
+		if (hub.state === "paused") {
+			// Closed on purpose (the page left, or hidden): what the owner is
+			// told stays as it was, and no outage clock runs.
+			clear();
+			return;
+		}
+		if (hub.state === "signed-out") {
+			// The server revoked this credential: say so, and do not redial.
+			clear();
+			wasOffline.current = true;
+			say.lastContact(hub.lastContactAt);
+			say.signedOut(true);
+			say.status("offline");
+			return;
+		}
+		say.signedOut(false);
+		if (hub.state === "connected" && servable()) {
+			clear();
+			say.status("connected");
+			if (wasOffline.current) {
+				wasOffline.current = false;
+				caughtUp();
+			}
+			return;
+		}
+		const contact = hub.lastContactAt ?? 0;
+		// Time spent closed on purpose is not time spent disconnected.
+		const since = hub.outageSince ?? 0;
+		const downFor = Date.now() - (since || Date.now());
+		if (downFor >= OFFLINE_AFTER_MS) {
+			wasOffline.current = true;
+			say.lastContact(contact || null);
+			say.status("offline");
+			return;
+		}
+		// A redial that resolves within a few hundred ms is not worth a banner.
+		if (downFor < RECONNECT_BANNER_AFTER_MS) {
+			at(RECONNECT_BANNER_AFTER_MS - downFor + 50);
+			return;
+		}
+		say.lastContact(contact || null);
+		say.status("reconnecting");
+		// One scheduled check (not a poll) for when the reconnecting window expires.
+		at(OFFLINE_AFTER_MS - downFor + 100);
+	};
+	const stopState = hub.onState(check);
+	const stopAnswered = hub.onAnswered(() => {
+		// It has just answered: nothing may go on saying it cannot be reached.
+		say.status((was) => (was === "offline" ? "reconnecting" : was));
+		check();
+	});
+	return {
+		check,
+		stop() {
+			stopState();
+			stopAnswered();
+			clear();
+		},
+	};
+}
+
+// ---------------------------------------------------------------------------
 // useLiveChannel: one subscription per project, plus connection state
 // ---------------------------------------------------------------------------
 
@@ -967,75 +1077,20 @@ export function useLiveChannel(): LiveChannel {
 			if (flushTimer === null) flushTimer = setTimeout(flush, FLUSH_MS);
 		};
 
-		// --- connection state -------------------------------------------------
-		let timer: ReturnType<typeof setTimeout> | null = null;
-		const at = (ms: number) => {
-			if (timer) clearTimeout(timer);
-			timer = setTimeout(() => {
-				timer = null;
-				recompute();
-			}, ms);
-		};
-		const recompute = () => {
-			if (hub.state === "paused") {
-				// Closed on purpose (the page left, or hidden): what the owner is
-				// told stays as it was, and no outage clock runs.
-				if (timer) {
-					clearTimeout(timer);
-					timer = null;
-				}
-				return;
-			}
-			if (hub.state === "signed-out") {
-				// The server revoked this credential: say so, and do not redial.
-				if (timer) {
-					clearTimeout(timer);
-					timer = null;
-				}
-				wasOfflineRef.current = true;
-				setLastContactAt(hub.lastContactAt);
-				setSignedOut(true);
-				setStatus("offline");
-				return;
-			}
-			setSignedOut(false);
-			const healthy =
-				hub.state === "connected" &&
-				(names.length > 0 || !projectsQuery.isError);
-			if (healthy) {
-				if (timer) {
-					clearTimeout(timer);
-					timer = null;
-				}
-				setStatus("connected");
-				if (wasOfflineRef.current) {
-					wasOfflineRef.current = false;
-					// After a real outage the backfill window may have closed; take a full snapshot.
-					void queryClient.invalidateQueries();
-				}
-				return;
-			}
-			const contact = hub.lastContactAt ?? 0;
-			// Time spent closed on purpose is not time spent disconnected.
-			const since = hub.outageSince ?? 0;
-			const downFor = Date.now() - (since || Date.now());
-			if (downFor >= OFFLINE_AFTER_MS) {
-				wasOfflineRef.current = true;
-				setLastContactAt(contact || null);
-				setStatus("offline");
-				return;
-			}
-			// A redial that resolves within a few hundred ms is not worth a banner.
-			if (downFor < RECONNECT_BANNER_AFTER_MS) {
-				at(RECONNECT_BANNER_AFTER_MS - downFor + 50);
-				return;
-			}
-			setLastContactAt(contact || null);
-			setStatus("reconnecting");
-			// One scheduled check (not a poll) for when the reconnecting window expires.
-			at(OFFLINE_AFTER_MS - downFor + 100);
-		};
-		const stopState = hub.onState(recompute);
+		const line = followConnection(
+			hub,
+			{
+				status: setStatus,
+				signedOut: setSignedOut,
+				lastContact: setLastContactAt,
+			},
+			{
+				servable: () => names.length > 0 || !projectsQuery.isError,
+				wasOffline: wasOfflineRef,
+				// After a real outage the backfill window may have closed; take a full snapshot.
+				caughtUp: () => void queryClient.invalidateQueries(),
+			},
+		);
 		const stopReconnected = catchUpOnReconnect(hub, queryClient, trpc, names);
 		const stopResumed = hub.onResumed(() =>
 			refetchAfterPause(queryClient, trpc),
@@ -1088,19 +1143,18 @@ export function useLiveChannel(): LiveChannel {
 			);
 		}
 
-		recompute();
+		line.check();
 
 		return () => {
 			for (const leave of leaves) leave();
 			release();
-			stopState();
+			line.stop();
 			stopReconnected();
 			stopResumed();
 			if (flushTimer !== null) {
 				clearTimeout(flushTimer);
 				flush();
 			}
-			if (timer) clearTimeout(timer);
 		};
 	}, [names, projectsQuery.isError, hub, queryClient, trpc]);
 

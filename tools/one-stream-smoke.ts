@@ -121,8 +121,8 @@ async function main(): Promise<number> {
 
 		// Restarted, so boot reconciliation (which ends runs the supervisor does
 		// not own) is over before the runs below are added. A live server is not a
-		// started one: `/api/health` answers while desks are still being opened. A
-		// signed-in query answers only after that, and lists the desks that did.
+		// started one: `/api/health` answers while desks are still being opened. The
+		// caller waits that out, and the query then lists the desks that did.
 		await stopServer(server);
 		server = await startServer(env, logFile, port);
 		const reopened = (await call("query", "system.projects")) as {

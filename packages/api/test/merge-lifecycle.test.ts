@@ -183,13 +183,13 @@ describe("withdrawn work never lands", () => {
 			content: "theirs\n",
 		});
 		await approve(run.taskId);
-		await f.commitOnMain("clash.txt", "mine\n");
+		const mine = await f.commitOnMain("clash.txt", "mine\n");
 		expect((await f.drain())[0]).toBe("parked");
 		expect((await f.job(run.runId))?.state).toBe("parked");
 		await reject(run.taskId);
 		expect((await f.job(run.runId))?.state).toBe("cancelled");
 		// The conflict goes away, so a retried job would merge cleanly.
-		await f.revertLastOnMain();
+		await f.revertOnMain(mine);
 		const head = await f.mainHead();
 		expect(await f.svc.mergeQueue.retryParked()).toBe(0);
 		await f.drain();
@@ -208,11 +208,11 @@ describe("withdrawn work never lands", () => {
 			content: "theirs\n",
 		});
 		await approve(run.taskId);
-		await f.commitOnMain("clash.txt", "mine\n");
+		const mine = await f.commitOnMain("clash.txt", "mine\n");
 		await f.drain();
 		const parked = await f.job(run.runId);
 		await f.ok(path, { jobId: parked?.id });
-		await f.revertLastOnMain();
+		await f.revertOnMain(mine);
 		await expectNothingLands(run.tip);
 		expect((await f.job(run.runId))?.state).toBe("abandoned");
 	}, 90_000);

@@ -152,6 +152,28 @@ export const SECTIONS: readonly Section[] = [
 		path: "/p/{p:harbor}/n/task:{t:harbor:admin}?tab=changes",
 	},
 	{
+		name: "task-review",
+		title:
+			"Review: diff and verification checks for a task waiting on a person",
+		project: "harbor",
+		path: "/p/{p:harbor}/review/{t:harbor:admin}",
+		waitFor: "main",
+	},
+	{
+		name: "spend",
+		title: "Spending: daily bars, shared cap, breakdown by tool and card",
+		project: "harbor",
+		path: "/p/{p:harbor}/spend",
+		waitFor: ".dk-spend__line",
+	},
+	{
+		name: "attempt-compare",
+		title: "Competing attempts on a task, compared side by side",
+		project: "harbor",
+		path: "/p/{p:harbor}/n/group:{g:cursors}",
+		waitFor: "main",
+	},
+	{
 		name: "flow",
 		title: "Flow: work tree and timeline",
 		project: "harbor",
@@ -224,7 +246,7 @@ export const SECTIONS: readonly Section[] = [
 		name: "palette",
 		title: "Command palette",
 		project: "harbor",
-		path: "/p/{p:harbor}/board",
+		path: "/p/{p:harbor}",
 		action: "palette",
 	},
 	{

@@ -164,6 +164,16 @@ type Kind =
 	| "other";
 
 const LISTED: Record<string, Partial<Record<Kind, readonly string[]>>> = {
+	"README.md": {
+		fact: [
+			"A RunPod Pod it still has is not deleted, even past its limits, and while one is running no new Pod is rented for any project.",
+		],
+	},
+	"apps/start/src/desk/shell/StartingScreen.tsx": {
+		fact: [
+			"A RunPod Pod it still has is not deleted, even past its limits, so RunPod goes on charging for it. While one is running, I rent no new Pod for any project.",
+		],
+	},
 	"apps/start/src/features/runpod/RunPodGlobalPage.tsx": {
 		warned: [
 			"MFW created this Pod. Terminating destroys the Pod and everything on it.",

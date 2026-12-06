@@ -1,6 +1,6 @@
 {
-  "generatedAt": "2026-11-16T00:22:44.352Z",
-  "commit": "d2ddefa",
+  "generatedAt": "2026-12-05T04:36:01.710Z",
+  "commit": "263bda057",
   "scale": 2,
   "themes": [
     "dark"
@@ -33,69 +33,43 @@
       "route": "/"
     },
     {
-      "name": "board-columns",
-      "title": "Board, columns layout",
-      "path": "board-columns-dark-1440x900.png",
-      "file": "board-columns-dark-1440x900.png",
+      "name": "attempt-compare",
+      "title": "Competing attempts on a task, compared side by side",
+      "path": "attempt-compare-dark-1440x900.png",
+      "file": "attempt-compare-dark-1440x900.png",
       "viewport": {
         "w": 1440,
         "h": 900
       },
       "scale": 2,
       "theme": "dark",
-      "route": "/p/harbor-api/board"
+      "route": "/p/harbor-api/n/group:01M925TMMN1ZM63B211KMH00DM"
     },
     {
-      "name": "board-inspector",
-      "title": "Board with the task inspector docked (Story)",
-      "path": "board-inspector-dark-1440x900.png",
-      "file": "board-inspector-dark-1440x900.png",
+      "name": "desk-run",
+      "title": "A desk with an agent's run on the screen",
+      "path": "desk-run-dark-1440x900.png",
+      "file": "desk-run-dark-1440x900.png",
       "viewport": {
         "w": 1440,
         "h": 900
       },
       "scale": 2,
       "theme": "dark",
-      "route": "/p/harbor-api/board?node=task:HARBORAPI-4&tab=story"
+      "route": "/p/harbor-api/runs/01M9265M6NK6GT3DWXBA5PCJW0"
     },
     {
-      "name": "board",
-      "title": "Board",
-      "path": "board-dark-1440x900.png",
-      "file": "board-dark-1440x900.png",
+      "name": "desk",
+      "title": "A desk: the plan on the lead's screen",
+      "path": "desk-dark-1440x900.png",
+      "file": "desk-dark-1440x900.png",
       "viewport": {
         "w": 1440,
         "h": 900
       },
       "scale": 2,
       "theme": "dark",
-      "route": "/p/harbor-api/board"
-    },
-    {
-      "name": "brain",
-      "title": "Brain inspector: decisions",
-      "path": "brain-dark-1440x900.png",
-      "file": "brain-dark-1440x900.png",
-      "viewport": {
-        "w": 1440,
-        "h": 900
-      },
-      "scale": 2,
-      "theme": "dark",
-      "route": "/p/harbor-api/flow?node=brain&w=7d"
-    },
-    {
-      "name": "docs",
-      "title": "Docs",
-      "path": "docs-dark-1440x900.png",
-      "file": "docs-dark-1440x900.png",
-      "viewport": {
-        "w": 1440,
-        "h": 900
-      },
-      "scale": 2,
-      "theme": "dark",
-      "route": "/p/harbor-api/docs"
+      "route": "/p/harbor-api"
     },
     {
       "name": "fleet",
@@ -111,45 +85,6 @@
       "route": "/fleet"
     },
     {
-      "name": "flow-run",
-      "title": "Flow with a run inspector",
-      "path": "flow-run-dark-1440x900.png",
-      "file": "flow-run-dark-1440x900.png",
-      "viewport": {
-        "w": 1440,
-        "h": 900
-      },
-      "scale": 2,
-      "theme": "dark",
-      "route": "/p/harbor-api/flow?node=run:01M7GT4JXP7XGKPGKMZET30HB2&w=7d"
-    },
-    {
-      "name": "flow",
-      "title": "Flow: work tree and timeline",
-      "path": "flow-dark-1440x900.png",
-      "file": "flow-dark-1440x900.png",
-      "viewport": {
-        "w": 1440,
-        "h": 900
-      },
-      "scale": 2,
-      "theme": "dark",
-      "route": "/p/harbor-api/flow?w=7d"
-    },
-    {
-      "name": "group-compare",
-      "title": "Competing attempts, compared",
-      "path": "group-compare-dark-1440x900.png",
-      "file": "group-compare-dark-1440x900.png",
-      "viewport": {
-        "w": 1440,
-        "h": 900
-      },
-      "scale": 2,
-      "theme": "dark",
-      "route": "/p/harbor-api/flow?node=group:01M7GSSKBPXB80Q821E9XR634X&w=7d"
-    },
-    {
       "name": "home",
       "title": "Home: needs you, live runs, since you left",
       "path": "home-dark-1440x900.png",
@@ -163,6 +98,84 @@
       "route": "/"
     },
     {
+      "name": "lead-desk-failed",
+      "title": "A desk with a failed run",
+      "path": "lead-desk-failed-dark-1440x900.png",
+      "file": "lead-desk-failed-dark-1440x900.png",
+      "viewport": {
+        "w": 1440,
+        "h": 900
+      },
+      "scale": 2,
+      "theme": "dark",
+      "route": "/p/orders-pipeline"
+    },
+    {
+      "name": "lead-sheet",
+      "title": "The phone: the screen opens as a sheet from the strip",
+      "path": "lead-sheet-dark-390x844.png",
+      "file": "lead-sheet-dark-390x844.png",
+      "viewport": {
+        "w": 390,
+        "h": 844
+      },
+      "scale": 2,
+      "theme": "dark",
+      "route": "/p/harbor-api"
+    },
+    {
+      "name": "note-budget",
+      "title": "A spending decision from the lead",
+      "path": "note-budget-dark-1440x900.png",
+      "file": "note-budget-dark-1440x900.png",
+      "viewport": {
+        "w": 1440,
+        "h": 900
+      },
+      "scale": 2,
+      "theme": "dark",
+      "route": "/p/harbor-api"
+    },
+    {
+      "name": "note-env",
+      "title": "The environment approval",
+      "path": "note-env-dark-1440x900.png",
+      "file": "note-env-dark-1440x900.png",
+      "viewport": {
+        "w": 1440,
+        "h": 900
+      },
+      "scale": 2,
+      "theme": "dark",
+      "route": "/p/harbor-api"
+    },
+    {
+      "name": "note-one",
+      "title": "One note on the desk (a review)",
+      "path": "note-one-dark-1440x900.png",
+      "file": "note-one-dark-1440x900.png",
+      "viewport": {
+        "w": 1440,
+        "h": 900
+      },
+      "scale": 2,
+      "theme": "dark",
+      "route": "/p/northwind-site"
+    },
+    {
+      "name": "note-sheet",
+      "title": "The notes sheet",
+      "path": "note-sheet-dark-1440x900.png",
+      "file": "note-sheet-dark-1440x900.png",
+      "viewport": {
+        "w": 1440,
+        "h": 900
+      },
+      "scale": 2,
+      "theme": "dark",
+      "route": "/p/harbor-api"
+    },
+    {
       "name": "palette",
       "title": "Command palette",
       "path": "palette-dark-1440x900.png",
@@ -173,20 +186,33 @@
       },
       "scale": 2,
       "theme": "dark",
-      "route": "/p/harbor-api/board"
+      "route": "/p/harbor-api"
     },
     {
-      "name": "phone-board",
-      "title": "Board on a phone",
-      "path": "phone-board-dark-390x844.png",
-      "file": "phone-board-dark-390x844.png",
+      "name": "phone-desk-run",
+      "title": "A desk on a phone with a run on the sheet",
+      "path": "phone-desk-run-dark-390x844.png",
+      "file": "phone-desk-run-dark-390x844.png",
       "viewport": {
         "w": 390,
         "h": 844
       },
       "scale": 2,
       "theme": "dark",
-      "route": "/p/harbor-api/board"
+      "route": "/p/harbor-api/runs/01M9265M6NK6GT3DWXBA5PCJW0"
+    },
+    {
+      "name": "phone-desk",
+      "title": "A desk on a phone",
+      "path": "phone-desk-dark-390x844.png",
+      "file": "phone-desk-dark-390x844.png",
+      "viewport": {
+        "w": 390,
+        "h": 844
+      },
+      "scale": 2,
+      "theme": "dark",
+      "route": "/p/harbor-api"
     },
     {
       "name": "phone-home",
@@ -202,19 +228,6 @@
       "route": "/"
     },
     {
-      "name": "repo",
-      "title": "Repo: files with the README rendered",
-      "path": "repo-dark-1440x900.png",
-      "file": "repo-dark-1440x900.png",
-      "viewport": {
-        "w": 1440,
-        "h": 900
-      },
-      "scale": 2,
-      "theme": "dark",
-      "route": "/p/harbor-api/repo?file=README.md"
-    },
-    {
       "name": "settings",
       "title": "Project settings",
       "path": "settings-dark-1440x900.png",
@@ -228,30 +241,30 @@
       "route": "/p/harbor-api/settings"
     },
     {
-      "name": "sidebar-collapsed",
-      "title": "Collapsed sidebar rail",
-      "path": "sidebar-collapsed-dark-1440x900.png",
-      "file": "sidebar-collapsed-dark-1440x900.png",
+      "name": "since",
+      "title": "Since you left: moments with their times and claim marks",
+      "path": "since-dark-1440x900.png",
+      "file": "since-dark-1440x900.png",
       "viewport": {
         "w": 1440,
         "h": 900
       },
       "scale": 2,
       "theme": "dark",
-      "route": "/p/harbor-api/board"
+      "route": "/p/harbor-api/since"
     },
     {
-      "name": "task-changes",
-      "title": "Changes: the diff of a task in review",
-      "path": "task-changes-dark-1440x900.png",
-      "file": "task-changes-dark-1440x900.png",
+      "name": "spend",
+      "title": "Spending: daily bars, shared cap, breakdown by tool and card",
+      "path": "spend-dark-1440x900.png",
+      "file": "spend-dark-1440x900.png",
       "viewport": {
         "w": 1440,
         "h": 900
       },
       "scale": 2,
       "theme": "dark",
-      "route": "/p/harbor-api/n/task:HARBORAPI-5?tab=changes"
+      "route": "/p/harbor-api/spend"
     },
     {
       "name": "task-definition",
@@ -265,6 +278,19 @@
       "scale": 2,
       "theme": "dark",
       "route": "/p/harbor-api/n/task:HARBORAPI-5?tab=definition"
+    },
+    {
+      "name": "task-review",
+      "title": "Review: diff and verification checks for a task waiting on a person",
+      "path": "task-review-dark-1440x900.png",
+      "file": "task-review-dark-1440x900.png",
+      "viewport": {
+        "w": 1440,
+        "h": 900
+      },
+      "scale": 2,
+      "theme": "dark",
+      "route": "/p/harbor-api/review/HARBORAPI-5"
     }
   ],
   "skipped": []

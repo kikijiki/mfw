@@ -8,7 +8,7 @@ development: an old name is renamed outright, never kept as an alias.
 
 | Name | What it is |
 | --- | --- |
-| `mfw` | the one CLI. Subcommands: `auth`, `board`, `doctor`, `env`, `init`, `mcp`, `server`, `version` |
+| `mfw` | the one CLI. Subcommands: `adopt-database`, `agents`, `auth`, `board`, `doctor`, `env`, `grants`, `init`, `mcp`, `server`, `version` |
 | `mfw-board` | the standalone board CLI (no server needed). `mfw board ...` runs it |
 | `mfw server` | runs `mfw-server` in the foreground (what the service's `ExecStart` runs) |
 | `mfw mcp` | the MCP server over stdio, in the `mfw` process |
@@ -20,7 +20,7 @@ development: an old name is renamed outright, never kept as an alias.
 | --- | --- |
 | `mfw-server` | the server process: the engine (scheduler, runs, verification, merge queue, triggers, resources), the API and the web UI, in one process. In prose, "the server" |
 | the engine | the part of `mfw-server` that does the work. Its code is the `packages/daemon` package |
-| the brain | the tech-lead agent that turns direction into tasks and decides inside its rights |
+| the brain | the tech-lead agent that turns direction into tasks and decides inside its rights (in the web UI, the desk's lead) |
 | a run | one agent process in its sandbox, on a private clone called its workspace |
 
 ## Service

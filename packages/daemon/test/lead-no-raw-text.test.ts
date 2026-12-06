@@ -94,6 +94,10 @@ const FILES = [
 	"packages/daemon/src/refusal-view.ts",
 	"apps/start/src/lib/RefusalQuotes.tsx",
 	"packages/daemon/src/desk-notices.ts",
+	// what the server says while it is still starting, and the browser's side of it
+	"packages/daemon/src/boot-progress.ts",
+	"apps/start/src/server/startup.ts",
+	"apps/start/src/lib/starting.ts",
 	// a desk's name as the older screens draw it and quote it
 	"apps/start/src/lib/shown-name.ts",
 	// what the host's own records say on a desk's inbox

@@ -628,9 +628,9 @@ the queue gains an input that is not classified.
 | Paths the environment approval covers (`envProtectedPaths`) | live | decides what is also ask-first; only the owner's environment approval changes it |
 | The board's own paths, restored in every merge (`board.yaml` layout) | live | a file of the owner's checkout; it decides what of a branch is discarded, not whether it lands |
 | The check sandbox: the approved dev environment and its installed dependencies, the sandbox's probe and attestation, `checkMaxTreeMb`, the check gate | live | these can refuse a check, never pass one that ran and failed. The environment's content needs the owner's approval, and it decides which tools a check finds (R23) |
-| Whether the board is believed (`boardTrusted`) | live | only stops the scan's cancellations; the final check reads the card files regardless |
+| Whether the board is believed (`boardTrusted`) | live | stops cancellations read off a card when the board on disk is not believed; a card that does not match there neither cancels nor lands |
 | The committer's name, and publishing (`push`) | live | neither decides what lands; publishing happens after, to the approved URL only |
-| A card that cannot be read | withdraws | the job is cancelled (`card_unreadable`); never read as no checks or as a deleted task |
+| A card that cannot be read | withdraws | held queued until it has stayed unreadable for `CARD_SETTLE_MS`, then the job is cancelled (`card_unreadable`); never read as no checks or as a deleted task |
 | Whose repository a job's run belongs to, and its run folder (`heldElsewhere`, `ownRunPath`) | live | this machine's own records. They can only hold a job (never settled, merged or pushed from a copy) or keep its rebase out of another repository's folder; neither lands anything |
 | Landings that keep failing, and the clock they are retried by (`landing_blocked`, `now`) | live | decide only when a job is tried again; the try reads everything above afresh |
 | `at`, `bus`, `log`, `ledger`, `onCancelled`, `onMerged`, `onParked`, `onLandedPaths`, `onStranded`, `ownerRequires`, `reclaimTask`, `sendTaskToReady` | none | a time stamp, plumbing and where results go. The board's own rules judge `done` after the landing |

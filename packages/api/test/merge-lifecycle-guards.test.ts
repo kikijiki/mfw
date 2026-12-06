@@ -421,9 +421,9 @@ describe("the parked job's automatic retry", () => {
 			content: "theirs\n",
 		});
 		await f.approve(run.taskId);
-		await f.commitOnMain("clash.txt", "mine\n");
+		const mine = await f.commitOnMain("clash.txt", "mine\n");
 		expect(await f.svc.mergeQueue.tick()).toBe("parked");
-		return run;
+		return { ...run, mine };
 	}
 
 	test("skips and cancels a job whose approval no longer holds", async () => {
@@ -437,7 +437,7 @@ describe("the parked job's automatic retry", () => {
 	test("still retries a job whose approval holds", async () => {
 		f = await lifecycleFixture();
 		const run = await parked();
-		await f.revertLastOnMain();
+		await f.revertOnMain(run.mine);
 		expect(await f.svc.mergeQueue.retryParked()).toBe(1);
 		await f.drain();
 		expect(await f.onMain(run.tip)).toBe(true);

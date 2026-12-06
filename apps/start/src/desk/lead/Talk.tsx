@@ -12,8 +12,10 @@ import {
 } from "react";
 import { useKeyBindings } from "../../lib/keyboard";
 import { useLive } from "../../lib/live";
+import { useForgetOnceStarted } from "../../lib/starting";
 import { usePointing } from "../plan/pointing";
 import { SendIcon } from "../shell/icons";
+import { useStartingUp } from "../shell/StartingScreen";
 import { goToTalk, useDeskLayout } from "../shell/useDeskLayout";
 import { Chip } from "../ui/Chip";
 import { AboutChip } from "./AboutChip";
@@ -36,6 +38,9 @@ import { useTitles } from "./useTitles";
 /** Why the box is asleep when the daemon cannot be heard; the words stay where they are. */
 export const OFFLINE_WHY =
 	"I can’t reach the daemon right now, so I can’t hear you. What you typed stays here.";
+/** The same, while it does answer and says it is still starting. */
+const STARTING_WHY =
+	"I’m still starting up, so I can’t hear you yet. What you typed stays here.";
 
 /**
  * The one input, and the quick replies above it. Everything typed is a
@@ -75,6 +80,7 @@ export function Talk({
 	aboutRef.current = about;
 	const [text, setText] = useState("");
 	const [problem, setProblem] = useState<string | null>(null);
+	useForgetOnceStarted(problem, () => setProblem(null));
 	const key = useRef<string | null>(null);
 	const [chips] = useState(() => new ChipKeys());
 	const latest = useRef(text);
@@ -86,6 +92,7 @@ export function Talk({
 	const toBox = () => goToTalk(layout, () => box.current?.focus());
 
 	const offline = live.status === "offline";
+	const startingUp = useStartingUp();
 	const pending = (thread.data?.pending ?? 0) > 0;
 	const rows = useMemo(() => chatRows(thread.data?.entries), [thread.data]);
 	const quick = quickReplies({
@@ -257,7 +264,9 @@ export function Talk({
 				hidden={!offline && !problem && remaining === null}
 			>
 				{offline
-					? OFFLINE_WHY
+					? startingUp
+						? STARTING_WHY
+						: OFFLINE_WHY
 					: (problem ??
 						(remaining !== null ? `${remaining} characters left` : ""))}
 			</p>

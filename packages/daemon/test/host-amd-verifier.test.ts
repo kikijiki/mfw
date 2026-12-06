@@ -108,7 +108,10 @@ async function run(input: {
 	};
 }
 
-async function verifyWithIsolatedKfd(maxOutputBytes = 1_048_576) {
+async function verifyWithIsolatedKfd(
+	maxOutputBytes = 1_048_576,
+	pathOverride?: string,
+) {
 	const emptyKfd = join(root, "empty-kfd");
 	const missingTopology = join(root, "missing-topology");
 	await mkdir(emptyKfd, { recursive: true });
@@ -119,7 +122,7 @@ async function verifyWithIsolatedKfd(maxOutputBytes = 1_048_576) {
 	};
 	process.env.MFW_VERIFY_HOST_AMD = "1";
 	process.env.TMPDIR = observerTmp;
-	process.env.PATH = `${fakeBin}:${prior.path ?? ""}`;
+	process.env.PATH = pathOverride ?? `${fakeBin}:${prior.path ?? ""}`;
 	try {
 		return await verifyHostAmd(
 			parseHostAmdVerifyArgs([
@@ -167,7 +170,7 @@ describe("opt-in live AMD observer contract", () => {
 	});
 
 	test("only unavailable hardware/tool support skips successfully", async () => {
-		const unsupported = await verifyWithIsolatedKfd();
+		const unsupported = await verifyWithIsolatedKfd(1_048_576, fakeBin);
 		expect(unsupported).toMatchObject({
 			status: "skipped",
 			reason: "tool-missing: Required probe tool is missing",

@@ -248,6 +248,16 @@ describe("fleet local health items", () => {
 							processBootId: "p",
 							kernelBootId: null,
 						},
+						{
+							...stored("nvidia-gpu", "unsupported", [
+								{
+									code: "tool-missing",
+									message: "Required probe tool is missing",
+								},
+							]),
+							processBootId: "p",
+							kernelBootId: null,
+						},
 					],
 				} as never,
 				hostHealthTrack: {
@@ -266,6 +276,7 @@ describe("fleet local health items", () => {
 		expect(health?.items.map((i) => [i.kind, i.status])).toEqual([
 			["amd-gpu", "degraded"],
 			["linux-cpu", "ok"],
+			["nvidia-gpu", "disabled"],
 		]);
 		expect(health?.items[0]).toMatchObject({
 			code: "tool-missing",

@@ -138,6 +138,9 @@ interface AttachedProject {
 	projectRef: string;
 }
 
+/** The projects cannot be read because the server is still starting. */
+export class ProjectsStillStarting extends Error {}
+
 /** The attached projects, or null when they cannot be read. */
 async function readAttached(
 	projects: (() => Promise<AttachedProject[]>) | undefined,
@@ -395,9 +398,18 @@ export async function handleAuthAction(
 		}
 		let projectRef: string | null = null;
 		if (body.project !== undefined && body.project !== null) {
-			const desk = (await readAttached(projects))?.find(
-				(p) => p.name === body.project,
-			);
+			let desk: AttachedProject | undefined;
+			try {
+				desk = (await projects?.())?.find((p) => p.name === body.project);
+			} catch (error) {
+				// Not known yet is not "no such project".
+				if (error instanceof ProjectsStillStarting)
+					return jsonResponse(503, {
+						error: "projects_unread",
+						message:
+							"The projects cannot be read yet, so no token was made. Try again once mfw has started.",
+					});
+			}
 			projectRef = desk?.projectRef ?? null;
 			if (!desk)
 				return jsonResponse(400, {

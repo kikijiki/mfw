@@ -47,6 +47,7 @@ import {
 	toolPath,
 } from "./agent-launch-smoke.ts";
 import { spawnBrowser } from "./browser-process.ts";
+import { untilStarted } from "./until-started.ts";
 
 const out = resolve(
 	process.argv[2] ?? join(import.meta.dir, "..", ".work/beats-live"),
@@ -421,6 +422,10 @@ try {
 	// ---- A. a real run: the node ripples, the row's strip rises
 	await send("Page.navigate", { url: `${browserOrigin}/p/smoke` });
 	await Bun.sleep(2500);
+	// Just before the first call that needs the engine, and not earlier: waiting
+	// at sign-in moved the run against the supervisor's passes, and with it
+	// which of the run's events are sampled.
+	await untilStarted(origin, { cookie, "x-mfw-key": requestKey });
 	const a = await startRun("Beats: a real run");
 	const t0 = Date.now();
 	let sawNode = false;

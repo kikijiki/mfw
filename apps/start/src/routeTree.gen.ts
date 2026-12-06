@@ -18,6 +18,7 @@ import { Route as PProjectRouteImport } from './routes/p.$project'
 import { Route as FleetRunpodRouteImport } from './routes/fleet.runpod'
 import { Route as FleetResourcesRouteImport } from './routes/fleet.resources'
 import { Route as FleetOpenrouterRouteImport } from './routes/fleet.openrouter'
+import { Route as ApiStartingRouteImport } from './routes/api/starting'
 import { Route as ApiHealthRouteImport } from './routes/api/health'
 import { Route as PProjectIndexRouteImport } from './routes/p.$project.index'
 import { Route as PProjectTriggersRouteImport } from './routes/p.$project.triggers'
@@ -83,6 +84,11 @@ const FleetResourcesRoute = FleetResourcesRouteImport.update({
 const FleetOpenrouterRoute = FleetOpenrouterRouteImport.update({
   id: '/fleet/openrouter',
   path: '/fleet/openrouter',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiStartingRoute = ApiStartingRouteImport.update({
+  id: '/api/starting',
+  path: '/api/starting',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ApiHealthRoute = ApiHealthRouteImport.update({
@@ -199,6 +205,7 @@ export interface FileRoutesByFullPath {
   '/login': typeof LoginRoute
   '/settings': typeof SettingsRoute
   '/api/health': typeof ApiHealthRoute
+  '/api/starting': typeof ApiStartingRoute
   '/fleet/openrouter': typeof FleetOpenrouterRoute
   '/fleet/resources': typeof FleetResourcesRoute
   '/fleet/runpod': typeof FleetRunpodRoute
@@ -231,6 +238,7 @@ export interface FileRoutesByTo {
   '/login': typeof LoginRoute
   '/settings': typeof SettingsRoute
   '/api/health': typeof ApiHealthRoute
+  '/api/starting': typeof ApiStartingRoute
   '/fleet/openrouter': typeof FleetOpenrouterRoute
   '/fleet/resources': typeof FleetResourcesRoute
   '/fleet/runpod': typeof FleetRunpodRoute
@@ -263,6 +271,7 @@ export interface FileRoutesById {
   '/login': typeof LoginRoute
   '/settings': typeof SettingsRoute
   '/api/health': typeof ApiHealthRoute
+  '/api/starting': typeof ApiStartingRoute
   '/fleet/openrouter': typeof FleetOpenrouterRoute
   '/fleet/resources': typeof FleetResourcesRoute
   '/fleet/runpod': typeof FleetRunpodRoute
@@ -297,6 +306,7 @@ export interface FileRouteTypes {
     | '/login'
     | '/settings'
     | '/api/health'
+    | '/api/starting'
     | '/fleet/openrouter'
     | '/fleet/resources'
     | '/fleet/runpod'
@@ -329,6 +339,7 @@ export interface FileRouteTypes {
     | '/login'
     | '/settings'
     | '/api/health'
+    | '/api/starting'
     | '/fleet/openrouter'
     | '/fleet/resources'
     | '/fleet/runpod'
@@ -360,6 +371,7 @@ export interface FileRouteTypes {
     | '/login'
     | '/settings'
     | '/api/health'
+    | '/api/starting'
     | '/fleet/openrouter'
     | '/fleet/resources'
     | '/fleet/runpod'
@@ -393,6 +405,7 @@ export interface RootRouteChildren {
   LoginRoute: typeof LoginRoute
   SettingsRoute: typeof SettingsRoute
   ApiHealthRoute: typeof ApiHealthRoute
+  ApiStartingRoute: typeof ApiStartingRoute
   FleetOpenrouterRoute: typeof FleetOpenrouterRoute
   FleetResourcesRoute: typeof FleetResourcesRoute
   FleetRunpodRoute: typeof FleetRunpodRoute
@@ -468,6 +481,13 @@ declare module '@tanstack/react-router' {
       path: '/fleet/openrouter'
       fullPath: '/fleet/openrouter'
       preLoaderRoute: typeof FleetOpenrouterRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/starting': {
+      id: '/api/starting'
+      path: '/api/starting'
+      fullPath: '/api/starting'
+      preLoaderRoute: typeof ApiStartingRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/api/health': {
@@ -666,6 +686,7 @@ const rootRouteChildren: RootRouteChildren = {
   LoginRoute: LoginRoute,
   SettingsRoute: SettingsRoute,
   ApiHealthRoute: ApiHealthRoute,
+  ApiStartingRoute: ApiStartingRoute,
   FleetOpenrouterRoute: FleetOpenrouterRoute,
   FleetResourcesRoute: FleetResourcesRoute,
   FleetRunpodRoute: FleetRunpodRoute,

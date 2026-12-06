@@ -48,6 +48,7 @@ export function noteError(error: unknown): string {
 			// Only a sentence the host itself wrote for this (`PLAIN.branchMoved`, say) is shown; anything else is the generic line.
 			return isPlainSentence(message) ? message : REFRESHED;
 		case "BAD_REQUEST":
+		case "SERVICE_UNAVAILABLE":
 			return isPlainSentence(message) ? message : COULD_NOT;
 		case "UNAUTHORIZED":
 		case "FORBIDDEN":
@@ -97,6 +98,8 @@ export function talkError(
 	)
 		return doing === "ask" ? NOT_SENT_OFFLINE : NO_DAEMON;
 	switch (code) {
+		case "SERVICE_UNAVAILABLE":
+			return isPlainSentence(message) ? message : COULD_NOT_DESK;
 		case "TOO_MANY_REQUESTS":
 			return RATE_LIMITED;
 		case "BAD_REQUEST":

@@ -1,4 +1,5 @@
 import { browserPage, followPage } from "./live-lifecycle";
+import { onServerBack } from "./starting";
 import { onStreamUnauthorized } from "./stream-auth";
 import type { RouterOutputs, YieldOf } from "./trpc";
 
@@ -90,6 +91,8 @@ export interface HubOptions {
 	clearTimer?: (handle: unknown) => void;
 	/** Subscribe to "the credential was refused"; returns the way to stop. */
 	onUnauthorized?: (fn: () => void) => () => void;
+	/** Subscribe to "the server has just answered that it started"; returns the way to stop. */
+	onServerBack?: (fn: () => void) => () => void;
 	/**
 	 * The hook for what will need the stream in a hidden tab (a voice or meeting
 	 * mode, a "keep live in background" preference). Nothing sets it yet. It
@@ -208,6 +211,8 @@ export class LiveHub {
 	private stateNow: HubState = "connecting";
 	private contact: number | null = null;
 	private unauthorizedOff: (() => void) | null = null;
+	private serverBackOff: (() => void) | null = null;
+	private readonly answeredListeners = new Set<() => void>();
 
 	constructor(
 		private readonly transport: HubTransport,
@@ -222,6 +227,7 @@ export class LiveHub {
 			((h) => clearTimeout(h as ReturnType<typeof setTimeout>));
 		this.unauthorizedOff =
 			opts.onUnauthorized?.(() => this.signedOut()) ?? null;
+		this.serverBackOff = opts.onServerBack?.(() => this.answered()) ?? null;
 	}
 
 	// -- state ----------------------------------------------------------------
@@ -278,6 +284,14 @@ export class LiveHub {
 		this.resumedListeners.add(listener);
 		return () => {
 			this.resumedListeners.delete(listener);
+		};
+	}
+
+	/** Told when the server has just answered, as it is dialled again for it. */
+	onAnswered(listener: () => void): () => void {
+		this.answeredListeners.add(listener);
+		return () => {
+			this.answeredListeners.delete(listener);
 		};
 	}
 
@@ -530,6 +544,17 @@ export class LiveHub {
 		this.connect();
 	}
 
+	/**
+	 * The server has just answered something else: dial now, and count an outage
+	 * from here, not from the last frame, since it can be reached.
+	 */
+	answered(): void {
+		if (this.stateNow === "signed-out") return;
+		this.resumedAt = this.now();
+		this.reconnect();
+		for (const l of [...this.answeredListeners]) l();
+	}
+
 	private connect(): void {
 		if (this.stateNow === "signed-out" || this.pauses.size > 0) return;
 		for (const l of [...this.dialListeners]) l();
@@ -583,6 +608,9 @@ export class LiveHub {
 		this.stop();
 		this.unauthorizedOff?.();
 		this.unauthorizedOff = null;
+		this.serverBackOff?.();
+		this.serverBackOff = null;
+		this.answeredListeners.clear();
 		this.dropHiddenTimer();
 		this.resumedListeners.clear();
 		this.dialListeners.clear();
@@ -793,6 +821,7 @@ export function getLiveHub(client: LiveClient): LiveHub {
 	if (!hub) {
 		hub = new LiveHub(trpcTransport(client), {
 			onUnauthorized: onStreamUnauthorized,
+			onServerBack,
 		});
 		hubs.set(client, hub);
 		// The server render has no page to follow.

@@ -22,6 +22,7 @@ import {
 	TRPCProvider,
 } from "../../lib/trpc";
 import { deskStripView } from "../shell/deskStrip";
+import { OpenDeskStart } from "../shell/StartingScreen";
 import { testSplit } from "../shell/testing";
 import { type DeskLayout, DeskLayoutProvider } from "../shell/useDeskLayout";
 import { glanceInput } from "./glanceInput";
@@ -448,6 +449,44 @@ describe("LeadSide", () => {
 		expect(html).not.toContain("dk-msg");
 	});
 
+	test("while the server says it is still starting, the box says that", () => {
+		const box = (gone: boolean) =>
+			withClients({ harbor: glance() }, "offline", () => (
+				<OpenDeskStart value={{ view: null, gone }}>
+					<LeadSide
+						project="harbor"
+						names={["harbor", "orders"]}
+						navigate={() => {}}
+					/>
+				</OpenDeskStart>
+			));
+		const html = box(false);
+		expect(html).toMatch(/<textarea[^>]*disabled/);
+		expect(html).toContain(
+			"I\u2019m still starting up, so I can\u2019t hear you yet. What you typed stays here.",
+		);
+		// The line beside the lead's face as well, and the one beside Home's.
+		expect(html).toContain("still starting up</span>");
+		expect(html).not.toContain("reach the daemon");
+		const rooms = withClients({ harbor: glance() }, "offline", () => (
+			<OpenDeskStart value={{ view: null, gone: false }}>
+				<HomeSide
+					view={deskStripView({
+						projects: [{ name: "harbor" }],
+						runs: [],
+						inbox: [],
+						brains: [],
+					})}
+					navigate={() => {}}
+				/>
+			</OpenDeskStart>
+		));
+		expect(rooms).toContain("still starting up</span>");
+		expect(rooms).not.toContain("reach the daemon");
+		// Once it stops answering, it cannot be reached, as before.
+		expect(box(true)).toContain("I can\u2019t reach the daemon right now");
+	});
+
 	test("offline the box is asleep with its plain reason, and nothing can be sent", () => {
 		const html = desk(glance(), "offline");
 		expect(html).toMatch(/<textarea[^>]*disabled/);
@@ -571,6 +610,19 @@ describe("HomeSide", () => {
 		expect(html).toContain(">Orders<");
 		expect(html).toContain('href="/p/harbor-api"');
 		expect((html.match(/class="dk-slip-line"/g) ?? []).length).toBe(2);
+	});
+
+	test("the thread's scroll box bleeds left so ringed slip MiniFaces and hover outlines are not clipped", async () => {
+		const css = await Bun.file(new URL("./lead.css", import.meta.url)).text();
+		const rule = /\.dk-lead__thread\s*\{\s*flex:\s*1;([^}]*)\}/.exec(css)?.[1];
+		expect(rule).toBeDefined();
+		const pad = /padding:\s*\S+\s+\S+\s+\S+\s+(-?[\d.]+)px/.exec(rule ?? "");
+		const bleed = /margin-left:\s*(-?[\d.]+)px/.exec(rule ?? "");
+		const padLeft = Number(pad?.[1]);
+		const marginLeft = Number(bleed?.[1]);
+		// 28px MiniFace ring (r=58.6, stroke-width 7.5) protrudes 3.46px past x=0; .dk-slip-line hover/focus reaches -11px.
+		expect(padLeft).toBeGreaterThanOrEqual(11);
+		expect(padLeft + marginLeft).toBe(0);
 	});
 
 	test("the sentence is counts from each desk's glance, and says what it has not read", () => {

@@ -30,6 +30,7 @@ import {
 	recordBoardLocation,
 } from "./board-layout.ts";
 import { getBoardTemplate } from "./board-templates.ts";
+import { BootProgress } from "./boot-progress.ts";
 import { BrainService, type InferenceClient } from "./brain.ts";
 import { brainSocketFor } from "./brain-runtime/brain-socket.ts";
 import {
@@ -298,7 +299,6 @@ import { createCreateTaskAction } from "./triggers/create-task-action.ts";
 import { createNotifyAction } from "./triggers/notify-action.ts";
 import { createScriptAction, Semaphore } from "./triggers/script-action.ts";
 import { TriggerService } from "./triggers/service.ts";
-import { orUnreadable } from "./unreadable-card.ts";
 import { RateLimitObserver } from "./usage/claude-weekly.ts";
 import {
 	defaultUsageProbes,
@@ -408,6 +408,10 @@ export interface ProjectConfig {
 export interface BootOptions {
 	projects: ProjectConfig[];
 	log?: Logger;
+	/** Where the start is, for whoever has to say so before it ends (`boot-progress.ts`). */
+	progress?: BootProgress;
+	/** How often a check still under way is said in the log. */
+	stillCheckingEveryMs?: number;
 	/** Start project/host loops. Provider safety reconciliation remains on. */
 	autostart?: boolean;
 	supervisorIntervalMs?: number;
@@ -472,6 +476,23 @@ const DEFAULTS = PROJECT_DEFAULTS;
 const STOPPED_EVERYWHERE = "mfw is stopped everywhere (global stop)";
 /** How long a desk keeps saying that mfw deleted a Pod. */
 const POD_DELETION_SHOWN_MS = 7 * 24 * 60 * 60_000;
+const STILL_CHECKING_EVERY_MS = 15_000;
+
+/** Says in the log, for as long as it is not stopped, that a start is still on this. */
+function sayStillAtIt(
+	log: Logger,
+	everyMs: number,
+	fields: Record<string, unknown>,
+	message: string,
+): () => void {
+	const began = performance.now();
+	const timer = setInterval(() => {
+		const seconds = Math.round((performance.now() - began) / 1000);
+		log.info({ ...fields, seconds }, message);
+	}, everyMs);
+	timer.unref();
+	return () => clearInterval(timer);
+}
 
 /**
  * mfw's own home holds what it trusts. Among a project's files it would take
@@ -699,6 +720,8 @@ export async function attachProject(
 		lifecycle?: SettingsLifecycle;
 		/** Every attached project's ledger, for machine-scoped budgets. */
 		ledgers?: () => Ledger[];
+		/** The repository and its large-file stores passed; the project is now being opened. */
+		onRepositoryChecked?: () => void;
 		/** Whether a sibling project owns this run id (shared tmux socket). */
 		ownedElsewhere?: (runId: string) => Promise<boolean>;
 		/** Machine-wide subscription usage, for the brain's capacity read. */
@@ -727,6 +750,7 @@ export async function attachProject(
 		{ project: cfg.name, ms: Math.round(performance.now() - checking) },
 		"attaching: the repository is checked",
 	);
+	opts.onRepositoryChecked?.();
 	// Canonical root: git cwd, workspace base and path-escape prefix all compare
 	// as strings, and boot() can be called without loadConfig's normalization.
 	const root = normalizeRoot(cfg.root);
@@ -912,6 +936,7 @@ export async function attachProject(
 		log: plog,
 	});
 	tasks.onBoardChanged = () => board.touch();
+	tasks.onBoardBranch = () => board.onIntegrationBranch();
 	const adrs = new AdrService({
 		boardDir,
 		stateDir: mfwDir,
@@ -1227,8 +1252,7 @@ export async function attachProject(
 		checkPolicy,
 		ownerRequires: (checks) => tasks.stoppedChecks.ownerRequires(checks),
 		approvalTask: (taskId) => tasks.approvalTask(taskId),
-		boardTrusted: async () =>
-			!tasks.isBoardSuspended && (await board.onIntegrationBranch()),
+		boardTrusted: () => tasks.isBoardTrusted(),
 		onChecksHeld: async ({ runId, taskId }, sentence, ownersDecision) => {
 			const run = await registry.get(runId);
 			const reason = ownersDecision
@@ -1988,7 +2012,7 @@ export async function attachProject(
 					const decided = await standingDecision(
 						handle.db,
 						id,
-						await orUnreadable(tasks.approvalTask(id)),
+						await tasks.pickTask(id),
 					);
 					if (!decided)
 						await tasks
@@ -2144,7 +2168,10 @@ export async function attachProject(
 		// Reads are branch-pinned too: on another branch a reload would emit a
 		// `task.deleted` per task. Hold the last integration-branch state instead.
 		boardPoll: async () => {
-			if (!(await board.onIntegrationBranch())) return [];
+			if (!(await board.onIntegrationBranch())) {
+				tasks.boardNotBelieved();
+				return [];
+			}
 			return tasks.refresh();
 		},
 		boardCommit: () => board.tick(),
@@ -2289,7 +2316,7 @@ export async function attachProject(
 				ownerDecisions: async () => {
 					const all = await ownerDecisions(handle.db);
 					const tasksOf = await Promise.all(
-						all.map((d) => orUnreadable(tasks.approvalTask(d.taskId))),
+						all.map((d) => tasks.pickTask(d.taskId)),
 					);
 					return all.filter((_, i) => tasksOf[i] !== null);
 				},
@@ -2421,6 +2448,7 @@ export async function attachProject(
 
 	// Load before any service can query the shared in-memory index.
 	const scan = await tasks.load();
+	if (!(await board.onIntegrationBranch())) tasks.boardNotBelieved();
 	await tasks.checkTemplates();
 	plog.info(
 		{
@@ -2433,9 +2461,7 @@ export async function attachProject(
 	);
 	// Before anything is queued, judged or recovered: what the owner decided
 	// before it was recorded (`owner-decision.ts`).
-	await adoptOwnerDecisions(handle, bus, (taskId) =>
-		orUnreadable(tasks.approvalTask(taskId)),
-	);
+	await adoptOwnerDecisions(handle, bus, (taskId) => tasks.pickTask(taskId));
 
 	if (boardYamlUpgraded) {
 		await board.commit("mfw: add mfw's task fields to board.yaml");
@@ -3128,6 +3154,10 @@ export async function boot(opts: BootOptions): Promise<Orchestrator> {
 	const bootId = randomUUID();
 	const startedAt = Date.now();
 	const log = (opts.log ?? rootLogger()).child({ bootId });
+	const progress = opts.progress ?? new BootProgress();
+	// Before the first await: whoever reads it finds every project listed.
+	progress.list(opts.projects.map((project) => project.name));
+	const stillEveryMs = opts.stillCheckingEveryMs ?? STILL_CHECKING_EVERY_MS;
 	const home = resolve(opts.mfwHome ?? configuredMfwHome());
 	declareHostHome(home);
 	// Before anything is touched: a production launch may not ask for the scripted chat model without this boot's nonce.
@@ -3517,9 +3547,16 @@ export async function boot(opts: BootOptions): Promise<Orchestrator> {
 	/** Configured desks refused over their identity: the owner's to settle, and told to them. */
 	const identityRefusals = new Map<string, IdentityRefusal>();
 
-	for (const cfg of opts.projects) {
+	for (const [index, cfg] of opts.projects.entries()) {
 		let configuredProjectId: string | null = null;
 		const generation = Symbol(cfg.name);
+		const check = progress.check(index);
+		const checked = sayStillAtIt(
+			log,
+			stillEveryMs,
+			{ project: cfg.name },
+			"attaching: still being checked",
+		);
 		try {
 			// Refuse duplicates: overwriting would orphan the first service with its lock, DB and loops.
 			if (projects.has(cfg.name)) {
@@ -3563,6 +3600,7 @@ export async function boot(opts: BootOptions): Promise<Orchestrator> {
 				claudeRateLimits,
 				hostShare,
 				onLegacyRuns: rememberLegacyRuns,
+				onRepositoryChecked: check.repositoryChecked,
 				onProjectIdentity: (_identity, ref) => {
 					configuredProjectId = ref;
 					configuredRunpodOwners.set(ref, { projectName: cfg.name });
@@ -3573,13 +3611,13 @@ export async function boot(opts: BootOptions): Promise<Orchestrator> {
 			unavailableConfiguredProjects.delete(cfg.name);
 			projectGenerations.set(cfg.name, generation);
 			projects.set(cfg.name, svc);
+			check.passed();
 		} catch (e) {
 			// Fail loudly: never run on a half-migrated schema or a missing repo.
 			log.error({ err: e, project: cfg.name }, "project attach FAILED");
-			unopened.set(cfg.name, [
-				...(unopened.get(cfg.name) ?? []),
-				unopenedNotice(cfg.name, e),
-			]);
+			const notice = unopenedNotice(cfg.name, e);
+			unopened.set(cfg.name, [...(unopened.get(cfg.name) ?? []), notice]);
+			check.failed(notice);
 			if (e instanceof ProjectIdentityTakenError)
 				identityRefusals.set(cfg.name, {
 					project: cfg.name,
@@ -3591,8 +3629,17 @@ export async function boot(opts: BootOptions): Promise<Orchestrator> {
 					`RunPod owner project '${cfg.name}' is configured but unavailable`,
 				);
 			}
+		} finally {
+			checked();
 		}
 	}
+	progress.finishing();
+	const finished = sayStillAtIt(
+		log,
+		stillEveryMs,
+		{},
+		"starting: still recovering what was in flight",
+	);
 
 	/** Reconcile and start the loops for one freshly-attached project. */
 	const spinUp = async (svc: ProjectServices): Promise<void> => {
@@ -3749,6 +3796,8 @@ export async function boot(opts: BootOptions): Promise<Orchestrator> {
 			.catch((cleanupError) => failures.push(cleanupError));
 		refusals.close();
 		throw new AggregateError(failures, "server boot failed");
+	} finally {
+		finished();
 	}
 
 	log.info({ projects: [...projects.keys()] }, "orchestrator ready");

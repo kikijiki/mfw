@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { chmod, readFile, rm, writeFile } from "node:fs/promises";
+import { CARD_SETTLE_MS } from "../../daemon/src/tasks/index.ts";
 import {
 	type LifecycleFixture,
 	lifecycleFixture,
@@ -65,13 +66,19 @@ async function twoApproved({ checks = true } = {}) {
 	return { bad, good, card };
 }
 
-/** What a serving daemon does between two looks at the board, a few times over. */
+/** What a serving daemon does between two looks at the board, a few times over,
+ *  each look long enough after the last that what it still shows is believed. */
 async function passes() {
+	const index = f.svc.tasks.store as unknown as { clock: () => number };
+	const clock = index.clock;
+	let later = 0;
+	index.clock = () => clock() + later;
 	await f.setMainRed(false);
 	for (let i = 0; i < 6; i++) {
 		await f.svc.tasks.refresh();
 		await f.drain();
 		await f.svc.mergeQueue.retryParked();
+		later += CARD_SETTLE_MS;
 	}
 	await f.svc.tasks.load();
 	await f.drain();

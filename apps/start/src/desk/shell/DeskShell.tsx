@@ -4,6 +4,7 @@ import {
 	type CSSProperties,
 	type ReactNode,
 	useCallback,
+	useContext,
 	useEffect,
 	useRef,
 	useState,
@@ -25,6 +26,7 @@ import { NoDeskScreen } from "./NoDeskScreen";
 import { PeekScreen } from "./PeekScreen";
 import { ScreenFrame } from "./ScreenFrame";
 import { Splitter } from "./Splitter";
+import { OpenDeskStart, StartingStrip } from "./StartingScreen";
 import { LegacyOverlays } from "./scaffold/overlays";
 import { linkTo } from "./scaffold-links";
 import type { Place } from "./screen";
@@ -197,6 +199,7 @@ function Frame({
 							Skip to the conversation
 						</a>
 					) : null}
+					<StartLine />
 					<ChromeView
 						project={project}
 						atHome={atHome}
@@ -343,13 +346,21 @@ function useShellKeys({
 	]);
 }
 
+/** A start of the server under this open desk, across the top. */
+function StartLine() {
+	const start = useContext(OpenDeskStart);
+	return start ? <StartingStrip {...start} /> : null;
+}
+
 /**
  * The line across the top while the channel is not healthy. It says what the
- * records are: the last contact, nothing more. Retry redials at once.
+ * records are: the last contact, nothing more. Retry redials at once. A start
+ * says it in its own strip instead.
  */
-function LiveBanner() {
+export function LiveBanner() {
 	const { status, signedOut, lastContactAt, reconnect } = useLive();
-	if (status === "connected") return null;
+	const start = useContext(OpenDeskStart);
+	if (status === "connected" || (start && !signedOut)) return null;
 	const ago =
 		lastContactAt === null
 			? null

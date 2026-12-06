@@ -40,6 +40,7 @@ import {
 import { seedFleetLogin } from "../packages/daemon/test/support/fleet-login.ts";
 import { installBuild } from "./install-build.ts";
 import { mergeLifecycleChecks } from "./merge-lifecycle-check.ts";
+import { untilStarted } from "./until-started.ts";
 
 export const ROOT = resolve(import.meta.dir, "..");
 export const ENTRY =
@@ -377,6 +378,7 @@ await import(${JSON.stringify(BRIDGE)});
 		const cookie = (
 			setup.headers.getSetCookie().find((c) => !c.includes("Max-Age=0")) ?? ""
 		).split(";")[0] as string;
+		await untilStarted(origin, { cookie, "x-mfw-key": requestKey });
 		const mutate = async <T>(procedure: string, json: unknown): Promise<T> => {
 			const r = await fetch(`${origin}/api/trpc/${procedure}`, {
 				method: "POST",

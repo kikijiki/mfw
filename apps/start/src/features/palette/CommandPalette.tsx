@@ -12,6 +12,7 @@ import { ShortcutKbd } from "../../components/ShortcutKbd";
 import { useKeyBindings } from "../../lib/keyboard";
 import { useGo } from "../../lib/nav";
 import { nodeRef } from "../../lib/nodeRef";
+import { isStillStarting } from "../../lib/starting";
 import { useAllTasks } from "../../lib/tasks";
 import { useTRPC } from "../../lib/trpc";
 import {
@@ -72,7 +73,7 @@ export function CommandPalette({ project }: { project?: string }) {
 }
 
 /** Mounted only while open, so the tasks query and the search box reset every time. */
-function PaletteBody({
+export function PaletteBody({
 	project,
 	go,
 	onDone,
@@ -101,6 +102,7 @@ function PaletteBody({
 			onQuery={setQuery}
 			tasks={palette}
 			loading={tasks.isPending && project !== null}
+			starting={tasks.data === undefined && isStillStarting(tasks.error)}
 			onSelect={(to) => {
 				onDone();
 				go(to);
@@ -116,6 +118,7 @@ export function PaletteList({
 	onQuery,
 	tasks,
 	loading = false,
+	starting = false,
 	onSelect,
 }: {
 	project: string | null;
@@ -123,6 +126,8 @@ export function PaletteList({
 	onQuery: (q: string) => void;
 	tasks: readonly PaletteTask[];
 	loading?: boolean;
+	/** The server is starting and gave no list: nothing is known of what matches. */
+	starting?: boolean;
 	onSelect: (to: string) => void;
 }) {
 	const verbsOnly = commandsOnly(query);
@@ -194,7 +199,12 @@ export function PaletteList({
 						Loading tasks…
 					</div>
 				) : null}
-				{empty && !loading ? (
+				{starting && !verbsOnly ? (
+					<div className="px-3 py-2" style={{ color: "var(--mfw-fg-faint)" }}>
+						I’m still starting up, so I can’t look through the tasks yet.
+					</div>
+				) : null}
+				{empty && !loading && !starting ? (
 					<Command.Empty className="px-3 py-6 text-center">
 						Nothing matches "{query}".
 					</Command.Empty>

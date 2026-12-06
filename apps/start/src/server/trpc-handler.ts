@@ -3,10 +3,12 @@ import type {
 	AuthenticatedSession,
 	AuthService,
 } from "@mfw/daemon/auth/service";
+import type { StartingView } from "@mfw/daemon/boot-progress";
 import type { Orchestrator } from "@mfw/daemon/services";
 import { fetchRequestHandler } from "@trpc/server/adapters/fetch";
 import { type GuardResult, jsonResponse } from "./auth-guard";
 import { checkExposure, exposureWarnings } from "./exposure";
+import { startingRefusal, stillStartingTrpc } from "./startup";
 
 const PROCEDURE_LIST =
 	/^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*(,[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*)*$/;
@@ -51,6 +53,12 @@ export async function serveTrpc(
 		auth: AuthService;
 		endpoint: string;
 		orchestrator: () => Promise<Orchestrator>;
+		/** Where the start is while there is no engine yet; absent = there is one. */
+		starting?: () => Promise<StartingView | null>;
+		/** Whether the engine is not there yet, so that `starting` holds this call. */
+		held?: () => boolean;
+		/** The check a fresh call gets, made again for one that was held. */
+		again?: () => Promise<GuardResult>;
 		/** Replaces the tRPC handler (tests). */
 		handle?: (req: Request) => Promise<Response>;
 	},
@@ -73,6 +81,20 @@ export async function serveTrpc(
 			error: "batch_refused",
 			message: "API tokens make one call per request",
 		});
+	const held = deps.held?.() === true;
+	const starting = await deps.starting?.();
+	if (held && deps.again) {
+		// It waited for the start: meanwhile its caller may have gone, signed
+		// out or lost its token, so it is judged as a fresh call.
+		if (req.signal.aborted) return startingRefusal();
+		return serveTrpc(req, await deps.again(), {
+			...deps,
+			held: undefined,
+			starting: starting ? async () => starting : undefined,
+		});
+	}
+	if (starting)
+		return stillStartingTrpc(req, deps.endpoint, principal, starting);
 	const orchestrator = await deps.orchestrator();
 	const tokenAudit = apiToken
 		? {

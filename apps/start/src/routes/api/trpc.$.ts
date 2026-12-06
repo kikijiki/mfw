@@ -1,6 +1,10 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { guard, serverAuth } from "~/server/auth-guard";
-import { getOrchestrator } from "~/server/orchestrator";
+import {
+	getOrchestrator,
+	startingNow,
+	startPending,
+} from "~/server/orchestrator";
 import { serveTrpc } from "~/server/trpc-handler";
 
 /**
@@ -14,6 +18,10 @@ const handler = async (req: Request) =>
 		auth: await serverAuth(),
 		endpoint,
 		orchestrator: getOrchestrator,
+		starting: startingNow,
+		held: startPending,
+		// Not charged against a token's rate twice.
+		again: () => guard(req, { api: true, bearer: true, chargeRate: false }),
 	});
 
 export const Route = createFileRoute("/api/trpc/$")({

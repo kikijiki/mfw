@@ -53,6 +53,7 @@ import {
 	type LaunchAuthorization,
 	redeemLaunchAuthorization,
 } from "./launch-authorization.ts";
+import { escapeScopeCommand } from "./limits.ts";
 import {
 	type OpenPins,
 	openPinnedBinds,
@@ -176,7 +177,9 @@ function launchArgv(
 			"the argv is not a compiled scope, env -i and bwrap --args command",
 		);
 	}
-	return scope === "none" ? inner : compiled.argv;
+	return scope === "none"
+		? inner
+		: [...prefix, "--", ...escapeScopeCommand(inner)];
 }
 
 function checkPinNumbers(compiled: CompiledSandbox): void {

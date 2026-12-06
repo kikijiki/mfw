@@ -7,7 +7,6 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useBlocker } from "@tanstack/react-router";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
-
 import { AppLink } from "~/components/AppLink";
 import { Button } from "~/components/ui/button";
 import { Input } from "~/components/ui/input";
@@ -24,6 +23,7 @@ import { ErrorState } from "../../components/ErrorState";
 import { LoadingRows } from "../../components/Loading";
 import { Panel } from "../../components/Page";
 import { formatDuration } from "../../lib/format";
+import { isStillStarting, useForgetOnceStarted } from "../../lib/starting";
 import { useToast } from "../../lib/toast";
 import type { RouterInputs, RouterOutputs } from "../../lib/trpc";
 import { useTRPC } from "../../lib/trpc";
@@ -745,7 +745,10 @@ export function ProjectConfig({ project }: { project: string }) {
 		}),
 	);
 
-	if (settings.error) {
+	useForgetOnceStarted(saveError, () => setSaveError(null));
+
+	// A form already read stays through a start: what was typed is in it.
+	if (settings.error && !(view && isStillStarting(settings.error))) {
 		return (
 			<Panel title="Project configuration">
 				<ErrorState

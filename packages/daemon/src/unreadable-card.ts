@@ -16,6 +16,20 @@ export class UnreadableCardError extends Error {
 	}
 }
 
+/**
+ * A card that does not read just now, and has not for long enough to be
+ * believed (`TaskIndex`): nothing is known of it, so nothing is ended, deleted
+ * or cancelled on it. Whoever handles an unreadable card handles this one by
+ * the same words, "unknown".
+ */
+export class CardUnsettledError extends UnreadableCardError {
+	constructor(id: string, reason: string) {
+		super(id, reason);
+		this.name = "CardUnsettledError";
+		this.message = PLAIN.cardUnsettled;
+	}
+}
+
 /** What `read` answers of a task, as a pick or a decision is judged by it:
  *  "unknown" while its card cannot be read. */
 export async function orUnreadable<T>(

@@ -401,6 +401,67 @@ describe("AMD SMI and conservative KFD parsing", () => {
 			expect(partial.value[0]?.occupancy.blocksExclusiveAdmission).toBe(false);
 		}
 	});
+
+	test("parses amdsmi 7.x APU mem_usage (MB), usage N/A, idle placeholder, and 0-byte KFD vram as ok", () => {
+		const idle = parseAmdSmi({
+			list: {
+				outcome: "ok",
+				stdout: JSON.stringify([
+					{
+						gpu: 0,
+						bdf: "0000:c6:00.0",
+						uuid: "00ff1586-0000-1000-8000-000000000000",
+						kfd_id: 44307,
+						node_id: 1,
+						partition_id: 0,
+					},
+				]),
+			},
+			metrics: {
+				outcome: "ok",
+				stdout: JSON.stringify({
+					gpu_data: [
+						{
+							gpu: 0,
+							usage: "N/A",
+							mem_usage: {
+								total_vram: { value: 512, unit: "MB" },
+								used_vram: { value: 0, unit: "MB" },
+								free_vram: { value: 512, unit: "MB" },
+							},
+						},
+					],
+				}),
+			},
+			processes: {
+				outcome: "ok",
+				stdout: JSON.stringify([
+					{
+						gpu: 0,
+						process_list: [{ process_info: "No running processes detected" }],
+					},
+				]),
+			},
+			kfd: {
+				outcome: "ok",
+				stdout: JSON.stringify({
+					files: [
+						{
+							path: "/sys/class/kfd/kfd/proc/973073/vram_44307",
+							content: "0\n",
+						},
+					],
+				}),
+			},
+		});
+		expect(idle.status).toBe("ok");
+		if (idle.status !== "ok") return;
+		expect(idle.diagnostics).toEqual([]);
+		expect(idle.value[0]?.gpuUtilization).toBeNull();
+		expect(idle.value[0]?.memoryUsedBytes).toBe(0n);
+		expect(idle.value[0]?.memoryTotalBytes).toBe(512n * 1024n * 1024n);
+		expect(idle.value[0]?.occupancy.state).toBe("idle");
+	});
 });
 
 describe("NVIDIA SMI parsing", () => {

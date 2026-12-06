@@ -25,6 +25,7 @@ import {
 	faceLabel,
 } from "../shell/deskStrip";
 import { DRAWN, MiniFace } from "../shell/MiniFace";
+import { useStartingUp } from "../shell/StartingScreen";
 import { linkTo } from "../shell/scaffold-links";
 import { useDeskLayout } from "../shell/useDeskLayout";
 import { Button } from "../ui/Button";
@@ -100,6 +101,7 @@ export function LeadSide({
 	const { toast } = useToast();
 	const layout = useDeskLayout();
 	const live = useLive();
+	const startingUp = useStartingUp();
 	const hour = useLocalHour();
 	const light = usePhoneLight(layout.phone);
 	const glance = useQuery({
@@ -170,6 +172,7 @@ export function LeadSide({
 		stuckItem: g?.presence.stuckItem ?? false,
 		spendPause: g?.presence.spendPause ?? false,
 		live: live.status,
+		startingUp,
 	});
 	// Until the glance arrives the face is the strip's (the same records, fewer of them), never "no lead".
 	const presence =
@@ -465,6 +468,7 @@ export function HomeSide({
 }) {
 	const trpc = useTRPC();
 	const live = useLive();
+	const startingUp = useStartingUp();
 	const hour = useLocalHour();
 	const dispatch = useRoomDispatch();
 	const light = usePhoneLight(useDeskLayout().phone);
@@ -500,7 +504,9 @@ export function HomeSide({
 					: "No desks yet"
 				: "looking at the desks…"
 			: offline
-				? "can't reach the daemon"
+				? startingUp
+					? "still starting up"
+					: "can't reach the daemon"
 				: waiting > 0
 					? `${waiting} ${waiting === 1 ? "thing waits" : "things wait"} for you`
 					: "Nothing waits for you";

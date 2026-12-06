@@ -6,13 +6,12 @@ import {
 	standingDecision,
 } from "@mfw/daemon/owner-decision";
 import type { ProjectServices } from "@mfw/daemon/services";
-import { orUnreadable } from "@mfw/daemon/unreadable-card";
 import { TRPCError } from "@trpc/server";
 
 /** What the routes do about the owner's pending decisions (`owner-decision.ts`). */
 
 const pickTask = (svc: ProjectServices, taskId: string) =>
-	orUnreadable(svc.tasks.approvalTask(taskId));
+	svc.tasks.pickTask(taskId);
 
 /** Only the owner changes or ends what waits on their pick or approval. */
 export async function refuseTokenOverOwner(

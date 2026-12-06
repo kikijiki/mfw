@@ -9,8 +9,10 @@ import {
 	useState,
 } from "react";
 import { useLive } from "../../lib/live";
+import { useForgetOnceStarted } from "../../lib/starting";
 import { Face } from "../motion";
 import { DeskLink } from "../shell/DeskLink";
+import { useStartingUp } from "../shell/StartingScreen";
 import { linkTo } from "../shell/scaffold-links";
 import { Button } from "../ui/Button";
 import { Chip } from "../ui/Chip";
@@ -429,6 +431,7 @@ export function Conversation({
 	cannotGive: string | null;
 }) {
 	const live = useLive();
+	const startingUp = useStartingUp();
 	const thread = useChatThread(project);
 	const directions = useDirections(project);
 	const receipts = useReceipts(project);
@@ -441,6 +444,7 @@ export function Conversation({
 		answerId: string;
 		text: string;
 	} | null>(null);
+	useForgetOnceStarted(problem?.text, () => setProblem(null));
 
 	const rows = useMemo(() => chatRows(thread.data?.entries), [thread.data]);
 	const all = useMemo(
@@ -553,9 +557,11 @@ export function Conversation({
 			onEarlier={onEarlier}
 			offline={live.status === "offline"}
 			cannotGive={
-				live.status === "offline"
-					? "I can’t reach the daemon, so I can’t take that on yet."
-					: cannotGive
+				live.status !== "offline"
+					? cannotGive
+					: startingUp
+						? "I’m still starting up, so I can’t take that on yet."
+						: "I can’t reach the daemon, so I can’t take that on yet."
 			}
 			givingId={give.isPending ? (give.variables?.answerId ?? null) : null}
 			problem={problem}

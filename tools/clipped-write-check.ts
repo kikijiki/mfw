@@ -41,6 +41,7 @@ import {
 	SUPPORT,
 	toolPath,
 } from "./agent-launch-smoke.ts";
+import { untilStarted } from "./until-started.ts";
 
 /** The owner's message that makes the fake do the table; any other turn does nothing. */
 const SENTINEL = "RUN-THE-SHORTENED-WRITE-TABLE";
@@ -332,6 +333,7 @@ await import(${JSON.stringify(BRIDGE)});
 		const cookie = (
 			setup.headers.getSetCookie().find((c) => !c.includes("Max-Age=0")) ?? ""
 		).split(";")[0] as string;
+		await untilStarted(origin, { cookie, "x-mfw-key": requestKey });
 		const call = async <T>(
 			procedure: string,
 			json: unknown,

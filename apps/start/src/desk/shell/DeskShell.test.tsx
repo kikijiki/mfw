@@ -1,7 +1,16 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import {
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	statSync,
+} from "node:fs";
+import net from "node:net";
+import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import type { AppRouter } from "@mfw/api";
+import { PLAIN } from "@mfw/daemon/lead/plain-errors";
 import { QueryClientProvider } from "@tanstack/react-query";
 import {
 	createMemoryHistory,
@@ -13,12 +22,14 @@ import { createTRPCClient, httpBatchLink } from "@trpc/client";
 import { createTRPCOptionsProxy } from "@trpc/tanstack-react-query";
 import { renderToString } from "react-dom/server";
 import SuperJSON from "superjson";
+import { LiveContext } from "../../lib/live";
 import { makeQueryClient, TRPCProvider } from "../../lib/trpc";
 import { turnWords } from "../lead/aboutLabel";
 import { addTurn, clearTurns, seeTurns } from "../lead/turnStore";
 import type { Notice } from "./DeskNotices";
-import { DeskShell } from "./DeskShell";
+import { DeskShell, LiveBanner } from "./DeskShell";
 import { PeekScreen } from "./PeekScreen";
+import { OpenDeskStart, type OpenStart } from "./StartingScreen";
 import { setScaffoldFromServer } from "./scaffold-flag";
 import { type Place, placeOf } from "./screen";
 
@@ -33,6 +44,8 @@ interface Seed {
 	notices?: Notice[];
 	/** The first paint: none of the strip's reads has been answered. */
 	unread?: boolean;
+	/** The server is starting, or gone since, under this open desk. */
+	start?: OpenStart;
 }
 
 /** The desk, server-rendered the way the browser's first paint is, with the shared reads already in the cache. */
@@ -91,18 +104,20 @@ function render(place: Place, seed: Seed = {}, index = 0): string {
 		<RouterContextProvider router={router}>
 			<QueryClientProvider client={queryClient}>
 				<TRPCProvider trpcClient={client} queryClient={queryClient}>
-					<DeskShell
-						place={place}
-						navigate={() => {}}
-						history={{
-							index,
-							go: () => {},
-							canBack: false,
-							canForward: false,
-							back: () => {},
-							forward: () => {},
-						}}
-					/>
+					<OpenDeskStart value={seed.start ?? null}>
+						<DeskShell
+							place={place}
+							navigate={() => {}}
+							history={{
+								index,
+								go: () => {},
+								canBack: false,
+								canForward: false,
+								back: () => {},
+								forward: () => {},
+							}}
+						/>
+					</OpenDeskStart>
 				</TRPCProvider>
 			</QueryClientProvider>
 		</RouterContextProvider>,
@@ -111,6 +126,426 @@ function render(place: Place, seed: Seed = {}, index = 0): string {
 
 const at = (path: string, search?: Record<string, unknown>) =>
 	placeOf(path, search);
+
+describe("a start under an open desk", () => {
+	const view: OpenStart["view"] = {
+		stage: "checking",
+		seconds: 12,
+		projects: [
+			{
+				name: "harbor",
+				state: "checking",
+				opening: false,
+				seconds: 12,
+				notice: null,
+			},
+		],
+	};
+	const starting: OpenStart = { view, gone: false };
+	test("is one strip at the top, and the desk under it is as it was", () => {
+		for (const path of ["/", "/p/harbor", "/p/harbor/board", "/settings"]) {
+			const html = render(at(path), { start: starting });
+			expect(html.match(/class="dk-startstrip"/g)?.length).toBe(1);
+			// Before the bar of desks: nothing of the desk is above it.
+			expect(html.indexOf('class="dk-startstrip"')).toBeLessThan(
+				html.indexOf('class="dk-chrome"'),
+			);
+			expect(html).not.toContain("inert");
+			expect(html).not.toContain('class="dk-starting"');
+			if (path.startsWith("/p/")) {
+				expect(html).toContain('id="dk-lead-input"');
+				expect(html).toContain('class="dk-composer__send"');
+			}
+		}
+		expect(render(at("/p/harbor"))).not.toContain("dk-startstrip");
+	});
+
+	test("takes the place of the line about the lost channel, but not of signing in", () => {
+		const banner = (start: OpenStart | null, signedOut = false) =>
+			renderToString(
+				<LiveContext.Provider
+					value={{
+						status: "offline",
+						signedOut,
+						lastContactAt: null,
+						seqByProject: {},
+						reconnect: () => {},
+						onEnvelope: () => () => {},
+					}}
+				>
+					<OpenDeskStart value={start}>
+						<LiveBanner />
+					</OpenDeskStart>
+				</LiveContext.Provider>,
+			);
+		expect(banner(null)).toContain("I lost the connection");
+		expect(banner(starting)).toBe("");
+		expect(banner({ view: null, gone: true })).toBe("");
+		expect(banner(starting, true)).toContain("You are signed out.");
+	});
+
+	const chrome =
+		process.env.CHROME ??
+		Bun.which("google-chrome-stable") ??
+		Bun.which("google-chrome") ??
+		Bun.which("chromium");
+
+	test.skipIf(!chrome && process.env.MFW_SMOKE_CHROME !== "1")(
+		"its row, the skip link, an open sheet or dialog, and the message box on measured rectangles",
+		async () => {
+			if (!chrome) throw new Error("MFW_SMOKE_CHROME=1 without Chrome on PATH");
+			const cssFiles = [
+				"ui/fonts.css",
+				"motion/tokens.css",
+				"ui/tokens.css",
+				"ui/legacy-bridge.css",
+				"ui/primitives.css",
+				"ui/catalogSpecimens.css",
+				"shell/shell.css",
+				"shell/starting.css",
+				"lead/lead.css",
+				"lead/held-pods.css",
+				"plan/plan.css",
+				"since/since.css",
+				"screens/task/task.css",
+				"screens/spend/spend.css",
+				"motion/motion.css",
+			];
+			const css = [
+				"*, ::before, ::after { box-sizing: border-box; } body { margin: 0; }",
+				...cssFiles.map((f) =>
+					readFileSync(join(import.meta.dir, "..", f), "utf8"),
+				),
+			].join("\n");
+			const long =
+				`a-very-long-project-name-${"and-on-".repeat(14)}to-120-chars`.slice(
+					0,
+					120,
+				);
+			const many: OpenStart["view"] = {
+				stage: "checking",
+				seconds: 42,
+				projects: [
+					{
+						name: long,
+						state: "checking",
+						opening: false,
+						seconds: 42,
+						notice: null,
+					},
+					...Array.from({ length: 19 }, (_, i) => ({
+						name: `project-${i}`,
+						state: "waiting" as const,
+						opening: false,
+						seconds: null,
+						notice: null,
+					})),
+				],
+			};
+			const notice: Notice = {
+				id: "n1",
+				kind: "unopened",
+				project: "missing",
+				message:
+					"mfw could not open the project missing: its folder is not there.",
+				consequence: "Until it is back, nothing of it runs or merges.",
+				quotes: [
+					{ label: "folder", text: "/srv/projects/missing-repository-folder" },
+					{ label: "said", text: "ENOENT: no such file or directory, stat" },
+				],
+			};
+			const publicDir = join(import.meta.dir, "../../../public");
+			const pageHtml = (mode: "none" | "starting" | "gone") => {
+				const start =
+					mode === "none"
+						? undefined
+						: mode === "gone"
+							? { view: many, gone: true }
+							: { view: many, gone: false };
+				return `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body>${render(
+					at("/p/harbor"),
+					{ start, notices: [notice] },
+				)}</body></html>`;
+			};
+			const site = Bun.serve({
+				hostname: "127.0.0.1",
+				port: 0,
+				fetch(req) {
+					const u = new URL(req.url);
+					if (u.pathname.startsWith("/fonts/"))
+						return new Response(Bun.file(join(publicDir, u.pathname)));
+					const mode = (u.searchParams.get("mode") ?? "starting") as
+						| "none"
+						| "starting"
+						| "gone";
+					return new Response(pageHtml(mode), {
+						headers: { "content-type": "text/html; charset=utf-8" },
+					});
+				},
+			});
+			expect(site.port).not.toBe(7777);
+			const cdpPort = await new Promise<number>((done, fail) => {
+				const s = net.createServer();
+				s.once("error", fail);
+				s.listen(0, "127.0.0.1", () => {
+					const a = s.address();
+					const p = typeof a === "object" && a ? a.port : 0;
+					s.close(() => done(p));
+				});
+			});
+			const scratch = mkdtempSync(join(tmpdir(), "mfw-test-strip-"));
+			const guard = Bun.spawn(
+				[
+					"/bin/sh",
+					"-c",
+					'exec 3<&0; "$@" </dev/null 3<&- & b=$!; { while read -r _ <&3; do :; done; kill -KILL -- "-$$"; } & exec 3<&-; wait "$b"; kill -KILL -- "-$$"',
+					"mfw-browser-guard",
+					chrome,
+					"--headless=new",
+					"--no-sandbox",
+					"--disable-gpu",
+					"--disable-dev-shm-usage",
+					"--no-first-run",
+					"--disable-background-networking",
+					"--no-proxy-server",
+					`--user-data-dir=${join(scratch, "chrome")}`,
+					`--remote-debugging-port=${cdpPort}`,
+					"--remote-debugging-address=127.0.0.1",
+					"about:blank",
+				],
+				{
+					env: { PATH: process.env.PATH ?? "", HOME: scratch },
+					stdin: "pipe",
+					stdout: "ignore",
+					stderr: "ignore",
+					detached: true,
+				},
+			);
+			try {
+				let ws: WebSocket | undefined;
+				for (let i = 0; i < 150 && !ws; i++) {
+					try {
+						const res = await fetch(
+							`http://127.0.0.1:${cdpPort}/json/new?about:blank`,
+							{ method: "PUT" },
+						);
+						const t = (await res.json()) as { webSocketDebuggerUrl: string };
+						const s = new WebSocket(t.webSocketDebuggerUrl);
+						await new Promise<void>((ok, bad) => {
+							s.addEventListener("open", () => ok(), { once: true });
+							s.addEventListener("error", () => bad(), { once: true });
+						});
+						ws = s;
+					} catch {
+						await Bun.sleep(80);
+					}
+				}
+				if (!ws) throw new Error("Chrome did not start");
+				let seq = 0;
+				const pending = new Map<number, (v: Record<string, unknown>) => void>();
+				ws.addEventListener("message", (m) => {
+					const d = JSON.parse(String(m.data)) as {
+						id?: number;
+						result?: Record<string, unknown>;
+						error?: { message: string };
+					};
+					if (d.id !== undefined) {
+						pending.get(d.id)?.(
+							d.error ? { __err: d.error.message } : (d.result ?? {}),
+						);
+						pending.delete(d.id);
+					}
+				});
+				const send = (method: string, params: Record<string, unknown> = {}) => {
+					const id = ++seq;
+					ws.send(JSON.stringify({ id, method, params }));
+					return new Promise<Record<string, unknown>>((ok) =>
+						pending.set(id, ok),
+					);
+				};
+				const evaluate = async <T,>(expression: string): Promise<T> => {
+					const r = (await send("Runtime.evaluate", {
+						expression,
+						awaitPromise: true,
+						returnByValue: true,
+					})) as {
+						__err?: string;
+						result?: { value?: T };
+						exceptionDetails?: { text: string };
+					};
+					if (r.__err || r.exceptionDetails)
+						throw new Error(r.__err ?? r.exceptionDetails?.text);
+					return r.result?.value as T;
+				};
+				await send("Page.enable");
+				await send("Runtime.enable");
+				await send("Emulation.setFocusEmulationEnabled", { enabled: true });
+				await send("Emulation.setEmulatedMedia", {
+					features: [{ name: "prefers-reduced-motion", value: "reduce" }],
+				});
+				const sizes = [
+					[1440, 900],
+					[390, 844],
+					[844, 390],
+					[844, 190],
+					[480, 225],
+					[390, 460],
+					[320, 640],
+				] as const;
+				const resize = async (width: number, height: number) => {
+					await send("Emulation.setDeviceMetricsOverride", {
+						width,
+						height,
+						deviceScaleFactor: 1,
+						mobile: false,
+					});
+					await evaluate(
+						"new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))",
+					);
+				};
+				const load = async (mode: "none" | "starting" | "gone") => {
+					await send("Page.navigate", {
+						url: `http://127.0.0.1:${site.port}/?mode=${mode}`,
+					});
+					for (let i = 0; i < 100; i++) {
+						if (
+							await evaluate<boolean>(
+								'document.readyState === "complete" && !!document.querySelector(".dk-desk")',
+							)
+						)
+							break;
+						await Bun.sleep(30);
+					}
+					await evaluate("document.fonts.ready");
+				};
+				const measureExpr = `(() => {
+					const rect = (e) => { if (!e) return null; const r = e.getBoundingClientRect(); return [Math.round(r.left), Math.round(r.top), Math.round(r.right), Math.round(r.bottom)]; };
+					const seen = (e) => { if (!e) return 0; const r = e.getBoundingClientRect(); let ok = 0, n = 0; for (let i = 1; i < 6; i++) for (let j = 1; j < 6; j++) { const x = r.left + r.width * i / 6, y = r.top + r.height * j / 6; n++; if (x < 0 || y < 0 || x > innerWidth || y > innerHeight) continue; const t = document.elementFromPoint(x, y); if (t && (t === e || e.contains(t))) ok++; } return Math.round(ok / n * 100); };
+					const inside = (e) => { if (!e) return false; const r = e.getBoundingClientRect(); return r.top >= 0 && r.left >= 0 && r.bottom <= innerHeight + 0.5 && r.right <= innerWidth + 0.5 && r.height > 0; };
+					const s = document.querySelector(".dk-startstrip");
+					const chrome = document.querySelector(".dk-chrome");
+					const main = document.querySelector(".dk-desk__main");
+					const box = document.querySelector("#dk-lead-input");
+					const btn = document.querySelector(".dk-composer__send");
+					return {
+						strip: rect(s),
+						chrome: rect(chrome),
+						main: rect(main),
+						box: rect(box),
+						pos: s ? getComputedStyle(s).position + ":" + getComputedStyle(s).zIndex : null,
+						boxOk: inside(box) && seen(box) === 100,
+						sendOk: inside(btn) && seen(btn) === 100,
+						over: document.documentElement.scrollWidth - innerWidth,
+						tall: document.documentElement.scrollHeight - innerHeight,
+					};
+				})()`;
+				type M = {
+					strip: [number, number, number, number] | null;
+					chrome: [number, number, number, number];
+					main: [number, number, number, number];
+					box: [number, number, number, number] | null;
+					pos: string | null;
+					boxOk: boolean;
+					sendOk: boolean;
+					over: number;
+					tall: number;
+				};
+				for (const mode of ["starting", "gone"] as const) {
+					await load(mode);
+					// With a refusal under the message box too, so short screens must fit both.
+					await evaluate(
+						`(() => { const w = document.querySelector(".dk-talk__why"); w.hidden = false; w.textContent = ${JSON.stringify(PLAIN.stillStarting)}; })()`,
+					);
+					for (const [w, h] of sizes) {
+						await resize(w, h);
+						const tag = `${mode} ${w}x${h}`;
+						const shut = await evaluate<M>(measureExpr);
+						const detail = `${tag} ${JSON.stringify(shut)}`;
+						expect(shut.pos, detail).toBe("static:auto");
+						expect(shut.strip, detail).not.toBeNull();
+						const sr = shut.strip ?? [0, 0, 0, 0];
+						expect(sr[3] <= shut.chrome[1], detail).toBe(true);
+						expect(shut.chrome[3] <= shut.main[1] + 1, detail).toBe(true);
+						expect(shut.main[3] <= h + 1, detail).toBe(true);
+						expect(sr[3] - sr[1] <= 36, detail).toBe(true);
+						expect(
+							[shut.boxOk, shut.sendOk, shut.over <= 0, shut.tall <= 0],
+							detail,
+						).toEqual([true, true, true, true]);
+						const skip = await evaluate<[number, number]>(
+							`(() => { const s = document.querySelector(".dk-skip"); s.focus(); const r = s.getBoundingClientRect(); let ok = 0, n = 0; for (let x = r.left + 12; x < r.right - 12; x += 8) for (let y = Math.max(r.top + 8, 0); y < Math.min(r.bottom - 8, innerHeight); y += 6) { n++; if (document.elementFromPoint(x, y) === s) ok++; } s.blur(); return [ok, n]; })()`,
+						);
+						expect(skip[1] > 0 && skip[0] === skip[1], `${tag} skip`).toBe(
+							true,
+						);
+
+						await evaluate(
+							'document.querySelector(".dk-startstrip details").open = true',
+						);
+						await evaluate(
+							"new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))",
+						);
+						const open = await evaluate<M>(measureExpr);
+						const openDetail = `${tag} open ${JSON.stringify(open)}`;
+						const or = open.strip ?? [0, 0, 0, 0];
+						expect(or[3] <= open.chrome[1], openDetail).toBe(true);
+						expect(open.main[3] <= h + 1, openDetail).toBe(true);
+						expect(
+							or[3] - or[1] >= 36 && or[3] - or[1] <= Math.ceil(h * 0.55) + 1,
+							openDetail,
+						).toBe(true);
+						expect(
+							[open.boxOk, open.sendOk, open.over <= 0, open.tall <= 0],
+							openDetail,
+						).toEqual([true, true, true, true]);
+						const scrolled = await evaluate<{
+							at: number;
+							max: number;
+							sumSeen: boolean;
+						}>(
+							`(() => { const s = document.querySelector(".dk-startstrip"); s.scrollTop = 1e6; const sum = s.querySelector("summary").getBoundingClientRect(); const t = document.elementFromPoint(sum.x + sum.width / 2, sum.y + sum.height / 2); return { at: Math.round(s.scrollTop), max: s.scrollHeight - s.clientHeight, sumSeen: !!t?.closest(".dk-startstrip summary") }; })()`,
+						);
+						expect(scrolled.at >= scrolled.max - 1, `${tag} scroll`).toBe(true);
+						expect(scrolled.sumSeen, `${tag} summary`).toBe(true);
+						await evaluate(
+							'(() => { const s = document.querySelector(".dk-startstrip"); s.scrollTop = 0; s.querySelector("details").open = false; })()',
+						);
+					}
+				}
+				// An open sheet or dialog sits over the strip with the same box it has without one.
+				const putSheet = `(() => { const d = document.body.appendChild(document.createElement("div")); d.innerHTML = '<div class="dk-scrim"></div><div role="dialog" data-slot="dialog-content" class="dk-sheet" style="height:420px"><button class="dk-sheet__close">Close</button></div>'; })()`;
+				const sheetAt = `(() => { const d = document.querySelector(".dk-sheet"); const r = d.getBoundingClientRect(); const c = d.querySelector(".dk-sheet__close"); const cr = c.getBoundingClientRect(); const ct = document.elementFromPoint(cr.x + cr.width / 2, cr.y + cr.height / 2); const s = document.querySelector(".dk-startstrip")?.getBoundingClientRect(); const st = s ? document.elementFromPoint(s.x + 4, s.y + s.height / 2) : null; return { box: [Math.round(r.width), Math.round(r.height), Math.round(r.left), Math.round(r.top)], close: c.contains(ct), covered: s ? !st?.closest(".dk-startstrip") : true }; })()`;
+				type S = { box: number[]; close: boolean; covered: boolean };
+				await load("none");
+				await evaluate(putSheet);
+				const without = new Map<string, S>();
+				for (const [w, h] of sizes) {
+					await resize(w, h);
+					without.set(`${w}x${h}`, await evaluate<S>(sheetAt));
+				}
+				await load("starting");
+				await evaluate(putSheet);
+				for (const [w, h] of sizes) {
+					await resize(w, h);
+					const k = `${w}x${h}`;
+					const got = await evaluate<S>(sheetAt);
+					expect(got, `sheet ${k}`).toEqual({
+						...(without.get(k) as S),
+						covered: true,
+					});
+					expect(got.close, `sheet close ${k}`).toBe(true);
+				}
+				ws.close();
+			} finally {
+				guard.stdin.end();
+				await guard.exited;
+				site.stop(true);
+				rmSync(scratch, { recursive: true, force: true });
+			}
+		},
+		45_000,
+	);
+});
 
 describe("what mfw is leaving out", () => {
 	const left = (id: string, project: string): Notice => ({

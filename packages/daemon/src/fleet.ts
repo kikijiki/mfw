@@ -664,7 +664,11 @@ export function buildFleetSummary(input: FleetInputs): FleetSummary {
 			items.find((i) => i.status === "unavailable" && !i.transient) ??
 			items.find((i) => i.status === "degraded" && !i.transient);
 		const more = items.filter(
-			(i) => i !== worst && i.status !== "ok" && !i.transient,
+			(i) =>
+				i !== worst &&
+				i.status !== "ok" &&
+				i.status !== "disabled" &&
+				!i.transient,
 		).length;
 		return {
 			state,

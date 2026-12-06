@@ -341,7 +341,9 @@ export class BoardStore {
 				dir = await this.files.pin(this.typeDir(type));
 				entries = await dir.readdir();
 			} catch (e) {
-				if (isRefusedPath(e)) throw e;
+				// Only a folder that is not there holds none: one that cannot be
+				// listed is not an empty one.
+				if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
 			}
 			const names = entries
 				.filter((e) => {

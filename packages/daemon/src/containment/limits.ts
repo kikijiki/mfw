@@ -86,10 +86,21 @@ export function planLimits(
 	return { ok: true, argv: buildScopeArgs(spec, systemdRun) };
 }
 
-/** Prepend the scope to a command. */
+/**
+ * Escape arguments past the executable for `systemd-run`: even with `--scope`,
+ * `systemd-run` expands `$VAR` and `${VAR}` in `argv[1..]` (never `argv[0]`)
+ * unless each `$` is doubled (`systemd.service(5)`).
+ */
+export function escapeScopeCommand(command: readonly string[]): string[] {
+	if (command.length === 0) return [];
+	const [exe, ...rest] = command as [string, ...string[]];
+	return [exe, ...rest.map((arg) => arg.split("$").join("$$"))];
+}
+
+/** Prepend the scope to a command, escaping `$` in `command[1..]` for `systemd-run`. */
 export function wrapInScope(
 	plan: Extract<LimitsPlan, { ok: true }>,
-	command: string[],
+	command: readonly string[],
 ): string[] {
-	return [...plan.argv, ...command];
+	return [...plan.argv, ...escapeScopeCommand(command)];
 }

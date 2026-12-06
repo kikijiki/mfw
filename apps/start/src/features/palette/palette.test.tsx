@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import type { AppRouter } from "@mfw/api";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { createTRPCClient, httpBatchLink, TRPCClientError } from "@trpc/client";
+import { createTRPCOptionsProxy } from "@trpc/tanstack-react-query";
 import { renderToStaticMarkup } from "react-dom/server";
+import SuperJSON from "superjson";
 
 import {
 	activeBindings,
@@ -7,7 +12,8 @@ import {
 	registerScope,
 	resetSequence,
 } from "../../lib/keyboard";
-import { PaletteList } from "./CommandPalette";
+import { TRPCProvider } from "../../lib/trpc";
+import { PaletteBody, PaletteList } from "./CommandPalette";
 import {
 	commandsOnly,
 	filterCommands,
@@ -143,6 +149,78 @@ describe("keys", () => {
 		expect(keys).toEqual(
 			expect.arrayContaining(["mod+k", "g h", "g b", "g f", "g l"]),
 		);
+	});
+});
+
+describe("searching while the server is still starting", () => {
+	/** The palette as it opens, its task list answered as `error` says. */
+	function opened(error: unknown, data?: unknown[]) {
+		const client = createTRPCClient<AppRouter>({
+			links: [
+				httpBatchLink({
+					transformer: SuperJSON,
+					url: "http://localhost/api/trpc",
+				}),
+			],
+		});
+		// An error stays one on mount, as it reads once its retries are spent.
+		const queryClient = new QueryClient({
+			defaultOptions: { queries: { retryOnMount: false } },
+		});
+		const trpc = createTRPCOptionsProxy({ client, queryClient });
+		const queryKey = trpc.tasks.list.queryKey({ project: "mfw" });
+		queryClient
+			.getQueryCache()
+			.build(queryClient, { queryKey })
+			.setState({
+				status: "error",
+				error: error as Error,
+				data: data as never,
+			});
+		return renderToStaticMarkup(
+			<QueryClientProvider client={queryClient}>
+				<TRPCProvider trpcClient={client} queryClient={queryClient}>
+					<PaletteBody project="mfw" onDone={() => {}} go={() => {}} />
+				</TRPCProvider>
+			</QueryClientProvider>,
+		);
+	}
+	const refused = (code: string) =>
+		TRPCClientError.from({
+			error: { message: "m", code: -32603, data: { code } },
+		});
+	const SAID = "I’m still starting up, so I can’t look through the tasks yet.";
+
+	test("it says that, and claims nothing about what matches", () => {
+		const html = opened(refused("SERVICE_UNAVAILABLE"));
+		expect(html).toContain(SAID);
+		expect(html).not.toContain("Nothing matches");
+		expect(html).not.toContain("Loading tasks");
+	});
+
+	test("a search that matches nothing else is not called one with no match", () => {
+		const html = renderToStaticMarkup(
+			<PaletteList
+				project="mfw"
+				query="zebra"
+				onQuery={() => {}}
+				tasks={[]}
+				starting
+				onSelect={() => {}}
+			/>,
+		);
+		expect(html).toContain(SAID);
+		expect(html).not.toContain("Nothing matches");
+	});
+
+	test("only then, and only with no tasks read before", () => {
+		const other = opened(refused("INTERNAL_SERVER_ERROR"));
+		expect(other).not.toContain("still starting up");
+		const known = opened(refused("SERVICE_UNAVAILABLE"), [
+			{ id: "MFW-9", title: "Read before", status: "ready" },
+		]);
+		expect(known).toContain("Read before");
+		expect(known).not.toContain("still starting up");
 	});
 });
 

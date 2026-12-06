@@ -14,6 +14,7 @@ import SuperJSON from "superjson";
 import { type LiveChannel, LiveContext } from "../../lib/live";
 import { ToastProvider } from "../../lib/toast";
 import { makeQueryClient, TRPCProvider } from "../../lib/trpc";
+import { OpenDeskStart, type OpenStart } from "../shell/StartingScreen";
 import {
 	Conversation,
 	ConversationView,
@@ -334,6 +335,7 @@ function container(
 	entries: unknown[],
 	directions: DirectionView[],
 	status: LiveChannel["status"] = "connected",
+	start: OpenStart | null = null,
 ): string {
 	const client = createTRPCClient<AppRouter>({
 		links: [
@@ -366,11 +368,13 @@ function container(
 				<TRPCProvider trpcClient={client} queryClient={queryClient}>
 					<ToastProvider>
 						<LiveContext.Provider value={live(status)}>
-							<Conversation
-								project="harbor"
-								navigate={() => {}}
-								cannotGive={null}
-							/>
+							<OpenDeskStart value={start}>
+								<Conversation
+									project="harbor"
+									navigate={() => {}}
+									cannotGive={null}
+								/>
+							</OpenDeskStart>
 						</LiveContext.Provider>
 					</ToastProvider>
 				</TRPCProvider>
@@ -401,6 +405,14 @@ describe("the container", () => {
 		const off = container(entries, [], "offline");
 		expect(off).toMatch(/<button[^>]*disabled[^>]*>Take it on/);
 		expect(off).toContain("can&#x27;t reach the daemon".replace("&#x27;", "’"));
+		const starting = container(entries, [], "offline", {
+			view: null,
+			gone: false,
+		});
+		expect(starting).toContain(
+			"I’m still starting up, so I can’t take that on",
+		);
+		expect(starting).not.toContain("reach the daemon");
 	});
 });
 

@@ -15,6 +15,7 @@ import { EventBus, type StoredEvent } from "@mfw/db/eventlog";
 import { acquireKernelLock } from "../src/kernel-lock.ts";
 import { silentLogger } from "../src/log.ts";
 import { TaskService } from "../src/task-service.ts";
+import { CARD_SETTLE_MS } from "../src/tasks/index.ts";
 import { resolveTaskKey } from "../src/tasks/key.ts";
 import { makeTasks, savedProject } from "./fixtures/board.ts";
 
@@ -84,6 +85,15 @@ const taskFile = (dir: string, name: string) =>
 	join(taskDir(dir, name), "task.md");
 
 const typesOf = (seen: StoredEvent[]) => seen.map((e) => e.type);
+
+/** A card deleted in the files: the scan that first misses it says nothing, and
+ *  one a settle time later believes it. Returns that one's changes. */
+async function believed(tasks: TaskService) {
+	expect(await tasks.refresh()).toEqual([]);
+	const base = tasks.store.clock();
+	tasks.store.clock = () => base + CARD_SETTLE_MS;
+	return tasks.refresh();
+}
 
 describe("status is a frontmatter field, not the directory", () => {
 	test("a new task is a flat file named after its id and title, with no status: line (backlog is the quiet default)", async () => {
@@ -267,7 +277,7 @@ describe("edits made outside the daemon", () => {
 		await rm(taskDir(dir, `${t.id}-gone`), { recursive: true });
 
 		seen.length = 0;
-		expect(await tasks.refresh()).toEqual([
+		expect(await believed(tasks)).toEqual([
 			{ kind: "deleted", id: t.id, title: "gone", from: "backlog" },
 		]);
 		expect(await tasks.get(t.id)).toBeNull();
@@ -575,9 +585,26 @@ describe("housekeeping", () => {
 		await rm(taskDir(dir, `${t.id}-leaves-nothing-behind`), {
 			recursive: true,
 		});
-		await tasks.refresh();
+		await believed(tasks);
 		expect(await Bun.file(lease).exists()).toBe(false);
 		expect(await Bun.file(runState).exists()).toBe(false);
+	});
+
+	test("a restart with no tasks/ folder keeps sidecars until tasks/ exists", async () => {
+		const { dir, handle, tasks } = await freshEnv();
+		const t = await tasks.create({ title: "off branch on boot" });
+		await tasks.bumpStall(t.id);
+		const lease = join(dir, "state", "tasks", `${t.id}.json`);
+		await rm(join(dir, "tasks"), { recursive: true, force: true });
+
+		const booted = await makeTasks(handle, new EventBus(), dir);
+		await believed(booted);
+		expect(await Bun.file(lease).exists()).toBe(true);
+		await mkdir(join(dir, "tasks"), { recursive: true });
+		await booted.refresh();
+		expect(await Bun.file(lease).exists()).toBe(true);
+		await believed(booted);
+		expect(await Bun.file(lease).exists()).toBe(false);
 	});
 });
 
@@ -604,7 +631,7 @@ describe("the board stops being believed when it stops being the board", () => {
 		await rm(taskDir(env.dir, `${ids[0]}-task-0`), { recursive: true });
 
 		env.seen.length = 0;
-		const changes = await env.tasks.refresh();
+		const changes = await believed(env.tasks);
 		expect(changes).toEqual([
 			{
 				kind: "deleted",
@@ -626,7 +653,7 @@ describe("the board stops being believed when it stops being the board", () => {
 			const name = `${id}-task-${ids.indexOf(id)}`;
 			await rm(taskDir(env.dir, name), { recursive: true });
 		}
-		const changes = await env.tasks.refresh();
+		const changes = await believed(env.tasks);
 		expect(changes.filter((c) => c.kind === "deleted")).toHaveLength(4);
 		expect(env.tasks.isBoardSuspended).toBe(false);
 		expect((await env.tasks.list()).length).toBe(4);
@@ -680,7 +707,7 @@ describe("the board stops being believed when it stops being the board", () => {
 		expect(env.tasks.isBoardSuspended).toBe(false);
 		const t = await env.tasks.create({ title: "the first one" });
 		await rm(taskDir(env.dir, `${t.id}-the-first-one`), { recursive: true });
-		expect(await env.tasks.refresh()).toHaveLength(1);
+		expect(await believed(env.tasks)).toHaveLength(1);
 		expect(env.tasks.isBoardSuspended).toBe(false);
 	});
 

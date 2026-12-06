@@ -14,7 +14,7 @@ mfw is three things that fit together. You can use the first on its own.
 | --- | --- | --- |
 | [**Board tool**](#1-the-board-tool-mfw-board) (`mfw-board`) | A command-line tool for a folder of task files | Keep and query a project's tasks and decisions, see what is ready to work on, plan work that can run in parallel |
 | [**Server**](#2-the-server-mfw-server) (`mfw-server`) | A background engine | Run agents on ready tasks automatically, verify their work and merge it |
-| [**Web UI**](#3-the-web-ui) | A website served from your machine | Watch and steer everything: the board, running agents, reviews |
+| [**Web UI**](#3-the-web-ui) | A website served from your machine | Work from each project's desk: the lead's status, the plan, running agents, reviews and spending |
 
 ```
   you ──► Web UI ──► mfw-server ──► coding agents working in git
@@ -22,7 +22,7 @@ mfw is three things that fit together. You can use the first on its own.
               └─────────┴──► Board: plain task files in a folder  ◄── mfw-board (CLI)
 ```
 
-![The board: a grid of task cards for every status, with agents and the brain's decisions](docs/screenshots/board-dark-1440x900.png)
+![A project desk: the lead's status with verified claim marks, a prominent note waiting on you, and the plan on the screen](docs/screenshots/desk-dark-1440x900.png)
 
 More screenshots [below, in the web UI section](#3-the-web-ui).
 
@@ -137,28 +137,36 @@ code that enforces it and the known risks.
 
 The web UI runs on your machine and shows:
 
-- **the desk**, each project's landing page: its lead says where things stand, shows
-  the one thing that needs you, and has one input. Ask it a question and it answers
-  (nothing changes); ask it for something and it offers your own words back, and only
+- **the desk**, each project's landing page: its lead says where things stand with
+  host-verified claim marks, shows the one note that needs you (folding the rest
+  into the notes pile), and has one input. Ask it a question and it answers
+  (nothing changes); ask it for work and it offers your own words back, and only
   your press of "Take it on" gives the project's brain that direction;
-- the **board** as a grid of task cards grouped by status (or as columns), with each task's detail, history and files;
-- **running agents**, live: a readable view and the raw output, with buttons to
-  steer or stop an agent mid-task;
-- the **review queue** for work waiting on a human, and an **inbox** of things that
-  need your attention;
-- **docs**: the project's decisions, specs and journals from the board, plus any
-  documentation directories you add (or accept from the suggestions), with
-  search, rendered Mermaid diagrams and SVG/PNG images, read-only for plain files;
-- **runs**, **resources** and **triggers**, and per-project **settings** such as the
-  scheduler switch and how much help the model may give;
-- a layout that works on a phone as well as a desktop.
+- the **plan** on the lead's screen: dependency paths for what matters now and an
+  epics view, with search, active runs and the shared spending meter;
+- **tasks and reviews**: each card's checklist, dependencies and host-observed
+  facts (`seen`, `told`, `my read`), the diff view to approve & merge or reject
+  work waiting on a person, and side-by-side comparison of competing attempts;
+- **running agents**, live: a searchable transcript with filters, plus controls to
+  pause, reroute, steer or stop an agent mid-task;
+- **since you left** and **spending**: timestamped moments since your last visit
+  with verified claim marks, and daily spending bars against the shared cap;
+- **capacity** (hosts, subscriptions, harnesses, providers and budgets),
+  **triggers** and per-project **desk settings** such as dispatch limits, change
+  review and the default model;
+- a layout that works on a phone as well as a desktop (the lead on top, the screen
+  opening as a sheet from the strip).
+
+Other desk tabs (Board, Timeline, Docs, Repo and The lead's notebook) are being
+rebuilt onto the desk.
 
 | | |
 | --- | --- |
-| <a href="docs/screenshots/home-dark-1440x900.png"><img src="docs/screenshots/home-dark-1440x900.png" alt="Home: what needs you, and agents live across projects"></a><br>Home: what needs you, and agents live across projects | <a href="docs/screenshots/board-inspector-dark-1440x900.png"><img src="docs/screenshots/board-inspector-dark-1440x900.png" alt="A task open in the inspector next to the board"></a><br>A task open in the inspector next to the board |
-| <a href="docs/screenshots/flow-dark-1440x900.png"><img src="docs/screenshots/flow-dark-1440x900.png" alt="Flow: the task tree and run timeline, brain on top"></a><br>Flow: the task tree and run timeline, brain on top | <a href="docs/screenshots/fleet-dark-1440x900.png"><img src="docs/screenshots/fleet-dark-1440x900.png" alt="Fleet: hosts, subscriptions, harnesses and budgets"></a><br>Fleet: hosts, subscriptions, harnesses and budgets |
-| <a href="docs/screenshots/brain-dark-1440x900.png"><img src="docs/screenshots/brain-dark-1440x900.png" alt="The brain: its decisions, plan and budget"></a><br>The brain: its decisions, plan and budget | <a href="docs/screenshots/docs-dark-1440x900.png"><img src="docs/screenshots/docs-dark-1440x900.png" alt="Docs: decisions, specs and journals"></a><br>Docs: decisions, specs and journals |
-| <a href="docs/screenshots/repo-dark-1440x900.png"><img src="docs/screenshots/repo-dark-1440x900.png" alt="Repo: files with the README rendered, branches, commits"></a><br>Repo: files with the README rendered, branches, commits | <a href="docs/screenshots/settings-dark-1440x900.png"><img src="docs/screenshots/settings-dark-1440x900.png" alt="Project settings"></a><br>Project settings |
+| <a href="docs/screenshots/home-dark-1440x900.png"><img src="docs/screenshots/home-dark-1440x900.png" alt="Home: all your leads and waiting notes across desks"></a><br>Home: all your leads and waiting notes across desks | <a href="docs/screenshots/note-one-dark-1440x900.png"><img src="docs/screenshots/note-one-dark-1440x900.png" alt="A calm desk with a review note waiting beside the plan"></a><br>A calm desk: a review note waiting beside the plan |
+| <a href="docs/screenshots/desk-run-dark-1440x900.png"><img src="docs/screenshots/desk-run-dark-1440x900.png" alt="An agent's run live on the desk screen with transcript and steer input"></a><br>An agent's run live on the desk screen, with transcript and steer input | <a href="docs/screenshots/task-review-dark-1440x900.png"><img src="docs/screenshots/task-review-dark-1440x900.png" alt="Review: the diff of a task waiting on a person with approve and merge"></a><br>Review: the diff of a task waiting on a person, with approve & merge |
+| <a href="docs/screenshots/task-definition-dark-1440x900.png"><img src="docs/screenshots/task-definition-dark-1440x900.png" alt="A task on the desk showing checklist, dependencies and host-verified facts"></a><br>Task: checklist, dependencies and host-verified claim marks | <a href="docs/screenshots/since-dark-1440x900.png"><img src="docs/screenshots/since-dark-1440x900.png" alt="Since you left: timestamped moments with host-verified claim marks"></a><br>Since you left: timestamped moments with host-verified claim marks |
+| <a href="docs/screenshots/spend-dark-1440x900.png"><img src="docs/screenshots/spend-dark-1440x900.png" alt="Spending: daily bars, shared weekly cap and breakdown by tool"></a><br>Spending: daily bars, shared weekly cap and breakdown by tool | <a href="docs/screenshots/attempt-compare-dark-1440x900.png"><img src="docs/screenshots/attempt-compare-dark-1440x900.png" alt="Competing attempts on a task compared side by side"></a><br>Competing attempts on a task, compared side by side |
+| <a href="docs/screenshots/fleet-dark-1440x900.png"><img src="docs/screenshots/fleet-dark-1440x900.png" alt="Capacity: hosts, subscriptions, harnesses, providers and budgets"></a><br>Capacity: hosts, subscriptions, harnesses, providers and budgets | <a href="docs/screenshots/settings-dark-1440x900.png"><img src="docs/screenshots/settings-dark-1440x900.png" alt="Desk settings: dispatch, parallel agents, change review and default model"></a><br>Desk settings: dispatch, parallel agents, change review and default model |
 
 ### For agents: the MCP server
 
@@ -315,6 +323,38 @@ other proxies, why mfw needs its own origin, the threat notes and a manual check
   runs a checkout (development).
 
 Both keep the scheduler off until you enable it in the UI.
+
+### While it starts
+
+The server listens at once, then checks the projects one at a time, which takes
+as long as their large-file stores are large. Until every one has been looked
+at it starts nothing new, merges nothing and shows no project.
+
+A page asked for after the first second of such a start shows where each
+project's check stands, and why one did not open. A desk already open stays as
+it is: one line in a row across its top says what is being checked, and opens to
+the same list and the same way out. mfw moves no focus and lays nothing over the
+desk; what you send meanwhile is refused and stays where you typed it. When the
+start is over the line goes and the desk dials the server again at once. If the
+server stops answering during a start, the page or that line says it cannot
+reach mfw.
+
+An API call is held until the start ends or five seconds after it began,
+whichever is first, so a start shorter than that refuses nobody. A call that was
+held is checked again before it is answered, and is not carried out if its
+caller has gone, signed out or lost its token. After the five seconds each API
+and file call is answered `SERVICE_UNAVAILABLE` (HTTP 503; a stream carries it
+as its error) without being carried out, and a token is told what is under way
+without any project's name. Signing in and out goes on as ever, as does listing
+tokens and making one that names no project. The log repeats a check still under way every 15 seconds. A
+start with no project is simply waited for.
+
+If a check never ends, stop mfw, take that project out of `config.json` (keep a
+copy of its entry) and start again. While it is out, anything of it still
+running is neither watched nor stopped. What was already counted of its
+spending stays in machine-wide budgets until their window ends, and what it
+spends meanwhile is not counted. A RunPod Pod it still has is not deleted, even
+past its limits, and while one is running no new Pod is rented for any project.
 
 ### Settings
 
@@ -478,8 +518,12 @@ a local SQLite database. The board itself is always just files.
 | [docs/threat-model.md](docs/threat-model.md) | assets, boundaries, attackers, residual risks |
 | [docs/experimental.md](docs/experimental.md) | features not yet at the default safety bar |
 | [docs/architecture-overview.md](docs/architecture-overview.md) | how the parts fit together |
+| [docs/agent-config.md](docs/agent-config.md) | agent logins, templates, Codex lane and audit rules |
+| [docs/environments.md](docs/environments.md) | project dev environments (direnv, mise, flake, devenv) and approval |
 | [docs/egress.md](docs/egress.md) | agent network access |
 | [docs/verifier-sandbox.md](docs/verifier-sandbox.md) | where checks run |
+| [docs/doctor.md](docs/doctor.md) | host and install checks (`mfw doctor`, `mfw init`) |
+| [docs/harness-matrix.md](docs/harness-matrix.md) | agent CLI capabilities, sandbox layouts and egress hosts |
 | [docs/exposure.md](docs/exposure.md) | reaching mfw from another device |
 | [docs/install.md](docs/install.md) | compiled installs, new versions (no migration path), `mfw version` |
 | [docs/naming.md](docs/naming.md) | the canonical name of every executable, process, variable and file |

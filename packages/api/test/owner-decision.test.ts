@@ -20,6 +20,7 @@ import {
 	ownerAnswered,
 	ownerDecision,
 } from "../../daemon/src/owner-decision.ts";
+import { CARD_SETTLE_MS } from "../../daemon/src/tasks/index.ts";
 import {
 	type GroupFixture,
 	groupFixture,
@@ -284,7 +285,43 @@ describe("something other than the owner ends their decision", () => {
 		const path = f.svc.tasks.store.get(p.taskId)?.path as string;
 		await rm(dirname(path), { recursive: true, force: true });
 		await f.svc.tasks.refresh();
+		// One look at the board is not yet the deletion.
+		expect(await endedNote(p)).toHaveLength(1);
+		const index = f.svc.tasks.store as unknown as { clock: () => number };
+		const later = Date.now() + CARD_SETTLE_MS;
+		index.clock = () => later;
+		await f.svc.tasks.refresh();
 		expect(await endedNote(p)).toEqual([]);
+	}, 150_000);
+
+	test("another branch checked out: a card that reads moved there ends no pick", async () => {
+		f = await groupFixture();
+		const p = await pickedPair(f, {
+			by: "owner",
+			task: { requireReview: true },
+		});
+		await p.passes(1);
+		await git(["add", "-A", "--", "tasks"], f.root);
+		await git(["commit", "-q", "-m", "mfw: board", "--", "tasks"], f.root);
+		const path = f.svc.tasks.store.get(p.taskId)?.path as string;
+		const text = readFileSync(path, "utf8");
+		await git(["checkout", "-q", "-b", "side"], f.root);
+		await writeFile(path, text.replace(/^status:.*$/m, "status: backlog"));
+		await git(["commit", "-qam", "side"], f.root);
+		await p.passes(2);
+		expect((await decisionOf(p.taskId))?.ended).toBeNull();
+		expect((await p.group()).status).toBe("selecting");
+		expect((await p.bundle()).pick?.runId).toBe(p.runIds[p.winner] as string);
+		const moved = await lead("set_status", {
+			id: p.taskId,
+			to: "ready",
+			reason: "run it again",
+		});
+		expect(moved.rejection?.code).toBe("owners_decision");
+		await git(["checkout", "-q", "main"], f.root);
+		expect(await p.approve()).toBe("queued");
+		await p.drain();
+		expect(await p.landed()).toBe(p.winner);
 	}, 150_000);
 
 	test("the lead's own pick is the lead's to end", async () => {

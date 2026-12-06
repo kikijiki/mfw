@@ -49,6 +49,8 @@ export const PLAIN = {
 	taskOffBoard: "That task is no longer on the board, so mfw changed nothing.",
 	cardUnreadable:
 		"This task’s card cannot be read, so mfw changed nothing. Fix its file on disk, then try again.",
+	cardUnsettled:
+		"This task’s card cannot be read just now, so mfw changed nothing. Try again in a moment.",
 	checksMoved: "The checks changed while you were looking. Review them again.",
 	checksUnread:
 		"You have not accepted these checks. Read them on the review screen and approve there.",
@@ -108,6 +110,9 @@ export const PLAIN = {
 	budgetGone: "That budget is not set any more.",
 	notRedFor:
 		"The branch is not red for that check any more, so I left it alone.",
+	/** Any call made before the last project has been looked at. */
+	stillStarting:
+		"I’m still starting up, so I did nothing with that. Try again once the projects are checked and the desk is open.",
 } as const;
 
 /** The owner's pick or approval that something else ended, as its note on the

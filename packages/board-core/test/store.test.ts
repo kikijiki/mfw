@@ -1,5 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import {
+	chmod,
+	mkdtemp,
+	readFile,
+	rm,
+	symlink,
+	writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseBoardConfig } from "../src/config.ts";
@@ -874,5 +881,29 @@ describe("a card whose file is a link out of the board", () => {
 		expect(unreadable[0]?.reason).toContain("mfw will not use");
 		// Nothing was read or written through the link.
 		expect(await readFile(join(outside, "card.md"), "utf8")).toBe(theirs);
+	});
+});
+
+describe("a type's folder that cannot be listed", () => {
+	// A caller that reads "none" as "all deleted" drops their records.
+	test("is an error, not an empty one; only a folder that is not there holds none", async () => {
+		const root = await freshRoot();
+		const store = new BoardStore(root, CONFIG);
+		const doc = await store.createDocument("card", {
+			fields: { title: "kept" },
+		});
+		const dir = join(root, "cards");
+		await chmod(dir, 0o000);
+		try {
+			await expect(store.listDocuments("card")).rejects.toThrow("EACCES");
+			await expect(store.readDocument("card", doc.id)).rejects.toThrow(
+				"EACCES",
+			);
+		} finally {
+			await chmod(dir, 0o755);
+		}
+		await rm(dir, { recursive: true });
+		expect(await store.listDocuments("card")).toEqual([]);
+		expect(await store.readDocument("card", doc.id)).toBeNull();
 	});
 });

@@ -3,6 +3,7 @@ import { readFile, writeFile } from "node:fs/promises";
 import { engineKv } from "@mfw/db/schema";
 import { eq } from "drizzle-orm";
 import { cancelSentence } from "../../daemon/src/merge-approval.ts";
+import { CARD_SETTLE_MS } from "../../daemon/src/tasks/index.ts";
 import {
 	type LifecycleFixture,
 	lifecycleFixture,
@@ -66,6 +67,11 @@ describe("an approved task whose card stops reading", () => {
 			),
 		);
 		await f.setMainRed(false);
+		await f.drain();
+		// Still unreadable a settle time later: then it is believed.
+		const index = f.svc.tasks.store as unknown as { clock: () => number };
+		const later = Date.now() + CARD_SETTLE_MS;
+		index.clock = () => later;
 		await f.drain();
 		expect((await f.job(task.runId))?.error).toBe(
 			cancelSentence("card_unreadable"),

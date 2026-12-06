@@ -116,6 +116,20 @@ export const CANCEL_CAUSES = [
 ] as const;
 export type CancelCause = (typeof CANCEL_CAUSES)[number];
 
+/** The causes read off the task's card: of a board mfw does not believe they
+ *  show nothing. */
+const CARD_CAUSES: ReadonlySet<CancelCause> = new Set([
+	"deleted",
+	"moved",
+	"archived",
+	"claim_lost",
+	"card_changed",
+	"card_unreadable",
+]);
+
+export const readOffCard = (cause: CancelCause): boolean =>
+	CARD_CAUSES.has(cause);
+
 export type CancelActor = "human" | "token" | "brain" | "host";
 
 /**

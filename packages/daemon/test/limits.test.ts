@@ -6,6 +6,7 @@ import {
 import {
 	buildScopeArgs,
 	DEFAULT_LIMITS,
+	escapeScopeCommand,
 	planLimits,
 	wrapInScope,
 } from "../src/containment/limits.ts";
@@ -87,13 +88,31 @@ describe("planLimits", () => {
 		if (!plan.ok) expect(plan.fix).toContain("Delegate=");
 	});
 
-	test("wraps a command when delegated", async () => {
+	test("wraps a command when delegated and escapes $ past argv[0]", async () => {
 		const plan = planLimits(await sd(true, "cpu memory pids"), DEFAULT_LIMITS);
 		expect(plan.ok).toBe(true);
 		if (plan.ok) {
 			const argv = wrapInScope(plan, ["bwrap", "--version"]);
 			expect(argv.slice(-3)).toEqual(["--", "bwrap", "--version"]);
 			expect(argv).toContain(`TasksMax=${DEFAULT_LIMITS.tasksMax}`);
+
+			const d = "$";
+			expect(
+				escapeScopeCommand([
+					`/opt/my${d}bin/env`,
+					"-i",
+					"bun",
+					"-e",
+					`console.log(\`${d}{pid} ${d}USER ${d}${d}\`)`,
+				]),
+			).toEqual([
+				`/opt/my${d}bin/env`,
+				"-i",
+				"bun",
+				"-e",
+				`console.log(\`${d}${d}{pid} ${d}${d}USER ${d}${d}${d}${d}\`)`,
+			]);
+			expect(escapeScopeCommand([])).toEqual([]);
 		}
 	});
 });
@@ -134,5 +153,18 @@ describe("live scope", () => {
 			String(300 * 1024 * 1024),
 			"0",
 		]);
+
+		const d = "$";
+		const literal = ` literal ${d}USER ${d}{pid} ${d}{JSON.stringify(result)} ${d}${d} `;
+		const litRes = await runProc(
+			wrapInScope(
+				{ ok: true, argv: buildScopeArgs({ tasksMax: 32, memoryMax: "128M" }) },
+				["printf", "%s", literal],
+			),
+			{ timeoutMs: 15_000 },
+		);
+		expect(litRes.exitCode).toBe(0);
+		expect(litRes.stderr).toBe("");
+		expect(litRes.stdout).toBe(literal);
 	});
 });

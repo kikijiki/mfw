@@ -8,6 +8,7 @@ import { type ChildProcess, spawn } from "node:child_process";
 import { closeSync, existsSync, openSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import { join } from "node:path";
+import { untilStarted } from "../until-started.ts";
 
 export async function freePort(): Promise<number> {
 	return new Promise((resolve, reject) => {
@@ -179,6 +180,7 @@ async function signIn(base: string, mfwHome: string): Promise<void> {
 	const live = res.headers.getSetCookie().find((c) => !c.includes("Max-Age=0"));
 	const cookie = (live ?? "").split(";")[0] as string;
 	sessions.set(base, { cookie, key: requestKey });
+	await untilStarted(base, { cookie, "x-mfw-key": requestKey });
 }
 
 /** An expression that signs the browser in; evaluate it on a same-origin page. */

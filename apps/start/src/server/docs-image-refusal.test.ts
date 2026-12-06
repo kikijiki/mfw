@@ -12,12 +12,13 @@ import { join } from "node:path";
 import { AuthService } from "@mfw/daemon/auth/service";
 import { DocsService } from "@mfw/daemon/docs";
 import { silentLogger } from "@mfw/daemon/log";
+import type { Orchestrator } from "@mfw/daemon/services";
 import { Route } from "../routes/api/docs.$project.$sourceId.$";
 import { REQUEST_KEY_HEADER, setServerAuth } from "./auth-guard";
+import { setStartup } from "./orchestrator";
+import { startUp } from "./startup";
 
 const ORIGIN = "http://localhost:47811";
-const ORCHESTRATOR = Symbol.for("mfw.orchestrator");
-const holder = globalThis as unknown as { [ORCHESTRATOR]?: unknown };
 const cleanups: (() => void)[] = [];
 afterEach(() => {
 	for (const done of cleanups.splice(0).reverse()) done();
@@ -38,10 +39,11 @@ async function served() {
 		configured: async () => [{ id: "d", label: "Docs", path: "docs" }],
 		save: async () => {},
 	});
-	const before = holder[ORCHESTRATOR];
-	holder[ORCHESTRATOR] = Promise.resolve({ get: () => ({ docs }) });
+	const before = setStartup(
+		startUp(async () => ({ get: () => ({ docs }) }) as unknown as Orchestrator),
+	);
 	cleanups.push(() => {
-		holder[ORCHESTRATOR] = before;
+		setStartup(before);
 	});
 	const auth = await AuthService.open(join(dir, "auth.db"), {
 		passwordCheckIntervalMs: 0,

@@ -503,13 +503,21 @@ export async function lifecycleFixture(options: DaemonOptions = {}) {
 		);
 	};
 
-	/** Commit directly on main, as the owner would: used to make a conflict. */
+	/**
+	 * Commit directly on main, as the owner would: used to make a conflict.
+	 * That file only, whatever mfw has staged beside it. Returns the commit.
+	 */
 	const commitOnMain = async (file: string, content: string) => {
 		await writeFile(join(root, file), content);
 		await gitOk(["add", "--", file], root);
-		await gitOk(["commit", "-q", "-m", `owner: ${file}`], root);
+		await gitOk(["commit", "-q", "-m", `owner: ${file}`, "--", file], root);
+		return gitOk(["log", "--format=%H", "-1", "--", file], root);
 	};
-	const revertLastOnMain = () => gitOk(["revert", "--no-edit", "HEAD"], root);
+	/** Take one commit back. By its id, never "the last one": a serving daemon
+	 *  commits its board on main at any moment, and reverting that would take
+	 *  cards away. */
+	const revertOnMain = (commit: string) =>
+		gitOk(["revert", "--no-edit", commit], root);
 
 	const eventsOfType = async (type: string) =>
 		(
@@ -556,7 +564,7 @@ export async function lifecycleFixture(options: DaemonOptions = {}) {
 		drain,
 		setMainRed,
 		commitOnMain,
-		revertLastOnMain,
+		revertOnMain,
 		eventsOfType,
 		status,
 		cleanup: async () => {

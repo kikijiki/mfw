@@ -114,6 +114,7 @@ import {
 	mergeApprovalKey,
 	pinRefusal,
 	readMergeApproval,
+	readOffCard,
 	TERMINAL_JOB_STATES,
 } from "./merge-approval.ts";
 import {
@@ -158,7 +159,11 @@ import {
 } from "./run-checks.ts";
 import { planWithout, stopKey } from "./stopped-checks.ts";
 import type { VerificationPlan } from "./tasks/types.ts";
-import { orUnreadable, UnreadableCardError } from "./unreadable-card.ts";
+import {
+	CardUnsettledError,
+	orUnreadable,
+	UnreadableCardError,
+} from "./unreadable-card.ts";
 
 /**
  * One FIFO worker per project, one in-flight job, merging into the recorded
@@ -275,8 +280,8 @@ export interface MergeQueueDeps {
 	/**
 	 * Whether the files `approvalTask` reads are the board the daemon believes.
 	 * False (a suspended board, another branch checked out) means a card that
-	 * reads as moved or gone proves nothing, so the scan's sweep cancels
-	 * nothing. Absent = the board is always believed.
+	 * reads as moved or gone proves nothing, so nothing is cancelled for what
+	 * it reads. Absent = the board is always believed.
 	 */
 	boardTrusted?: () => Promise<boolean>;
 	/**
@@ -560,7 +565,7 @@ async function writeApproval(
 type LandResult = "merged" | "deferred" | "cancelled" | "paused";
 
 /** How a pass over one job ended. */
-type Outcome = LandResult | "parked" | "held" | "waiting";
+type Outcome = LandResult | "parked" | "held" | "waiting" | "unjudged";
 
 /** `engine_kv` row behind the `push_refused` inbox item; gone once a push succeeds. */
 export const PUSH_REFUSED_KEY = "push_refused";
@@ -728,21 +733,30 @@ export class MergeQueue {
 		let held: string | null = null;
 		/** Set when this approval is what picked the attempt. */
 		let picked = false;
+		const untrustedBoard = (id: string) =>
+			new CardUnsettledError(id, "the board on disk is not believed");
 		const record = async () => {
 			// Only the picked attempt of a group gets a job, whoever asks. A replay
 			// of an enqueue that has its job asks for nothing new.
+			const boardTrustedNow = async () =>
+				!this.deps.boardTrusted || (await this.deps.boardTrusted());
+			if (job.ownerApproved && job.taskId && !(await boardTrustedNow()))
+				throw untrustedBoard(job.taskId);
 			if (job.taskId && !(await this.alreadyQueued(job))) {
+				const trusted = await boardTrustedNow();
 				const refused = await pickRefusal(
 					this.deps.handle.db,
 					job.taskId,
 					job.runId,
-					await orUnreadable(this.readTask(job.taskId)),
+					trusted ? await orUnreadable(this.readTask(job.taskId)) : "unknown",
 					job.ownerApproved !== undefined,
 				);
 				if (refused) throw new ChangeNotApprovableError(refused);
 			}
 			if (reviewed && job.taskId) {
 				await this.ledger.exclusive(async () => {
+					if (!(await boardTrustedNow()))
+						throw untrustedBoard(job.taskId as string);
 					const task = await this.readTask(job.taskId as string);
 					if (task)
 						await this.assertSeen(
@@ -762,8 +776,12 @@ export class MergeQueue {
 			}
 			// No daemon write may fall between reading the card and keeping its seal.
 			const dead = await this.ledger.exclusive(async () => {
+				const trusted = await boardTrustedNow();
+				if (job.ownerApproved && job.taskId && !trusted)
+					throw untrustedBoard(job.taskId);
 				policies = await this.deps.checkPolicy.inForce();
-				const task = job.taskId ? await this.readTask(job.taskId) : null;
+				const task =
+					job.taskId && trusted ? await this.readTask(job.taskId) : null;
 				// What an unattended landing would run now.
 				let unattended: LandingDecision | null = null;
 				// A task that is gone is not judged: its job cannot land.
@@ -1381,6 +1399,17 @@ export class MergeQueue {
 		if (!row || isTerminalJob(row.state)) return;
 		const stale = await this.ledger.exclusive(async () => {
 			const facts = await this.approvalFacts(row);
+			// Nothing is known of the card: the approval is refused, not ended.
+			if (facts.unsettled) throw facts.unsettled;
+			if (
+				row.taskId &&
+				this.deps.boardTrusted &&
+				!(await this.deps.boardTrusted())
+			)
+				throw new CardUnsettledError(
+					row.taskId,
+					"the board on disk is not believed",
+				);
 			const { approval, task, run } = facts;
 			if (seen !== undefined && task && row.taskId)
 				await this.assertSeen(runId, row.taskId, task, seen, [
@@ -1548,18 +1577,19 @@ export class MergeQueue {
 
 	// ---------- approval: re-check and cancellation ----------
 
-	/** Whether this job may still land, from facts read now. */
-	async approvalOf(jobId: number): Promise<ApprovalVerdict> {
+	/** Whether this job may still land, from facts read now; null: its card does
+	 *  not read just now, so nothing is known. */
+	async approvalOf(jobId: number): Promise<ApprovalVerdict | null> {
 		const [job] = await this.deps.handle.db
 			.select()
 			.from(mergeJobs)
 			.where(eq(mergeJobs.id, jobId));
 		if (!job) return { holds: false, cause: "run_gone" };
 		// The seal kept and the card as it is, read with no daemon write between.
-		const { task, evidence } = await this.ledger.exclusive(() =>
+		const { task, evidence, unsettled } = await this.ledger.exclusive(() =>
 			this.approvalFacts(job),
 		);
-		return approvalStillHolds(job, task, evidence);
+		return unsettled ? null : approvalStillHolds(job, task, evidence);
 	}
 
 	/** Call it holding the ledger. */
@@ -1585,10 +1615,12 @@ export class MergeQueue {
 			.where(eq(engineKv.key, mergeApprovalKey(job.runId)));
 		const approval = readMergeApproval(record?.value);
 		let cardUnreadable = false;
+		let unsettled: CardUnsettledError | null = null;
 		let task: ApprovalTask | null = null;
 		try {
 			if (job.taskId) task = await this.readTask(job.taskId);
 		} catch (e) {
+			if (e instanceof CardUnsettledError) unsettled = e;
 			if (!(e instanceof UnreadableCardError)) throw e;
 			this.deps.log.warn(
 				{ taskId: job.taskId, reason: e.reason },
@@ -1614,6 +1646,7 @@ export class MergeQueue {
 		return {
 			approval,
 			task,
+			unsettled,
 			run: run ?? null,
 			evidence: {
 				approval,
@@ -2401,21 +2434,34 @@ export class MergeQueue {
 		}
 	}
 
-	/** Cancels the job when its approval no longer holds; true when it did. */
+	/**
+	 * Cancels the job when its approval no longer holds. "unjudged": that
+	 * cannot be told now, because its card does not read or the board it was
+	 * read from is not believed. Such a job lands nothing and ends nothing.
+	 */
 	private async cancelIfWithdrawn(
 		job: CancelledJob,
 		actor: CancelActor = "host",
-	): Promise<boolean> {
+	): Promise<"holds" | "cancelled" | "unjudged"> {
 		// Judged and cancelled in one turn: an owner's edit half written, with
 		// the approval not yet following it, is never what is judged.
 		const judge = async () => {
 			// A job another repository was given is not the host's to withdraw:
 			// it stays until a person ends it (`heldJobs`).
 			if (actor === "host" && (await this.deps.heldElsewhere?.(job.runId)))
-				return false;
+				return "holds";
 			const verdict = await this.approvalOf(job.id);
-			if (verdict.holds) return false;
-			return this.cancel(job, verdict.cause, actor);
+			if (verdict === null) return "unjudged";
+			if (verdict.holds) return "holds";
+			if (
+				readOffCard(verdict.cause) &&
+				this.deps.boardTrusted &&
+				!(await this.deps.boardTrusted())
+			)
+				return "unjudged";
+			return (await this.cancel(job, verdict.cause, actor))
+				? "cancelled"
+				: "holds";
 		};
 		return job.taskId ? this.gate.serial(job.taskId, judge) : judge();
 	}
@@ -2468,11 +2514,16 @@ export class MergeQueue {
 		if (await releaseCheckoutHold(this.deps.handle, this.deps.projectRoot))
 			return "paused";
 		// A job found waiting for the owner's answer is passed over in the same
-		// pass: it never keeps another from landing.
+		// pass: it never keeps another from landing. So is one that cannot be
+		// judged now, which stays queued as it is.
+		const unjudged = new Set<number>();
 		for (;;) {
-			const job = await this.nextJob();
-			// Under a red branch, nothing ready is paused, not drained.
-			if (!job) return (await this.mainRed()).red ? "paused" : "idle";
+			const job = await this.nextJob(unjudged);
+			if (!job) {
+				if (unjudged.size > 0) return "deferred";
+				// Under a red branch, nothing ready is paused, not drained.
+				return (await this.mainRed()).red ? "paused" : "idle";
+			}
 			this.working.add(job.id);
 			try {
 				const outcome = await this.process(job);
@@ -2480,9 +2531,14 @@ export class MergeQueue {
 				// Landed, over, or waiting on the owner with a note of its own: it
 				// is not stuck at landing now. A park speaks for itself only once
 				// its retries are spent (`park`).
-				if (!["deferred", "paused", "parked"].includes(outcome))
+				if (!["deferred", "paused", "parked", "unjudged"].includes(outcome))
 					await restLandingBlock(this.deps.handle, job.id);
 				if (outcome === "waiting") continue;
+				if (outcome === "unjudged") {
+					unjudged.add(job.id);
+					this.putBack(job.id);
+					continue;
+				}
 				if (outcome === "deferred") this.putBack(job.id);
 				else this.putBackAt.delete(job.id);
 				return outcome;
@@ -2609,7 +2665,9 @@ export class MergeQueue {
 		);
 	}
 
-	private async nextJob(): Promise<MergeJobView | null> {
+	private async nextJob(
+		passed?: ReadonlySet<number>,
+	): Promise<MergeJobView | null> {
 		const rows = await this.deps.handle.db
 			.select({
 				id: mergeJobs.id,
@@ -2631,7 +2689,7 @@ export class MergeQueue {
 		const at = (job: { id: number }) => this.putBackAt.get(job.id) ?? 0;
 		const notNow = await this.runRule();
 		for (const job of rows.sort((a, b) => at(a) - at(b)))
-			if (!(await notNow(job))) return this.bound(job);
+			if (!passed?.has(job.id) && !(await notNow(job))) return this.bound(job);
 		return null;
 	}
 
@@ -2884,7 +2942,9 @@ export class MergeQueue {
 
 		// A withdrawn job is ended before any of its work is merged or rebased.
 		const { verifiedSha } = await this.pinOf(job.id);
-		if (await this.cancelIfWithdrawn(job)) return "cancelled";
+		const judged = await this.cancelIfWithdrawn(job);
+		if (judged === "cancelled") return "cancelled";
+		if (judged === "unjudged") return "unjudged";
 		const kept = await this.unattendedPass(job);
 		if (typeof kept === "string") return kept;
 		// What this pass checks with, and what the landing section holds it to.
@@ -3589,7 +3649,12 @@ export class MergeQueue {
 		}
 		// Someone else put it there since the pass began: nothing is left to move.
 		if ((await this.settle(job.id)) !== null) return "merged";
-		if (await this.cancelIfWithdrawn(job)) return "cancelled";
+		const judged = await this.cancelIfWithdrawn(job);
+		if (judged === "cancelled") return "cancelled";
+		if (judged === "unjudged") {
+			await this.setState(job.id, "queued");
+			return "deferred";
+		}
 		// Approved again while the old approval's checks ran: the new ones run.
 		const now = await this.approvedChecks(job.runId);
 		if (
@@ -4030,7 +4095,7 @@ export class MergeQueue {
 		for (const row of rows) {
 			try {
 				if ((await this.settle(row.id)) !== null) continue;
-				if (await this.cancelIfWithdrawn(row)) continue;
+				if ((await this.cancelIfWithdrawn(row)) !== "holds") continue;
 				const written = await this.backToQueue(
 					and(eq(mergeJobs.id, row.id), eq(mergeJobs.state, "parked")),
 					{ error: null },

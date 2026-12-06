@@ -11,7 +11,11 @@ import { createIsomorphicFn } from "@tanstack/react-start";
 export const deskExists = createIsomorphicFn()
 	.server(async (name: string): Promise<boolean> => {
 		try {
-			const { getOrchestrator } = await import("../server/orchestrator");
+			const { getOrchestrator, startingSeen } = await import(
+				"../server/orchestrator"
+			);
+			// While starting, the desks cannot be told yet; the page shows that.
+			if (await startingSeen()) return true;
 			const orchestrator = await getOrchestrator();
 			const names = orchestrator.list().map((desk) => desk.name);
 			return deskForAddress(name, names) !== null;

@@ -7,6 +7,7 @@ import { readFileSync } from "node:fs";
 import net from "node:net";
 import { join, resolve } from "node:path";
 import { spawnBrowser } from "./browser-process.ts";
+import { untilStarted } from "./until-started.ts";
 
 export const ROOT = resolve(import.meta.dir, "..");
 export const ENTRY =
@@ -251,6 +252,8 @@ export function rpcCaller(origin: string, cookie: string, key: string) {
 	): Promise<{ result?: { data?: { json?: unknown } } }> => {
 		const body = JSON.stringify({ json: input ?? null });
 		const url = `${origin}${BASE_PATH}/api/trpc/${path}`;
+		// After a restart, a call made before the last project was checked is refused.
+		await untilStarted(`${origin}${BASE_PATH}`, { cookie, "x-mfw-key": key });
 		const res = await fetch(
 			type === "query" ? `${url}?input=${encodeURIComponent(body)}` : url,
 			{

@@ -695,9 +695,14 @@ function quantityBytes(value: unknown): ByteCount | null {
 	if (integer === null || integer < 0n || typeof unit !== "string") return null;
 	const multiplier: Record<string, bigint> = {
 		B: 1n,
+		KB: 1024n,
 		KiB: 1024n,
+		MB: 1024n ** 2n,
 		MiB: 1024n ** 2n,
+		GB: 1024n ** 3n,
 		GiB: 1024n ** 3n,
+		TB: 1024n ** 4n,
+		TiB: 1024n ** 4n,
 	};
 	return multiplier[unit] === undefined ? null : integer * multiplier[unit];
 }
@@ -981,28 +986,62 @@ function amdListRecords(value: unknown): AmdDeviceRecord[] | null {
 	return result;
 }
 
-function amdMetricMap(
-	value: unknown,
-): Map<number, { utilization: number | null; memory: bigint | null }> | null {
+function amdMetricMap(value: unknown): Map<
+	number,
+	{
+		utilization: number | null;
+		memory: bigint | null;
+		memoryTotal: bigint | null;
+	}
+> | null {
 	const input = records(value) ?? records(value, "gpu_data");
 	if (!input) return null;
 	const result = new Map<
 		number,
-		{ utilization: number | null; memory: bigint | null }
+		{
+			utilization: number | null;
+			memory: bigint | null;
+			memoryTotal: bigint | null;
+		}
 	>();
 	for (const entry of input) {
 		const index = parseNonNegativeInteger(entry.gpu ?? entry.GPU);
 		if (index === null || result.has(index)) return null;
-		const usage = object(entry.usage ?? entry.USAGE);
-		const vram = object(entry.vram ?? entry.VRAM ?? entry.vram_usage);
+		const rawUsage = entry.usage ?? entry.USAGE;
+		const usage = object(rawUsage);
+		const vram = object(
+			entry.vram ??
+				entry.VRAM ??
+				entry.vram_usage ??
+				entry.mem_usage ??
+				entry.MEM_USAGE,
+		);
 		const utilizationRaw =
-			usage?.gfx_activity ?? entry.gfx_activity ?? entry.GFX;
-		const memoryRaw = vram?.used ?? entry.vram_used ?? entry.VRAM_USED;
+			usage?.gfx_activity ??
+			usage?.GFX_ACTIVITY ??
+			(rawUsage === "N/A" ? "N/A" : undefined) ??
+			entry.gfx_activity ??
+			entry.GFX;
+		const memoryRaw =
+			vram?.used ??
+			vram?.used_vram ??
+			vram?.USED_VRAM ??
+			entry.vram_used ??
+			entry.VRAM_USED;
 		if (utilizationRaw === undefined || memoryRaw === undefined) return null;
-		const utilization = percentFraction(utilizationRaw);
+		const utilization =
+			utilizationRaw === "N/A" ? null : percentFraction(utilizationRaw);
+		if (utilizationRaw !== "N/A" && utilization === null) return null;
 		const memory = quantityBytes(memoryRaw);
-		if (utilization === null || memory === null) return null;
-		result.set(index, { utilization, memory });
+		if (memory === null) return null;
+		const totalRaw = vram?.total ?? vram?.total_vram ?? vram?.TOTAL_VRAM;
+		const memoryTotal =
+			totalRaw === undefined || totalRaw === "N/A"
+				? null
+				: quantityBytes(totalRaw);
+		if (totalRaw !== undefined && totalRaw !== "N/A" && memoryTotal === null)
+			return null;
+		result.set(index, { utilization, memory, memoryTotal });
 	}
 	return result;
 }
@@ -1034,9 +1073,11 @@ function amdProcessRecords(
 			return null;
 		indexes.add(index);
 		for (const rawProcess of processList) {
+			if (rawProcess === "No running processes detected") continue;
 			const process = object(rawProcess);
-			const info =
-				object(process?.process_info ?? process?.PROCESS_INFO) ?? process;
+			const rawInfo = process?.process_info ?? process?.PROCESS_INFO;
+			if (rawInfo === "No running processes detected") continue;
+			const info = object(rawInfo) ?? process;
 			if (!info) return null;
 			const pid = parseNonNegativeInteger(info.pid ?? info.PID);
 			if (pid === null || pid === 0) return null;
@@ -1398,6 +1439,7 @@ export function parseAmdSmi(
 			},
 			metric?.utilization ?? null,
 			metric?.memory ?? null,
+			{ memoryTotalBytes: metric?.memoryTotal ?? null },
 		);
 	});
 	if (
@@ -1581,7 +1623,10 @@ export function parseAmdSmi(
 					);
 				}
 			}
-			if (kfdEvidence.queues.length > 0 || kfdEvidence.memories.length > 0) {
+			if (
+				kfdEvidence.queues.length > 0 ||
+				kfdEvidence.memories.some((m) => m.residentBytes > 0n)
+			) {
 				diagnostics.push(
 					diag(
 						"kfd-evidence-diagnostic-only",

@@ -37,7 +37,7 @@ import { readCardSeal } from "../card-seal-read.ts";
 import { PLAIN } from "../lead/plain-errors.ts";
 import type { Logger } from "../log.ts";
 import { taskSubstance } from "../task-substance.ts";
-import { UnreadableCardError } from "../unreadable-card.ts";
+import { CardUnsettledError, UnreadableCardError } from "../unreadable-card.ts";
 import { ACCEPTANCE_FIELD, toChecklist } from "./acceptance.ts";
 import { flatBoardError, readSpec } from "./extras.ts";
 import {
@@ -274,6 +274,13 @@ export interface BoardSuspicion {
 
 const BREAKER_MIN_LOST = 5;
 
+/**
+ * How long a card must keep reading as gone, or as unreadable, before that is
+ * believed. git rewriting the checkout, an editor saving or a folder moved by
+ * hand takes a card away and puts it back.
+ */
+export const CARD_SETTLE_MS = 10_000;
+
 const eqJson = (a: unknown, b: unknown) =>
 	JSON.stringify(a) === JSON.stringify(b);
 
@@ -331,6 +338,20 @@ export class TaskIndex {
 	private suspicion: BoardSuspicion | null = null;
 	private readonly log: Logger;
 	private wiping = 0;
+	/**
+	 * THE CARDS THAT ARE NOT THERE AND NOT YET BELIEVED GONE, by id, with when a
+	 * scan of a believed board first missed them (null: the time starts at the
+	 * next one). A card here is held as it was last read, its sidecars kept.
+	 * Only `remove`, which is mfw's own delete, and a scan that still misses it
+	 * `CARD_SETTLE_MS` later let it go: `statusAndClaimNow` answers "no such
+	 * task" for no other card mfw knows.
+	 */
+	private readonly missing = new Map<string, number | null>();
+	/** When a card was first found unreadable, by id: by a scan, or by
+	 *  `statusAndClaimNow`. */
+	private readonly unreadableSince = new Map<string, number>();
+	/** The time both are measured by. */
+	clock: () => number = Date.now;
 
 	constructor(deps: TaskIndexDeps) {
 		this.config = deps.config;
@@ -513,11 +534,12 @@ export class TaskIndex {
 	private assessScan(
 		before: ReadonlyMap<string, TaskRecord>,
 		currentIds: ReadonlySet<string>,
+		tasksThere: boolean,
 	): BoardSuspicion | null {
 		if (this.wiping > 0) return null;
 		const indexed = before.size;
 		if (indexed === 0) return null;
-		if (!existsSync(this.tasksDir)) {
+		if (!tasksThere) {
 			return { reason: "sentinel", indexed, found: 0, lost: indexed };
 		}
 		let lost = 0;
@@ -550,10 +572,12 @@ export class TaskIndex {
 			...(await this.board.unreadableEntries("task")),
 		].map((entry) => ({ ...entry, id: this.idOfCardPath(entry.path) }));
 		for (const entry of unparsed) currentIds.add(entry.id);
-		const suspicion = this.assessScan(before, currentIds);
+		const tasksThere = existsSync(this.tasksDir);
+		const suspicion = this.assessScan(before, currentIds, tasksThere);
 		if (suspicion) {
 			report.suspended = suspicion;
 			this.suspicion = suspicion;
+			this.boardNotBelieved();
 			return report;
 		}
 		this.suspicion = null;
@@ -616,6 +640,23 @@ export class TaskIndex {
 		}
 		// A second file claiming a readable card's id does not make it unreadable.
 		for (const id of nextIndex.keys()) broken.delete(id);
+		const known = [...before.keys(), ...this.broken.keys()];
+		for (const { id } of await this.sidecars()) known.push(id);
+		for (const id of this.notYetGone(known, currentIds)) {
+			const held = before.get(id);
+			if (held) {
+				nextIndex.set(id, held);
+				nextSeen.set(id, held.hash);
+			}
+			const unread = this.broken.get(id);
+			if (unread) broken.set(id, unread);
+		}
+		for (const id of this.broken.keys())
+			if (!broken.has(id)) this.unreadableSince.delete(id);
+		for (const id of broken.keys())
+			if (!this.unreadableSince.has(id))
+				this.unreadableSince.set(id, this.clock());
+		if (!tasksThere) this.boardNotBelieved();
 		for (const [id, card] of broken) {
 			if (this.broken.has(id)) continue;
 			report.changes.push({
@@ -632,6 +673,7 @@ export class TaskIndex {
 		for (const [id, hash] of nextSeen) this.seen.set(id, hash);
 		// After the swap: reopening rewrites a card through the live index.
 		for (const rec of nextIndex.values()) {
+			if (this.missing.has(rec.id)) continue;
 			try {
 				await this.finishReopen(rec);
 			} catch (e) {
@@ -655,9 +697,38 @@ export class TaskIndex {
 		return report;
 	}
 
+	/**
+	 * Of the cards mfw knows that this scan did not find, those not yet believed
+	 * gone.
+	 */
+	private notYetGone(
+		known: Iterable<string>,
+		found: ReadonlySet<string>,
+	): ReadonlySet<string> {
+		const held = new Set<string>();
+		for (const id of known) {
+			if (found.has(id)) continue;
+			const since = this.missing.get(id) ?? this.clock();
+			if (this.clock() - since < CARD_SETTLE_MS) {
+				this.missing.set(id, since);
+				held.add(id);
+			}
+		}
+		for (const id of this.missing.keys())
+			if (!held.has(id)) this.missing.delete(id);
+		return held;
+	}
+
+	/** What the board shows now proves nothing (suspended, or another branch is
+	 *  checked out): the time a card has been missing or unreadable starts over. */
+	boardNotBelieved(): void {
+		for (const id of this.missing.keys()) this.missing.set(id, null);
+		this.unreadableSince.clear();
+	}
+
 	async refresh(): Promise<ExternalChange[]> {
 		const docs = await this.board.listDocuments("task");
-		let dirty = this.suspicion !== null;
+		let dirty = this.suspicion !== null || this.missing.size > 0;
 		for (const doc of docs) {
 			if (this.seen.get(doc.id) !== doc.hash) dirty = true;
 		}
@@ -677,23 +748,34 @@ export class TaskIndex {
 		return idFromTaskDirName(this.taskKey, name) ?? name;
 	}
 
-	private async pruneOrphanState(): Promise<void> {
-		// Sidecars for a task no longer on the board are dead weight; drop them.
+	private get sidecarDir(): string {
+		return join(this.state, "state", "tasks");
+	}
+
+	/** The sidecar files, each with the id of the task it is kept for. */
+	private async sidecars(): Promise<{ id: string; name: string }[]> {
 		const state = stateFiles(this.state);
-		const folder = join(this.state, "state", "tasks");
 		let names: string[];
 		try {
-			names = (await state.readdir(folder)).map((e) => e.name);
+			names = (await state.readdir(this.sidecarDir)).map((e) => e.name);
 		} catch (e) {
 			// A link in its place would have this delete every `.json` behind it.
 			if (isRefusedPath(e)) throw e;
-			return;
+			return [];
 		}
-		for (const name of names) {
-			if (!name.endsWith(".json")) continue;
-			const id = name.replace(/\.run\.json$|\.json$/, "");
-			// An unreadable card keeps its claim: it is still on the board.
-			if (this.index.has(id) || this.broken.has(id)) continue;
+		return names
+			.filter((name) => name.endsWith(".json"))
+			.map((name) => ({ id: name.replace(/\.run\.json$|\.json$/, ""), name }));
+	}
+
+	private async pruneOrphanState(): Promise<void> {
+		// Sidecars for a task no longer on the board are dead weight; drop them.
+		const folder = this.sidecarDir;
+		for (const { id, name } of await this.sidecars()) {
+			// An unreadable card keeps its claim: it is still on the board. So
+			// does one not yet believed gone.
+			if (this.index.has(id) || this.broken.has(id) || this.missing.has(id))
+				continue;
 			await this.removeStateFile(join(folder, name));
 		}
 	}
@@ -771,8 +853,29 @@ export class TaskIndex {
 	/** Status, claim, card seal, substance and the task's own checks read from
 	 * disk (never the cache), or null: no such task. Which tasks are its
 	 * children comes from the index: a child made by hand counts from the next
-	 * scan. Throws for a plan that cannot be read, never reads it as none. */
-	async statusAndClaimNow(id: string): Promise<{
+	 * scan. Throws for a plan that cannot be read, never reads it as none; and
+	 * `CardUnsettledError` for a card that does not read just now: one read is
+	 * never the proof that a task is gone or its card broken. */
+	async statusAndClaimNow(id: string) {
+		let read: Awaited<ReturnType<TaskIndex["readStatusAndClaim"]>>;
+		try {
+			read = await this.readStatusAndClaim(id);
+		} catch (e) {
+			if (!(e instanceof UnreadableCardError)) throw e;
+			const since = this.unreadableSince.get(id) ?? this.clock();
+			this.unreadableSince.set(id, since);
+			if (this.clock() - since >= CARD_SETTLE_MS) throw e;
+			throw new CardUnsettledError(id, e.reason);
+		}
+		this.unreadableSince.delete(id);
+		const knew =
+			this.index.has(id) || this.broken.has(id) || this.missing.has(id);
+		if (read === null && knew)
+			throw new CardUnsettledError(id, "no card of it is there just now");
+		return read;
+	}
+
+	private async readStatusAndClaim(id: string): Promise<{
 		status: TaskStatus;
 		claimedByGroupId: string | null;
 		card: CardSeal | null;
@@ -1548,6 +1651,7 @@ export class TaskIndex {
 		if (!removed) return false;
 		this.index.delete(id);
 		this.seen.delete(id);
+		this.missing.delete(id);
 		await this.removeSidecars(id);
 		return true;
 	}

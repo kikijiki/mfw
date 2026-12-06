@@ -24,6 +24,7 @@ import { makeFetchEventSource } from "./fetch-event-source";
 import { HUB_LET_GO } from "./live-hub";
 import { isOverBudget } from "./over-budget";
 import { cleanDisplayFields } from "./shownData";
+import { startingLink } from "./starting";
 import { reportStreamUnauthorized } from "./stream-auth";
 import { humanizeError, toastBus } from "./toast";
 
@@ -136,6 +137,7 @@ export function makeTRPCClient() {
 				enabled: (op) => logsResult(op),
 			}),
 			displayDataLink,
+			startingLink,
 			splitLink({
 				condition: (op) => op.type === "subscription",
 				true: httpSubscriptionLink({

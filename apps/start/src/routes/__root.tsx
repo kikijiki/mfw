@@ -2,7 +2,7 @@
 
 import type { AppRouter } from "@mfw/api";
 import type { QueryClient } from "@tanstack/react-query";
-import { QueryClientProvider } from "@tanstack/react-query";
+import { QueryClientProvider, useQueryClient } from "@tanstack/react-query";
 import {
 	createRootRouteWithContext,
 	HeadContent,
@@ -16,11 +16,14 @@ import type * as React from "react";
 import { useRef, useState } from "react";
 
 import { DeskShell } from "~/desk/shell/DeskShell";
+import { StartingGate } from "~/desk/shell/StartingGate";
+import { startingTab } from "~/desk/shell/StartingScreen";
 import { scaffoldEnabled } from "~/desk/shell/scaffold-flag";
 import { isCatalogPath, placeOf } from "~/desk/shell/screen";
 import { BootScript } from "~/desk/ui/BootScript";
 import { Catalog } from "~/desk/ui/Catalog";
 import { useGo } from "~/lib/nav";
+import { pageServedWhileStarting } from "~/lib/page-starting";
 import { makeQueryClient, makeTRPCClient, TRPCProvider } from "~/lib/trpc";
 import appCss from "~/styles.css?url";
 
@@ -31,7 +34,7 @@ export const Route = createRootRouteWithContext<{
 	queryClient: QueryClient;
 	trpc: TRPCOptionsProxy<AppRouter>;
 }>()({
-	head: () => ({
+	head: ({ loaderData }) => ({
 		meta: [
 			{ charSet: "utf-8" },
 			{
@@ -39,6 +42,8 @@ export const Route = createRootRouteWithContext<{
 				content:
 					"width=device-width, initial-scale=1, interactive-widget=resizes-content",
 			},
+			// No desk names the tab of a page served while starting.
+			...(loaderData?.starting ? [{ title: startingTab(false) }] : []),
 		],
 		links: [
 			{ rel: "stylesheet", href: appCss },
@@ -46,6 +51,9 @@ export const Route = createRootRouteWithContext<{
 		],
 		title: "mfw",
 	}),
+	// Asked of the server's render once; a page keeps what it was served with.
+	loader: async () => ({ starting: await pageServedWhileStarting() }),
+	staleTime: Number.POSITIVE_INFINITY,
 	component: RootComponent,
 });
 
@@ -111,6 +119,8 @@ function Shell() {
 	const search = useRouterState({ select: (s) => s.location.search });
 	const go = useGo();
 	const history = useScreenHistory();
+	const queryClient = useQueryClient();
+	const served = Route.useLoaderData();
 	// For a desk's address the one thing that is not found is the desk (`p.$project.tsx`); an unknown path under it is its own screen, with no desk in its place.
 	const notFoundMatch = useRouterState({
 		select: (s) =>
@@ -128,12 +138,17 @@ function Shell() {
 		);
 
 	return (
-		<DeskShell
-			place={placeOf(pathname, search as Record<string, unknown>)}
-			navigate={go}
-			history={history}
-			serverSaysNoDesk={notFoundMatch}
-		/>
+		<StartingGate
+			initial={served?.starting === true}
+			refresh={() => void queryClient.invalidateQueries()}
+		>
+			<DeskShell
+				place={placeOf(pathname, search as Record<string, unknown>)}
+				navigate={go}
+				history={history}
+				serverSaysNoDesk={notFoundMatch}
+			/>
+		</StartingGate>
 	);
 }
 

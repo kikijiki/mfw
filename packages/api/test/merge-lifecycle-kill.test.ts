@@ -267,7 +267,7 @@ describe("a parked job's retry by the daemon's own timer", () => {
 			file: "shared.txt",
 			content: "the run's line\n",
 		});
-		await f.commitOnMain("shared.txt", "the owner's line\n");
+		const mine = await f.commitOnMain("shared.txt", "the owner's line\n");
 		await f.approve(run.taskId);
 		const state = async () => (await f.job(run.runId))?.state;
 		const until = async (want: string, ms: number) => {
@@ -278,7 +278,7 @@ describe("a parked job's retry by the daemon's own timer", () => {
 		};
 		expect(await until("parked", 10_000)).toBe("parked");
 		const parkedAt = Date.now();
-		await f.revertLastOnMain();
+		await f.revertOnMain(mine);
 		expect(await until("merged", 28_000)).toBe("merged");
 		console.log(`timed retry landed after ${Date.now() - parkedAt} ms`);
 		expect(await f.eventsOfType("merge.retried")).toHaveLength(0);

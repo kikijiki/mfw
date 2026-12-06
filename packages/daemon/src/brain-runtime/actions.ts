@@ -64,7 +64,6 @@ import {
 	TaskResourceRequirementSchema,
 	VerificationPlanSchema,
 } from "../tasks/types.ts";
-import { orUnreadable } from "../unreadable-card.ts";
 import {
 	ActBreaker,
 	type ActBreakerConfig,
@@ -2134,7 +2133,7 @@ export class BrainActionService {
 		for (const taskId of await this.reaches(tool, a)) {
 			const held = await ownerDecision(db, taskId);
 			if (!held) continue;
-			const task = await orUnreadable(this.deps.tasks.approvalTask(taskId));
+			const task = await this.deps.tasks.pickTask(taskId);
 			if (await decisionStands(db, held, task)) return PLAIN.ownersDecision;
 			if (makesTasks) return PLAIN.heldForOwner;
 		}

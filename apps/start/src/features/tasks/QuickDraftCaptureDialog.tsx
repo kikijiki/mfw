@@ -1,6 +1,5 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { type FormEvent, useEffect, useId, useRef, useState } from "react";
-
 import { Button } from "~/components/ui/button";
 import { Checkbox } from "~/components/ui/checkbox";
 import {
@@ -23,6 +22,7 @@ import {
 import { humanizeError } from "~/lib/toast";
 import type { RouterOutputs } from "~/lib/trpc";
 import { useTRPC } from "~/lib/trpc";
+import { useForgetOnceStarted } from "../../lib/starting";
 
 type CapturedDraft = RouterOutputs["tasks"]["captureQuick"];
 
@@ -110,6 +110,8 @@ export function QuickDraftCaptureDialog({
 		}
 		wasOpen.current = open;
 	}, [open, capture.reset]);
+
+	useForgetOnceStarted(capture.error, capture.reset);
 
 	const pending = capture.isPending;
 	const canSubmit = quickDraftCanSubmit(prompt, initialPromptPrefix);

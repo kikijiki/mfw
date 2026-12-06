@@ -1,15 +1,25 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, setSystemTime, test } from "bun:test";
+import { followConnection, type LiveStatus } from "./live";
 import {
+	getLiveHub,
 	type HubTransport,
+	type LiveClient,
 	LiveHub,
 	MAX_RUN_OUTPUT_TOPICS,
 	type StreamFrame,
 	type StreamHandlers,
 	type WireTopic,
 } from "./live-hub";
+import { onServerBack, tellServerBack } from "./starting";
 
 /** The hub on a fake transport and a fake clock: every timer waits for the test. */
-function rig(opts: { random?: () => number } = {}) {
+function rig(
+	opts: {
+		random?: () => number;
+		now?: () => number;
+		onServerBack?: (fn: () => void) => () => void;
+	} = {},
+) {
 	const opened: Array<{ handlers: StreamHandlers; closed: boolean }> = [];
 	const sets: Array<{ streamId: string; topics: WireTopic[] }> = [];
 	let failSet: unknown = null;
@@ -31,8 +41,9 @@ function rig(opts: { random?: () => number } = {}) {
 	const timers: Array<{ fn: () => void; ms: number; live: boolean }> = [];
 	let unauthorized: () => void = () => {};
 	const hub = new LiveHub(transport, {
+		onServerBack: opts.onServerBack,
 		random: opts.random ?? (() => 0.5),
-		now: () => 1000,
+		now: opts.now ?? (() => 1000),
 		setTimer: (fn, ms) => {
 			const t = { fn, ms, live: true };
 			timers.push(t);
@@ -551,5 +562,202 @@ describe("caps", () => {
 		await r.tick();
 		expect(verdicts).toEqual([`${MAX_RUN_OUTPUT_TOPICS}:too_many`]);
 		expect(r.sets.at(-1)?.topics).toHaveLength(MAX_RUN_OUTPUT_TOPICS);
+	});
+});
+
+describe("the server has just answered", () => {
+	test("it is dialled at once, whatever the backoff, and the outage counted from now", async () => {
+		const r = rig();
+		const release = r.hub.hold();
+		r.hello();
+		for (let i = 0; i < 8; i++) {
+			r.drop();
+			await r.tick();
+		}
+		r.drop();
+		const before = r.opened.length;
+		const waiting = r.timers.filter((t) => t.live).at(-1);
+		expect(waiting?.ms).toBeGreaterThan(5_000);
+		let told = 0;
+		r.hub.onAnswered(() => told++);
+		r.hub.answered();
+		expect(r.opened.length).toBe(before + 1);
+		expect(waiting?.live).toBe(false);
+		expect(r.hub.outageSince).toBe(1000);
+		expect(told).toBe(1);
+		// Should it fail after all, the redials start small again.
+		r.drop();
+		expect(r.timers.filter((t) => t.live).at(-1)?.ms).toBeLessThanOrEqual(500);
+		release();
+	});
+
+	test("a signed-out desk is not dialled for it", () => {
+		const r = rig();
+		const release = r.hub.hold();
+		r.unauthorized();
+		const before = r.opened.length;
+		r.hub.answered();
+		expect(r.opened.length).toBe(before);
+		expect(r.hub.state).toBe("signed-out");
+		release();
+	});
+
+	test("a hub that is put away stops listening, and so does whoever lets go", () => {
+		let left = 0;
+		const r = rig({
+			onServerBack: () => () => {
+				left++;
+			},
+		});
+		r.hub.dispose();
+		expect(left).toBe(1);
+		let told = 0;
+		const stop = onServerBack(() => told++);
+		tellServerBack();
+		stop();
+		tellServerBack();
+		expect(told).toBe(1);
+	});
+
+	test("the tab's own hub hears of it", () => {
+		let opens = 0;
+		const client = {
+			live: {
+				stream: {
+					subscribe: () => {
+						opens++;
+						return { unsubscribe: () => {} };
+					},
+				},
+				subscribe: { mutate: async () => ({}) },
+			},
+		} as unknown as LiveClient;
+		const hub = getLiveHub(client);
+		const release = hub.hold();
+		expect(opens).toBe(1);
+		tellServerBack();
+		expect(opens).toBe(2);
+		release();
+		hub.dispose();
+		tellServerBack();
+		expect(opens).toBe(2);
+	});
+});
+
+describe("what the desk says of the line", () => {
+	/** The desk's account of the line, over a hub on a fake transport and a set clock. */
+	function line() {
+		const start = Date.UTC(2027, 0, 20, 12);
+		setSystemTime(new Date(start));
+		const r = rig({ now: () => Date.now() });
+		const release = r.hub.hold();
+		const said: { status: LiveStatus } = { status: "connected" };
+		const wasOffline = { current: false };
+		let caughtUp = 0;
+		const follow = followConnection(
+			r.hub,
+			{
+				status: (next) => {
+					said.status = typeof next === "function" ? next(said.status) : next;
+				},
+				signedOut: () => {},
+				lastContact: () => {},
+			},
+			{ servable: () => true, wasOffline, caughtUp: () => caughtUp++ },
+		);
+		let at = start;
+		return {
+			r,
+			said,
+			caughtUp: () => caughtUp,
+			later(ms: number) {
+				at += ms;
+				setSystemTime(new Date(at));
+				follow.check();
+			},
+			stop() {
+				follow.stop();
+				release();
+				setSystemTime();
+			},
+		};
+	}
+
+	test("long down it is offline; the moment the server answers it no longer says so", () => {
+		const l = line();
+		try {
+			l.r.hello();
+			l.r.drop();
+			l.later(31_000);
+			expect(l.said.status).toBe("offline");
+			l.r.hub.answered();
+			expect(l.said.status).toBe("reconnecting");
+			l.r.hello("s2");
+			expect(l.said.status).toBe("connected");
+			expect(l.caughtUp()).toBe(1);
+		} finally {
+			l.stop();
+		}
+	});
+
+	/** How many timers the line's account arms while `run` runs. */
+	function armed(run: () => void): number {
+		const real = globalThis.setTimeout;
+		let count = 0;
+		globalThis.setTimeout = ((fn: () => void, ms?: number) => {
+			count++;
+			return real(fn, ms);
+		}) as typeof setTimeout;
+		try {
+			run();
+		} finally {
+			globalThis.setTimeout = real;
+		}
+		return count;
+	}
+
+	test("a first dial still under way is watched from the answer on: unanswered, it is an outage", () => {
+		const l = line();
+		try {
+			// Never greeted: answered, it goes from dialling to dialling, which no state change tells.
+			expect(armed(() => l.r.hub.answered())).toBeGreaterThan(0);
+			l.later(31_000);
+			expect(l.said.status).toBe("offline");
+		} finally {
+			l.stop();
+		}
+	});
+
+	test("once stopped, nothing it had timed says anything", async () => {
+		const l = line();
+		try {
+			l.r.hello();
+			l.r.drop();
+			// Half a second short of saying so: that is what is timed.
+			l.later(1_000);
+			l.stop();
+			setSystemTime(new Date(Date.UTC(2027, 0, 20, 12, 5)));
+			await Bun.sleep(700);
+			expect(l.said.status).toBe("connected");
+		} finally {
+			setSystemTime();
+		}
+	});
+
+	test("a redial that fails after the answer is no outage until it has lasted one", () => {
+		const l = line();
+		try {
+			l.r.hello();
+			l.r.drop();
+			l.later(31_000);
+			l.r.hub.answered();
+			l.r.drop();
+			l.later(1_000);
+			expect(l.said.status).toBe("reconnecting");
+			l.later(30_000);
+			expect(l.said.status).toBe("offline");
+		} finally {
+			l.stop();
+		}
 	});
 });

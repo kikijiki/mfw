@@ -1,0 +1,162 @@
+/* The page while the server is still starting, and the row across a desk that was open. */
+
+.dk-starting {
+	height: 100dvh;
+	overflow-y: auto;
+	padding: var(--s6) var(--s4);
+	background: var(--room);
+	color: var(--ink);
+	font-family: var(--font-text);
+	font-size: var(--fs-b);
+}
+.dk-starting__note {
+	max-width: 640px;
+	margin: 0 auto;
+	padding: var(--s5);
+	border-radius: var(--r-l);
+	background: var(--paper);
+	box-shadow: var(--shadow);
+}
+.dk-starting__note p,
+.dk-startstrip__body p {
+	margin: 0 0 var(--s3);
+	overflow-wrap: anywhere;
+}
+.dk-starting__title {
+	margin: 0 0 var(--s3);
+	font-size: var(--fs-2xl);
+	line-height: 1.2;
+}
+.dk-starting__since {
+	color: var(--ink2);
+	font-size: var(--fs-s);
+}
+.dk-starting__list {
+	display: flex;
+	flex-direction: column;
+	gap: var(--s2);
+	margin: 0 0 var(--s4);
+	padding: 0;
+	list-style: none;
+}
+.dk-starting__project {
+	padding: var(--s2) var(--s3);
+	border-left: 3px solid var(--line);
+	border-radius: 0 var(--r-s) var(--r-s) 0;
+	background: color-mix(in srgb, var(--room) 60%, transparent);
+}
+.dk-starting__project p:last-child {
+	margin-bottom: 0;
+}
+.dk-starting__project[data-state="checking"] {
+	border-left-color: var(--sun);
+}
+.dk-starting__project[data-state="checked"] {
+	border-left-color: var(--edge);
+}
+.dk-starting__project[data-state="failed"] {
+	border-left-color: var(--warm);
+	background: color-mix(in srgb, var(--warm) 10%, transparent);
+}
+.dk-starting__costs {
+	margin: 0 0 var(--s4);
+	padding-left: var(--s5);
+	list-style: disc;
+}
+.dk-starting__costs li {
+	margin: 0 0 var(--s2);
+	overflow-wrap: anywhere;
+}
+.dk-starting__name {
+	font-weight: 600;
+}
+.dk-starting__standing {
+	display: block;
+	color: var(--ink2);
+	font-size: var(--fs-s);
+}
+
+/* A row of the desk's own column, so it covers nothing: the desk's dialogs, sheets and skip link lie over it as over the rest. Shut it is one line; opened, it takes what the desk can spare and scrolls in itself. */
+.dk-startstrip {
+	min-height: 2rem;
+	max-height: 55dvh;
+	overflow-y: auto;
+	margin: 6px 28px 0;
+	border-left: 3px solid var(--sun);
+	border-radius: 0 var(--r-s) var(--r-s) 0;
+	background: var(--paper);
+	color: var(--ink);
+	font-size: var(--fs-s);
+}
+.dk-startstrip[data-gone] {
+	border-left-color: var(--warm);
+}
+.dk-startstrip:has(> details[open]) {
+	min-height: 3.5rem;
+}
+/* It stays at the top while the rest scrolls under it: the way to shut it. */
+.dk-startstrip summary {
+	position: sticky;
+	top: 0;
+	display: flex;
+	align-items: center;
+	gap: var(--s3);
+	padding: 6px 13px;
+	background: var(--paper);
+	cursor: pointer;
+}
+.dk-startstrip summary:focus-visible {
+	outline: 2px solid var(--surf-focus);
+	outline-offset: -2px;
+}
+.dk-startstrip__said {
+	flex: 1;
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+.dk-startstrip__more {
+	flex: none;
+	text-decoration: underline;
+}
+.dk-startstrip__body {
+	padding: var(--s2) 13px 0;
+}
+/* Beside it the message box and send stay on screen: the strip and the notices give way first, then the lead's side gives up its top, not its foot. */
+.dk-startstrip ~ .dk-notices {
+	flex-shrink: 1;
+	min-height: 0;
+}
+.dk-startstrip ~ .dk-desk__main {
+	min-height: 9rem;
+}
+.dk-startstrip ~ .dk-desk__main .dk-lead {
+	justify-content: flex-end;
+	overflow: clip;
+}
+/* Where there is little height the box is the foot of all: what is said of it stands above, and gives way first. */
+@media (max-height: 30em) {
+	.dk-startstrip ~ .dk-desk__main {
+		min-height: 3.75rem;
+		padding-bottom: 8px;
+	}
+	.dk-startstrip ~ .dk-desk__main .dk-lead__talk {
+		display: flex;
+		flex-direction: column;
+	}
+	.dk-startstrip ~ .dk-desk__main .dk-composer {
+		order: 1;
+	}
+}
+@media (max-width: 760px) {
+	.dk-startstrip {
+		margin: 4px 8px 0;
+	}
+	.dk-starting {
+		padding: var(--s3);
+	}
+	.dk-starting__note {
+		padding: var(--s4);
+	}
+}

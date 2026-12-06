@@ -37,6 +37,9 @@ export interface LandingBlock {
 	target: string;
 	/** Failed tries in a row. */
 	failures: number;
+	/** Of those, the latest ones git or its check refused to move the branch,
+	 *  with nothing else between. Absent on records of an earlier version. */
+	refusals?: number;
 	since: number;
 	lastAt: number;
 	/** The answer when the branch would not move: data, to be quoted. Null for
@@ -176,6 +179,10 @@ export async function noteLandingFailure(
 			taskId: job.taskId,
 			target: job.targetBranch,
 			failures,
+			refusals:
+				failure.seen === null
+					? 0
+					: (before?.failures ? (before.refusals ?? 0) : 0) + 1,
 			since: before?.failures ? before.since : failure.at,
 			lastAt: failure.at,
 			said,
@@ -209,8 +216,10 @@ export async function retryDue(
 	now: number,
 	folder: () => Promise<string>,
 ): Promise<boolean> {
-	// The second try comes at once, and another failure's retries are its own.
-	if (block.failures < BLOCKED_AFTER || block.seen === null) return true;
+	// The second try comes at once, and another failure's retries are its own:
+	// a park before a refusal does not use the refusal's second try up.
+	if (block.seen === null) return true;
+	if ((block.refusals ?? block.failures) < BLOCKED_AFTER) return true;
 	const since = now - block.lastAt;
 	if (since >= IDLE_RETRY_MS) return true;
 	return since >= CHANGED_GAP_MS && (await folder()) !== block.seen;

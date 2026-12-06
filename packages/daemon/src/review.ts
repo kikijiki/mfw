@@ -41,7 +41,6 @@ import type { CheckPlanView } from "./run-checks.ts";
 import type { RunRegistry, RunRow } from "./run-registry.ts";
 import type { TaskService } from "./task-service.ts";
 import { TaskGoneError } from "./tasks/index.ts";
-import { orUnreadable } from "./unreadable-card.ts";
 
 /**
  * Review v2: everything a human needs to judge agent work, in ONE
@@ -253,7 +252,7 @@ export class ReviewService {
 		return standingPick(
 			this.deps.handle.db,
 			taskId,
-			await orUnreadable(this.deps.tasks.approvalTask(taskId)),
+			await this.deps.tasks.pickTask(taskId),
 		);
 	}
 

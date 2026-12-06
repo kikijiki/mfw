@@ -25,6 +25,8 @@ export type PresenceMood =
 export interface PresenceInput extends Omit<ServerPresence, "brain"> {
 	brain?: ServerPresence["brain"] | undefined;
 	live: LiveState;
+	/** The server answers meanwhile, and says it is still starting. */
+	startingUp?: boolean;
 }
 
 export interface Presence {
@@ -136,7 +138,7 @@ function wordsFor(
 			: `has ${input.actItems} things for you`;
 	switch (mood) {
 		case "offline":
-			return "can't reach the daemon";
+			return input.startingUp ? "still starting up" : "can't reach the daemon";
 		case "off":
 			return "no lead is set up here";
 		case "stuck":
