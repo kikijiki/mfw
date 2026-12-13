@@ -30,11 +30,11 @@ import { stateDiff } from "../../../../tools/screenshots/stateDiff.ts";
 import { checkTabStops } from "../../../../tools/screenshots/tabStops.ts";
 
 describe("screenshots: CLI", () => {
-	test("defaults: one dark 1440x900 pass at 2x", () => {
+	test("defaults: one light 1440x900 pass at 2x", () => {
 		const o = parseArgs([]);
 		expect(o.sizes).toEqual([{ w: 1440, h: 900 }]);
 		expect(o.scale).toBe(2);
-		expect(o.themes).toEqual(["dark"]);
+		expect(o.themes).toEqual(["light"]);
 		expect(o.only).toEqual([]);
 		expect(o.dryRun).toBe(false);
 		// no --out: the script writes into the repo's tracked docs/screenshots

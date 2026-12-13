@@ -595,7 +595,7 @@ export function parseArgs(argv: readonly string[]): Options {
 		values.set(flag, value);
 	}
 
-	const themeText = values.get("theme") ?? "dark";
+	const themeText = values.get("theme") ?? "light";
 	if (!["dark", "light", "both"].includes(themeText))
 		throw new UsageError(`--theme must be dark, light or both`);
 	const scale = Number(values.get("scale") ?? "2");
@@ -631,7 +631,7 @@ export const USAGE = `bun run screenshots [options]
   --out DIR           where the PNGs and index.json go (default: docs/screenshots in the repo)
   --sizes WxH,WxH     desktop viewports (default 1440x900); phone sections keep 390x844
   --scale N           device pixel ratio (default 2)
-  --theme dark|light|both   (default dark)
+  --theme dark|light|both   (default light)
   --only a,b          section names to capture (see --dry-run for the list)
   --publish-dir DIR   also copy the PNGs and index.json there (does not touch git)
   --dry-run           validate the section list and the seed plan, launch nothing

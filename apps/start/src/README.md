@@ -190,14 +190,14 @@ photographs every main section of the app, so README images and the website
 page can be refreshed from the current appearance:
 
 ```
-bun run screenshots                        # dark, 1440x900 @2x, into docs/screenshots/
+bun run screenshots                        # light, 1440x900 @2x, into docs/screenshots/
 bun run screenshots --theme both --only home,board,flow
 bun run screenshots --publish-dir ~/dev/website/public/mfw   # copy PNGs + index.json, no git
 bun run screenshots --dry-run              # validate sections and seed plan, launch nothing
 ```
 
 Flags: `--out DIR` (default `docs/screenshots/` in the repo, which is tracked so the README and the website can use the images), `--sizes WxH,WxH`, `--scale N`,
-`--theme dark|light|both`, `--only a,b`, `--publish-dir DIR`, `--dry-run`,
+`--theme dark|light|both` (default `light`), `--only a,b`, `--publish-dir DIR`, `--dry-run`,
 `--firefox PATH`, `--port N`. Output is `<section>-<theme>-<WxH>.png` plus an
 `index.json` manifest (section, title, file, viewport, scale, theme, route,
 commit, and the sections skipped with their reason). A section whose route does

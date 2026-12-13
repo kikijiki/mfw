@@ -16,8 +16,8 @@ MFW_SHOTS_BUILT=1 MFW_UI_SCAFFOLD=1 bun run screenshots --chrome "$(command -v g
 ```
 
 `MFW_SHOTS_BUILT=1` serves `.output/server/index.mjs` (what ships) instead of
-`vite dev`. `--theme dark` is the Lamp, `light` is Daylight. Phone sections keep
-390x844; add `--sizes 1440x900,390x844` for the desk at both.
+`vite dev`. `--theme light` is Daylight and is the default; `dark` is the Lamp.
+Phone sections keep 390x844; add `--sizes 1440x900,390x844` for the desk at both.
 
 ## The catalog
 
